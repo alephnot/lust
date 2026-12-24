@@ -27,7 +27,7 @@ The examples in `examples/` compile and run. Implemented language features inclu
 - canonical formatting
 - native binaries through `rustc`
 
-The agent-facing tooling adds: a transactional patch API (byte-exact span operations, whole-definition operations, graph-aware rename with shadowing-correct references) and an MCP stdio server exposing every compiler surface as tools.
+The agent-facing tooling adds: a transactional patch API (byte-exact span operations, whole-definition operations, graph-aware rename with shadowing- and type-directed references) and an MCP stdio server exposing every compiler surface as tools.
 
 Example:
 
@@ -193,13 +193,12 @@ for f in examples/*.pth; do cargo run --quiet -- check "$f" >/dev/null || exit 1
 
 Highest-value next steps:
 
-1. type-level rename and struct/field references in the inspect graph
+1. modules and separate compilation
 2. inside-form comment preservation in the formatter
-3. modules and separate compilation
-4. trait bounds and richer generic inference
-5. literal/or/guard patterns, closures, and explicit lifetimes
-6. benchmark suite and compile-time latency measurements
-7. ownership inference layered above the explicit/rustc safety floor
-8. effects/capabilities for agent-safe automation
+3. trait bounds and richer generic inference
+4. literal/or/guard patterns, closures, and explicit lifetimes
+5. benchmark suite and compile-time latency measurements
+6. ownership inference layered above the explicit/rustc safety floor
+7. effects/capabilities for agent-safe automation
 
 See `SPEC.md` for the v0 language and protocol contract.

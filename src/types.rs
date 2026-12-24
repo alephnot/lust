@@ -1,7 +1,17 @@
 use crate::ast::{Expr, ExprKind};
 use crate::diagnostic::Diagnostic;
+use crate::source::Span;
 use std::collections::HashMap;
 use std::fmt;
+
+/// A user-type name occurrence inside surface type syntax, with the exact
+/// span of the name token. Collected during parsing so the inspect graph and
+/// graph-aware rename can rewrite type annotations precisely.
+#[derive(Clone, Debug)]
+pub struct TypeNameRef {
+    pub name: String,
+    pub span: Span,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Type {
@@ -236,6 +246,14 @@ pub fn unify(left: &Type, right: &Type) -> Option<Type> {
 }
 
 pub fn parse_type(expr: &Expr) -> Result<Type, Diagnostic> {
+    let mut refs = Vec::new();
+    parse_type_with_refs(expr, &mut refs)
+}
+
+/// Parse surface type syntax, recording every capitalized type-name token
+/// (user types and type parameters alike — classification happens later
+/// against the program's struct/enum registries).
+pub fn parse_type_with_refs(expr: &Expr, refs: &mut Vec<TypeNameRef>) -> Result<Type, Diagnostic> {
     match &expr.kind {
         ExprKind::Symbol(name) => match name.as_str() {
             "unit" => Ok(Type::Unit),
@@ -257,7 +275,13 @@ pub fn parse_type(expr: &Expr) -> Result<Type, Diagnostic> {
             "str" => Ok(Type::Str),
             "string" => Ok(Type::String),
             "never" => Ok(Type::Never),
-            _ if is_type_name(name) => Ok(Type::Struct(name.clone())),
+            _ if is_type_name(name) => {
+                refs.push(TypeNameRef {
+                    name: name.clone(),
+                    span: expr.span,
+                });
+                Ok(Type::Struct(name.clone()))
+            }
             _ => Err(Diagnostic::error(
                 "PTH2002",
                 format!("unknown type '{}'", name),
@@ -274,7 +298,7 @@ pub fn parse_type(expr: &Expr) -> Result<Type, Diagnostic> {
                 if items.len() != 2 {
                     return Err(invalid_type(expr));
                 }
-                let inner = parse_type(&items[1])?;
+                let inner = parse_type_with_refs(&items[1], refs)?;
                 return match head {
                     "vec" => Ok(Type::Vec(Box::new(inner))),
                     "ref" => Ok(Type::Ref {
@@ -289,9 +313,13 @@ pub fn parse_type(expr: &Expr) -> Result<Type, Diagnostic> {
                 };
             }
             if is_type_name(head) && items.len() >= 2 {
+                refs.push(TypeNameRef {
+                    name: head.to_owned(),
+                    span: items[0].span,
+                });
                 let mut args = Vec::new();
                 for argument in &items[1..] {
-                    args.push(parse_type(argument)?);
+                    args.push(parse_type_with_refs(argument, refs)?);
                 }
                 return Ok(Type::Generic {
                     name: head.to_owned(),

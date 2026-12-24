@@ -1,11 +1,34 @@
 use crate::source::Span;
-use crate::types::Type;
+use crate::types::{Type, TypeNameRef};
 
 #[derive(Clone, Debug)]
 pub struct CheckedProgram {
     pub structs: Vec<CheckedStruct>,
     pub enums: Vec<CheckedEnum>,
     pub functions: Vec<CheckedFunction>,
+    /// Every user-type name occurrence in type syntax, in no particular
+    /// order; macro-duplicated annotations may repeat a span.
+    pub type_references: Vec<TypeNameRef>,
+    /// Every type-directed field/variant name occurrence in expressions.
+    pub member_references: Vec<MemberReference>,
+}
+
+/// A type-directed reference to a struct field or enum variant in expression
+/// syntax: `(field x name)`, struct initializer labels, enum construction,
+/// and variant patterns.
+#[derive(Clone, Debug)]
+pub struct MemberReference {
+    pub kind: MemberReferenceKind,
+    pub name: String,
+    /// Base struct/enum name the member was resolved against.
+    pub owner_type: String,
+    pub span: Span,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MemberReferenceKind {
+    Field,
+    Variant,
 }
 
 #[derive(Clone, Debug)]
@@ -17,6 +40,7 @@ pub struct CheckedTypeParam {
 #[derive(Clone, Debug)]
 pub struct CheckedStruct {
     pub name: String,
+    pub name_span: Span,
     pub type_params: Vec<CheckedTypeParam>,
     pub fields: Vec<CheckedField>,
     pub span: Span,
@@ -27,11 +51,13 @@ pub struct CheckedField {
     pub name: String,
     pub ty: Type,
     pub span: Span,
+    pub name_span: Span,
 }
 
 #[derive(Clone, Debug)]
 pub struct CheckedEnum {
     pub name: String,
+    pub name_span: Span,
     pub type_params: Vec<CheckedTypeParam>,
     pub variants: Vec<CheckedVariant>,
     pub span: Span,
@@ -42,6 +68,7 @@ pub struct CheckedVariant {
     pub name: String,
     pub fields: Vec<CheckedVariantField>,
     pub span: Span,
+    pub name_span: Span,
 }
 
 #[derive(Clone, Debug)]

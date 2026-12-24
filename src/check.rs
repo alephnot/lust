@@ -3,12 +3,13 @@ use crate::diagnostic::{Diagnostic, Severity};
 use crate::source::Span;
 use crate::typed::{
     BinaryOp, CheckedEnum, CheckedField, CheckedFunction, CheckedParam, CheckedProgram,
-    CheckedStruct, CheckedTypeParam, CheckedVariant, CheckedVariantField, TypedBinding, TypedExpr,
-    TypedExprKind, TypedMatchArm, TypedPattern, TypedPatternBinding,
+    CheckedStruct, CheckedTypeParam, CheckedVariant, CheckedVariantField, MemberReference,
+    MemberReferenceKind, TypedBinding, TypedExpr, TypedExprKind, TypedMatchArm, TypedPattern,
+    TypedPatternBinding,
 };
 use crate::types::{
-    Type, is_type_name, is_value_ident, parse_type, qualify_type_params, substitute_type,
-    type_param_names as collect_type_param_names, unify,
+    Type, TypeNameRef, is_type_name, is_value_ident, parse_type_with_refs, qualify_type_params,
+    substitute_type, type_param_names as collect_type_param_names, unify,
 };
 use std::collections::{HashMap, HashSet};
 
@@ -78,6 +79,8 @@ struct Checker {
     current_return: Option<Type>,
     current_type_params: Vec<String>,
     loop_depth: usize,
+    type_references: Vec<TypeNameRef>,
+    member_references: Vec<MemberReference>,
 }
 
 impl Checker {
@@ -90,6 +93,8 @@ impl Checker {
             current_return: None,
             current_type_params: Vec::new(),
             loop_depth: 0,
+            type_references: Vec::new(),
+            member_references: Vec::new(),
         }
     }
 
@@ -230,6 +235,8 @@ impl Checker {
 
         CheckOutput {
             program: CheckedProgram {
+                type_references: std::mem::take(&mut self.type_references),
+                member_references: std::mem::take(&mut self.member_references),
                 structs: checked_structs,
                 enums: checked_enums,
                 functions: checked_functions,
@@ -240,7 +247,8 @@ impl Checker {
 
     fn parse_scoped_type(&mut self, expression: &Expr) -> Result<Type, Diagnostic> {
         let type_params = self.current_type_params.clone();
-        let parsed = parse_type(expression).map(|ty| qualify_type_params(&ty, &type_params));
+        let parsed = parse_type_with_refs(expression, &mut self.type_references)
+            .map(|ty| qualify_type_params(&ty, &type_params));
         if let Ok(ty) = &parsed {
             self.validate_type_use(ty, expression.span);
         }
@@ -288,9 +296,9 @@ impl Checker {
         &mut self,
         expression: &Expr,
         kind: &str,
-    ) -> Option<(String, Vec<CheckedTypeParam>)> {
+    ) -> Option<(String, Span, Vec<CheckedTypeParam>)> {
         if let Some(name) = expression.as_symbol() {
-            return Some((name.to_owned(), Vec::new()));
+            return Some((name.to_owned(), expression.span, Vec::new()));
         }
         let items = expression.as_list()?;
         if items.is_empty() {
@@ -337,7 +345,7 @@ impl Checker {
                 span: parameter.span,
             });
         }
-        Some((name, type_params))
+        Some((name, items[0].span, type_params))
     }
 
     fn parse_function_type_params(&mut self, expression: &Expr) -> Vec<CheckedTypeParam> {
@@ -374,7 +382,9 @@ impl Checker {
             );
             return None;
         }
-        let Some((name, type_params)) = self.parse_type_definition_name(&items[1], "struct") else {
+        let Some((name, name_span, type_params)) =
+            self.parse_type_definition_name(&items[1], "struct")
+        else {
             self.diagnostics.push(
                 Diagnostic::error(
                     "PTH2003",
@@ -448,7 +458,7 @@ impl Checker {
                     Some(field_items[0].span),
                 ));
             }
-            match parse_type(&field_items[1]) {
+            match parse_type_with_refs(&field_items[1], &mut self.type_references) {
                 Ok(ty) => {
                     let ty = qualify_type_params(&ty, &type_param_names);
                     if contains_reference(&ty) {
@@ -465,6 +475,7 @@ impl Checker {
                         name: field_name,
                         ty,
                         span: field_expr.span,
+                        name_span: field_items[0].span,
                     });
                 }
                 Err(diagnostic) => self.diagnostics.push(diagnostic),
@@ -493,6 +504,7 @@ impl Checker {
 
         Some(CheckedStruct {
             name,
+            name_span,
             type_params,
             fields,
             span: expression.span,
@@ -512,7 +524,9 @@ impl Checker {
             );
             return None;
         }
-        let Some((name, type_params)) = self.parse_type_definition_name(&items[1], "enum") else {
+        let Some((name, name_span, type_params)) =
+            self.parse_type_definition_name(&items[1], "enum")
+        else {
             self.diagnostics.push(
                 Diagnostic::error(
                     "PTH2003",
@@ -587,7 +601,7 @@ impl Checker {
             }
             let mut fields = Vec::new();
             for field_type in &variant_items[1..] {
-                match parse_type(field_type) {
+                match parse_type_with_refs(field_type, &mut self.type_references) {
                     Ok(ty) => {
                         let ty = qualify_type_params(&ty, &type_param_names);
                         if contains_reference(&ty) {
@@ -614,6 +628,7 @@ impl Checker {
                 name: variant_name,
                 fields,
                 span: variant_expr.span,
+                name_span: variant_items[0].span,
             });
         }
 
@@ -641,6 +656,7 @@ impl Checker {
 
         Some(CheckedEnum {
             name,
+            name_span,
             type_params,
             variants,
             span: expression.span,
@@ -753,7 +769,7 @@ impl Checker {
                     Some(parts[0].span),
                 ));
             }
-            match parse_type(&parts[1]) {
+            match parse_type_with_refs(&parts[1], &mut self.type_references) {
                 Ok(ty) => params.push(CheckedParam {
                     name: param_name,
                     ty: qualify_type_params(&ty, &type_param_names),
@@ -765,13 +781,14 @@ impl Checker {
             }
         }
 
-        let return_type = match parse_type(&items[return_index]) {
-            Ok(ty) => qualify_type_params(&ty, &type_param_names),
-            Err(diagnostic) => {
-                self.diagnostics.push(diagnostic);
-                Type::Error
-            }
-        };
+        let return_type =
+            match parse_type_with_refs(&items[return_index], &mut self.type_references) {
+                Ok(ty) => qualify_type_params(&ty, &type_param_names),
+                Err(diagnostic) => {
+                    self.diagnostics.push(diagnostic);
+                    Type::Error
+                }
+            };
         let mut signature_type_params = Vec::new();
         for param in &params {
             collect_type_param_names(&param.ty, &mut signature_type_params);
@@ -1502,6 +1519,12 @@ impl Checker {
                     ));
                     return None;
                 };
+                self.member_references.push(MemberReference {
+                    kind: MemberReferenceKind::Field,
+                    name: field_name.clone(),
+                    owner_type: struct_name.clone(),
+                    span: items[2].span,
+                });
                 Some(TypedExpr {
                     kind: TypedExprKind::Field {
                         base: Box::new(base),
@@ -2503,6 +2526,12 @@ impl Checker {
                 });
             }
         }
+        self.member_references.push(MemberReference {
+            kind: MemberReferenceKind::Variant,
+            name: variant_name.clone(),
+            owner_type: pattern_enum_name.clone(),
+            span: items[0].span,
+        });
         Some(TypedPattern::Variant {
             enum_name: pattern_enum_name.clone(),
             variant: variant_name,
@@ -2602,6 +2631,12 @@ impl Checker {
                 ));
                 continue;
             };
+            self.member_references.push(MemberReference {
+                kind: MemberReferenceKind::Field,
+                name: field_name.clone(),
+                owner_type: struct_name.clone(),
+                span: parts[0].span,
+            });
             let mut value = self.check_expr(&parts[1], env, Some(&field_type));
             unify_or_report(
                 &mut self.diagnostics,
@@ -2698,6 +2733,12 @@ impl Checker {
             ));
             return TypedExpr::error(expression.span);
         };
+        self.member_references.push(MemberReference {
+            kind: MemberReferenceKind::Variant,
+            name: variant_name.clone(),
+            owner_type: enum_name.clone(),
+            span: constructor_items[0].span,
+        });
         let value_count = constructor_items.len() - 1;
         if value_count != variant.fields.len() {
             self.diagnostics.push(
@@ -2797,6 +2838,12 @@ impl Checker {
             ));
             return TypedExpr::error(expression.span);
         };
+        self.member_references.push(MemberReference {
+            kind: MemberReferenceKind::Field,
+            name: field_name.clone(),
+            owner_type: struct_name,
+            span: args[1].span,
+        });
         TypedExpr {
             kind: TypedExprKind::Field {
                 base: Box::new(base),

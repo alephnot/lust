@@ -1,6 +1,7 @@
 use crate::source::{SourceFile, Span};
 use crate::typed::{
-    CheckedProgram, CheckedTypeParam, TypedBinding, TypedExpr, TypedExprKind, TypedPattern,
+    CheckedProgram, CheckedTypeParam, MemberReferenceKind, TypedBinding, TypedExpr, TypedExprKind,
+    TypedPattern,
 };
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -55,7 +56,7 @@ pub fn inspect_program(program: &CheckedProgram) -> Inspection {
                     .join(" ")
             )),
             span: struct_def.span,
-            name_span: None,
+            name_span: Some(struct_def.name_span),
         });
         for field in &struct_def.fields {
             inspection.definitions.push(DefinitionInfo {
@@ -65,7 +66,7 @@ pub fn inspect_program(program: &CheckedProgram) -> Inspection {
                 owner: Some(struct_id.clone()),
                 signature: Some(field.ty.to_string()),
                 span: field.span,
-                name_span: None,
+                name_span: Some(field.name_span),
             });
         }
     }
@@ -87,7 +88,7 @@ pub fn inspect_program(program: &CheckedProgram) -> Inspection {
                     .join(" | ")
             )),
             span: enum_def.span,
-            name_span: None,
+            name_span: Some(enum_def.name_span),
         });
         for variant in &enum_def.variants {
             inspection.definitions.push(DefinitionInfo {
@@ -104,7 +105,7 @@ pub fn inspect_program(program: &CheckedProgram) -> Inspection {
                         .join(" "),
                 ),
                 span: variant.span,
-                name_span: None,
+                name_span: Some(variant.name_span),
             });
         }
     }
@@ -154,6 +155,98 @@ pub fn inspect_program(program: &CheckedProgram) -> Inspection {
         inspect_expr(&function.body, &function_id, &mut scopes, &mut inspection);
         scopes.pop();
     }
+
+    // Type-level references. The checker records raw name occurrences with
+    // exact token spans; classification against the struct/enum registries
+    // happens here, and owners are derived by span containment because type
+    // syntax also appears inside type definitions themselves.
+    let top_level: Vec<(String, Span)> = program
+        .structs
+        .iter()
+        .map(|struct_def| (format!("struct/{}", struct_def.name), struct_def.span))
+        .chain(
+            program
+                .enums
+                .iter()
+                .map(|enum_def| (format!("enum/{}", enum_def.name), enum_def.span)),
+        )
+        .chain(
+            program
+                .functions
+                .iter()
+                .map(|function| (format!("function/{}", function.name), function.span)),
+        )
+        .collect();
+    let owner_of = |span: Span| {
+        top_level
+            .iter()
+            .find(|(_, definition_span)| {
+                definition_span.start <= span.start && span.end <= definition_span.end
+            })
+            .map(|(id, _)| id.clone())
+            .unwrap_or_else(|| "<toplevel>".to_owned())
+    };
+    let struct_names: std::collections::HashSet<&str> = program
+        .structs
+        .iter()
+        .map(|struct_def| struct_def.name.as_str())
+        .collect();
+    let enum_names: std::collections::HashSet<&str> = program
+        .enums
+        .iter()
+        .map(|enum_def| enum_def.name.as_str())
+        .collect();
+    for reference in &program.type_references {
+        let target = if struct_names.contains(reference.name.as_str()) {
+            format!("struct/{}", reference.name)
+        } else if enum_names.contains(reference.name.as_str()) {
+            format!("enum/{}", reference.name)
+        } else {
+            // A type parameter occurrence, or a name that failed validation;
+            // neither is a renameable graph target.
+            continue;
+        };
+        inspection.references.push(ReferenceInfo {
+            kind: "type",
+            name: reference.name.clone(),
+            target: Some(target),
+            owner: owner_of(reference.span),
+            ty: reference.name.clone(),
+            span: reference.span,
+        });
+    }
+    for reference in &program.member_references {
+        let (kind, target) = match reference.kind {
+            MemberReferenceKind::Field => (
+                "field",
+                format!("struct/{}/field/{}", reference.owner_type, reference.name),
+            ),
+            MemberReferenceKind::Variant => (
+                "variant",
+                format!("enum/{}/variant/{}", reference.owner_type, reference.name),
+            ),
+        };
+        inspection.references.push(ReferenceInfo {
+            kind,
+            name: reference.name.clone(),
+            target: Some(target),
+            owner: owner_of(reference.span),
+            ty: reference.owner_type.clone(),
+            span: reference.span,
+        });
+    }
+    // Macro expansion duplicates annotations and expressions at identical
+    // spans; exact duplicate references carry no additional information.
+    inspection.references.sort_by_key(|reference| {
+        (
+            reference.span.start,
+            reference.span.end,
+            reference.target.clone(),
+        )
+    });
+    inspection.references.dedup_by(|a, b| {
+        a.span == b.span && a.target == b.target && a.kind == b.kind && a.owner == b.owner
+    });
     inspection
 }
 

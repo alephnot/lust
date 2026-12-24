@@ -745,17 +745,6 @@ fn resolve_rename(
         ));
         return;
     };
-    if !is_value_ident(new_name) {
-        diagnostics.push(
-            op_error(
-                index,
-                "PTH8009",
-                format!("'{}' is not a valid Parenthium value identifier", new_name),
-            )
-            .help("use lowercase snake_case ASCII names such as total-count"),
-        );
-        return;
-    }
     let Some(definition) = inspection
         .definitions
         .iter()
@@ -780,6 +769,10 @@ fn resolve_rename(
             | "match-binding"
             | "for-binding"
             | "mutable-for-binding"
+            | "struct"
+            | "enum"
+            | "field"
+            | "enum-variant"
     );
     if !renameable {
         diagnostics.push(
@@ -791,7 +784,32 @@ fn resolve_rename(
                     definition.kind
                 ),
             )
-            .help("type-level rename needs type-annotation span tracking; use raw span replace operations for now"),
+            .help("rename supports functions, parameters, locals, match/for bindings, structs, enums, fields, and enum variants"),
+        );
+        return;
+    }
+    let valid_name = match definition.kind {
+        "struct" | "enum" | "enum-variant" => crate::types::is_type_name(new_name),
+        _ => is_value_ident(new_name),
+    };
+    if !valid_name {
+        let (what, hint) = match definition.kind {
+            "struct" | "enum" | "enum-variant" => (
+                "type identifier",
+                "use ASCII UpperCamelCase names such as ParseTree or TokenKind",
+            ),
+            _ => (
+                "value identifier",
+                "use lowercase snake_case ASCII names such as total-count",
+            ),
+        };
+        diagnostics.push(
+            op_error(
+                index,
+                "PTH8009",
+                format!("'{}' is not a valid Parenthium {}", new_name, what),
+            )
+            .help(hint),
         );
         return;
     }
@@ -1344,7 +1362,224 @@ mod tests {
     }
 
     #[test]
-    fn type_level_rename_is_refused_with_guidance() {
+    fn struct_rename_rewrites_annotations_make_and_definitions() {
+        let source = "(defstruct Point (x f64) (y f64))\n\n(defn move ((p Point)) Point\n  (make Point (x (field p x)) (y (field p y))))\n\n(defn main () unit\n  (let ((origin Point (move (make Point (x 1.0) (y 2.0)))))\n    (println (field origin x))))\n";
+        let outcome = patch(
+            source,
+            json!({"schemaVersion": 1, "operations": [
+                {"op": "rename", "id": "struct/Point", "newName": "Vec2"}
+            ]}),
+        );
+        assert!(outcome.diagnostics.is_empty(), "{:?}", outcome.diagnostics);
+        let patched = outcome.patched_text.expect("patched");
+        assert!(patched.contains("(defstruct Vec2"), "{}", patched);
+        assert!(patched.contains("((p Vec2)) Vec2"), "{}", patched);
+        assert!(patched.contains("(make Vec2"), "{}", patched);
+        assert!(patched.contains("(origin Vec2"), "{}", patched);
+        assert!(!patched.contains("Point"), "{}", patched);
+        assert!(
+            outcome
+                .compile
+                .as_ref()
+                .is_some_and(|compile| !compile.has_errors())
+        );
+    }
+
+    #[test]
+    fn struct_rename_reaches_nested_and_vector_annotations() {
+        // User-type tokens inside (vec T), (ref T), casts, and vector element
+        // annotations are all tracked references.
+        let source = "(defstruct Node (value i64) (children (vec Node)))\n\n(defn first-node ((nodes (vec Node))) (ref Node)\n  (at-ref nodes 0))\n\n(defn main () unit\n  (let ((tree Node (make Node (value 1) (children (vector Node)))))\n    (println (field tree value))))\n";
+        let outcome = patch(
+            source,
+            json!({"schemaVersion": 1, "operations": [
+                {"op": "rename", "id": "struct/Node", "newName": "TreeNode"}
+            ]}),
+        );
+        assert!(outcome.diagnostics.is_empty(), "{:?}", outcome.diagnostics);
+        let patched = outcome.patched_text.expect("patched");
+        assert!(patched.contains("(children (vec TreeNode))"), "{}", patched);
+        assert!(
+            patched.contains("((nodes (vec TreeNode))) (ref TreeNode)"),
+            "{}",
+            patched
+        );
+        assert!(patched.contains("(vector TreeNode)"), "{}", patched);
+        assert!(patched.contains("(tree TreeNode"), "{}", patched);
+        assert!(!patched.contains("(vec Node)"), "{}", patched);
+        assert!(!patched.contains("(ref Node)"), "{}", patched);
+        assert!(!patched.contains("(vector Node)"), "{}", patched);
+        assert!(
+            outcome
+                .compile
+                .as_ref()
+                .is_some_and(|compile| !compile.has_errors())
+        );
+    }
+
+    #[test]
+    fn generic_struct_rename_rewrites_instantiated_annotations() {
+        let source = "(defstruct (Pair2 A B) (first A) (second B))\n\n(defn make-pair (A B) ((a A) (b B)) (Pair2 A B)\n  (make (Pair2 A B) (first a) (second b)))\n\n(defn main () unit\n  (let ((pair (Pair2 i64 str) (make-pair 1 \"x\")))\n    (println (field pair second))))\n";
+        let outcome = patch(
+            source,
+            json!({"schemaVersion": 1, "operations": [
+                {"op": "rename", "id": "struct/Pair2", "newName": "Duo"}
+            ]}),
+        );
+        assert!(outcome.diagnostics.is_empty(), "{:?}", outcome.diagnostics);
+        let patched = outcome.patched_text.expect("patched");
+        assert!(patched.contains("(defstruct (Duo A B)"), "{}", patched);
+        assert!(patched.contains("(Duo A B)"), "{}", patched);
+        assert!(patched.contains("(pair (Duo i64 str)"), "{}", patched);
+        // Type parameters are not type references and must be untouched.
+        assert!(patched.contains("(first A)"), "{}", patched);
+        assert!(
+            outcome
+                .compile
+                .as_ref()
+                .is_some_and(|compile| !compile.has_errors())
+        );
+    }
+
+    #[test]
+    fn enum_rename_rewrites_annotations_and_construction() {
+        let source = "(defenum (Maybe T) (None) (Some T))\n\n(defn unwrap-or (T) ((value (Maybe T)) (default T)) T\n  (match value\n    ((Some x) x)\n    ((None) default)))\n\n(defn main () unit\n  (println (unwrap-or (make (Maybe i64) (Some 9)) 3)))\n";
+        let outcome = patch(
+            source,
+            json!({"schemaVersion": 1, "operations": [
+                {"op": "rename", "id": "enum/Maybe", "newName": "Optional"}
+            ]}),
+        );
+        assert!(outcome.diagnostics.is_empty(), "{:?}", outcome.diagnostics);
+        let patched = outcome.patched_text.expect("patched");
+        assert!(patched.contains("(defenum (Optional T)"), "{}", patched);
+        assert!(patched.contains("((value (Optional T))"), "{}", patched);
+        assert!(patched.contains("(make (Optional i64)"), "{}", patched);
+        // Variant names and pattern contents are unaffected by the enum rename.
+        assert!(patched.contains("(Some 9)"), "{}", patched);
+        assert!(patched.contains("((Some x) x)"), "{}", patched);
+        assert!(
+            outcome
+                .compile
+                .as_ref()
+                .is_some_and(|compile| !compile.has_errors())
+        );
+    }
+
+    #[test]
+    fn variant_rename_rewrites_patterns_and_construction() {
+        let source = "(defenum (Maybe T) (None) (Some T))\n\n(defn unwrap-or (T) ((value (Maybe T)) (default T)) T\n  (match value\n    ((Some x) x)\n    ((None) default)))\n\n(defn main () unit\n  (println (unwrap-or (make (Maybe i64) (Some 9)) 3)))\n";
+        let outcome = patch(
+            source,
+            json!({"schemaVersion": 1, "operations": [
+                {"op": "rename", "id": "enum/Maybe/variant/Some", "newName": "Just"}
+            ]}),
+        );
+        assert!(outcome.diagnostics.is_empty(), "{:?}", outcome.diagnostics);
+        let patched = outcome.patched_text.expect("patched");
+        assert!(
+            patched.contains("(Just T))"),
+            "definition rewritten: {}",
+            patched
+        );
+        assert!(
+            patched.contains("((Just x) x)"),
+            "pattern rewritten: {}",
+            patched
+        );
+        assert!(
+            patched.contains("(Just 9)"),
+            "construction rewritten: {}",
+            patched
+        );
+        assert!(
+            patched.contains("(None)"),
+            "sibling variant untouched: {}",
+            patched
+        );
+        assert!(
+            outcome
+                .compile
+                .as_ref()
+                .is_some_and(|compile| !compile.has_errors())
+        );
+    }
+
+    #[test]
+    fn field_rename_is_type_directed() {
+        // Two structs share a field name; renaming one must not touch the other.
+        let source = "(defstruct Alpha (count i64))\n(defstruct Beta (count i64))\n\n(defn main () unit\n  (let ((mut a Alpha (make Alpha (count 1))))\n    (set! (field a count) 2)\n    (println (field a count)))\n  (let ((b Beta (make Beta (count 3))))\n    (println (field b count))))\n";
+        let outcome = patch(
+            source,
+            json!({"schemaVersion": 1, "operations": [
+                {"op": "rename", "id": "struct/Alpha/field/count", "newName": "total"}
+            ]}),
+        );
+        assert!(outcome.diagnostics.is_empty(), "{:?}", outcome.diagnostics);
+        let patched = outcome.patched_text.expect("patched");
+        assert!(
+            patched.contains("(defstruct Alpha (total i64))"),
+            "{}",
+            patched
+        );
+        assert!(patched.contains("(make Alpha (total 1))"), "{}", patched);
+        assert!(
+            patched.contains("(set! (field a total) 2)"),
+            "assignment place rewritten: {}",
+            patched
+        );
+        assert!(patched.contains("(println (field a total))"), "{}", patched);
+        assert!(
+            patched.contains("(defstruct Beta (count i64))"),
+            "Beta untouched: {}",
+            patched
+        );
+        assert!(
+            patched.contains("(println (field b count))"),
+            "Beta uses untouched: {}",
+            patched
+        );
+        assert!(
+            outcome
+                .compile
+                .as_ref()
+                .is_some_and(|compile| !compile.has_errors())
+        );
+    }
+
+    #[test]
+    fn type_rename_inside_macro_templates_and_arguments() {
+        let source = "(defmacro make-maybe (value)\n  (quasiquote (make (Maybe i64) (Some (unquote value)))))\n\n(defenum (Maybe T) (None) (Some T))\n\n(defn main () unit\n  (let ((x (Maybe i64) (make-maybe 4)))\n    (println 1)))\n";
+        let outcome = patch(
+            source,
+            json!({"schemaVersion": 1, "operations": [
+                {"op": "rename", "id": "enum/Maybe", "newName": "Optional"}
+            ]}),
+        );
+        assert!(outcome.diagnostics.is_empty(), "{:?}", outcome.diagnostics);
+        let patched = outcome.patched_text.expect("patched");
+        // Template occurrence rewritten inside the defmacro body.
+        assert!(
+            patched.contains("(make (Optional i64)"),
+            "template rewritten: {}",
+            patched
+        );
+        // Argument-position annotation in the invocation rewritten.
+        assert!(
+            patched.contains("(x (Optional i64)"),
+            "invocation rewritten: {}",
+            patched
+        );
+        assert!(
+            outcome
+                .compile
+                .as_ref()
+                .is_some_and(|compile| !compile.has_errors())
+        );
+    }
+
+    #[test]
+    fn type_rename_rejects_lowercase_names() {
         let source = "(defstruct Point (x f64) (y f64))\n\n(defn main () unit pass)\n";
         let outcome = patch(
             source,
@@ -1356,7 +1591,27 @@ mod tests {
             outcome
                 .diagnostics
                 .iter()
-                .any(|diagnostic| diagnostic.code == "PTH8007"),
+                .any(|diagnostic| diagnostic.code == "PTH8009"),
+            "{:?}",
+            outcome.diagnostics
+        );
+    }
+
+    #[test]
+    fn value_rename_rejects_invalid_identifiers() {
+        let source =
+            "(defn helper ((x i64)) i64 (+ x 1))\n\n(defn main () unit (println (helper 1)))\n";
+        let outcome = patch(
+            source,
+            json!({"schemaVersion": 1, "operations": [
+                {"op": "rename", "id": "function/helper", "newName": "9lives"}
+            ]}),
+        );
+        assert!(
+            outcome
+                .diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.code == "PTH8009"),
             "{:?}",
             outcome.diagnostics
         );

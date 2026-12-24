@@ -133,7 +133,9 @@ pub fn guide_json() -> Value {
             },
             "rules": [
                 "spans are UTF-8 byte offsets into the original file; overlapping edits are rejected atomically",
-                "rename supports functions, parameters, and local/match/for bindings; type-level rename is not yet supported",
+                "rename supports functions, parameters, local/match/for bindings, structs, enums, struct fields, and enum variants; member resolution is type-directed so same-named members of different types rename independently",
+                "type references cover parameter/return/let/for annotations, struct fields, variant payloads, make type arguments, as casts, and vector element types",
+                "new names are validated per kind: UpperCamelCase for types/variants, value identifiers otherwise",
                 "rename is refused when any reference span does not slice exactly to the symbol (rare since expansion keeps natural spans; prelude-template references cannot occur in practice)",
                 "definition ids come from inspect: function/<name>, struct/<Name>, enum/<Name>, macro/<name>",
                 "the patched source is recompiled; read diagnostics and verificationOk in the response",
@@ -167,7 +169,6 @@ pub fn guide_json() -> Value {
         },
         "roadmap": [
             "full expansion-chain provenance instead of single-slot",
-            "type-level rename via type-annotation span tracking",
             "trait bounds, richer generic inference, closures, modules, and explicit lifetimes",
             "incremental compilation database and content-addressed definitions",
             "ownership inference above the rustc safety floor",

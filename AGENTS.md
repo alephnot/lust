@@ -44,4 +44,5 @@ for f in examples/*.pth; do cargo run --quiet -- check "$f" >/dev/null || exit 1
 - direct nominal type recursion is rejected with `PTH2018`; recursion must cross vector indirection in v0
 - `src/main.rs` contains most CLI orchestration and is due for modularization as the protocol grows; `src/mcp_server.rs` is a bin-crate module sharing its helpers, and the patch engine itself lives in the library at `src/patch.rs`
 - graph-aware rename verifies every rewrite target slices exactly to the old symbol; expansion keeps natural spans so rename works inside macro arguments (rewrites invocations) and user templates (rewrites the defmacro), with `PTH8008` as the residual safety net
+- type-level rename is type-directed: the checker records member references (fields/variants at access/construction/pattern/place sites) in a side table at resolution time, and type-name occurrences via the parse_type_with_refs collector; inspect classifies them against the struct/enum registries and derives owners by span containment
 - patch operations all address original-document byte coordinates and apply atomically; see SPEC.md "Patch transactions" before touching `src/patch.rs`
