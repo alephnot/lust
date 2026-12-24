@@ -3,10 +3,13 @@ use crate::diagnostic::{Diagnostic, Severity};
 use crate::source::Span;
 use crate::typed::{
     BinaryOp, CheckedEnum, CheckedField, CheckedFunction, CheckedParam, CheckedProgram,
-    CheckedStruct, CheckedVariant, CheckedVariantField, TypedBinding, TypedExpr, TypedExprKind,
-    TypedMatchArm, TypedPattern, TypedPatternBinding,
+    CheckedStruct, CheckedTypeParam, CheckedVariant, CheckedVariantField, TypedBinding, TypedExpr,
+    TypedExprKind, TypedMatchArm, TypedPattern, TypedPatternBinding,
 };
-use crate::types::{Type, is_type_name, is_value_ident, parse_type, unify};
+use crate::types::{
+    Type, is_type_name, is_value_ident, parse_type, qualify_type_params, substitute_type,
+    type_param_names as collect_type_param_names, unify,
+};
 use std::collections::{HashMap, HashSet};
 
 pub struct CheckOutput {
@@ -21,6 +24,7 @@ pub fn check_program(expressions: &[Expr]) -> CheckOutput {
 #[derive(Clone)]
 struct FunctionSig {
     name: String,
+    type_params: Vec<CheckedTypeParam>,
     params: Vec<CheckedParam>,
     return_type: Type,
     body: Vec<Expr>,
@@ -71,6 +75,7 @@ struct Checker {
     functions: HashMap<String, FunctionSig>,
     diagnostics: Vec<Diagnostic>,
     current_return: Option<Type>,
+    current_type_params: Vec<String>,
     loop_depth: usize,
 }
 
@@ -82,6 +87,7 @@ impl Checker {
             functions: HashMap::new(),
             diagnostics: Vec::new(),
             current_return: None,
+            current_type_params: Vec::new(),
             loop_depth: 0,
         }
     }
@@ -194,6 +200,7 @@ impl Checker {
             }
         }
 
+        self.validate_type_parameter_shadowing();
         self.validate_struct_references();
         self.validate_sized_type_cycles();
 
@@ -230,6 +237,129 @@ impl Checker {
         }
     }
 
+    fn parse_scoped_type(&mut self, expression: &Expr) -> Result<Type, Diagnostic> {
+        let type_params = self.current_type_params.clone();
+        let parsed = parse_type(expression).map(|ty| qualify_type_params(&ty, &type_params));
+        if let Ok(ty) = &parsed {
+            self.validate_type_use(ty, expression.span);
+        }
+        parsed
+    }
+
+    fn validate_type_use(&mut self, ty: &Type, span: Span) {
+        let local_type_params: HashSet<String> = self.current_type_params.iter().cloned().collect();
+        let mut diagnostics = Vec::new();
+        validate_named_type_usage(
+            ty,
+            span,
+            &self.structs,
+            &self.enums,
+            &local_type_params,
+            &mut diagnostics,
+        );
+        self.diagnostics.extend(diagnostics);
+    }
+
+    fn validate_type_param(&mut self, name: &str, span: Span, seen: &mut HashSet<String>) -> bool {
+        if !is_type_name(name) {
+            self.diagnostics.push(
+                Diagnostic::error(
+                    "PTH2019",
+                    format!("invalid type parameter '{}'", name),
+                    Some(span),
+                )
+                .help("use ASCII UpperCamelCase names such as T, K, V, or Element"),
+            );
+            return false;
+        }
+        if !seen.insert(name.to_owned()) {
+            self.diagnostics.push(Diagnostic::error(
+                "PTH2020",
+                format!("duplicate type parameter '{}'", name),
+                Some(span),
+            ));
+            return false;
+        }
+        true
+    }
+
+    fn parse_type_definition_name(
+        &mut self,
+        expression: &Expr,
+        kind: &str,
+    ) -> Option<(String, Vec<CheckedTypeParam>)> {
+        if let Some(name) = expression.as_symbol() {
+            return Some((name.to_owned(), Vec::new()));
+        }
+        let items = expression.as_list()?;
+        if items.is_empty() {
+            self.diagnostics.push(Diagnostic::error(
+                "PTH2003",
+                format!("{} name/type-parameter form must not be empty", kind),
+                Some(expression.span),
+            ));
+            return None;
+        }
+        let Some(name) = items[0].as_symbol().map(str::to_owned) else {
+            self.diagnostics.push(Diagnostic::error(
+                "PTH2003",
+                format!("{} name must be a symbol", kind),
+                Some(items[0].span),
+            ));
+            return None;
+        };
+        if items.len() == 1 {
+            self.diagnostics.push(
+                Diagnostic::error(
+                    "PTH2003",
+                    "parenthesized generic type-name form requires at least one type parameter",
+                    Some(expression.span),
+                )
+                .help("write the bare type name for a non-generic definition"),
+            );
+            return None;
+        }
+        let mut seen = HashSet::new();
+        let mut type_params = Vec::new();
+        for parameter in &items[1..] {
+            let Some(param_name) = parameter.as_symbol().map(str::to_owned) else {
+                self.diagnostics.push(Diagnostic::error(
+                    "PTH2019",
+                    "type parameter must be a symbol",
+                    Some(parameter.span),
+                ));
+                continue;
+            };
+            self.validate_type_param(&param_name, parameter.span, &mut seen);
+            type_params.push(CheckedTypeParam {
+                name: param_name,
+                span: parameter.span,
+            });
+        }
+        Some((name, type_params))
+    }
+
+    fn parse_function_type_params(&mut self, expression: &Expr) -> Vec<CheckedTypeParam> {
+        let mut type_params = Vec::new();
+        let mut seen = HashSet::new();
+        for parameter in expression.as_list().unwrap_or(&[]) {
+            let Some(name) = parameter.as_symbol().map(str::to_owned) else {
+                self.diagnostics.push(Diagnostic::error(
+                    "PTH2019",
+                    "type parameter must be a symbol",
+                    Some(parameter.span),
+                ));
+                continue;
+            };
+            self.validate_type_param(&name, parameter.span, &mut seen);
+            type_params.push(CheckedTypeParam {
+                name,
+                span: parameter.span,
+            });
+        }
+        type_params
+    }
+
     fn parse_struct(&mut self, expression: &Expr) -> Option<CheckedStruct> {
         let items = expression.as_list()?;
         if items.len() < 2 {
@@ -243,17 +373,21 @@ impl Checker {
             );
             return None;
         }
-        let Some(name) = items[1].as_symbol().map(str::to_owned) else {
+        let Some((name, type_params)) = self.parse_type_definition_name(&items[1], "struct") else {
             self.diagnostics.push(
                 Diagnostic::error(
                     "PTH2003",
-                    "struct name must be a symbol",
+                    "struct name must be a symbol or (Name TypeParam...) form",
                     Some(items[1].span),
                 )
                 .expected("an UpperCamelCase struct name"),
             );
             return None;
         };
+        let type_param_names = type_params
+            .iter()
+            .map(|param| param.name.clone())
+            .collect::<Vec<_>>();
         if !is_type_name(&name) {
             self.diagnostics.push(
                 Diagnostic::error(
@@ -315,6 +449,7 @@ impl Checker {
             }
             match parse_type(&field_items[1]) {
                 Ok(ty) => {
+                    let ty = qualify_type_params(&ty, &type_param_names);
                     if contains_reference(&ty) {
                         self.diagnostics.push(
                             Diagnostic::error(
@@ -335,8 +470,29 @@ impl Checker {
             }
         }
 
+        let mut used_type_params = Vec::new();
+        for field in &fields {
+            collect_type_param_names(&field.ty, &mut used_type_params);
+        }
+        for parameter in &type_params {
+            if !used_type_params.iter().any(|name| name == &parameter.name) {
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        "PTH2023",
+                        format!(
+                            "type parameter '{}' is not used in struct '{}'",
+                            parameter.name, name
+                        ),
+                        Some(parameter.span),
+                    )
+                    .help("remove the parameter or use it in at least one field; Rust rejects unused type parameters on structs"),
+                );
+            }
+        }
+
         Some(CheckedStruct {
             name,
+            type_params,
             fields,
             span: expression.span,
         })
@@ -355,13 +511,21 @@ impl Checker {
             );
             return None;
         }
-        let Some(name) = items[1].as_symbol().map(str::to_owned) else {
+        let Some((name, type_params)) = self.parse_type_definition_name(&items[1], "enum") else {
             self.diagnostics.push(
-                Diagnostic::error("PTH2003", "enum name must be a symbol", Some(items[1].span))
-                    .expected("an UpperCamelCase enum name"),
+                Diagnostic::error(
+                    "PTH2003",
+                    "enum name must be a symbol or (Name TypeParam...) form",
+                    Some(items[1].span),
+                )
+                .expected("an UpperCamelCase enum name"),
             );
             return None;
         };
+        let type_param_names = type_params
+            .iter()
+            .map(|param| param.name.clone())
+            .collect::<Vec<_>>();
         if !is_type_name(&name) {
             self.diagnostics.push(
                 Diagnostic::error(
@@ -424,6 +588,7 @@ impl Checker {
             for field_type in &variant_items[1..] {
                 match parse_type(field_type) {
                     Ok(ty) => {
+                        let ty = qualify_type_params(&ty, &type_param_names);
                         if contains_reference(&ty) {
                             self.diagnostics.push(
                                 Diagnostic::error(
@@ -451,8 +616,31 @@ impl Checker {
             });
         }
 
+        let mut used_type_params = Vec::new();
+        for variant in &variants {
+            for field in &variant.fields {
+                collect_type_param_names(&field.ty, &mut used_type_params);
+            }
+        }
+        for parameter in &type_params {
+            if !used_type_params.iter().any(|name| name == &parameter.name) {
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        "PTH2023",
+                        format!(
+                            "type parameter '{}' is not used in enum '{}'",
+                            parameter.name, name
+                        ),
+                        Some(parameter.span),
+                    )
+                    .help("remove the parameter or use it in at least one variant field; Rust rejects unused type parameters on enums"),
+                );
+            }
+        }
+
         Some(CheckedEnum {
             name,
+            type_params,
             variants,
             span: expression.span,
         })
@@ -460,10 +648,22 @@ impl Checker {
 
     fn parse_function_signature(&mut self, expression: &Expr) -> Option<FunctionSig> {
         let items = expression.as_list()?;
-        if items.len() < 5 {
+        let has_type_params = items
+            .get(2)
+            .and_then(Expr::as_list)
+            .is_some_and(|parameters| {
+                !parameters.is_empty()
+                    && parameters
+                        .iter()
+                        .all(|parameter| parameter.as_symbol().is_some())
+            });
+        let param_index = if has_type_params { 3 } else { 2 };
+        let return_index = param_index + 1;
+        let body_index = return_index + 1;
+        if items.len() <= body_index {
             self.diagnostics.push(
                 Diagnostic::error("PTH2003", "malformed defn", Some(expression.span))
-                    .expected("(defn name ((param Type) ...) ReturnType body ...)")
+                    .expected("(defn name ((param Type) ...) ReturnType body ...) or (defn name (T ...) ((param Type) ...) ReturnType body ...)")
                     .help("even a parameterless function requires the empty parameter list: (defn main () unit ...)"),
             );
             return None;
@@ -487,12 +687,22 @@ impl Checker {
             ));
         }
 
-        let Some(param_items) = items[2].as_list() else {
+        let type_params = if has_type_params {
+            self.parse_function_type_params(&items[2])
+        } else {
+            Vec::new()
+        };
+        let type_param_names = type_params
+            .iter()
+            .map(|param| param.name.clone())
+            .collect::<Vec<_>>();
+
+        let Some(param_items) = items[param_index].as_list() else {
             self.diagnostics.push(
                 Diagnostic::error(
                     "PTH2003",
                     "function parameters must form a list",
-                    Some(items[2].span),
+                    Some(items[param_index].span),
                 )
                 .expected("((param Type) ...)"),
             );
@@ -545,7 +755,7 @@ impl Checker {
             match parse_type(&parts[1]) {
                 Ok(ty) => params.push(CheckedParam {
                     name: param_name,
-                    ty,
+                    ty: qualify_type_params(&ty, &type_param_names),
                     span: param_expr.span,
                     name_span: parts[0].span,
                     type_span: parts[1].span,
@@ -554,18 +764,42 @@ impl Checker {
             }
         }
 
-        let return_type = match parse_type(&items[3]) {
-            Ok(ty) => ty,
+        let return_type = match parse_type(&items[return_index]) {
+            Ok(ty) => qualify_type_params(&ty, &type_param_names),
             Err(diagnostic) => {
                 self.diagnostics.push(diagnostic);
                 Type::Error
             }
         };
+        let mut signature_type_params = Vec::new();
+        for param in &params {
+            collect_type_param_names(&param.ty, &mut signature_type_params);
+        }
+        collect_type_param_names(&return_type, &mut signature_type_params);
+        for parameter in &type_params {
+            if !signature_type_params
+                .iter()
+                .any(|name| name == &parameter.name)
+            {
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        "PTH2026",
+                        format!(
+                            "type parameter '{}' does not occur in the signature of function '{}'",
+                            parameter.name, name
+                        ),
+                        Some(parameter.span),
+                    )
+                    .help("remove it or use it in a parameter/return type; unused function type parameters cannot be inferred at call sites"),
+                );
+            }
+        }
         Some(FunctionSig {
             name,
+            type_params,
             params,
             return_type,
-            body: items[4..].to_vec(),
+            body: items[body_index..].to_vec(),
             span: expression.span,
         })
     }
@@ -574,22 +808,22 @@ impl Checker {
         let mut edges: HashMap<String, Vec<(String, Span)>> = HashMap::new();
         for struct_def in self.structs.values() {
             for field in &struct_def.fields {
-                if let Type::Struct(target) = &field.ty {
+                if let Some((target, _)) = field.ty.named_parts() {
                     edges
                         .entry(struct_def.name.clone())
                         .or_default()
-                        .push((target.clone(), field.span));
+                        .push((target.to_owned(), field.span));
                 }
             }
         }
         for enum_def in self.enums.values() {
             for variant in &enum_def.variants {
                 for field in &variant.fields {
-                    if let Type::Struct(target) = &field.ty {
+                    if let Some((target, _)) = field.ty.named_parts() {
                         edges
                             .entry(enum_def.name.clone())
                             .or_default()
-                            .push((target.clone(), field.span));
+                            .push((target.to_owned(), field.span));
                     }
                 }
             }
@@ -606,42 +840,134 @@ impl Checker {
         }
     }
 
-    fn validate_struct_references(&mut self) {
-        let known: HashSet<String> = self
+    fn validate_type_parameter_shadowing(&mut self) {
+        let type_names: HashSet<String> = self
             .structs
             .keys()
             .chain(self.enums.keys())
             .cloned()
             .collect();
-        let validate = |ty: &Type, span: Span, diagnostics: &mut Vec<Diagnostic>| {
-            for referenced in referenced_structs(ty) {
-                if !known.contains(&referenced) {
-                    diagnostics.push(Diagnostic::error(
-                        "PTH2011",
-                        format!("unknown struct type '{}'", referenced),
-                        Some(span),
-                    ));
+        let mut diagnostics = Vec::new();
+        let mut validate_parameters = |owner: &str, parameters: &[CheckedTypeParam]| {
+            for parameter in parameters {
+                if type_names.contains(&parameter.name) {
+                    diagnostics.push(
+                        Diagnostic::error(
+                            "PTH2024",
+                            format!(
+                                "type parameter '{}' shadows a user-defined type",
+                                parameter.name
+                            ),
+                            Some(parameter.span),
+                        )
+                        .actual(owner.to_owned())
+                        .help("rename the type parameter; shadowing user-defined types is rejected in v0 to keep type applications unambiguous"),
+                    );
                 }
             }
         };
-        for struct_def in self.structs.values() {
+        let mut owners = self
+            .structs
+            .values()
+            .map(|definition| {
+                (
+                    definition.name.clone(),
+                    definition.type_params.clone(),
+                    definition.span.start,
+                )
+            })
+            .chain(self.enums.values().map(|definition| {
+                (
+                    definition.name.clone(),
+                    definition.type_params.clone(),
+                    definition.span.start,
+                )
+            }))
+            .chain(self.functions.values().map(|definition| {
+                (
+                    definition.name.clone(),
+                    definition.type_params.clone(),
+                    definition.span.start,
+                )
+            }))
+            .collect::<Vec<_>>();
+        owners.sort_by_key(|owner| owner.2);
+        for (owner, type_params, _) in owners {
+            validate_parameters(&owner, &type_params);
+        }
+        self.diagnostics.extend(diagnostics);
+    }
+
+    fn validate_struct_references(&mut self) {
+        let mut diagnostics = Vec::new();
+        let mut struct_defs = self.structs.values().collect::<Vec<_>>();
+        struct_defs.sort_by_key(|definition| definition.span.start);
+        let mut enum_defs = self.enums.values().collect::<Vec<_>>();
+        enum_defs.sort_by_key(|definition| definition.span.start);
+        let mut function_defs = self.functions.values().collect::<Vec<_>>();
+        function_defs.sort_by_key(|definition| definition.span.start);
+        for struct_def in struct_defs {
+            let local_type_params: HashSet<String> = struct_def
+                .type_params
+                .iter()
+                .map(|param| param.name.clone())
+                .collect();
             for field in &struct_def.fields {
-                validate(&field.ty, field.span, &mut self.diagnostics);
+                validate_named_type_usage(
+                    &field.ty,
+                    field.span,
+                    &self.structs,
+                    &self.enums,
+                    &local_type_params,
+                    &mut diagnostics,
+                );
             }
         }
-        for enum_def in self.enums.values() {
+        for enum_def in enum_defs {
+            let local_type_params: HashSet<String> = enum_def
+                .type_params
+                .iter()
+                .map(|param| param.name.clone())
+                .collect();
             for variant in &enum_def.variants {
                 for field in &variant.fields {
-                    validate(&field.ty, field.span, &mut self.diagnostics);
+                    validate_named_type_usage(
+                        &field.ty,
+                        field.span,
+                        &self.structs,
+                        &self.enums,
+                        &local_type_params,
+                        &mut diagnostics,
+                    );
                 }
             }
         }
-        for function in self.functions.values() {
+        for function in function_defs {
+            let local_type_params: HashSet<String> = function
+                .type_params
+                .iter()
+                .map(|param| param.name.clone())
+                .collect();
             for param in &function.params {
-                validate(&param.ty, param.span, &mut self.diagnostics);
+                validate_named_type_usage(
+                    &param.ty,
+                    param.type_span,
+                    &self.structs,
+                    &self.enums,
+                    &local_type_params,
+                    &mut diagnostics,
+                );
             }
-            validate(&function.return_type, function.span, &mut self.diagnostics);
+            validate_named_type_usage(
+                &function.return_type,
+                function.span,
+                &self.structs,
+                &self.enums,
+                &local_type_params,
+                &mut diagnostics,
+            );
         }
+        self.diagnostics.extend(diagnostics);
     }
 
     fn check_function(&mut self, signature: &FunctionSig) -> Option<CheckedFunction> {
@@ -657,6 +983,11 @@ impl Checker {
             );
         }
         self.current_return = Some(signature.return_type.clone());
+        self.current_type_params = signature
+            .type_params
+            .iter()
+            .map(|param| param.name.clone())
+            .collect();
         self.loop_depth = 0;
         let mut body = self.check_sequence(
             &signature.body,
@@ -674,8 +1005,10 @@ impl Checker {
         force_type(&mut body, &signature.return_type);
         default_inference(&mut body);
         self.current_return = None;
+        self.current_type_params.clear();
         Some(CheckedFunction {
             name: signature.name.clone(),
+            type_params: signature.type_params.clone(),
             params: signature.params.clone(),
             return_type: signature.return_type.clone(),
             body,
@@ -875,7 +1208,7 @@ impl Checker {
                 ));
                 TypedExpr::error(expression.span)
             }
-            _ => self.check_call(expression, args, env, head),
+            _ => self.check_call(expression, args, env, head, expected),
         }
     }
 
@@ -950,7 +1283,7 @@ impl Checker {
                     Some(parts[offset].span),
                 ));
             }
-            let declared = match parse_type(&parts[offset + 1]) {
+            let declared = match self.parse_scoped_type(&parts[offset + 1]) {
                 Ok(ty) => ty,
                 Err(diagnostic) => {
                     self.diagnostics.push(diagnostic);
@@ -1113,7 +1446,10 @@ impl Checker {
                     return None;
                 };
                 let base_type = peel_references(&base.ty);
-                let Type::Struct(struct_name) = base_type else {
+                let Some((struct_name, type_args)) = base_type
+                    .named_parts()
+                    .map(|(name, args)| (name.to_owned(), args.to_vec()))
+                else {
                     self.diagnostics.push(
                         Diagnostic::error(
                             "PTH3004",
@@ -1124,14 +1460,8 @@ impl Checker {
                     );
                     return None;
                 };
-                let Some(struct_def) = self.structs.get(&struct_name) else {
-                    self.diagnostics.push(Diagnostic::error(
-                        "PTH3006",
-                        format!("unknown struct '{}'", struct_name),
-                        Some(items[1].span),
-                    ));
-                    return None;
-                };
+                let struct_def = self.structs.get(&struct_name).cloned()?;
+                let substitutions = instantiate_type_arguments(&struct_def.type_params, &type_args);
                 let Some(field) = struct_def
                     .fields
                     .iter()
@@ -1149,7 +1479,7 @@ impl Checker {
                         base: Box::new(base),
                         field: field_name,
                     },
-                    ty: field.ty.clone(),
+                    ty: substitute_type(&field.ty, &substitutions),
                     span: expression.span,
                 })
             }
@@ -1457,7 +1787,7 @@ impl Checker {
                 Some(binding[offset].span),
             ));
         }
-        let declared = match parse_type(&binding[offset + 1]) {
+        let declared = match self.parse_scoped_type(&binding[offset + 1]) {
             Ok(ty) => ty,
             Err(diagnostic) => {
                 self.diagnostics.push(diagnostic);
@@ -1588,7 +1918,7 @@ impl Checker {
             );
             return TypedExpr::error(expression.span);
         }
-        let element_type = match parse_type(&args[0]) {
+        let element_type = match self.parse_scoped_type(&args[0]) {
             Ok(ty) => ty,
             Err(diagnostic) => {
                 self.diagnostics.push(diagnostic);
@@ -1792,23 +2122,23 @@ impl Checker {
             return TypedExpr::error(expression.span);
         }
         let scrutinee = self.check_expr(&args[0], env, None);
-        let (enum_name, match_reference_mutability) = match scrutinee.ty.clone() {
-            Type::Struct(name) => (name, None),
-            Type::Ref { mutable, inner } => match *inner {
-                Type::Struct(name) => (name, Some(mutable)),
-                _ => {
-                    self.diagnostics.push(
-                        Diagnostic::error(
-                            "PTH3025",
-                            "match supports at most one reference layer in v0",
-                            Some(args[0].span),
-                        )
-                        .actual(scrutinee.ty.to_string())
-                        .help("match an enum value, (ref enum-value), or (mutref enum-value)"),
-                    );
-                    return TypedExpr::error(expression.span);
-                }
-            },
+        let (enum_type, match_reference_mutability) = match scrutinee.ty.clone() {
+            ty if ty.named_parts().is_some() => (ty, None),
+            Type::Ref { mutable, inner } if inner.named_parts().is_some() => {
+                (*inner, Some(mutable))
+            }
+            Type::Ref { .. } => {
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        "PTH3025",
+                        "match supports at most one reference layer in v0",
+                        Some(args[0].span),
+                    )
+                    .actual(scrutinee.ty.to_string())
+                    .help("match an enum value, (ref enum-value), or (mutref enum-value)"),
+                );
+                return TypedExpr::error(expression.span);
+            }
             other => {
                 self.diagnostics.push(
                     Diagnostic::error(
@@ -1822,6 +2152,12 @@ impl Checker {
                 return TypedExpr::error(expression.span);
             }
         };
+        let Some((enum_name, _)) = enum_type
+            .named_parts()
+            .map(|(name, args)| (name.to_owned(), args.to_vec()))
+        else {
+            return TypedExpr::error(expression.span);
+        };
         let Some(enum_def) = self.enums.get(&enum_name).cloned() else {
             self.diagnostics.push(
                 Diagnostic::error(
@@ -1833,7 +2169,7 @@ impl Checker {
             );
             return TypedExpr::error(expression.span);
         };
-        let scrutinee_pattern_type = Type::Struct(enum_name.clone());
+        let scrutinee_pattern_type = enum_type.clone();
 
         let mut arms = Vec::new();
         let mut saw_catchall = false;
@@ -2053,7 +2389,10 @@ impl Checker {
             ));
             return None;
         };
-        let Type::Struct(pattern_enum_name) = expected_type else {
+        let Some((pattern_enum_name, pattern_type_args)) = expected_type
+            .named_parts()
+            .map(|(name, args)| (name.to_owned(), args.to_vec()))
+        else {
             self.diagnostics.push(
                 Diagnostic::error(
                     "PTH3031",
@@ -2064,7 +2403,7 @@ impl Checker {
             );
             return None;
         };
-        let Some(pattern_enum) = self.enums.get(pattern_enum_name).cloned() else {
+        let Some(pattern_enum) = self.enums.get(&pattern_enum_name).cloned() else {
             self.diagnostics.push(
                 Diagnostic::error(
                     "PTH3031",
@@ -2095,6 +2434,8 @@ impl Checker {
             return None;
         };
 
+        let substitutions =
+            instantiate_type_arguments(&pattern_enum.type_params, &pattern_type_args);
         let pattern_count = items.len() - 1;
         if pattern_count != variant.fields.len() {
             self.diagnostics.push(
@@ -2118,7 +2459,7 @@ impl Checker {
             let nested_type = variant
                 .fields
                 .get(field_index)
-                .map(|field| field.ty.clone())
+                .map(|field| substitute_type(&field.ty, &substitutions))
                 .unwrap_or(Type::Error);
             if let Some(nested) = self.check_pattern(
                 nested_expr,
@@ -2154,38 +2495,42 @@ impl Checker {
             );
             return TypedExpr::error(expression.span);
         }
-        let struct_type = match parse_type(&args[0]) {
-            Ok(Type::Struct(name)) => Some(name),
+        let struct_type = match self.parse_scoped_type(&args[0]) {
+            Ok(ty) if ty.named_parts().is_some() => ty,
             Ok(other) => {
                 self.diagnostics.push(
                     Diagnostic::error("PTH3004", "make requires a struct type", Some(args[0].span))
                         .actual(other.to_string()),
                 );
-                None
+                return TypedExpr::error(expression.span);
             }
             Err(diagnostic) => {
                 self.diagnostics.push(diagnostic);
-                None
+                return TypedExpr::error(expression.span);
             }
         };
-        let Some(struct_name) = struct_type else {
+        let Some((struct_name, type_args)) = struct_type
+            .named_parts()
+            .map(|(name, args)| (name.to_owned(), args.to_vec()))
+        else {
             return TypedExpr::error(expression.span);
         };
         if self.enums.contains_key(&struct_name) {
-            return self.check_make_enum(expression, args, env, &struct_name);
+            return self.check_make_enum(expression, args, env, &struct_type);
         }
         let Some(struct_def) = self.structs.get(&struct_name).cloned() else {
-            self.diagnostics.push(Diagnostic::error(
-                "PTH3006",
-                format!("unknown struct '{}'", struct_name),
-                Some(args[0].span),
-            ));
             return TypedExpr::error(expression.span);
         };
+        let substitutions = instantiate_type_arguments(&struct_def.type_params, &type_args);
         let expected_fields: HashMap<String, Type> = struct_def
             .fields
             .iter()
-            .map(|field| (field.name.clone(), field.ty.clone()))
+            .map(|field| {
+                (
+                    field.name.clone(),
+                    substitute_type(&field.ty, &substitutions),
+                )
+            })
             .collect();
         let mut seen = HashSet::new();
         let mut fields = Vec::new();
@@ -2253,9 +2598,10 @@ impl Checker {
         TypedExpr {
             kind: TypedExprKind::Make {
                 struct_name: struct_name.clone(),
+                type_args,
                 fields,
             },
-            ty: Type::Struct(struct_name),
+            ty: struct_type,
             span: expression.span,
         }
     }
@@ -2265,7 +2611,7 @@ impl Checker {
         expression: &Expr,
         args: &[Expr],
         env: &mut Env,
-        enum_name: &str,
+        enum_type: &Type,
     ) -> TypedExpr {
         if args.len() != 2 {
             self.diagnostics.push(
@@ -2278,9 +2624,16 @@ impl Checker {
             );
             return TypedExpr::error(expression.span);
         }
-        let Some(enum_def) = self.enums.get(enum_name).cloned() else {
+        let Some((enum_name, type_args)) = enum_type
+            .named_parts()
+            .map(|(name, args)| (name.to_owned(), args.to_vec()))
+        else {
             return TypedExpr::error(expression.span);
         };
+        let Some(enum_def) = self.enums.get(&enum_name).cloned() else {
+            return TypedExpr::error(expression.span);
+        };
+        let substitutions = instantiate_type_arguments(&enum_def.type_params, &type_args);
         let Some(constructor_items) = args[1].as_list() else {
             self.diagnostics.push(
                 Diagnostic::error(
@@ -2337,15 +2690,16 @@ impl Checker {
         let mut values = Vec::new();
         for (index, value_expr) in constructor_items[1..].iter().enumerate() {
             if let Some(field) = variant.fields.get(index) {
-                let mut value = self.check_expr(value_expr, env, Some(&field.ty));
+                let field_type = substitute_type(&field.ty, &substitutions);
+                let mut value = self.check_expr(value_expr, env, Some(&field_type));
                 unify_or_report(
                     &mut self.diagnostics,
                     &value.ty,
-                    &field.ty,
+                    &field_type,
                     value_expr.span,
                     "enum variant field",
                 );
-                force_type(&mut value, &field.ty);
+                force_type(&mut value, &field_type);
                 default_inference(&mut value);
                 values.push(value);
             } else {
@@ -2356,11 +2710,12 @@ impl Checker {
         }
         TypedExpr {
             kind: TypedExprKind::MakeEnum {
-                enum_name: enum_name.to_owned(),
+                enum_name,
+                type_args,
                 variant: variant_name,
                 args: values,
             },
-            ty: Type::Struct(enum_name.to_owned()),
+            ty: enum_type.clone(),
             span: expression.span,
         }
     }
@@ -2379,7 +2734,10 @@ impl Checker {
             return TypedExpr::error(expression.span);
         };
         let base_type = peel_references(&base.ty);
-        let Type::Struct(struct_name) = base_type else {
+        let Some((struct_name, type_args)) = base_type
+            .named_parts()
+            .map(|(name, args)| (name.to_owned(), args.to_vec()))
+        else {
             self.diagnostics.push(
                 Diagnostic::error(
                     "PTH3004",
@@ -2390,7 +2748,7 @@ impl Checker {
             );
             return TypedExpr::error(expression.span);
         };
-        let Some(struct_def) = self.structs.get(&struct_name) else {
+        let Some(struct_def) = self.structs.get(&struct_name).cloned() else {
             self.diagnostics.push(Diagnostic::error(
                 "PTH3006",
                 format!("unknown struct '{}'", struct_name),
@@ -2398,6 +2756,7 @@ impl Checker {
             ));
             return TypedExpr::error(expression.span);
         };
+        let substitutions = instantiate_type_arguments(&struct_def.type_params, &type_args);
         let Some(field) = struct_def
             .fields
             .iter()
@@ -2415,7 +2774,7 @@ impl Checker {
                 base: Box::new(base),
                 field: field_name,
             },
-            ty: field.ty.clone(),
+            ty: substitute_type(&field.ty, &substitutions),
             span: expression.span,
         }
     }
@@ -2480,6 +2839,16 @@ impl Checker {
                 format!("type {} cannot be cloned", ty),
                 Some(args[0].span),
             ));
+        } else if contains_type_param(&ty) {
+            self.diagnostics.push(
+                Diagnostic::error(
+                    "PTH3034",
+                    "clone on type parameters requires trait bounds, which are not yet supported",
+                    Some(args[0].span),
+                )
+                .actual(ty.to_string())
+                .help("clone at a concrete call site or wait for trait bounds"),
+            );
         }
         TypedExpr {
             kind: TypedExprKind::Clone(Box::new(base)),
@@ -2492,7 +2861,7 @@ impl Checker {
         if args.len() != 2 {
             return self.arity_error(expression, "as", 2, args.len());
         }
-        let target = match parse_type(&args[1]) {
+        let target = match self.parse_scoped_type(&args[1]) {
             Ok(ty) => ty,
             Err(diagnostic) => {
                 self.diagnostics.push(diagnostic);
@@ -2881,6 +3250,17 @@ impl Checker {
                 Some(expression.span),
             ));
         }
+        if !ordering && contains_type_param(&unified) {
+            self.diagnostics.push(
+                Diagnostic::error(
+                    "PTH3034",
+                    "equality on type parameters requires trait bounds, which are not yet supported",
+                    Some(expression.span),
+                )
+                .actual(unified.to_string())
+                .help("move equality to a concrete instantiation or wait for trait bounds"),
+            );
+        }
         if unified.is_numeric() || unified.is_infer_numeric() {
             force_type(&mut left, &unified);
             force_type(&mut right, &unified);
@@ -2913,6 +3293,7 @@ impl Checker {
         args: &[Expr],
         env: &mut Env,
         name: &str,
+        expected: Option<&Type>,
     ) -> TypedExpr {
         let Some(signature) = self.functions.get(name).cloned() else {
             self.diagnostics.push(
@@ -2937,32 +3318,124 @@ impl Checker {
                 .actual(args.len().to_string()),
             );
         }
+
+        if signature.type_params.is_empty() {
+            let mut typed_args = Vec::new();
+            for (index, argument) in args.iter().enumerate() {
+                if let Some(param) = signature.params.get(index) {
+                    let mut typed = self.check_expr(argument, env, Some(&param.ty));
+                    unify_or_report(
+                        &mut self.diagnostics,
+                        &typed.ty,
+                        &param.ty,
+                        argument.span,
+                        "function argument",
+                    );
+                    force_type(&mut typed, &param.ty);
+                    default_inference(&mut typed);
+                    typed_args.push(typed);
+                } else {
+                    let mut typed = self.check_expr(argument, env, None);
+                    default_inference(&mut typed);
+                    typed_args.push(typed);
+                }
+            }
+            return TypedExpr {
+                kind: TypedExprKind::Call {
+                    function: name.to_owned(),
+                    args: typed_args,
+                },
+                ty: signature.return_type,
+                span: expression.span,
+            };
+        }
+
         let mut typed_args = Vec::new();
-        for (index, argument) in args.iter().enumerate() {
+        for argument in args {
+            let typed = self.check_expr(argument, env, None);
+            typed_args.push(typed);
+        }
+
+        let mut substitutions = HashMap::new();
+        let mut inference_failed = false;
+        let mut failed_argument_indices = HashSet::new();
+        for (index, typed) in typed_args.iter().enumerate() {
+            let before_inference = substitutions.clone();
+            if let Some(param) = signature.params.get(index)
+                && !infer_type_arguments(&param.ty, &typed.ty, &mut substitutions)
+            {
+                substitutions = before_inference;
+                inference_failed = true;
+                failed_argument_indices.insert(index);
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        "PTH3033",
+                        format!(
+                            "cannot use argument of type {} as generic parameter type {}",
+                            typed.ty, param.ty
+                        ),
+                        Some(args[index].span),
+                    )
+                    .expected(param.ty.to_string())
+                    .actual(typed.ty.to_string())
+                    .help("all occurrences of a function type parameter must infer the same type"),
+                );
+            }
+        }
+        if let Some(expected_type) = expected {
+            let before_inference = substitutions.clone();
+            if !infer_type_arguments(&signature.return_type, expected_type, &mut substitutions) {
+                substitutions = before_inference;
+            }
+        }
+        for substitution in substitutions.values_mut() {
+            *substitution = default_type_inference(substitution);
+        }
+
+        for type_param in &signature.type_params {
+            if substitutions.contains_key(&type_param.name) {
+                continue;
+            }
+            if !inference_failed {
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        "PTH3032",
+                        format!(
+                            "cannot infer type parameter '{}' for function '{}'",
+                            type_param.name, name
+                        ),
+                        Some(expression.span),
+                    )
+                    .help("type parameters that occur only in the return type require an expected typed context in v0"),
+                );
+            }
+            substitutions.insert(type_param.name.clone(), Type::Error);
+        }
+
+        for (index, typed) in typed_args.iter_mut().enumerate() {
+            if failed_argument_indices.contains(&index) {
+                continue;
+            }
             if let Some(param) = signature.params.get(index) {
-                let mut typed = self.check_expr(argument, env, Some(&param.ty));
+                let expected_type = substitute_type(&param.ty, &substitutions);
                 unify_or_report(
                     &mut self.diagnostics,
                     &typed.ty,
-                    &param.ty,
-                    argument.span,
+                    &expected_type,
+                    args[index].span,
                     "function argument",
                 );
-                force_type(&mut typed, &param.ty);
-                default_inference(&mut typed);
-                typed_args.push(typed);
-            } else {
-                let mut typed = self.check_expr(argument, env, None);
-                default_inference(&mut typed);
-                typed_args.push(typed);
+                force_type(typed, &expected_type);
+                default_inference(typed);
             }
         }
+
         TypedExpr {
             kind: TypedExprKind::Call {
                 function: name.to_owned(),
                 args: typed_args,
             },
-            ty: signature.return_type,
+            ty: substitute_type(&signature.return_type, &substitutions),
             span: expression.span,
         }
     }
@@ -2999,6 +3472,216 @@ impl Checker {
         );
         TypedExpr::error(expression.span)
     }
+}
+
+fn default_type_inference(ty: &Type) -> Type {
+    match ty {
+        Type::InferInt => Type::I64,
+        Type::InferFloat => Type::F64,
+        Type::Vec(inner) => Type::Vec(Box::new(default_type_inference(inner))),
+        Type::Ref { mutable, inner } => Type::Ref {
+            mutable: *mutable,
+            inner: Box::new(default_type_inference(inner)),
+        },
+        Type::Generic { name, args } => Type::Generic {
+            name: name.clone(),
+            args: args.iter().map(default_type_inference).collect(),
+        },
+        _ => ty.clone(),
+    }
+}
+
+fn contains_type_param(ty: &Type) -> bool {
+    let mut names = Vec::new();
+    collect_type_param_names(ty, &mut names);
+    !names.is_empty()
+}
+
+fn validate_named_type_usage(
+    ty: &Type,
+    span: Span,
+    structs: &HashMap<String, CheckedStruct>,
+    enums: &HashMap<String, CheckedEnum>,
+    local_type_params: &HashSet<String>,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    match ty {
+        Type::Struct(name) => {
+            let arity = structs
+                .get(name)
+                .map(|definition| definition.type_params.len())
+                .or_else(|| {
+                    enums
+                        .get(name)
+                        .map(|definition| definition.type_params.len())
+                });
+            match arity {
+                Some(0) => {}
+                Some(expected) => {
+                    diagnostics.push(
+                        Diagnostic::error(
+                            "PTH2022",
+                            format!(
+                                "generic type '{}' requires {} type argument(s)",
+                                name, expected
+                            ),
+                            Some(span),
+                        )
+                        .expected(format!("({} ...)", name))
+                        .actual(name.clone()),
+                    );
+                }
+                None => {
+                    diagnostics.push(Diagnostic::error(
+                        "PTH2011",
+                        format!("unknown user-defined type '{}'", name),
+                        Some(span),
+                    ));
+                }
+            }
+        }
+        Type::Generic { name, args } => {
+            if local_type_params.contains(name) {
+                diagnostics.push(
+                    Diagnostic::error(
+                        "PTH2025",
+                        format!(
+                            "type parameter '{}' cannot be used as a type constructor",
+                            name
+                        ),
+                        Some(span),
+                    )
+                    .help("higher-kinded type parameters are not supported in v0"),
+                );
+            } else {
+                let arity = structs
+                    .get(name)
+                    .map(|definition| definition.type_params.len())
+                    .or_else(|| {
+                        enums
+                            .get(name)
+                            .map(|definition| definition.type_params.len())
+                    });
+                match arity {
+                    Some(expected) if expected == args.len() => {}
+                    Some(expected) => {
+                        diagnostics.push(
+                            Diagnostic::error(
+                                "PTH2021",
+                                format!(
+                                    "type '{}' expects {} type argument(s) but received {}",
+                                    name,
+                                    expected,
+                                    args.len()
+                                ),
+                                Some(span),
+                            )
+                            .expected(expected.to_string())
+                            .actual(args.len().to_string()),
+                        );
+                    }
+                    None => {
+                        diagnostics.push(Diagnostic::error(
+                            "PTH2011",
+                            format!("unknown user-defined type '{}'", name),
+                            Some(span),
+                        ));
+                    }
+                }
+            }
+            for argument in args {
+                validate_named_type_usage(
+                    argument,
+                    span,
+                    structs,
+                    enums,
+                    local_type_params,
+                    diagnostics,
+                );
+            }
+        }
+        Type::Vec(inner) => {
+            validate_named_type_usage(inner, span, structs, enums, local_type_params, diagnostics)
+        }
+        Type::Ref { inner, .. } => {
+            validate_named_type_usage(inner, span, structs, enums, local_type_params, diagnostics)
+        }
+        _ => {}
+    }
+}
+
+fn infer_type_arguments(
+    parameter_type: &Type,
+    actual_type: &Type,
+    substitutions: &mut HashMap<String, Type>,
+) -> bool {
+    match parameter_type {
+        Type::Param(name) => {
+            if let Some(existing) = substitutions.get(name).cloned() {
+                if let Some(unified) = unify(&existing, actual_type) {
+                    substitutions.insert(name.clone(), unified);
+                    true
+                } else {
+                    false
+                }
+            } else {
+                substitutions.insert(name.clone(), actual_type.clone());
+                true
+            }
+        }
+        Type::Vec(parameter_inner) => match actual_type {
+            Type::Vec(actual_inner) => {
+                infer_type_arguments(parameter_inner, actual_inner, substitutions)
+            }
+            _ => false,
+        },
+        Type::Ref {
+            mutable: parameter_mutable,
+            inner: parameter_inner,
+        } => match actual_type {
+            Type::Ref {
+                mutable: actual_mutable,
+                inner: actual_inner,
+            } if parameter_mutable == actual_mutable => {
+                infer_type_arguments(parameter_inner, actual_inner, substitutions)
+            }
+            _ => false,
+        },
+        Type::Generic {
+            name: parameter_name,
+            args: parameter_args,
+        } => match actual_type {
+            Type::Generic {
+                name: actual_name,
+                args: actual_args,
+            } if parameter_name == actual_name && parameter_args.len() == actual_args.len() => {
+                parameter_args
+                    .iter()
+                    .zip(actual_args)
+                    .all(|(parameter, actual)| {
+                        infer_type_arguments(parameter, actual, substitutions)
+                    })
+            }
+            _ => false,
+        },
+        _ => unify(parameter_type, actual_type).is_some(),
+    }
+}
+
+fn instantiate_type_arguments(
+    type_params: &[CheckedTypeParam],
+    type_args: &[Type],
+) -> HashMap<String, Type> {
+    type_params
+        .iter()
+        .enumerate()
+        .map(|(index, param)| {
+            (
+                param.name.clone(),
+                type_args.get(index).cloned().unwrap_or(Type::Error),
+            )
+        })
+        .collect()
 }
 
 fn visit_type_node(
@@ -3084,19 +3767,20 @@ fn pattern_matrix_exhaustive(
     if matches!(first_type, Type::Error) {
         return true;
     }
-    let Type::Struct(enum_name) = first_type else {
+    let Some((enum_name, type_args)) = first_type.named_parts() else {
         return false;
     };
     let Some(enum_def) = enums.get(enum_name) else {
         return true;
     };
+    let substitutions = instantiate_type_arguments(&enum_def.type_params, type_args);
 
     for variant in &enum_def.variants {
         let specialized_matrix = specialize_pattern_matrix(&matrix, enum_name, variant);
         let mut specialized_types = variant
             .fields
             .iter()
-            .map(|field| field.ty.clone())
+            .map(|field| substitute_type(&field.ty, &substitutions))
             .collect::<Vec<_>>();
         specialized_types.extend(types[1..].iter().cloned());
         if !pattern_matrix_exhaustive(specialized_matrix, &specialized_types, enums, depth + 1) {
@@ -3132,17 +3816,18 @@ fn missing_matrix_witness(
     if matches!(first_type, Type::Error) {
         return None;
     }
-    let Type::Struct(enum_name) = first_type else {
+    let Some((enum_name, type_args)) = first_type.named_parts() else {
         return Some(vec!["_".to_owned()]);
     };
     let enum_def = enums.get(enum_name)?;
+    let substitutions = instantiate_type_arguments(&enum_def.type_params, type_args);
 
     for variant in &enum_def.variants {
         let specialized_matrix = specialize_pattern_matrix(&matrix, enum_name, variant);
         let mut specialized_types = variant
             .fields
             .iter()
-            .map(|field| field.ty.clone())
+            .map(|field| substitute_type(&field.ty, &substitutions))
             .collect::<Vec<_>>();
         specialized_types.extend(types[1..].iter().cloned());
         if let Some(witness_columns) =
@@ -3280,16 +3965,8 @@ fn contains_reference(ty: &Type) -> bool {
     match ty {
         Type::Vec(inner) => contains_reference(inner),
         Type::Ref { .. } => true,
+        Type::Generic { args, .. } => args.iter().any(contains_reference),
         _ => false,
-    }
-}
-
-fn referenced_structs(ty: &Type) -> Vec<String> {
-    match ty {
-        Type::Vec(inner) => referenced_structs(inner),
-        Type::Ref { inner, .. } => referenced_structs(inner),
-        Type::Struct(name) => vec![name.clone()],
-        _ => Vec::new(),
     }
 }
 
@@ -3771,5 +4448,180 @@ mod tests {
                  (println (field label text))))",
         );
         assert!(output.diagnostics.is_empty(), "{:?}", output.diagnostics);
+    }
+    #[test]
+    fn checks_generic_types_functions_and_nested_patterns() {
+        let output = check(
+            "(defstruct (Pair2 A B) (first A) (second B))
+             (defenum (Maybe T) (None) (Some T))
+             (defenum (Wrapper T) (Wrapped (Maybe T)) (Missing))
+             (defn second-of (A B) ((pair (Pair2 A B))) B (field pair second))
+             (defn unwrap-or (T) ((value (Maybe T)) (default T)) T
+               (match value ((Some x) x) ((None) default)))
+             (defn read-wrapped ((wrapper (Wrapper i64)) (default i64)) i64
+               (match wrapper
+                 ((Wrapped (Some x)) x)
+                 ((Wrapped (None)) default)
+                 ((Missing) default)))
+             (defn main () unit
+               (println (second-of (make (Pair2 i64 str) (first 1) (second \"x\"))))
+               (println (unwrap-or (make (Maybe i64) (Some 2)) 0)))",
+        );
+        assert!(output.diagnostics.is_empty(), "{:?}", output.diagnostics);
+    }
+
+    #[test]
+    fn infers_generic_type_arguments_from_values_and_expected_context() {
+        let output = check(
+            "(defn identity (T) ((x T)) T x)
+             (defn return-only (T) ((x i64)) T (panic \"unreachable\"))
+             (defn main () unit
+               (let ((small u8 (identity 1)))
+                 (println small))
+               (let ((value i64 (return-only 2)))
+                 (println value)))",
+        );
+        assert!(output.diagnostics.is_empty(), "{:?}", output.diagnostics);
+    }
+
+    #[test]
+    fn rejects_conflicting_generic_inference() {
+        let output = check(
+            "(defn same (T) ((x T) (y T)) T x)
+             (defn main () unit (println (same 1 true)))",
+        );
+        assert!(
+            output
+                .diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.code == "PTH3033"),
+            "{:?}",
+            output.diagnostics
+        );
+    }
+
+    #[test]
+    fn rejects_return_only_type_parameter_without_expected_context() {
+        let output = check(
+            "(defn return-only (T) ((x i64)) T (panic \"unreachable\"))
+             (defn main () unit (return-only 2) pass)",
+        );
+        assert!(
+            output
+                .diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.code == "PTH3032"),
+            "{:?}",
+            output.diagnostics
+        );
+    }
+
+    #[test]
+    fn validates_generic_type_arity_and_usage() {
+        let output = check(
+            "(defstruct (Box T) (value T))
+             (defn missing ((x Box)) unit pass)
+             (defn extra ((x (Box i64 i64))) unit pass)",
+        );
+        assert!(
+            output
+                .diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.code == "PTH2022"),
+            "{:?}",
+            output.diagnostics
+        );
+        assert!(
+            output
+                .diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.code == "PTH2021"),
+            "{:?}",
+            output.diagnostics
+        );
+    }
+
+    #[test]
+    fn rejects_unused_type_parameters_on_named_types() {
+        let output = check(
+            "(defstruct (Box T) (value i64))
+             (defenum (Maybe T) (None) (Some i64))
+             (defn main () unit pass)",
+        );
+        let count = output
+            .diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic.code == "PTH2023")
+            .count();
+        assert_eq!(count, 2, "{:?}", output.diagnostics);
+    }
+
+    #[test]
+    fn rejects_trait_dependent_operations_on_unbounded_type_parameters() {
+        let output = check(
+            "(defn same (T) ((x T) (y T)) bool (= x y))
+             (defn copy (T) ((x T)) T (clone x))",
+        );
+        let count = output
+            .diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic.code == "PTH3034")
+            .count();
+        assert_eq!(count, 2, "{:?}", output.diagnostics);
+    }
+
+    #[test]
+    fn substitutes_generic_types_in_mutable_field_places() {
+        let output = check(
+            "(defstruct (Box T) (value T))
+             (defn bump ((box (mutref (Box i64)))) unit
+               (set! (field box value) 9))",
+        );
+        assert!(output.diagnostics.is_empty(), "{:?}", output.diagnostics);
+    }
+    #[test]
+    fn rejects_function_type_parameters_absent_from_signature() {
+        let output = check("(defn bad (T) ((x i64)) i64 x)");
+        assert!(
+            output
+                .diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.code == "PTH2026"),
+            "{:?}",
+            output.diagnostics
+        );
+    }
+    #[test]
+    fn permits_references_as_concrete_generic_type_arguments() {
+        let output = check(
+            "(defstruct (Box T) (value T))
+             (defn read-box ((box (Box (ref i64)))) i64
+               (deref (field box value)))",
+        );
+        assert!(output.diagnostics.is_empty(), "{:?}", output.diagnostics);
+    }
+    #[test]
+    fn rejects_type_parameters_used_as_type_constructors() {
+        let output = check("(defn bad (T) ((x (T i64))) unit pass)");
+        assert!(
+            output
+                .diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.code == "PTH2025"),
+            "{:?}",
+            output.diagnostics
+        );
+    }
+    #[test]
+    fn rejects_infinite_size_generic_type_recursion() {
+        let output = check("(defenum (Tree T) (Node (Tree T)) (Leaf))");
+        assert!(
+            output
+                .diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.code == "PTH2018"),
+            "{:?}",
+            output.diagnostics
+        );
     }
 }

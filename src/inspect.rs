@@ -1,5 +1,7 @@
 use crate::source::{SourceFile, Span};
-use crate::typed::{CheckedProgram, TypedBinding, TypedExpr, TypedExprKind, TypedPattern};
+use crate::typed::{
+    CheckedProgram, CheckedTypeParam, TypedBinding, TypedExpr, TypedExprKind, TypedPattern,
+};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 
@@ -41,11 +43,12 @@ pub fn inspect_program(program: &CheckedProgram) -> Inspection {
             name: struct_def.name.clone(),
             owner: None,
             signature: Some(format!(
-                "({})",
+                "{}({})",
+                type_params_text(&struct_def.type_params),
                 struct_def
                     .fields
                     .iter()
-                    .map(|field| format!("{} {})", field.name, field.ty))
+                    .map(|field| format!("({} {})", field.name, field.ty))
                     .collect::<Vec<_>>()
                     .join(" ")
             )),
@@ -69,14 +72,16 @@ pub fn inspect_program(program: &CheckedProgram) -> Inspection {
             kind: "enum",
             name: enum_def.name.clone(),
             owner: None,
-            signature: Some(
+            signature: Some(format!(
+                "{}{}",
+                type_params_text(&enum_def.type_params),
                 enum_def
                     .variants
                     .iter()
                     .map(|variant| variant.name.clone())
                     .collect::<Vec<_>>()
-                    .join(" | "),
-            ),
+                    .join(" | ")
+            )),
             span: enum_def.span,
         });
         for variant in &enum_def.variants {
@@ -110,7 +115,12 @@ pub fn inspect_program(program: &CheckedProgram) -> Inspection {
         } else {
             format!("({})", joined_params)
         };
-        let signature = format!("{} {}", params_text, function.return_type);
+        let signature = format!(
+            "{}{} {}",
+            type_params_text(&function.type_params),
+            params_text,
+            function.return_type
+        );
         inspection.definitions.push(DefinitionInfo {
             id: function_id.clone(),
             kind: "function",
@@ -137,6 +147,21 @@ pub fn inspect_program(program: &CheckedProgram) -> Inspection {
         scopes.pop();
     }
     inspection
+}
+
+fn type_params_text(type_params: &[CheckedTypeParam]) -> String {
+    if type_params.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "({}) ",
+            type_params
+                .iter()
+                .map(|param| param.name.clone())
+                .collect::<Vec<_>>()
+                .join(" ")
+        )
+    }
 }
 
 #[derive(Default)]

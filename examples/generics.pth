@@ -1,0 +1,29 @@
+(defstruct (Pair2 A B)
+  (first A)
+  (second B))
+
+(defenum (Maybe T)
+  (None)
+  (Some T))
+
+(defn make-pair (A B) ((a A) (b B)) (Pair2 A B)
+  (make (Pair2 A B) (first a) (second b)))
+
+(defn second-of (A B) ((pair (Pair2 A B))) B
+  (field pair second))
+
+(defn unwrap-or (T) ((value (Maybe T)) (default T)) T
+  (match value
+    ((Some x) x)
+    ((None) default)))
+
+(defn identity (T) ((x T)) T
+  x)
+
+(defn main () unit
+  (let ((pair (Pair2 i64 str) (make-pair 1 "x")))
+    (println (second-of pair)))
+  (println (unwrap-or (make (Maybe i64) (Some 9)) 3))
+  (println (unwrap-or (make (Maybe i64) (None)) 3))
+  (let ((small u8 (identity 4)))
+    (println small)))

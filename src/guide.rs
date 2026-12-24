@@ -38,9 +38,9 @@ pub fn guide_json() -> Value {
         "grammar": {
             "program": "topLevelForm*",
             "topLevelForm": "defstruct | defenum | defn | defmacro",
-            "defstruct": "(defstruct TypeName (field Type) ...)",
-            "defenum": "(defenum TypeName (Variant Type...) ...)",
-            "defn": "(defn name ((param Type) ...) ReturnType body ...)",
+            "defstruct": "(defstruct TypeName (field Type) ...) or (defstruct (TypeName T ...) (field Type) ...)",
+            "defenum": "(defenum TypeName (Variant Type...) ...) or (defenum (TypeName T ...) (Variant Type...) ...)",
+            "defn": "(defn name ((param Type) ...) ReturnType body ...) or (defn name (T ...) ((param Type) ...) ReturnType body ...)",
             "defmacro": "(defmacro name (param rest-param ...) (quasiquote template))",
             "expression": "literal | variable | (operator operand ...)",
             "pattern": "binding | _ | (Variant pattern ...)"
@@ -54,9 +54,21 @@ pub fn guide_json() -> Value {
             "constructors": {
                 "(vec T)": "owned Vec<T>",
                 "(ref T)": "shared reference &T",
-                "(mutref T)": "mutable reference &mut T"
+                "(mutref T)": "mutable reference &mut T",
+                "(Name T ...)": "instantiated generic struct or enum type"
             },
-            "inference": "integer literals default to i64 and float literals to f64 only when no surrounding type constrains them"
+            "inference": "integer literals default to i64 and float literals to f64 only when no surrounding type constrains them; generic call type arguments are inferred locally from arguments and expected result context"
+        },
+        "generics": {
+            "typeDefinition": "(defstruct (Pair2 A B) (first A) (second B)); enum syntax is analogous",
+            "functionDefinition": "(defn identity (T) ((x T)) T x)",
+            "instantiation": "write concrete applications such as (Pair2 i64 str) in annotations and make forms",
+            "inference": "call type arguments are inferred structurally from argument types and expected return context; inference is local, so nested generic numeric calls may need an intermediate annotation or cast",
+            "limitations": [
+                "no trait bounds, higher-ranked types, associated types, variance controls, or type constructor parameters",
+                "struct/enum type parameters must be used by a field/variant; function type parameters must occur in the signature",
+                "clone and equality directly on type parameters are rejected because they would require trait bounds"
+            ]
         },
         "forms": {
             "do": "(do expr ...) evaluates in order and returns the final expression",
@@ -101,17 +113,18 @@ pub fn guide_json() -> Value {
         "ownership": {
             "model": "Rust ownership, moves, borrowing, lifetimes, and drops are enforced by rustc on generated Rust",
             "visibleCosts": "clone is explicit; vector at requires copy data; use (clone (at-ref xs i)) for intentional copies",
-            "currentLimitation": "Parenthium does not yet implement ownership inference or lifetime annotations; named structs/enums cannot store references in v0, and direct infinitely sized type recursion is rejected"
+            "currentLimitation": "Parenthium does not yet implement ownership inference or lifetime annotations; named structs/enums cannot directly declare reference fields in v0, and direct infinitely sized type recursion is rejected"
         },
         "examples": {
             "hello": "(defn main () unit\n  (println \"hello\"))",
             "fibonacci": "(defn fib ((n i64)) i64\n  (if (< n 2)\n    n\n    (+ (fib (- n 1)) (fib (- n 2)))))",
-            "enumMatch": "(defenum Maybe\n  (None)\n  (Some i64))\n\n(defn unwrap-or ((value Maybe) (default i64)) i64\n  (match value\n    ((Some x) x)\n    ((None) default)))"
+            "enumMatch": "(defenum Maybe\n  (None)\n  (Some i64))\n\n(defn unwrap-or ((value Maybe) (default i64)) i64\n  (match value\n    ((Some x) x)\n    ((None) default)))",
+            "generics": "(defenum (Maybe T)\n  (None)\n  (Some T))\n\n(defn unwrap-or (T) ((value (Maybe T)) (default T)) T\n  (match value\n    ((Some x) x)\n    ((None) default)))"
         },
         "roadmap": [
             "expansion provenance with macro invocation and template labels",
             "exact graph/AST patch API and MCP server",
-            "generic sum types, traits, closures, modules, and explicit lifetimes",
+            "trait bounds, richer generic inference, closures, modules, and explicit lifetimes",
             "incremental compilation database and content-addressed definitions",
             "ownership inference above the rustc safety floor",
             "effect/capability annotations for agent-safe automation"

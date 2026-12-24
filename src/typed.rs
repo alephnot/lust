@@ -9,8 +9,15 @@ pub struct CheckedProgram {
 }
 
 #[derive(Clone, Debug)]
+pub struct CheckedTypeParam {
+    pub name: String,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
 pub struct CheckedStruct {
     pub name: String,
+    pub type_params: Vec<CheckedTypeParam>,
     pub fields: Vec<CheckedField>,
     pub span: Span,
 }
@@ -25,6 +32,7 @@ pub struct CheckedField {
 #[derive(Clone, Debug)]
 pub struct CheckedEnum {
     pub name: String,
+    pub type_params: Vec<CheckedTypeParam>,
     pub variants: Vec<CheckedVariant>,
     pub span: Span,
 }
@@ -45,6 +53,7 @@ pub struct CheckedVariantField {
 #[derive(Clone, Debug)]
 pub struct CheckedFunction {
     pub name: String,
+    pub type_params: Vec<CheckedTypeParam>,
     pub params: Vec<CheckedParam>,
     pub return_type: Type,
     pub body: TypedExpr,
@@ -206,10 +215,12 @@ pub enum TypedExprKind {
     },
     Make {
         struct_name: String,
+        type_args: Vec<Type>,
         fields: Vec<(String, TypedExpr)>,
     },
     MakeEnum {
         enum_name: String,
+        type_args: Vec<Type>,
         variant: String,
         args: Vec<TypedExpr>,
     },

@@ -1,5 +1,6 @@
 use crate::ast::{Expr, ExprKind};
 use crate::diagnostic::Diagnostic;
+use std::collections::HashMap;
 use std::fmt;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -30,7 +31,15 @@ pub enum Type {
         mutable: bool,
         inner: Box<Type>,
     },
+    /// A monomorphic user-defined struct or enum.
     Struct(String),
+    /// An instantiated user-defined generic struct or enum.
+    Generic {
+        name: String,
+        args: Vec<Type>,
+    },
+    /// A type parameter scoped to the current generic definition or function.
+    Param(String),
     Never,
     InferInt,
     InferFloat,
@@ -92,9 +101,23 @@ impl Type {
 
     pub fn is_display(&self) -> bool {
         match self {
-            Type::Unit | Type::Vec(_) | Type::Struct(_) | Type::Never | Type::Error => false,
+            Type::Unit
+            | Type::Vec(_)
+            | Type::Struct(_)
+            | Type::Generic { .. }
+            | Type::Param(_)
+            | Type::Never
+            | Type::Error => false,
             Type::Ref { inner, .. } => inner.is_display(),
             _ => true,
+        }
+    }
+
+    pub fn named_parts(&self) -> Option<(&str, &[Type])> {
+        match self {
+            Type::Struct(name) => Some((name, &[])),
+            Type::Generic { name, args } => Some((name, args)),
+            _ => None,
         }
     }
 
@@ -127,6 +150,15 @@ impl Type {
                 }
             }
             Type::Struct(name) => crate::ident::rust_type_ident(name),
+            Type::Generic { name, args } => format!(
+                "{}<{}>",
+                crate::ident::rust_type_ident(name),
+                args.iter()
+                    .map(Type::rust_name)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+            Type::Param(name) => crate::ident::rust_type_ident(name),
             Type::Never => "!".to_owned(),
             Type::InferInt => "i64".to_owned(),
             Type::InferFloat => "f64".to_owned(),
@@ -163,6 +195,15 @@ impl Type {
                 }
             }
             Type::Struct(name) => name.clone(),
+            Type::Generic { name, args } => format!(
+                "({} {})",
+                name,
+                args.iter()
+                    .map(Type::language_name)
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            ),
+            Type::Param(name) => name.clone(),
             Type::Never => "never".to_owned(),
             Type::InferInt => "<infer-int>".to_owned(),
             Type::InferFloat => "<infer-float>".to_owned(),
@@ -222,37 +263,113 @@ pub fn parse_type(expr: &Expr) -> Result<Type, Diagnostic> {
                 format!("unknown type '{}'", name),
                 Some(expr.span),
             )
-            .expected("a primitive type, (vec T), (ref T), (mutref T), or a defined struct")
+            .expected("a primitive type, type constructor application, (vec T), (ref T), (mutref T), or a defined struct/enum type")
             .actual(name.clone())),
         },
         ExprKind::List(items) => {
             let Some(head) = items.first().and_then(Expr::as_symbol) else {
                 return Err(invalid_type(expr));
             };
-            if items.len() != 2 {
-                return Err(invalid_type(expr));
+            if matches!(head, "vec" | "ref" | "mutref") {
+                if items.len() != 2 {
+                    return Err(invalid_type(expr));
+                }
+                let inner = parse_type(&items[1])?;
+                return match head {
+                    "vec" => Ok(Type::Vec(Box::new(inner))),
+                    "ref" => Ok(Type::Ref {
+                        mutable: false,
+                        inner: Box::new(inner),
+                    }),
+                    "mutref" => Ok(Type::Ref {
+                        mutable: true,
+                        inner: Box::new(inner),
+                    }),
+                    _ => unreachable!(),
+                };
             }
-            let inner = parse_type(&items[1])?;
-            match head {
-                "vec" => Ok(Type::Vec(Box::new(inner))),
-                "ref" => Ok(Type::Ref {
-                    mutable: false,
-                    inner: Box::new(inner),
-                }),
-                "mutref" => Ok(Type::Ref {
-                    mutable: true,
-                    inner: Box::new(inner),
-                }),
-                _ => Err(invalid_type(expr)),
+            if is_type_name(head) && items.len() >= 2 {
+                let mut args = Vec::new();
+                for argument in &items[1..] {
+                    args.push(parse_type(argument)?);
+                }
+                return Ok(Type::Generic {
+                    name: head.to_owned(),
+                    args,
+                });
             }
+            Err(invalid_type(expr))
         }
         _ => Err(invalid_type(expr)),
     }
 }
 
+pub fn qualify_type_params(ty: &Type, type_params: &[String]) -> Type {
+    match ty {
+        Type::Struct(name) if type_params.iter().any(|param| param == name) => {
+            Type::Param(name.clone())
+        }
+        Type::Vec(inner) => Type::Vec(Box::new(qualify_type_params(inner, type_params))),
+        Type::Ref { mutable, inner } => Type::Ref {
+            mutable: *mutable,
+            inner: Box::new(qualify_type_params(inner, type_params)),
+        },
+        Type::Generic { name, args } => Type::Generic {
+            name: name.clone(),
+            args: args
+                .iter()
+                .map(|argument| qualify_type_params(argument, type_params))
+                .collect(),
+        },
+        _ => ty.clone(),
+    }
+}
+
+pub fn substitute_type(ty: &Type, substitutions: &HashMap<String, Type>) -> Type {
+    match ty {
+        Type::Param(name) => substitutions
+            .get(name)
+            .cloned()
+            .unwrap_or_else(|| ty.clone()),
+        Type::Vec(inner) => Type::Vec(Box::new(substitute_type(inner, substitutions))),
+        Type::Ref { mutable, inner } => Type::Ref {
+            mutable: *mutable,
+            inner: Box::new(substitute_type(inner, substitutions)),
+        },
+        Type::Generic { name, args } => Type::Generic {
+            name: name.clone(),
+            args: args
+                .iter()
+                .map(|argument| substitute_type(argument, substitutions))
+                .collect(),
+        },
+        _ => ty.clone(),
+    }
+}
+
+pub fn type_param_names(ty: &Type, output: &mut Vec<String>) {
+    match ty {
+        Type::Param(name) => {
+            if !output.iter().any(|existing| existing == name) {
+                output.push(name.clone());
+            }
+        }
+        Type::Vec(inner) => type_param_names(inner, output),
+        Type::Ref { inner, .. } => type_param_names(inner, output),
+        Type::Generic { args, .. } => {
+            for argument in args {
+                type_param_names(argument, output);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn invalid_type(expr: &Expr) -> Diagnostic {
     Diagnostic::error("PTH2002", "invalid type form", Some(expr.span))
-        .expected("a primitive type, struct name, (vec T), (ref T), or (mutref T)")
+        .expected(
+            "a primitive type, struct/enum name, (Name Type...), (vec T), (ref T), or (mutref T)",
+        )
         .actual(expr.flat())
 }
 

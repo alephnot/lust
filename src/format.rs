@@ -137,15 +137,29 @@ fn format_special(items: &[Expr], indent: usize) -> Option<String> {
     let head = items.first()?.as_symbol()?;
     match head {
         "defn" if items.len() >= 5 => {
-            let prefix = format!(
-                "(defn {} {} {}",
-                items[1].flat(),
-                items[2].flat(),
-                items[3].flat()
-            );
+            let has_type_params = items
+                .get(2)
+                .and_then(Expr::as_list)
+                .is_some_and(|parameters| {
+                    !parameters.is_empty()
+                        && parameters
+                            .iter()
+                            .all(|parameter| parameter.as_symbol().is_some())
+                });
+            let param_index = if has_type_params { 3 } else { 2 };
+            let return_index = param_index + 1;
+            let body_index = return_index + 1;
+            if items.len() <= body_index {
+                return None;
+            }
+            let mut prefix = format!("(defn {}", items[1].flat());
+            for item in &items[2..=return_index] {
+                prefix.push(' ');
+                prefix.push_str(&item.flat());
+            }
             if prefix.len() + indent * 2 <= WIDTH {
                 let mut output = prefix;
-                for body in &items[4..] {
+                for body in &items[body_index..] {
                     output.push('\n');
                     output.push_str(&"  ".repeat(indent + 1));
                     output.push_str(&format_expr(body, indent + 1));

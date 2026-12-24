@@ -14,13 +14,13 @@ Status: **working v0 vertical slice**. It is useful for experiments and design i
 
 The examples in `examples/` compile and run. Implemented language features include:
 
-- explicitly typed functions, structs, and enums
+- explicitly typed functions, structs, and enums, including an initial generics slice
 - sequential `let` bindings, mutable locals, generalized `set!` places, `if`, `while`, ownership-aware `for`, `return`, `break`, and `continue`
 - integer, float, boolean, string, vector, reference, and mutable-reference types
 - explicit `ref`, `mutref`, `deref`, and `clone`
 - vector construction/indexing/iteration/pushing, struct construction and field access
 - assignment through mutable variables, fields, vector indices, and mutable references
-- concrete tuple variants plus exhaustive expression-oriented `match` with nested type-directed patterns and reference matching
+- parameterized tuple variants plus exhaustive expression-oriented `match` with nested type-directed patterns and reference matching
 - no implicit numeric conversion; explicit numeric `as` casts
 - template macros with `quasiquote`, `unquote`, and `unquote-splicing`
 - built-in `when` and `unless` prelude macros
@@ -37,6 +37,22 @@ Example:
 
 (defn main () unit
   (println (fmt "fib(20) = {}" (fib 20))))
+```
+
+Generic types and functions use explicit type parameters while inferring call-site arguments structurally:
+
+```lisp
+(defenum (Maybe T)
+  (None)
+  (Some T))
+
+(defn unwrap-or (T) ((value (Maybe T)) (default T)) T
+  (match value
+    ((Some x) x)
+    ((None) default)))
+
+(defn main () unit
+  (println (unwrap-or (make (Maybe i64) (Some 9)) 3)))
 ```
 
 ## Why this is different
@@ -131,7 +147,7 @@ Compilation speed inherits Rust compile times. The frontend itself is small, but
 - explicit annotations are safer for agents but more verbose than inference-first Lisp designs
 - template macros are currently unhygienic and cannot run arbitrary compile-time code
 - single-file programs only; no modules or package manager yet
-- no generic types, traits, closures, or user-visible lifetime syntax yet
+- no trait bounds, closures, modules, or user-visible lifetime syntax yet; generic inference is deliberately local
 - reading with `at` requires copyable element types; non-copy reads use `at-ref` plus explicit `clone`
 - formatter preserves top-level and trailing comments, but not comments inside forms yet
 - generated-code source mapping is good enough for the examples and tests, but exact macro provenance remains unfinished
@@ -177,8 +193,8 @@ Highest-value next steps:
 2. exact AST/graph patch API and MCP server
 3. inside-form comment preservation in the formatter
 4. modules and separate compilation
-5. generic sum types, literal/or/guard patterns
-6. generics, traits, closures, and explicit lifetimes
+5. trait bounds and richer generic inference
+6. literal/or/guard patterns, closures, and explicit lifetimes
 7. benchmark suite and compile-time latency measurements
 8. ownership inference layered above the explicit/rustc safety floor
 9. effects/capabilities for agent-safe automation

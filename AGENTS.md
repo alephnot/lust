@@ -39,7 +39,7 @@ for f in examples/*.pth; do cargo run --quiet -- check "$f" >/dev/null || exit 1
 
 - macro provenance is coarse
 - formatter preserves only top-level/trailing comments, not inside-form comments
-- modules/generics/traits/closures/explicit lifetimes are absent; enums support recursive patterns and one-level reference matching but remain concrete and not generic
-- named struct/enum definitions intentionally reject stored references with `PTH2017` until lifetimes exist
+- modules/traits/closures/explicit lifetimes are absent; initial generics support type parameters on structs/enums/functions with local inference, but no trait bounds or higher-kinded parameters
+- named struct/enum definitions intentionally reject direct reference-typed fields with `PTH2017` until lifetimes exist; references can instantiate generic type arguments when rustc can track them
 - direct nominal type recursion is rejected with `PTH2018`; recursion must cross vector indirection in v0
 - `src/main.rs` contains most CLI orchestration and is due for modularization as the protocol grows

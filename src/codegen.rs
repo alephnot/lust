@@ -2,7 +2,8 @@ use crate::ast::escape_string;
 use crate::ident::{rust_type_ident, rust_value_ident};
 use crate::source::Span;
 use crate::typed::{
-    BinaryOp, CheckedProgram, TypedBinding, TypedExpr, TypedExprKind, TypedPattern,
+    BinaryOp, CheckedProgram, CheckedTypeParam, TypedBinding, TypedExpr, TypedExprKind,
+    TypedPattern,
 };
 use crate::types::Type;
 
@@ -64,7 +65,11 @@ pub fn emit_rust(program: &CheckedProgram, source_text: &str) -> RustOutput {
     emitter.writeln("");
     for struct_def in &program.structs {
         emitter.writeln("#[derive(Debug, Clone, PartialEq)]");
-        emitter.writeln(&format!("struct {} {{", rust_type_ident(&struct_def.name)));
+        emitter.writeln(&format!(
+            "struct {}{} {{",
+            rust_type_ident(&struct_def.name),
+            generic_params(&struct_def.type_params)
+        ));
         emitter.indent += 1;
         for field in &struct_def.fields {
             emitter.write_indent();
@@ -80,7 +85,11 @@ pub fn emit_rust(program: &CheckedProgram, source_text: &str) -> RustOutput {
     }
     for enum_def in &program.enums {
         emitter.writeln("#[derive(Debug, Clone, PartialEq)]");
-        emitter.writeln(&format!("enum {} {{", rust_type_ident(&enum_def.name)));
+        emitter.writeln(&format!(
+            "enum {}{} {{",
+            rust_type_ident(&enum_def.name),
+            generic_params(&enum_def.type_params)
+        ));
         emitter.indent += 1;
         for variant in &enum_def.variants {
             emitter.write_indent();
@@ -112,6 +121,7 @@ pub fn emit_rust(program: &CheckedProgram, source_text: &str) -> RustOutput {
     for function in &program.functions {
         emitter.write("fn ");
         emitter.write_spanned(&rust_value_ident(&function.name), function.span);
+        emitter.write(&generic_params(&function.type_params));
         emitter.write("(");
         for (index, param) in function.params.iter().enumerate() {
             if index > 0 {
@@ -134,6 +144,37 @@ pub fn emit_rust(program: &CheckedProgram, source_text: &str) -> RustOutput {
         code: emitter.output,
         segments: emitter.segments,
         source_text: source_text.to_owned(),
+    }
+}
+
+fn generic_params(type_params: &[CheckedTypeParam]) -> String {
+    if type_params.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "<{}>",
+            type_params
+                .iter()
+                .map(|param| rust_type_ident(&param.name))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+    }
+}
+
+fn constructor_path(name: &str, type_args: &[Type]) -> String {
+    if type_args.is_empty() {
+        rust_type_ident(name)
+    } else {
+        format!(
+            "{}::<{}>",
+            rust_type_ident(name),
+            type_args
+                .iter()
+                .map(Type::rust_name)
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
     }
 }
 
@@ -363,9 +404,10 @@ impl Emitter {
             }
             TypedExprKind::Make {
                 struct_name,
+                type_args,
                 fields,
             } => {
-                self.write(&rust_type_ident(struct_name));
+                self.write(&constructor_path(struct_name, type_args));
                 self.write(" { ");
                 for (index, (name, value)) in fields.iter().enumerate() {
                     if index > 0 {
@@ -379,12 +421,13 @@ impl Emitter {
             }
             TypedExprKind::MakeEnum {
                 enum_name,
+                type_args,
                 variant,
                 args,
             } => {
                 self.write(&format!(
                     "{}::{}",
-                    rust_type_ident(enum_name),
+                    constructor_path(enum_name, type_args),
                     rust_type_ident(variant)
                 ));
                 if !args.is_empty() {

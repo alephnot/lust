@@ -32,10 +32,57 @@ Constructors:
 - `(vec T)` — owned vector
 - `(ref T)` — shared reference
 - `(mutref T)` — mutable reference
+- `(Name T ...)` — an instantiated generic struct or enum type
 
 Function parameters, return types, struct fields, and let bindings are explicitly annotated in v0. Integer literals default to `i64` and float literals to `f64` when no expected type constrains them.
 
 There are no implicit numeric conversions. Use `(as expr type)` for numeric casts.
+
+## Generics
+
+Structs and enums may declare type parameters in their type-name form:
+
+```lisp
+(defstruct (Pair2 A B)
+  (first A)
+  (second B))
+
+(defenum (Maybe T)
+  (None)
+  (Some T))
+```
+
+Use a concrete type application at annotation/construction boundaries:
+
+```lisp
+(let ((pair (Pair2 i64 str)
+       (make (Pair2 i64 str) (first 1) (second "x"))))
+  ...)
+```
+
+Functions declare type parameters in a separate list before value parameters:
+
+```lisp
+(defn identity (T) ((x T)) T
+  x)
+
+(defn unwrap-or (T) ((value (Maybe T)) (default T)) T
+  (match value
+    ((Some x) x)
+    ((None) default)))
+```
+
+Type arguments are inferred structurally from call arguments and from the expected result type. For example, `(let ((small u8 (identity 4))) ...)` infers `T = u8`. When no constraint exists, unresolved integer literals still default to `i64` and float literals to `f64`. Inference is intentionally local; a nested generic call may occasionally need an explicit intermediate binding or numeric cast.
+
+v0 generics are Rust-like parametric generics, not full type inference or trait polymorphism:
+
+- struct/enum type parameters must occur in at least one field (`PTH2023`), and function type parameters must occur in the value-parameter or return signature (`PTH2026`)
+- missing or incorrect type arguments are frontend errors (`PTH2022`/`PTH2021`)
+- type parameters are type-scoped, cannot themselves be type constructors, and may not shadow user-defined type names
+- there are no trait bounds, higher-ranked types, associated types, variance controls, or user-written lifetimes
+- operations that would require bounds, such as `clone` or equality directly on a type parameter, are rejected with `PTH3034`; perform them at concrete instantiations instead
+
+Generic construction, field access, mutable places, vector operations, enum construction, nested patterns, and reference matching all substitute the instantiated field/variant types.
 
 ## Top-level forms
 
@@ -129,7 +176,7 @@ The frontend rejects obvious immutable/shared-reference mutation and rustc remai
 
 ## Enums and matching
 
-`defenum` defines a concrete Rust-style tuple enum. Variants are UpperCamelCase and may have zero or more typed positional fields:
+`defenum` defines a Rust-style tuple enum, optionally parameterized as described in Generics. Variants are UpperCamelCase and may have zero or more typed positional fields:
 
 ```lisp
 (defenum Maybe
@@ -200,7 +247,7 @@ Parenthium does not implement a separate borrow checker. It emits typed Rust and
 - lifetimes needed by generated code
 - drops and ownership of vectors/strings/structs
 
-Named struct/enum type definitions cannot store reference types in v0 because user-defined lifetime parameters do not exist yet. The frontend reports `PTH2017` for such fields instead of emitting Rust that cannot compile. References remain valid in local variables, function parameters, and iteration.
+Named struct/enum type definitions cannot directly declare reference-typed fields in v0 because user-defined lifetime parameters do not exist yet. The frontend reports `PTH2017` for such fields instead of emitting Rust that cannot compile. References remain valid in local variables, function parameters, and iteration. A reference may instantiate a generic type parameter, as in `(Box (ref i64))`; rustc then tracks the lifetime inside that concrete type argument, although returning such borrowed structures can still require explicit lifetime syntax that v0 does not have.
 
 Costs are explicit:
 

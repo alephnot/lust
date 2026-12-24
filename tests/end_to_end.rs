@@ -398,3 +398,90 @@ fn inspect_reports_nested_match_binding_reference_types() {
         json["definitions"]
     );
 }
+
+#[test]
+fn generics_execute_and_infer_numeric_types() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("generics.pth");
+    write(
+        &source,
+        "(defstruct (Pair2 A B)\n  (first A)\n  (second B))\n\n(defenum (Maybe T)\n  (None)\n  (Some T))\n\n(defn make-pair (A B) ((a A) (b B)) (Pair2 A B)\n  (make (Pair2 A B) (first a) (second b)))\n\n(defn second-of (A B) ((pair (Pair2 A B))) B\n  (field pair second))\n\n(defn unwrap-or (T) ((value (Maybe T)) (default T)) T\n  (match value\n    ((Some x) x)\n    ((None) default)))\n\n(defn identity (T) ((x T)) T\n  x)\n\n(defn main () unit\n  (println (second-of (make-pair 1 \"x\")))\n  (println (unwrap-or (make (Maybe i64) (Some 9)) 3))\n  (println (unwrap-or (make (Maybe i64) (None)) 3))\n  (let ((small u8 (identity 4)))\n    (println small)))\n",
+    );
+    let output = run_pth(&["run", source.to_str().unwrap(), "--json"], temp.path());
+    let json = json_stdout(&output);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(json["stdout"], "x\n9\n3\n4\n");
+}
+
+#[test]
+fn generic_inference_conflicts_are_frontend_diagnostics() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("bad-generics.pth");
+    write(
+        &source,
+        "(defn same (T) ((x T) (y T)) T\n  x)\n\n(defn main () unit\n  (println (same 1 true)))\n",
+    );
+    let output = run_pth(&["check", source.to_str().unwrap(), "--json"], temp.path());
+    assert!(!output.status.success());
+    let json = json_stdout(&output);
+    assert!(
+        json["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|diagnostic| diagnostic["code"] == "PTH3033"),
+        "{}",
+        json["diagnostics"]
+    );
+}
+
+#[test]
+fn inspect_reports_generic_signatures_and_instantiated_types() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("inspect-generics.pth");
+    write(
+        &source,
+        "(defstruct (Box T)\n  (value T))\n\n(defn identity (T) ((x T)) T\n  x)\n\n(defn main () unit\n  (let ((box (Box i64) (make (Box i64) (value 1))))\n    (println (identity (field box value)))))\n",
+    );
+    let output = run_pth(
+        &["inspect", source.to_str().unwrap(), "--json"],
+        temp.path(),
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let json = json_stdout(&output);
+    let definitions = json["definitions"].as_array().unwrap();
+    assert!(
+        definitions
+            .iter()
+            .any(|definition| definition["kind"] == "struct"
+                && definition["signature"] == "(T) ((value T))"),
+        "{}",
+        json["definitions"]
+    );
+    assert!(
+        definitions
+            .iter()
+            .any(|definition| definition["kind"] == "function"
+                && definition["name"] == "identity"
+                && definition["signature"] == "(T) ((x T)) T"),
+        "{}",
+        json["definitions"]
+    );
+    assert!(
+        definitions
+            .iter()
+            .any(|definition| definition["kind"] == "local"
+                && definition["name"] == "box"
+                && definition["signature"] == "(Box i64)"),
+        "{}",
+        json["definitions"]
+    );
+}
