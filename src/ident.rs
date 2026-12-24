@@ -74,3 +74,33 @@ fn is_rust_keyword(name: &str) -> bool {
             | "try"
     )
 }
+
+/// Convert a possibly module-qualified Parenthium type name into a Rust path.
+/// Qualified references emit crate-absolute (`crate::geometry::Point`), which
+/// is valid Rust even inside the owning module, so codegen never needs
+/// module context. Bare names (type parameters and root-module types in root
+/// position) stay simple.
+pub fn rust_type_path(name: &str) -> String {
+    match name.split_once('/') {
+        Some((module, simple)) => format!(
+            "crate::{}::{}",
+            rust_value_ident(module),
+            rust_type_ident(simple)
+        ),
+        // Bare canonical names belong to the root module; crate-absolute
+        // emission is valid in every module including the root itself.
+        None => format!("crate::{}", rust_type_ident(name)),
+    }
+}
+
+/// Same conversion for value-level references (functions).
+pub fn rust_value_path(name: &str) -> String {
+    match name.split_once('/') {
+        Some((module, simple)) => format!(
+            "crate::{}::{}",
+            rust_value_ident(module),
+            rust_value_ident(simple)
+        ),
+        None => format!("crate::{}", rust_value_ident(name)),
+    }
+}

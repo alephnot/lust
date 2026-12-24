@@ -37,11 +37,12 @@ pub fn guide_json() -> Value {
         },
         "grammar": {
             "program": "topLevelForm*",
-            "topLevelForm": "defstruct | defenum | defn | defmacro",
+            "topLevelForm": "mod | defstruct | defenum | defn | defmacro",
             "defstruct": "(defstruct TypeName (field Type) ...) or (defstruct (TypeName T ...) (field Type) ...)",
             "defenum": "(defenum TypeName (Variant Type...) ...) or (defenum (TypeName T ...) (Variant Type...) ...)",
             "defn": "(defn name ((param Type) ...) ReturnType body ...) or (defn name (T ...) ((param Type) ...) ReturnType body ...)",
             "defmacro": "(defmacro name (param rest-param ...) (quasiquote template))",
+            "mod": "(mod name) — loads name.pth beside this file; reference its pub definitions as name/item, including in type positions",
             "expression": "literal | variable | (operator operand ...)",
             "pattern": "binding | _ | (Variant pattern ...)"
         },
@@ -169,7 +170,8 @@ pub fn guide_json() -> Value {
         },
         "roadmap": [
             "full expansion-chain provenance instead of single-slot",
-            "trait bounds, richer generic inference, closures, modules, and explicit lifetimes",
+            "cross-file graph rename and multi-file patch transactions",
+            "trait bounds, richer generic inference, closures, and explicit lifetimes",
             "incremental compilation database and content-addressed definitions",
             "ownership inference above the rustc safety floor",
             "effect/capability annotations for agent-safe automation"

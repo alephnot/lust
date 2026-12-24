@@ -19,6 +19,7 @@ pub fn rustc_check_or_build(
     output_binary: Option<&Path>,
     out_dir: &Path,
     release: bool,
+    library: bool,
 ) -> std::io::Result<RustcResult> {
     let mut command = Command::new("rustc");
     command
@@ -34,6 +35,18 @@ pub fn rustc_check_or_build(
         }
         command.arg("-o").arg(output_binary);
     } else {
+        // Check mode compiles entrypoint-less code as a library so module
+        // files — and program files before main is written — still typecheck
+        // fully. Programs with a main compile as binaries so rustc's dead
+        // code analysis matches what build will produce. Entrypoint
+        // enforcement itself belongs to build/run.
+        if library {
+            command.arg("--crate-type").arg("lib");
+            // A library compile is a partial crate by construction: items
+            // exist to be exported, so rustc's whole-crate dead code
+            // analysis would report every unused export spuriously.
+            command.arg("-A").arg("dead_code");
+        }
         command.arg("--emit=metadata").arg("--out-dir").arg(out_dir);
     }
     command.arg(generated_path);
@@ -117,7 +130,8 @@ fn convert_diagnostic(
         .iter()
         .find(|span| span.is_primary)
         .or_else(|| rustc.spans.first());
-    let source_span = primary.and_then(|span| rust.map_byte(span.byte_start));
+    let source_segment = primary.and_then(|span| rust.map_segment(span.byte_start));
+    let source_span = source_segment.map(|segment| segment.source_span);
     let code = match severity {
         Severity::Error => "PTH5001",
         Severity::Warning => "PTH5501",
@@ -130,6 +144,11 @@ fn convert_diagnostic(
     };
     if let Some(backend_code) = &rustc.code {
         diagnostic = diagnostic.backend_code(backend_code.code.clone());
+    }
+    if let Some(segment) = source_segment
+        && !segment.file.is_empty()
+    {
+        diagnostic.file = Some(segment.file.clone());
     }
     if source_span.is_none() {
         if let Some(primary) = primary {

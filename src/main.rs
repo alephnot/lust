@@ -5,7 +5,7 @@ use parenthium::backend::rustc_check_or_build;
 use parenthium::diagnostic::{Diagnostic, FixSafety, Severity, diagnostic_json, render_human};
 use parenthium::format::{format_program, format_program_with_comments};
 use parenthium::guide::{guide_human, guide_json};
-use parenthium::inspect::{inspect_program, inspection_json};
+use parenthium::inspect::{inspect_program, inspection_json_in};
 use parenthium::parser::parse_source;
 use parenthium::patch::{parse_patch_document, patch_source};
 use parenthium::pipeline::{CompileResult, compile_source, validate_entrypoint};
@@ -204,7 +204,14 @@ fn attach_backend_diagnostics(result: &mut CompileResult) {
                     .push(io_diagnostic(&generated, "write generated Rust", &error));
                 return;
             }
-            match rustc_check_or_build(&generated, rust, None, tempdir.path(), false) {
+            match rustc_check_or_build(
+                &generated,
+                rust,
+                None,
+                tempdir.path(),
+                false,
+                !parenthium::pipeline::has_entrypoint(result),
+            ) {
                 Ok(rustc) => {
                     let mut backend_diagnostics = rustc.diagnostics;
                     parenthium::pipeline::apply_expansion_context(
@@ -230,14 +237,14 @@ fn attach_backend_diagnostics(result: &mut CompileResult) {
 
 fn verify_source_text(path: &Path, text: &str) -> Vec<Diagnostic> {
     let mut result = compile_source(path.display().to_string(), text.to_owned());
-    result.diagnostics.extend(validate_entrypoint(&result));
     attach_backend_diagnostics(&mut result);
     result.diagnostics
 }
 
 fn check_command(file: &Path, json_output: bool, frontend_only: bool) -> ExitCode {
+    // check deliberately skips entrypoint validation: module files are
+    // compilable units without a main, and build/run enforce the entrypoint.
     let mut result = compile_file(file);
-    result.diagnostics.extend(validate_entrypoint(&result));
     let mut extra = Map::new();
     extra.insert(
         "mode".to_owned(),
@@ -702,7 +709,6 @@ fn patch_execute(
     // response tells the agent exactly what the compiler thinks of the edit.
     let patched_source = SourceFile::new(file.display().to_string(), patched_text.clone());
     let mut compile = outcome.compile.expect("compile present when patch applied");
-    compile.diagnostics.extend(validate_entrypoint(&compile));
     if !frontend_only {
         attach_backend_diagnostics(&mut compile);
     }
@@ -860,7 +866,8 @@ fn inspect_command(file: &Path, json_output: bool) -> ExitCode {
         && let Some(checked) = &result.checked
     {
         let inspection = inspect_program(&checked.program);
-        if let Value::Object(graph) = inspection_json(&result.source, &inspection) {
+        if let Value::Object(graph) = inspection_json_in(&result.files, &result.source, &inspection)
+        {
             extra.extend(graph);
         }
     }
@@ -916,7 +923,7 @@ fn build_internal(
             .push(io_diagnostic(&generated, "write generated Rust", &error));
         return (result, binary, generated);
     }
-    match rustc_check_or_build(&generated, rust, Some(&binary), &build_dir, release) {
+    match rustc_check_or_build(&generated, rust, Some(&binary), &build_dir, release, false) {
         Ok(rustc) => {
             let mut backend_diagnostics = rustc.diagnostics;
             parenthium::pipeline::apply_expansion_context(
@@ -933,11 +940,30 @@ fn build_internal(
 }
 
 fn compile_file(file: &Path) -> CompileResult {
-    match fs::read_to_string(file) {
-        Ok(text) => compile_source(file.display().to_string(), text),
-        Err(error) => compile_source(file.display().to_string(), String::new())
-            .with_io_error(io_diagnostic(file, "read source", &error)),
+    if file.exists() {
+        parenthium::pipeline::compile_project_path(file)
+    } else {
+        compile_source(file.display().to_string(), String::new()).with_io_error(io_diagnostic(
+            file,
+            "read source",
+            &std::io::Error::new(std::io::ErrorKind::NotFound, "file not found"),
+        ))
     }
+}
+
+/// Resolve the source file a diagnostic belongs to: project compilation
+/// attributes files explicitly, while buffer-oriented single-file flows fall
+/// back to the primary source.
+fn resolve_source<'a>(
+    files: &'a std::collections::HashMap<String, SourceFile>,
+    default: &'a SourceFile,
+    diagnostic: &Diagnostic,
+) -> &'a SourceFile {
+    diagnostic
+        .file
+        .as_ref()
+        .and_then(|file| files.get(file))
+        .unwrap_or(default)
 }
 
 trait WithIoError {
@@ -979,9 +1005,10 @@ fn finish(
 ) -> ExitCode {
     let ok = !result.has_errors();
     if json_output {
-        print_command_json(
+        print_command_json_in(
             command,
             file,
+            &result.files,
             &result.source,
             &result.diagnostics,
             ok,
@@ -998,7 +1025,7 @@ fn finish(
             _ => {}
         }
     } else {
-        print_human_diagnostics(&result.source, &result.diagnostics);
+        print_human_diagnostics_in(&result.files, &result.source, &result.diagnostics);
     }
     exit_for(ok)
 }
@@ -1011,11 +1038,34 @@ fn command_json_value(
     ok: bool,
     extra: Map<String, Value>,
 ) -> Value {
+    command_json_value_in(
+        command,
+        file,
+        &std::collections::HashMap::new(),
+        source,
+        diagnostics,
+        ok,
+        extra,
+    )
+}
+
+fn command_json_value_in(
+    command: &str,
+    file: &Path,
+    files: &std::collections::HashMap<String, SourceFile>,
+    source: &SourceFile,
+    diagnostics: &[Diagnostic],
+    ok: bool,
+    extra: Map<String, Value>,
+) -> Value {
     let diagnostic_values = diagnostics
         .iter()
         .map(|diagnostic| {
-            serde_json::to_value(diagnostic_json(source, diagnostic))
-                .expect("diagnostic serializes")
+            serde_json::to_value(diagnostic_json(
+                resolve_source(files, source, diagnostic),
+                diagnostic,
+            ))
+            .expect("diagnostic serializes")
         })
         .collect::<Vec<_>>();
     let mut object = Map::new();
@@ -1054,9 +1104,44 @@ fn print_command_json(
     );
 }
 
+fn print_command_json_in(
+    command: &str,
+    file: &Path,
+    files: &std::collections::HashMap<String, SourceFile>,
+    source: &SourceFile,
+    diagnostics: &[Diagnostic],
+    ok: bool,
+    extra: Map<String, Value>,
+) {
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&command_json_value_in(
+            command,
+            file,
+            files,
+            source,
+            diagnostics,
+            ok,
+            extra
+        ))
+        .expect("result serializes")
+    );
+}
+
 fn print_human_diagnostics(source: &SourceFile, diagnostics: &[Diagnostic]) {
+    print_human_diagnostics_in(&std::collections::HashMap::new(), source, diagnostics)
+}
+
+fn print_human_diagnostics_in(
+    files: &std::collections::HashMap<String, SourceFile>,
+    source: &SourceFile,
+    diagnostics: &[Diagnostic],
+) {
     for diagnostic in diagnostics {
-        eprintln!("{}", render_human(source, diagnostic));
+        eprintln!(
+            "{}",
+            render_human(resolve_source(files, source, diagnostic), diagnostic)
+        );
     }
 }
 

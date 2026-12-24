@@ -1,0 +1,9 @@
+;; Modules: sibling files are brought into scope with mod declarations and
+;; their public definitions are referenced with qualified names.
+(mod geometry)
+
+(defn main () unit
+  (let ((point geometry/Point (make geometry/Point (x 3.0) (y 4.0))))
+    (println (geometry/distance-from-origin point)))
+  (println (geometry/unwrap-or (make (geometry/Maybe i64) (Some 9)) 0))
+  (println (geometry/unwrap-or (make (geometry/Maybe i64) (None)) 0)))

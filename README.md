@@ -24,6 +24,7 @@ The examples in `examples/` compile and run. Implemented language features inclu
 - no implicit numeric conversion; explicit numeric `as` casts
 - template macros with `quasiquote`, `unquote`, and `unquote-splicing`, plus natural-span expansion provenance surfaced in diagnostics
 - built-in `when` and `unless` prelude macros
+- multi-file modules: `(mod geometry)` imports sibling files, `pub` controls visibility, qualified references like `geometry/distance-from-origin`, circular imports tolerated, per-file diagnostic attribution
 - canonical formatting
 - native binaries through `rustc`
 
@@ -150,11 +151,11 @@ Compilation speed inherits Rust compile times. The frontend itself is small, but
 - Rust ownership errors are inherently difficult to map back through macros and generated Rust perfectly
 - explicit annotations are safer for agents but more verbose than inference-first Lisp designs
 - template macros are currently unhygienic and cannot run arbitrary compile-time code
-- single-file programs only; no modules or package manager yet
-- no trait bounds, closures, modules, or user-visible lifetime syntax yet; generic inference is deliberately local
+- modules are single-directory, whole-program compilations; no nested module trees, separate compilation, or package manager yet
+- no trait bounds, closures, or user-visible lifetime syntax yet; generic inference is deliberately local
 - reading with `at` requires copyable element types; non-copy reads use `at-ref` plus explicit `clone`
 - formatter preserves top-level and trailing comments, but not comments inside forms yet
-- macro expansion is unhygienic and single-file only; provenance is single-slot (one expansion context per node) rather than a full chain
+- macro expansion is unhygienic and file-local (macros do not cross module boundaries); provenance is single-slot (one expansion context per node) rather than a full chain
 - “ultra fast” is a credible performance model, not yet a validated benchmark claim
 
 ## Repository layout
@@ -193,7 +194,7 @@ for f in examples/*.pth; do cargo run --quiet -- check "$f" >/dev/null || exit 1
 
 Highest-value next steps:
 
-1. modules and separate compilation
+1. cross-file graph rename and multi-file patch transactions
 2. inside-form comment preservation in the formatter
 3. trait bounds and richer generic inference
 4. literal/or/guard patterns, closures, and explicit lifetimes

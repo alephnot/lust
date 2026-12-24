@@ -11,6 +11,8 @@ use std::fmt;
 pub struct TypeNameRef {
     pub name: String,
     pub span: Span,
+    /// Simple name of the module whose source contains this occurrence.
+    pub module: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -159,10 +161,10 @@ impl Type {
                     format!("&{}", inner.rust_name())
                 }
             }
-            Type::Struct(name) => crate::ident::rust_type_ident(name),
+            Type::Struct(name) => crate::ident::rust_type_path(name),
             Type::Generic { name, args } => format!(
                 "{}<{}>",
-                crate::ident::rust_type_ident(name),
+                crate::ident::rust_type_path(name),
                 args.iter()
                     .map(Type::rust_name)
                     .collect::<Vec<_>>()
@@ -275,10 +277,11 @@ pub fn parse_type_with_refs(expr: &Expr, refs: &mut Vec<TypeNameRef>) -> Result<
             "str" => Ok(Type::Str),
             "string" => Ok(Type::String),
             "never" => Ok(Type::Never),
-            _ if is_type_name(name) => {
+            _ if is_type_reference_name(name) => {
                 refs.push(TypeNameRef {
                     name: name.clone(),
                     span: expr.span,
+                    module: String::new(),
                 });
                 Ok(Type::Struct(name.clone()))
             }
@@ -312,10 +315,11 @@ pub fn parse_type_with_refs(expr: &Expr, refs: &mut Vec<TypeNameRef>) -> Result<
                     _ => unreachable!(),
                 };
             }
-            if is_type_name(head) && items.len() >= 2 {
+            if is_type_reference_name(head) && items.len() >= 2 {
                 refs.push(TypeNameRef {
                     name: head.to_owned(),
                     span: items[0].span,
+                    module: String::new(),
                 });
                 let mut args = Vec::new();
                 for argument in &items[1..] {
@@ -399,6 +403,28 @@ fn invalid_type(expr: &Expr) -> Diagnostic {
             "a primitive type, struct/enum name, (Name Type...), (vec T), (ref T), or (mutref T)",
         )
         .actual(expr.flat())
+}
+
+/// Split a possibly module-qualified name into (module, simple): at most one
+/// slash is allowed in v0's flat module system.
+pub fn split_qualified(name: &str) -> Option<(Option<&str>, &str)> {
+    match name.split('/').collect::<Vec<_>>().as_slice() {
+        [simple] => Some((None, *simple)),
+        [module, simple] if !module.is_empty() && !simple.is_empty() => {
+            Some((Some(*module), simple))
+        }
+        _ => None,
+    }
+}
+
+/// Whether a name is a valid type reference: either a bare UpperCamelCase
+/// name or `module/UpperCamelCase`.
+pub fn is_type_reference_name(name: &str) -> bool {
+    match split_qualified(name) {
+        Some((None, simple)) => is_type_name(simple),
+        Some((Some(module), simple)) => is_value_ident(module) && is_type_name(simple),
+        None => false,
+    }
 }
 
 pub fn is_type_name(name: &str) -> bool {

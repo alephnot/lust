@@ -13,6 +13,9 @@ pub struct CompileResult {
     pub checked: Option<CheckOutput>,
     pub rust: Option<RustOutput>,
     pub saw_comment: bool,
+    /// All files of the module graph by path when compiling a project;
+    /// empty for buffer-oriented single-file compilation.
+    pub files: std::collections::HashMap<String, SourceFile>,
 }
 
 impl CompileResult {
@@ -69,6 +72,79 @@ pub fn compile_source(path: impl Into<String>, text: impl Into<String>) -> Compi
         checked,
         rust,
         saw_comment: parsed.saw_comment,
+        files: std::collections::HashMap::new(),
+    }
+}
+
+/// Compile the module graph rooted at `path`, reading all files from disk.
+/// Every parse/expansion diagnostic is attributed to its own file, and the
+/// returned `files` map supports per-file rendering.
+pub fn compile_project_path(path: &std::path::Path) -> CompileResult {
+    compile_project_path_with_overlay(path, None)
+}
+
+/// Compile a project where one file's content is overlaid in memory — the
+/// mechanism patch verification uses to validate edits without writing.
+pub fn compile_project_path_with_overlay(
+    path: &std::path::Path,
+    overlay: Option<(&std::path::Path, &str)>,
+) -> CompileResult {
+    let project = crate::project::load_project_with_overlay(path, overlay);
+    let files = project.files();
+    let mut diagnostics = Vec::new();
+    for module in &project.modules {
+        let file = module.path.clone();
+        for diagnostic in &module.diagnostics {
+            let mut diagnostic = diagnostic.clone();
+            if diagnostic.file.is_none() {
+                diagnostic.file = Some(file.clone());
+            }
+            diagnostics.push(diagnostic);
+        }
+    }
+    let root = &project.modules[project.root];
+    let mut checked = None;
+    let mut rust = None;
+    if !has_errors(&diagnostics) {
+        let inputs: Vec<crate::check::ModuleInput> = project
+            .modules
+            .iter()
+            .map(|module| crate::check::ModuleInput {
+                name: module.name.clone(),
+                path: module.path.clone(),
+                imports: module.imports.clone(),
+                expressions: module.expressions.clone(),
+            })
+            .collect();
+        let check_output = crate::check::check_modules(&inputs);
+        diagnostics.extend(check_output.diagnostics.clone());
+        if !has_errors(&diagnostics) {
+            rust = Some(emit_rust(&check_output.program, &root.source.text));
+        }
+        checked = Some(check_output);
+    }
+
+    // Same duplicate collapse as single-file compilation, but file-aware:
+    // identical spans in different files are distinct diagnostics.
+    let mut seen = std::collections::HashSet::new();
+    diagnostics.retain(|diagnostic| {
+        seen.insert((
+            diagnostic.severity,
+            diagnostic.code.clone(),
+            diagnostic.message.clone(),
+            diagnostic.span,
+            diagnostic.file.clone(),
+        ))
+    });
+
+    CompileResult {
+        source: root.source.clone(),
+        diagnostics,
+        expanded: root.expressions.clone(),
+        checked,
+        rust,
+        saw_comment: false,
+        files,
     }
 }
 
@@ -76,6 +152,16 @@ pub fn has_errors(diagnostics: &[Diagnostic]) -> bool {
     diagnostics
         .iter()
         .any(|diagnostic| diagnostic.severity == Severity::Error)
+}
+
+/// Whether the checked program defines a root-module main, making binary
+/// crate compilation appropriate.
+pub fn has_entrypoint(result: &CompileResult) -> bool {
+    result.checked.as_ref().is_some_and(|checked| {
+        checked.program.functions.iter().any(|function| {
+            function.name == "main" && function.module == checked.program.root_module
+        })
+    })
 }
 
 pub fn validate_entrypoint(result: &CompileResult) -> Vec<Diagnostic> {
@@ -87,7 +173,7 @@ pub fn validate_entrypoint(result: &CompileResult) -> Vec<Diagnostic> {
         .program
         .functions
         .iter()
-        .find(|function| function.name == "main")
+        .find(|function| function.name == "main" && function.module == checked.program.root_module)
     {
         Some(main) => {
             if !main.params.is_empty() {

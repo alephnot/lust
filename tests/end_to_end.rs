@@ -813,3 +813,396 @@ fn prelude_template_errors_point_at_invocation_not_synthetic_spans() {
         );
     }
 }
+
+// ---------------------------------------------------------------------------
+// Modules: multi-file projects
+// ---------------------------------------------------------------------------
+
+fn write_module_project(dir: &Path, geometry: &str, main: &str) -> std::path::PathBuf {
+    write(&dir.join("geometry.pth"), geometry);
+    let main_path = dir.join("main.pth");
+    write(&main_path, main);
+    main_path
+}
+
+#[test]
+fn module_project_compiles_and_runs() {
+    let temp = tempfile::tempdir().unwrap();
+    let main = write_module_project(
+        temp.path(),
+        "(defstruct pub Point (x f64) (y f64))\n\n(defn pub distance-from-origin ((p Point)) f64\n  (+ (* (field p x) (field p x)) (* (field p y) (field p y))))\n",
+        "(mod geometry)\n\n(defn main () unit\n  (let ((origin geometry/Point (make geometry/Point (x 3.0) (y 4.0))))\n    (println (geometry/distance-from-origin origin))))\n",
+    );
+    let output = run_pth(&["run", main.to_str().unwrap(), "--json"], temp.path());
+    let json = json_stdout(&output);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(json["stdout"], "25\n");
+}
+
+#[test]
+fn module_generic_enums_work_across_files() {
+    let temp = tempfile::tempdir().unwrap();
+    let main = write_module_project(
+        temp.path(),
+        "(defenum pub (Maybe T)\n  (None)\n  (Some T))\n\n(defn pub unwrap-or (T) ((value (Maybe T)) (default T)) T\n  (match value\n    ((Some x) x)\n    ((None) default)))\n",
+        "(mod geometry)\n\n(defn main () unit\n  (println (geometry/unwrap-or (make (geometry/Maybe i64) (Some 9)) 3))\n  (println (geometry/unwrap-or (make (geometry/Maybe i64) (None)) 3)))\n",
+    );
+    let output = run_pth(&["run", main.to_str().unwrap(), "--json"], temp.path());
+    let json = json_stdout(&output);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(json["stdout"], "9\n3\n");
+}
+
+#[test]
+fn module_privacy_is_enforced_at_reference_sites() {
+    let temp = tempfile::tempdir().unwrap();
+    let main = write_module_project(
+        temp.path(),
+        "(defn private-fn ((x i64)) i64 (+ x 1))\n",
+        "(mod geometry)\n\n(defn main () unit\n  (println (geometry/private-fn 1)))\n",
+    );
+    let output = run_pth(&["check", main.to_str().unwrap(), "--json"], temp.path());
+    let json = json_stdout(&output);
+    assert_eq!(json["ok"], false);
+    let diagnostic = &json["diagnostics"][0];
+    assert_eq!(diagnostic["code"], "PTH6008");
+    // The error belongs to the importing file, at the reference site.
+    assert!(
+        diagnostic["span"]["path"]
+            .as_str()
+            .unwrap()
+            .ends_with("main.pth")
+    );
+}
+
+#[test]
+fn undeclared_module_reference_is_rejected() {
+    let temp = tempfile::tempdir().unwrap();
+    write(
+        &temp.path().join("other.pth"),
+        "(defn pub other-fn ((x i64)) i64 x)\n",
+    );
+    let main_path = temp.path().join("main.pth");
+    write(
+        &main_path,
+        "(defn main () unit\n  (println (other/other-fn 1)))\n",
+    );
+    let output = run_pth(
+        &["check", main_path.to_str().unwrap(), "--json"],
+        temp.path(),
+    );
+    let json = json_stdout(&output);
+    assert_eq!(json["ok"], false);
+    assert!(
+        json["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["code"] == "PTH6007"),
+        "expected PTH6007: {}",
+        serde_json::to_string_pretty(&json["diagnostics"]).unwrap()
+    );
+}
+
+#[test]
+fn module_errors_render_against_their_own_file() {
+    let temp = tempfile::tempdir().unwrap();
+    let main = write_module_project(
+        temp.path(),
+        "(defn pub broken ((x i64)) i64\n  (+ x \"not-a-number\"))\n",
+        "(mod geometry)\n\n(defn main () unit\n  (println (geometry/broken 1)))\n",
+    );
+    let output = run_pth(&["check", main.to_str().unwrap(), "--json"], temp.path());
+    let json = json_stdout(&output);
+    assert_eq!(json["ok"], false);
+    let diagnostic = json["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["severity"] == "error")
+        .expect("an error diagnostic");
+    assert!(
+        diagnostic["span"]["path"]
+            .as_str()
+            .unwrap()
+            .ends_with("geometry.pth"),
+        "error must attribute geometry.pth: {}",
+        serde_json::to_string_pretty(diagnostic).unwrap()
+    );
+    // And human rendering must show the module file's source line.
+    let human = run_pth(&["check", main.to_str().unwrap()], temp.path());
+    let stderr = String::from_utf8_lossy(&human.stderr);
+    assert!(
+        stderr.contains("geometry.pth") && stderr.contains("\"not-a-number\""),
+        "human output renders the module file: {}",
+        stderr
+    );
+}
+
+#[test]
+fn circular_module_imports_are_tolerated() {
+    let temp = tempfile::tempdir().unwrap();
+    write(
+        &temp.path().join("util.pth"),
+        "(mod geometry)\n\n(defn pub util-fn ((x i64)) i64\n  (+ x 1))\n",
+    );
+    let main = write_module_project(
+        temp.path(),
+        "(mod util)\n\n(defn pub use-util ((x i64)) i64\n  (util/util-fn x))\n",
+        "(mod geometry)\n\n(defn main () unit\n  (println (geometry/use-util 41)))\n",
+    );
+    let output = run_pth(&["run", main.to_str().unwrap(), "--json"], temp.path());
+    let json = json_stdout(&output);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(json["stdout"], "42\n");
+}
+
+#[test]
+fn missing_module_file_reports_declaration_site() {
+    let temp = tempfile::tempdir().unwrap();
+    let main_path = temp.path().join("main.pth");
+    write(&main_path, "(mod missing)\n\n(defn main () unit pass)\n");
+    let output = run_pth(
+        &["check", main_path.to_str().unwrap(), "--json"],
+        temp.path(),
+    );
+    let json = json_stdout(&output);
+    assert_eq!(json["ok"], false);
+    assert!(
+        json["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["code"] == "PTH6001"),
+        "expected PTH6001: {}",
+        serde_json::to_string_pretty(&json["diagnostics"]).unwrap()
+    );
+}
+
+#[test]
+fn inspect_ids_are_qualified_across_modules() {
+    let temp = tempfile::tempdir().unwrap();
+    let main = write_module_project(
+        temp.path(),
+        "(defstruct pub Point (x f64) (y f64))\n",
+        "(mod geometry)\n\n(defn main () unit\n  (let ((p geometry/Point (make geometry/Point (x 1.0) (y 2.0))))\n    (println (field p x))))\n",
+    );
+    let output = run_pth(&["inspect", main.to_str().unwrap(), "--json"], temp.path());
+    let json = json_stdout(&output);
+    let ids: Vec<&str> = json["definitions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| d["id"].as_str().unwrap())
+        .collect();
+    assert!(ids.contains(&"struct/geometry/Point"), "ids: {:?}", ids);
+    assert!(
+        ids.contains(&"struct/geometry/Point/field/x"),
+        "ids: {:?}",
+        ids
+    );
+    // References carry per-file attribution: the type reference in main.pth
+    // points at main.pth even though its target lives in geometry.
+    let type_ref = json["references"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["target"] == "struct/geometry/Point")
+        .expect("a reference to the cross-module struct");
+    assert!(
+        type_ref["span"]["path"]
+            .as_str()
+            .unwrap()
+            .ends_with("main.pth"),
+        "type reference attributed to importing file: {}",
+        serde_json::to_string_pretty(type_ref).unwrap()
+    );
+}
+
+#[test]
+fn cross_file_rename_is_refused_precisely() {
+    let temp = tempfile::tempdir().unwrap();
+    let main = write_module_project(
+        temp.path(),
+        "(defn pub helper ((a i64)) i64\n  (+ a 1))\n",
+        "(mod geometry)\n\n(defn main () unit\n  (println (geometry/helper 41)))\n",
+    );
+    let patch = r#"{"schemaVersion": 1, "operations": [{"op": "rename", "id": "function/geometry/helper", "newName": "assist"}]}"#;
+    let patch_path = temp.path().join("patch.json");
+    write(&patch_path, patch);
+    let output = run_pth(
+        &[
+            "patch",
+            main.to_str().unwrap(),
+            "--ops",
+            patch_path.to_str().unwrap(),
+            "--json",
+        ],
+        temp.path(),
+    );
+    let json = json_stdout(&output);
+    assert_eq!(json["ok"], false);
+    assert!(
+        json["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["code"] == "PTH8012"),
+        "expected PTH8012 cross-file refusal: {}",
+        serde_json::to_string_pretty(&json["diagnostics"]).unwrap()
+    );
+    // Nothing was written.
+    assert_eq!(
+        fs::read_to_string(&main).unwrap(),
+        "(mod geometry)\n\n(defn main () unit\n  (println (geometry/helper 41)))\n"
+    );
+}
+
+#[test]
+fn same_named_definitions_in_different_modules_stay_distinct() {
+    let temp = tempfile::tempdir().unwrap();
+    write(
+        &temp.path().join("a.pth"),
+        "(defn pub compute ((x i64)) i64\n  (+ x 1))\n",
+    );
+    write(
+        &temp.path().join("b.pth"),
+        "(defn pub compute ((x i64)) i64\n  (+ x 100))\n",
+    );
+    let main_path = temp.path().join("main.pth");
+    write(
+        &main_path,
+        "(mod a)\n(mod b)\n\n(defn compute ((x i64)) i64\n  (+ x 10))\n\n(defn main () unit\n  (println (a/compute 0))\n  (println (b/compute 0))\n  (println (compute 0)))\n",
+    );
+    let output = run_pth(&["run", main_path.to_str().unwrap(), "--json"], temp.path());
+    let json = json_stdout(&output);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(json["stdout"], "1\n100\n10\n");
+}
+
+#[test]
+fn modules_can_import_the_root_module() {
+    let temp = tempfile::tempdir().unwrap();
+    write(
+        &temp.path().join("util.pth"),
+        "(mod main)\n\n(defn pub describe ((t main/Token)) str\n  (field t text))\n",
+    );
+    let main_path = temp.path().join("main.pth");
+    write(
+        &main_path,
+        "(mod util)\n\n(defstruct pub Token (text str))\n\n(defn main () unit\n  (println (util/describe (make Token (text \"hi\")))))\n",
+    );
+    let output = run_pth(&["run", main_path.to_str().unwrap(), "--json"], temp.path());
+    let json = json_stdout(&output);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(json["stdout"], "hi\n");
+}
+
+#[test]
+fn root_type_references_require_import_and_visibility() {
+    let temp = tempfile::tempdir().unwrap();
+    // No (mod main) declaration in util.
+    write(
+        &temp.path().join("util.pth"),
+        "(defn pub describe ((t main/Token)) str\n  (field t text))\n",
+    );
+    let main_path = temp.path().join("main.pth");
+    write(
+        &main_path,
+        "(mod util)\n\n(defstruct pub Token (text str))\n\n(defn main () unit pass)\n",
+    );
+    let output = run_pth(
+        &["check", main_path.to_str().unwrap(), "--json"],
+        temp.path(),
+    );
+    let json = json_stdout(&output);
+    assert!(
+        json["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["code"] == "PTH6007"),
+        "expected PTH6007 for undeclared root reference: {}",
+        serde_json::to_string_pretty(&json["diagnostics"]).unwrap()
+    );
+
+    // With the import but a private root type.
+    write(
+        &temp.path().join("util.pth"),
+        "(mod main)\n\n(defn pub describe ((t main/Token)) str\n  (field t text))\n",
+    );
+    write(
+        &main_path,
+        "(mod util)\n\n(defstruct Token (text str))\n\n(defn main () unit pass)\n",
+    );
+    let output = run_pth(
+        &["check", main_path.to_str().unwrap(), "--json"],
+        temp.path(),
+    );
+    let json = json_stdout(&output);
+    assert!(
+        json["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["code"] == "PTH6008"),
+        "expected PTH6008 for private root type: {}",
+        serde_json::to_string_pretty(&json["diagnostics"]).unwrap()
+    );
+}
+
+#[test]
+fn module_files_check_standalone_as_libraries() {
+    let temp = tempfile::tempdir().unwrap();
+    // A module file with no main checks clean on its own — library-style.
+    let module_path = temp.path().join("geometry.pth");
+    write(
+        &module_path,
+        "(defstruct pub Point (x f64) (y f64))\n\n(defn pub distance ((p Point)) f64\n  (field p x))\n",
+    );
+    let output = run_pth(
+        &["check", module_path.to_str().unwrap(), "--json"],
+        temp.path(),
+    );
+    let json = json_stdout(&output);
+    assert!(
+        json["ok"] == true && json["diagnostics"].as_array().unwrap().is_empty(),
+        "module file checks clean standalone: {}",
+        serde_json::to_string_pretty(&json["diagnostics"]).unwrap()
+    );
+    // But build still requires an entrypoint.
+    let output = run_pth(
+        &["build", module_path.to_str().unwrap(), "--json"],
+        temp.path(),
+    );
+    let json = json_stdout(&output);
+    assert!(
+        json["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["code"] == "PTH2014"),
+        "build requires main: {}",
+        serde_json::to_string_pretty(&json["diagnostics"]).unwrap()
+    );
+}

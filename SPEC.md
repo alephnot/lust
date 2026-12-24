@@ -114,6 +114,57 @@ A runnable program currently requires:
 
 Direct struct/enum recursion without indirection is rejected with `PTH2018` because it would have infinite size in Rust. Recursive data can use vector indirection, for example `(children (vec Node))`.
 
+## Modules
+
+A program can span multiple files in one directory. A file brings a sibling module into scope with a declaration at the top level:
+
+```lisp
+(mod geometry)
+```
+
+`(mod geometry)` loads `geometry.pth` from the same directory, relative to the file containing the declaration. Loading is transitive and circular imports are tolerated: modules are loaded once each and definitions are checked against the whole graph.
+
+Namespacing and visibility:
+
+- Inside its own module, a definition is referenced by its bare name.
+- From an importing module, only definitions marked `pub` are visible, and they are referenced with qualified names: `geometry/Point`, `(geometry/distance-from-origin point)`. This applies uniformly to functions, structs, enums, and type positions.
+- Definitions default to private. Cross-module use of a private definition is rejected with `PTH6008` at the reference site.
+- Same-named definitions in different modules are distinct and coexist; each module's bare name resolves to its own.
+- Type parameters, builtins, and primitive types are never qualified.
+
+```lisp
+;; geometry.pth
+(defstruct pub Point
+  (x f64)
+  (y f64))
+
+(defn pub distance-from-origin ((point Point)) f64
+  (sqrt (+ (* (field point x) (field point x)) (* (field point y) (field point y)))))
+
+;; main.pth
+(mod geometry)
+
+(defn main () unit
+  (println (geometry/distance-from-origin (make geometry/Point (x 3.0) (y 4.0)))))
+```
+
+Module diagnostics:
+
+- `PTH6001` module file not found, reported at the declaration
+- `PTH6005` duplicate module declaration
+- `PTH6007` qualified reference to a module the file does not declare
+- `PTH6008` cross-module use of a private definition
+
+Diagnostic attribution is per-file: a type error inside `geometry.pth` renders against `geometry.pth`'s own source, in both human and JSON output, whichever file was compiled. Module files can also be checked standalone — `pth check geometry.pth` compiles them as library crates, so no `main` is required; `check` never requires an entrypoint, while `build` and `run` do (`PTH2014`).
+
+Compilation is whole-program: all modules compile together into a single Rust crate, so cross-module inlining, monomorphization, and dead-code analysis behave exactly as in a single file. Separate compilation is intentionally out of scope for v0.
+
+Current module limitations:
+
+- Macros are file-local: a `defmacro` in one module cannot be invoked from another, because expansion happens per-file before module resolution.
+- Graph rename across file boundaries is refused with `PTH8012`; a patch transaction rewrites exactly one file.
+- `expand` shows the expansion of the entry file only.
+
 ## Expression forms
 
 - `(do expr ...)` — sequence; value of final expression

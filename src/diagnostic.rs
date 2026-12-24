@@ -46,6 +46,10 @@ pub struct Diagnostic {
     pub code: String,
     pub message: String,
     pub span: Option<Span>,
+    /// Path of the file the span belongs to when compiling a multi-file
+    /// project. `None` means the compilation's primary (or only) file, which
+    /// keeps every single-file flow byte-compatible.
+    pub file: Option<String>,
     pub expected: Option<String>,
     pub actual: Option<String>,
     pub help: Option<String>,
@@ -62,6 +66,7 @@ impl Diagnostic {
             code: code.into(),
             message: message.into(),
             span,
+            file: None,
             expected: None,
             actual: None,
             help: None,
@@ -81,6 +86,7 @@ impl Diagnostic {
             code: code.into(),
             message: message.into(),
             span,
+            file: None,
             expected: None,
             actual: None,
             help: None,
@@ -121,6 +127,8 @@ pub struct DiagnosticJson {
     pub severity: Severity,
     pub code: String,
     pub message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub file: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub span: Option<SpanJson>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -194,6 +202,7 @@ pub fn diagnostic_json(source: &SourceFile, diagnostic: &Diagnostic) -> Diagnost
         severity: diagnostic.severity,
         code: diagnostic.code.clone(),
         message: diagnostic.message.clone(),
+        file: diagnostic.file.clone(),
         span,
         expected: diagnostic.expected.clone(),
         actual: diagnostic.actual.clone(),

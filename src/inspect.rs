@@ -16,6 +16,8 @@ pub struct DefinitionInfo {
     pub span: Span,
     /// Exact span of the identifier token when it is known precisely.
     pub name_span: Option<Span>,
+    /// Path of the file containing this definition.
+    pub file: String,
 }
 
 #[derive(Clone, Debug)]
@@ -26,6 +28,8 @@ pub struct ReferenceInfo {
     pub owner: String,
     pub ty: String,
     pub span: Span,
+    /// Path of the file containing this reference.
+    pub file: String,
 }
 
 pub struct Inspection {
@@ -33,13 +37,32 @@ pub struct Inspection {
     pub references: Vec<ReferenceInfo>,
 }
 
+fn qualified(root: &str, module: &str, name: &str) -> String {
+    if module == root {
+        name.to_owned()
+    } else {
+        format!("{}/{}", module, name)
+    }
+}
+
 pub fn inspect_program(program: &CheckedProgram) -> Inspection {
     let mut inspection = Inspection {
         definitions: Vec::new(),
         references: Vec::new(),
     };
+    let root = &program.root_module;
+    let module_paths: HashMap<&str, &str> = program
+        .modules
+        .iter()
+        .map(|module| (module.name.as_str(), module.path.as_str()))
+        .collect();
+    let file_of =
+        |module: &str| -> String { module_paths.get(module).copied().unwrap_or("").to_owned() };
     for struct_def in &program.structs {
-        let struct_id = format!("struct/{}", struct_def.name);
+        let struct_id = format!(
+            "struct/{}",
+            qualified(root, &struct_def.module, &struct_def.name)
+        );
         inspection.definitions.push(DefinitionInfo {
             id: struct_id.clone(),
             kind: "struct",
@@ -57,6 +80,7 @@ pub fn inspect_program(program: &CheckedProgram) -> Inspection {
             )),
             span: struct_def.span,
             name_span: Some(struct_def.name_span),
+            file: file_of(&struct_def.module),
         });
         for field in &struct_def.fields {
             inspection.definitions.push(DefinitionInfo {
@@ -67,11 +91,12 @@ pub fn inspect_program(program: &CheckedProgram) -> Inspection {
                 signature: Some(field.ty.to_string()),
                 span: field.span,
                 name_span: Some(field.name_span),
+                file: file_of(&struct_def.module),
             });
         }
     }
     for enum_def in &program.enums {
-        let enum_id = format!("enum/{}", enum_def.name);
+        let enum_id = format!("enum/{}", qualified(root, &enum_def.module, &enum_def.name));
         inspection.definitions.push(DefinitionInfo {
             id: enum_id.clone(),
             kind: "enum",
@@ -89,6 +114,7 @@ pub fn inspect_program(program: &CheckedProgram) -> Inspection {
             )),
             span: enum_def.span,
             name_span: Some(enum_def.name_span),
+            file: file_of(&enum_def.module),
         });
         for variant in &enum_def.variants {
             inspection.definitions.push(DefinitionInfo {
@@ -106,11 +132,15 @@ pub fn inspect_program(program: &CheckedProgram) -> Inspection {
                 ),
                 span: variant.span,
                 name_span: Some(variant.name_span),
+                file: file_of(&enum_def.module),
             });
         }
     }
     for function in &program.functions {
-        let function_id = format!("function/{}", function.name);
+        let function_id = format!(
+            "function/{}",
+            qualified(root, &function.module, &function.name)
+        );
         let joined_params = function
             .params
             .iter()
@@ -136,6 +166,7 @@ pub fn inspect_program(program: &CheckedProgram) -> Inspection {
             signature: Some(signature),
             span: function.span,
             name_span: Some(function.name_span),
+            file: file_of(&function.module),
         });
         let mut scopes = ScopeStack::default();
         scopes.push();
@@ -149,10 +180,17 @@ pub fn inspect_program(program: &CheckedProgram) -> Inspection {
                 signature: Some(param.ty.to_string()),
                 span: param.span,
                 name_span: Some(param.name_span),
+                file: file_of(&function.module),
             });
             scopes.insert(param.name.clone(), id);
         }
-        inspect_expr(&function.body, &function_id, &mut scopes, &mut inspection);
+        inspect_expr(
+            &function.body,
+            &function_id,
+            &file_of(&function.module),
+            &mut scopes,
+            &mut inspection,
+        );
         scopes.pop();
     }
 
@@ -163,19 +201,30 @@ pub fn inspect_program(program: &CheckedProgram) -> Inspection {
     let top_level: Vec<(String, Span)> = program
         .structs
         .iter()
-        .map(|struct_def| (format!("struct/{}", struct_def.name), struct_def.span))
-        .chain(
-            program
-                .enums
-                .iter()
-                .map(|enum_def| (format!("enum/{}", enum_def.name), enum_def.span)),
-        )
-        .chain(
-            program
-                .functions
-                .iter()
-                .map(|function| (format!("function/{}", function.name), function.span)),
-        )
+        .map(|struct_def| {
+            (
+                format!(
+                    "struct/{}",
+                    qualified(root, &struct_def.module, &struct_def.name)
+                ),
+                struct_def.span,
+            )
+        })
+        .chain(program.enums.iter().map(|enum_def| {
+            (
+                format!("enum/{}", qualified(root, &enum_def.module, &enum_def.name)),
+                enum_def.span,
+            )
+        }))
+        .chain(program.functions.iter().map(|function| {
+            (
+                format!(
+                    "function/{}",
+                    qualified(root, &function.module, &function.name)
+                ),
+                function.span,
+            )
+        }))
         .collect();
     let owner_of = |span: Span| {
         top_level
@@ -186,20 +235,20 @@ pub fn inspect_program(program: &CheckedProgram) -> Inspection {
             .map(|(id, _)| id.clone())
             .unwrap_or_else(|| "<toplevel>".to_owned())
     };
-    let struct_names: std::collections::HashSet<&str> = program
+    let struct_names: std::collections::HashSet<String> = program
         .structs
         .iter()
-        .map(|struct_def| struct_def.name.as_str())
+        .map(|struct_def| qualified(root, &struct_def.module, &struct_def.name))
         .collect();
-    let enum_names: std::collections::HashSet<&str> = program
+    let enum_names: std::collections::HashSet<String> = program
         .enums
         .iter()
-        .map(|enum_def| enum_def.name.as_str())
+        .map(|enum_def| qualified(root, &enum_def.module, &enum_def.name))
         .collect();
     for reference in &program.type_references {
-        let target = if struct_names.contains(reference.name.as_str()) {
+        let target = if struct_names.contains(&reference.name) {
             format!("struct/{}", reference.name)
-        } else if enum_names.contains(reference.name.as_str()) {
+        } else if enum_names.contains(&reference.name) {
             format!("enum/{}", reference.name)
         } else {
             // A type parameter occurrence, or a name that failed validation;
@@ -213,6 +262,7 @@ pub fn inspect_program(program: &CheckedProgram) -> Inspection {
             owner: owner_of(reference.span),
             ty: reference.name.clone(),
             span: reference.span,
+            file: file_of(&reference.module),
         });
     }
     for reference in &program.member_references {
@@ -233,19 +283,25 @@ pub fn inspect_program(program: &CheckedProgram) -> Inspection {
             owner: owner_of(reference.span),
             ty: reference.owner_type.clone(),
             span: reference.span,
+            file: file_of(&reference.module),
         });
     }
     // Macro expansion duplicates annotations and expressions at identical
     // spans; exact duplicate references carry no additional information.
     inspection.references.sort_by_key(|reference| {
         (
+            reference.file.clone(),
             reference.span.start,
             reference.span.end,
             reference.target.clone(),
         )
     });
     inspection.references.dedup_by(|a, b| {
-        a.span == b.span && a.target == b.target && a.kind == b.kind && a.owner == b.owner
+        a.file == b.file
+            && a.span == b.span
+            && a.target == b.target
+            && a.kind == b.kind
+            && a.owner == b.owner
     });
     inspection
 }
@@ -300,6 +356,7 @@ impl ScopeStack {
 fn inspect_expr(
     expression: &TypedExpr,
     owner: &str,
+    file: &str,
     scopes: &mut ScopeStack,
     inspection: &mut Inspection,
 ) {
@@ -311,37 +368,38 @@ fn inspect_expr(
             owner: owner.to_owned(),
             ty: expression.ty.to_string(),
             span: expression.span,
+            file: file.to_owned(),
         }),
         TypedExprKind::Do(items) => {
             for item in items {
-                inspect_expr(item, owner, scopes, inspection);
+                inspect_expr(item, owner, file, scopes, inspection);
             }
         }
         TypedExprKind::Let { bindings, body } => {
             scopes.push();
             for binding in bindings {
-                inspect_binding(binding, owner, scopes, inspection);
+                inspect_binding(binding, owner, file, scopes, inspection);
             }
-            inspect_expr(body, owner, scopes, inspection);
+            inspect_expr(body, owner, file, scopes, inspection);
             scopes.pop();
         }
         TypedExprKind::Assign { target, value } => {
-            inspect_assignment_target(target, owner, scopes, inspection);
-            inspect_expr(value, owner, scopes, inspection);
+            inspect_assignment_target(target, owner, file, scopes, inspection);
+            inspect_expr(value, owner, file, scopes, inspection);
         }
         TypedExprKind::If {
             condition,
             then_branch,
             else_branch,
         } => {
-            inspect_expr(condition, owner, scopes, inspection);
-            inspect_expr(then_branch, owner, scopes, inspection);
-            inspect_expr(else_branch, owner, scopes, inspection);
+            inspect_expr(condition, owner, file, scopes, inspection);
+            inspect_expr(then_branch, owner, file, scopes, inspection);
+            inspect_expr(else_branch, owner, file, scopes, inspection);
         }
         TypedExprKind::While { condition, body } => {
-            inspect_expr(condition, owner, scopes, inspection);
+            inspect_expr(condition, owner, file, scopes, inspection);
             scopes.push();
-            inspect_expr(body, owner, scopes, inspection);
+            inspect_expr(body, owner, file, scopes, inspection);
             scopes.pop();
         }
         TypedExprKind::For {
@@ -352,7 +410,7 @@ fn inspect_expr(
             iterable,
             body,
         } => {
-            inspect_expr(iterable, owner, scopes, inspection);
+            inspect_expr(iterable, owner, file, scopes, inspection);
             scopes.push();
             let id = format!("{}/for-local/{}@{}", owner, binding, binding_span.start);
             inspection.definitions.push(DefinitionInfo {
@@ -367,14 +425,15 @@ fn inspect_expr(
                 signature: Some(binding_type.to_string()),
                 span: *binding_span,
                 name_span: Some(*binding_span),
+                file: file.to_owned(),
             });
             scopes.insert(binding.clone(), id);
-            inspect_expr(body, owner, scopes, inspection);
+            inspect_expr(body, owner, file, scopes, inspection);
             scopes.pop();
         }
         TypedExprKind::Return(value) => {
             if let Some(value) = value {
-                inspect_expr(value, owner, scopes, inspection);
+                inspect_expr(value, owner, file, scopes, inspection);
             }
         }
         TypedExprKind::Call {
@@ -389,14 +448,15 @@ fn inspect_expr(
                 owner: owner.to_owned(),
                 ty: expression.ty.to_string(),
                 span: *name_span,
+                file: file.to_owned(),
             });
             for argument in args {
-                inspect_expr(argument, owner, scopes, inspection);
+                inspect_expr(argument, owner, file, scopes, inspection);
             }
         }
         TypedExprKind::Binary { left, right, .. } => {
-            inspect_expr(left, owner, scopes, inspection);
-            inspect_expr(right, owner, scopes, inspection);
+            inspect_expr(left, owner, file, scopes, inspection);
+            inspect_expr(right, owner, file, scopes, inspection);
         }
         TypedExprKind::UnaryMinus(inner)
         | TypedExprKind::Not(inner)
@@ -406,48 +466,48 @@ fn inspect_expr(
         | TypedExprKind::ToString(inner)
         | TypedExprKind::Assert(inner)
         | TypedExprKind::Panic(inner)
-        | TypedExprKind::Sqrt(inner) => inspect_expr(inner, owner, scopes, inspection),
+        | TypedExprKind::Sqrt(inner) => inspect_expr(inner, owner, file, scopes, inspection),
         TypedExprKind::Vector { elements, .. } => {
             for element in elements {
-                inspect_expr(element, owner, scopes, inspection);
+                inspect_expr(element, owner, file, scopes, inspection);
             }
         }
         TypedExprKind::Index { vector, index } | TypedExprKind::IndexRef { vector, index } => {
-            inspect_expr(vector, owner, scopes, inspection);
-            inspect_expr(index, owner, scopes, inspection);
+            inspect_expr(vector, owner, file, scopes, inspection);
+            inspect_expr(index, owner, file, scopes, inspection);
         }
         TypedExprKind::Push { vector, value } => {
-            inspect_assignment_target(vector, owner, scopes, inspection);
-            inspect_expr(value, owner, scopes, inspection);
+            inspect_assignment_target(vector, owner, file, scopes, inspection);
+            inspect_expr(value, owner, file, scopes, inspection);
         }
         TypedExprKind::Make { fields, .. } => {
             for (_, value) in fields {
-                inspect_expr(value, owner, scopes, inspection);
+                inspect_expr(value, owner, file, scopes, inspection);
             }
         }
         TypedExprKind::MakeEnum { args, .. } => {
             for argument in args {
-                inspect_expr(argument, owner, scopes, inspection);
+                inspect_expr(argument, owner, file, scopes, inspection);
             }
         }
         TypedExprKind::Match { scrutinee, arms } => {
-            inspect_expr(scrutinee, owner, scopes, inspection);
+            inspect_expr(scrutinee, owner, file, scopes, inspection);
             for arm in arms {
                 scopes.push();
-                inspect_pattern(&arm.pattern, owner, scopes, inspection);
-                inspect_expr(&arm.body, owner, scopes, inspection);
+                inspect_pattern(&arm.pattern, owner, file, scopes, inspection);
+                inspect_expr(&arm.body, owner, file, scopes, inspection);
                 scopes.pop();
             }
         }
-        TypedExprKind::Field { base, .. } => inspect_expr(base, owner, scopes, inspection),
-        TypedExprKind::Ref { base, .. } => inspect_expr(base, owner, scopes, inspection),
-        TypedExprKind::Cast { base, .. } => inspect_expr(base, owner, scopes, inspection),
+        TypedExprKind::Field { base, .. } => inspect_expr(base, owner, file, scopes, inspection),
+        TypedExprKind::Ref { base, .. } => inspect_expr(base, owner, file, scopes, inspection),
+        TypedExprKind::Cast { base, .. } => inspect_expr(base, owner, file, scopes, inspection),
         TypedExprKind::Format { args, .. } => {
             for argument in args {
-                inspect_expr(argument, owner, scopes, inspection);
+                inspect_expr(argument, owner, file, scopes, inspection);
             }
         }
-        TypedExprKind::Print { expr, .. } => inspect_expr(expr, owner, scopes, inspection),
+        TypedExprKind::Print { expr, .. } => inspect_expr(expr, owner, file, scopes, inspection),
         TypedExprKind::Integer(_)
         | TypedExprKind::Float(_)
         | TypedExprKind::Bool(_)
@@ -461,13 +521,14 @@ fn inspect_expr(
 fn inspect_pattern(
     pattern: &TypedPattern,
     owner: &str,
+    file: &str,
     scopes: &mut ScopeStack,
     inspection: &mut Inspection,
 ) {
     match pattern {
         TypedPattern::Variant { fields, .. } => {
             for field in fields {
-                inspect_pattern(field, owner, scopes, inspection);
+                inspect_pattern(field, owner, file, scopes, inspection);
             }
         }
         TypedPattern::Binding(binding) => {
@@ -483,6 +544,7 @@ fn inspect_pattern(
                 signature: Some(binding.ty.to_string()),
                 span: binding.span,
                 name_span: Some(binding.span),
+                file: file.to_owned(),
             });
             scopes.insert(binding.name.clone(), id);
         }
@@ -493,10 +555,11 @@ fn inspect_pattern(
 fn inspect_binding(
     binding: &TypedBinding,
     owner: &str,
+    file: &str,
     scopes: &mut ScopeStack,
     inspection: &mut Inspection,
 ) {
-    inspect_expr(&binding.value, owner, scopes, inspection);
+    inspect_expr(&binding.value, owner, file, scopes, inspection);
     let id = format!("{}/local/{}@{}", owner, binding.name, binding.span.start);
     inspection.definitions.push(DefinitionInfo {
         id: id.clone(),
@@ -510,6 +573,7 @@ fn inspect_binding(
         signature: Some(binding.ty.to_string()),
         span: binding.span,
         name_span: Some(binding.name_span),
+        file: file.to_owned(),
     });
     scopes.insert(binding.name.clone(), id);
 }
@@ -517,6 +581,7 @@ fn inspect_binding(
 fn inspect_assignment_target(
     target: &TypedExpr,
     owner: &str,
+    file: &str,
     scopes: &mut ScopeStack,
     inspection: &mut Inspection,
 ) {
@@ -528,30 +593,44 @@ fn inspect_assignment_target(
             owner: owner.to_owned(),
             ty: target.ty.to_string(),
             span: target.span,
+            file: file.to_owned(),
         }),
-        TypedExprKind::Deref(inner) => inspect_expr(inner, owner, scopes, inspection),
+        TypedExprKind::Deref(inner) => inspect_expr(inner, owner, file, scopes, inspection),
         TypedExprKind::Field { base, .. } => {
-            inspect_assignment_target(base, owner, scopes, inspection)
+            inspect_assignment_target(base, owner, file, scopes, inspection)
         }
         TypedExprKind::Index { vector, index } => {
-            inspect_assignment_target(vector, owner, scopes, inspection);
-            inspect_expr(index, owner, scopes, inspection);
+            inspect_assignment_target(vector, owner, file, scopes, inspection);
+            inspect_expr(index, owner, file, scopes, inspection);
         }
-        _ => inspect_expr(target, owner, scopes, inspection),
+        _ => inspect_expr(target, owner, file, scopes, inspection),
     }
 }
 
 pub fn inspection_json(source: &SourceFile, inspection: &Inspection) -> Value {
+    inspection_json_in(&HashMap::new(), source, inspection)
+}
+
+/// Serialize the inspection, resolving each item's line/column coordinates
+/// against the file it actually lives in. Items whose file is unknown to the
+/// project fall back to the primary source.
+pub fn inspection_json_in(
+    files: &HashMap<String, SourceFile>,
+    source: &SourceFile,
+    inspection: &Inspection,
+) -> Value {
+    let source_of = |file: &str| files.get(file).unwrap_or(source);
     json!({
         "definitions": inspection.definitions.iter().map(|definition| {
+            let item_source = source_of(&definition.file);
             json!({
                 "id": definition.id,
                 "kind": definition.kind,
                 "name": definition.name,
                 "owner": definition.owner,
                 "signature": definition.signature,
-                "span": span_json(source, definition.span),
-                "nameSpan": definition.name_span.map(|span| span_json(source, span)),
+                "span": span_json(item_source, definition.span),
+                "nameSpan": definition.name_span.map(|span| span_json(item_source, span)),
             })
         }).collect::<Vec<_>>(),
         "references": inspection.references.iter().map(|reference| {
@@ -561,7 +640,7 @@ pub fn inspection_json(source: &SourceFile, inspection: &Inspection) -> Value {
                 "target": reference.target,
                 "owner": reference.owner,
                 "type": reference.ty,
-                "span": span_json(source, reference.span),
+                "span": span_json(source_of(&reference.file), reference.span),
             })
         }).collect::<Vec<_>>(),
     })

@@ -2,7 +2,16 @@ use crate::source::Span;
 use crate::types::{Type, TypeNameRef};
 
 #[derive(Clone, Debug)]
+pub struct ModuleInfo {
+    pub name: String,
+    pub path: String,
+}
+
+#[derive(Clone, Debug)]
 pub struct CheckedProgram {
+    /// Name of the crate-root module; its definitions use bare keys.
+    pub root_module: String,
+    pub modules: Vec<ModuleInfo>,
     pub structs: Vec<CheckedStruct>,
     pub enums: Vec<CheckedEnum>,
     pub functions: Vec<CheckedFunction>,
@@ -23,6 +32,8 @@ pub struct MemberReference {
     /// Base struct/enum name the member was resolved against.
     pub owner_type: String,
     pub span: Span,
+    /// Simple name of the module whose source contains this occurrence.
+    pub module: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -41,6 +52,9 @@ pub struct CheckedTypeParam {
 pub struct CheckedStruct {
     pub name: String,
     pub name_span: Span,
+    /// Simple name of the defining module; the root module uses its file stem.
+    pub module: String,
+    pub public: bool,
     pub type_params: Vec<CheckedTypeParam>,
     pub fields: Vec<CheckedField>,
     pub span: Span,
@@ -58,6 +72,9 @@ pub struct CheckedField {
 pub struct CheckedEnum {
     pub name: String,
     pub name_span: Span,
+    /// Simple name of the defining module; the root module uses its file stem.
+    pub module: String,
+    pub public: bool,
     pub type_params: Vec<CheckedTypeParam>,
     pub variants: Vec<CheckedVariant>,
     pub span: Span,
@@ -81,6 +98,8 @@ pub struct CheckedVariantField {
 pub struct CheckedFunction {
     pub name: String,
     pub name_span: Span,
+    pub module: String,
+    pub public: bool,
     pub type_params: Vec<CheckedTypeParam>,
     pub params: Vec<CheckedParam>,
     pub return_type: Type,

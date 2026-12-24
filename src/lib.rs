@@ -14,6 +14,7 @@ pub mod lexer;
 pub mod parser;
 pub mod patch;
 pub mod pipeline;
+pub mod project;
 pub mod source;
 pub mod typed;
 pub mod types;

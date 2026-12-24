@@ -16,7 +16,10 @@
 use crate::diagnostic::{Diagnostic, TextEdit};
 use crate::inspect::{Inspection, inspect_program};
 use crate::parser::parse_source;
-use crate::pipeline::{CompileResult, compile_source, has_errors};
+use crate::pipeline::{
+    CompileResult, compile_project_path, compile_project_path_with_overlay, compile_source,
+    has_errors,
+};
 use crate::source::{SourceFile, Span};
 use crate::types::is_value_ident;
 use serde_json::Value;
@@ -93,6 +96,30 @@ pub struct PatchOutcome {
     pub compile: Option<CompileResult>,
     pub base_sha256: String,
     pub patched_sha256: Option<String>,
+}
+
+/// Compile the unmodified file for graph resolution. When the file exists
+/// on disk the whole project is compiled so cross-module references resolve;
+/// in-memory unit-test paths fall back to standalone compilation.
+fn compile_graph_source(path: &str, text: &str) -> CompileResult {
+    let disk = std::path::Path::new(path);
+    if disk.exists() {
+        compile_project_path(disk)
+    } else {
+        compile_source(path.to_owned(), text.to_owned())
+    }
+}
+
+/// Verify patched content. Existing files compile as a project with the
+/// patched text overlaid in memory, so edits inside one module are checked
+/// against the real state of every other module without writing anything.
+fn compile_verification_source(path: &str, patched: &str) -> CompileResult {
+    let disk = std::path::Path::new(path);
+    if disk.exists() {
+        compile_project_path_with_overlay(disk, Some((disk, patched)))
+    } else {
+        compile_source(path.to_owned(), patched.to_owned())
+    }
 }
 
 pub fn sha256_hex(text: &str) -> String {
@@ -541,7 +568,7 @@ pub fn patch_source(path: &str, text: &str, document: &PatchDocument) -> PatchOu
         }
     }
     if needs_graph && diagnostics.is_empty() {
-        let compile = compile_source(path.to_owned(), text.to_owned());
+        let compile = compile_graph_source(path, text);
         if compile.has_errors() || compile.checked.is_none() {
             diagnostics.push(Diagnostic::error(
                 "PTH8011",
@@ -559,9 +586,12 @@ pub fn patch_source(path: &str, text: &str, document: &PatchDocument) -> PatchOu
             resolve_operation(
                 index,
                 operation,
-                text,
-                &top_level,
-                inspection.as_ref(),
+                &ResolveInput {
+                    text,
+                    top_level: &top_level,
+                    inspection: inspection.as_ref(),
+                    path,
+                },
                 &mut resolved_edits,
                 &mut diagnostics,
             );
@@ -593,7 +623,7 @@ pub fn patch_source(path: &str, text: &str, document: &PatchDocument) -> PatchOu
         );
     }
     let patched_sha256 = sha256_hex(&patched);
-    let compile = compile_source(path.to_owned(), patched.clone());
+    let compile = compile_verification_source(path, &patched);
 
     PatchOutcome {
         diagnostics,
@@ -605,15 +635,25 @@ pub fn patch_source(path: &str, text: &str, document: &PatchDocument) -> PatchOu
     }
 }
 
+/// Immutable inputs shared by operation resolution: the original text, the
+/// surface-scanned definitions, the reference graph when available, and the
+/// path of the file being patched.
+struct ResolveInput<'a> {
+    text: &'a str,
+    top_level: &'a [TopLevelDefinition],
+    inspection: Option<&'a Inspection>,
+    path: &'a str,
+}
+
 fn resolve_operation(
     index: usize,
     operation: &PatchOperation,
-    text: &str,
-    top_level: &[TopLevelDefinition],
-    inspection: Option<&Inspection>,
+    input: &ResolveInput<'_>,
     edits: &mut Vec<ResolvedEdit>,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
+    let text = input.text;
+    let top_level = input.top_level;
     let mut push = |edit: TextEdit| {
         edits.push(ResolvedEdit {
             operation: index,
@@ -723,7 +763,7 @@ fn resolve_operation(
             }
         }
         PatchOperation::Rename { id, new_name } => {
-            resolve_rename(index, id, new_name, text, inspection, edits, diagnostics);
+            resolve_rename(index, id, new_name, input, edits, diagnostics);
         }
     }
 }
@@ -732,11 +772,13 @@ fn resolve_rename(
     index: usize,
     id: &str,
     new_name: &str,
-    text: &str,
-    inspection: Option<&Inspection>,
+    input: &ResolveInput<'_>,
     edits: &mut Vec<ResolvedEdit>,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
+    let text = input.text;
+    let inspection = input.inspection;
+    let path = input.path;
     let Some(inspection) = inspection else {
         diagnostics.push(op_error(
             index,
@@ -827,6 +869,48 @@ fn resolve_rename(
     // symbol being renamed. Macro expansion currently retargets spans to the
     // invocation site, so macro-generated references fail this check and the
     // rename is refused rather than silently corrupting source.
+    // Cross-file guard: in a modular project the graph spans every file,
+    // but a patch rewrites exactly one. A rename whose definition or any
+    // reference lives in another file would leave the project inconsistent,
+    // so it is refused with precise locations rather than partially applied.
+    let canonical_own = std::fs::canonicalize(path)
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|_| path.to_owned());
+    let file_matches = |file: &str| {
+        file.is_empty()
+            || std::fs::canonicalize(file)
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|_| file.to_owned())
+                == canonical_own
+    };
+    let mut foreign = Vec::new();
+    if !file_matches(&definition.file) {
+        foreign.push(format!("the definition itself is in {}", definition.file));
+    }
+    for reference in &inspection.references {
+        if reference.target.as_deref() == Some(id) && !file_matches(&reference.file) {
+            foreign.push(format!(
+                "reference in {} ({})",
+                reference.owner, reference.file
+            ));
+        }
+    }
+    if !foreign.is_empty() {
+        diagnostics.push(
+            op_error(
+                index,
+                "PTH8012",
+                format!(
+                    "rename of '{}' crosses file boundaries and cannot be applied as a single-file patch",
+                    id
+                ),
+            )
+            .actual(foreign.join("; "))
+            .help("cross-file rename is not yet supported because a patch transaction rewrites exactly one file; use raw span operations per file"),
+        );
+        return;
+    }
+
     let mut targets = vec![(name_span, "definition".to_owned())];
     for reference in &inspection.references {
         if reference.target.as_deref() == Some(id) {

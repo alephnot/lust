@@ -1,0 +1,221 @@
+//! Module-graph loading: discovery, transitive file loading, and per-file
+//! parsing/expansion. Modules are deliberately simple in v0:
+//!
+//! - `(mod geometry)` at top level loads `geometry.pth` next to the importing
+//!   file; nested paths and explicit extensions are rejected
+//! - loading is transitive, deduplicated by module name, and cycle-tolerant —
+//!   circular imports are legal because everything compiles as one crate
+//! - macros remain file-local; expansion runs independently per file
+//! - a file may only reference modules it directly declares
+
+use crate::diagnostic::Diagnostic;
+use crate::expand::expand_program;
+use crate::parser::parse_source;
+use crate::source::SourceFile;
+use crate::types::is_value_ident;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+pub struct ModuleUnit {
+    /// Simple module name; the root unit uses its file stem.
+    pub name: String,
+    /// Path as loaded (not necessarily canonicalized).
+    pub path: String,
+    pub source: SourceFile,
+    /// Module names this file directly declares, in declaration order.
+    pub imports: Vec<String>,
+    pub expressions: Vec<crate::ast::Expr>,
+    /// Parse/expansion/module-resolution diagnostics, all local to this file.
+    pub diagnostics: Vec<Diagnostic>,
+}
+
+pub struct Project {
+    /// Index of the root module in `modules` (always 0 by construction).
+    pub root: usize,
+    pub modules: Vec<ModuleUnit>,
+}
+
+impl Project {
+    pub fn files(&self) -> HashMap<String, SourceFile> {
+        self.modules
+            .iter()
+            .map(|module| (module.path.clone(), module.source.clone()))
+            .collect()
+    }
+}
+
+/// Load the transitive module graph rooted at `path`.
+pub fn load_project(path: &Path) -> Project {
+    load_project_with_overlay(path, None)
+}
+
+/// Load the graph with one file's content supplied from memory instead of
+/// disk. Patch verification uses this to type-check edits before writing.
+pub fn load_project_with_overlay(path: &Path, overlay: Option<(&Path, &str)>) -> Project {
+    let mut loader = Loader {
+        modules: Vec::new(),
+        indices: HashMap::new(),
+        overlay: overlay
+            .map(|(overlay_path, text)| (overlay_path.display().to_string(), text.to_owned())),
+    };
+    loader.load(path, None);
+    Project {
+        root: 0,
+        modules: loader.modules,
+    }
+}
+
+struct Loader {
+    modules: Vec<ModuleUnit>,
+    /// Module name → index, for deduplication and cycle cutting.
+    indices: HashMap<String, usize>,
+    overlay: Option<(String, String)>,
+}
+
+impl Loader {
+    fn load(&mut self, path: &Path, requested_name: Option<&str>) -> usize {
+        let stem = path
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .unwrap_or("main")
+            .to_owned();
+        let name = requested_name.unwrap_or(&stem).to_owned();
+        if let Some(index) = self.indices.get(&name) {
+            return *index;
+        }
+        // Reserve the index before recursing so circular imports terminate.
+        let index = self.modules.len();
+        self.indices.insert(name.clone(), index);
+        self.modules.push(ModuleUnit {
+            name: name.clone(),
+            path: path.display().to_string(),
+            source: SourceFile::new(path.display().to_string(), String::new()),
+            imports: Vec::new(),
+            expressions: Vec::new(),
+            diagnostics: Vec::new(),
+        });
+
+        let overlaid = self
+            .overlay
+            .as_ref()
+            .filter(|(overlay_path, _)| overlay_path == &path.display().to_string())
+            .map(|(_, text)| text.clone());
+        let text = match overlaid.or_else(|| std::fs::read_to_string(path).ok()) {
+            Some(text) => text,
+            None => {
+                self.modules[index].diagnostics.push(
+                    Diagnostic::error(
+                        "PTH6001",
+                        format!("cannot read module file '{}'", path.display()),
+                        None,
+                    )
+                    .help("module files must exist next to the file that declares them"),
+                );
+                return index;
+            }
+        };
+        let source = SourceFile::new(path.display().to_string(), text);
+        let parsed = parse_source(&source);
+        let mut diagnostics = parsed.diagnostics;
+
+        // Module declarations are scanned on surface syntax: they are
+        // module-system directives, not macro-expandable forms.
+        let mut imports = Vec::new();
+        for expression in &parsed.expressions {
+            let Some(items) = expression.as_list() else {
+                continue;
+            };
+            if items.first().and_then(crate::ast::Expr::as_symbol) != Some("mod") {
+                continue;
+            }
+            if items.len() != 2 {
+                diagnostics.push(
+                    Diagnostic::error(
+                        "PTH6003",
+                        "mod requires exactly one module name",
+                        Some(expression.span),
+                    )
+                    .expected("(mod geometry)"),
+                );
+                continue;
+            }
+            let Some(module_name) = items[1].as_symbol().map(str::to_owned) else {
+                diagnostics.push(Diagnostic::error(
+                    "PTH6003",
+                    "module name must be a symbol",
+                    Some(items[1].span),
+                ));
+                continue;
+            };
+            if module_name.contains('/') || module_name.ends_with(".pth") {
+                diagnostics.push(
+                    Diagnostic::error(
+                        "PTH6004",
+                        format!("unsupported module name '{}'", module_name),
+                        Some(items[1].span),
+                    )
+                    .help(
+                        "v0 modules are flat sibling files: write (mod geometry) for geometry.pth",
+                    ),
+                );
+                continue;
+            }
+            if !is_value_ident(&module_name) {
+                diagnostics.push(Diagnostic::error(
+                    "PTH6004",
+                    format!("invalid module name '{}'", module_name),
+                    Some(items[1].span),
+                ));
+                continue;
+            }
+            if imports.contains(&module_name) {
+                diagnostics.push(Diagnostic::error(
+                    "PTH6005",
+                    format!("duplicate module declaration '{}'", module_name),
+                    Some(items[1].span),
+                ));
+                continue;
+            }
+            imports.push(module_name.clone());
+            let child_path: PathBuf = path
+                .parent()
+                .unwrap_or_else(|| Path::new("."))
+                .join(format!("{}.pth", module_name));
+            if !child_path.exists() {
+                diagnostics.push(
+                    Diagnostic::error(
+                        "PTH6001",
+                        format!(
+                            "module '{}' not found: expected file '{}'",
+                            module_name,
+                            child_path.display()
+                        ),
+                        Some(items[1].span),
+                    )
+                    .help("create the file next to the importing module"),
+                );
+                continue;
+            }
+            let child_index = self.load(&child_path, Some(&module_name));
+            // Loading is index-stable; duplicates surface only when two
+            // different names resolve to distinct files, which cannot happen
+            // through a single name. A second file claiming an existing name
+            // is detected when it is loaded directly.
+            let _ = child_index;
+        }
+
+        // Expand this file independently: macros are file-local in v0.
+        if !diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.severity == crate::diagnostic::Severity::Error)
+        {
+            let expansion = expand_program(&parsed.expressions);
+            self.modules[index].expressions = expansion.expressions;
+            diagnostics.extend(expansion.diagnostics);
+        }
+        self.modules[index].imports = imports;
+        self.modules[index].source = source;
+        self.modules[index].diagnostics = diagnostics;
+        index
+    }
+}

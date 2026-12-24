@@ -22,10 +22,68 @@ pub fn check_program(expressions: &[Expr]) -> CheckOutput {
     Checker::new().check_program(expressions)
 }
 
+/// One module's expanded forms as checker input. The crate root must be at
+/// index 0; its definitions keep bare keys while every other module's
+/// definitions are keyed `module/name`.
+pub struct ModuleInput {
+    pub name: String,
+    pub path: String,
+    pub imports: Vec<String>,
+    pub expressions: Vec<Expr>,
+}
+
+pub fn check_modules(modules: &[ModuleInput]) -> CheckOutput {
+    Checker::new().check_modules(modules)
+}
+
+/// Canonical registry key for a definition: root-module definitions stay
+/// bare (so single-file programs are unchanged), others qualify.
+fn canonical_key(root: &str, module: &str, name: &str) -> String {
+    if module == root {
+        name.to_owned()
+    } else {
+        format!("{}/{}", module, name)
+    }
+}
+
+/// Rewrite user-type references inside a parsed type to canonical qualified
+/// form: bare capitalized names refer to the current module's own types,
+/// while already-qualified names pass through. Type parameters are
+/// unaffected because qualification converts them to `Type::Param` first.
+fn canonicalize_type(ty: &Type, root: &str, module: &str) -> Type {
+    // Qualified references to the root module canonicalize to its bare keys.
+    let canonical_name = |name: &str| -> String {
+        match name.split_once('/') {
+            Some((qualifier, simple)) if qualifier == root => simple.to_owned(),
+            Some(_) => name.to_owned(),
+            None if module == root => name.to_owned(),
+            None => format!("{}/{}", module, name),
+        }
+    };
+    match ty {
+        Type::Struct(name) => Type::Struct(canonical_name(name)),
+        Type::Vec(inner) => Type::Vec(Box::new(canonicalize_type(inner, root, module))),
+        Type::Ref { mutable, inner } => Type::Ref {
+            mutable: *mutable,
+            inner: Box::new(canonicalize_type(inner, root, module)),
+        },
+        Type::Generic { name, args } => Type::Generic {
+            name: canonical_name(name),
+            args: args
+                .iter()
+                .map(|argument| canonicalize_type(argument, root, module))
+                .collect(),
+        },
+        _ => ty.clone(),
+    }
+}
+
 #[derive(Clone)]
 struct FunctionSig {
     name: String,
     name_span: Span,
+    module: String,
+    public: bool,
     type_params: Vec<CheckedTypeParam>,
     params: Vec<CheckedParam>,
     return_type: Type,
@@ -81,6 +139,13 @@ struct Checker {
     loop_depth: usize,
     type_references: Vec<TypeNameRef>,
     member_references: Vec<MemberReference>,
+    root_module: String,
+    current_module: String,
+    current_imports: Vec<String>,
+    current_path: String,
+    module_paths: HashMap<String, String>,
+    module_imports: HashMap<String, Vec<String>>,
+    multi_file: bool,
 }
 
 impl Checker {
@@ -95,115 +160,189 @@ impl Checker {
             loop_depth: 0,
             type_references: Vec::new(),
             member_references: Vec::new(),
+            root_module: String::new(),
+            current_module: String::new(),
+            current_imports: Vec::new(),
+            current_path: String::new(),
+            module_paths: HashMap::new(),
+            module_imports: HashMap::new(),
+            multi_file: false,
         }
     }
 
-    fn check_program(mut self, expressions: &[Expr]) -> CheckOutput {
+    /// Directly declared imports of a module, for deferred validation passes
+    /// that run outside any current-module context.
+    fn module_imports(&self, module: &str) -> Vec<String> {
+        self.module_imports.get(module).cloned().unwrap_or_default()
+    }
+
+    /// Attribute a batch of diagnostics to the file of the owning module.
+    /// Deferred validators iterate owners across modules, so per-owner
+    /// stamping is the exact attribution boundary.
+    fn stamp_batch(&self, module: &str, batch: &mut [Diagnostic]) {
+        if !self.multi_file {
+            return;
+        }
+        if let Some(path) = self.module_paths.get(module) {
+            for diagnostic in batch.iter_mut() {
+                if diagnostic.file.is_none() {
+                    diagnostic.file = Some(path.clone());
+                }
+            }
+        }
+    }
+
+    /// Stamp diagnostics emitted since `start` with the current module path.
+    /// The checker processes modules strictly serially, so attribution by
+    /// batch boundary is exact. Single-module compilation leaves `file`
+    /// unset, preserving byte-compatible single-file output.
+    fn stamp_file(&mut self, start: usize, multi_file: bool) {
+        if !multi_file {
+            return;
+        }
+        let path = self.current_path.clone();
+        for diagnostic in &mut self.diagnostics[start..] {
+            if diagnostic.file.is_none() {
+                diagnostic.file = Some(path.clone());
+            }
+        }
+    }
+
+    fn check_program(self, expressions: &[Expr]) -> CheckOutput {
+        self.check_modules(&[ModuleInput {
+            name: "main".to_owned(),
+            path: String::new(),
+            imports: Vec::new(),
+            expressions: expressions.to_vec(),
+        }])
+    }
+
+    fn check_modules(mut self, modules: &[ModuleInput]) -> CheckOutput {
+        let multi_file = modules.len() > 1;
+        self.multi_file = multi_file;
+        self.root_module = modules
+            .first()
+            .map(|module| module.name.clone())
+            .unwrap_or_else(|| "main".to_owned());
+        for module in modules {
+            self.module_paths
+                .insert(module.name.clone(), module.path.clone());
+            self.module_imports
+                .insert(module.name.clone(), module.imports.clone());
+        }
+        let root = self.root_module.clone();
         let mut struct_order = Vec::new();
         let mut enum_order = Vec::new();
         let mut function_order = Vec::new();
         let mut value_names = HashSet::new();
 
-        for expression in expressions {
-            match expression.head_symbol() {
-                Some("defstruct") => {
-                    if let Some(struct_def) = self.parse_struct(expression) {
-                        if !value_names.insert(struct_def.name.clone()) {
-                            self.diagnostics.push(Diagnostic::error(
-                                "PTH2006",
-                                format!(
-                                    "duplicate top-level value/type name '{}'",
-                                    struct_def.name
-                                ),
-                                Some(struct_def.span),
-                            ));
-                        }
-                        if self
-                            .structs
-                            .insert(struct_def.name.clone(), struct_def.clone())
-                            .is_some()
-                        {
-                            self.diagnostics.push(Diagnostic::error(
-                                "PTH2004",
-                                format!("duplicate struct '{}'", struct_def.name),
-                                Some(struct_def.span),
-                            ));
-                        } else {
-                            struct_order.push(struct_def.name.clone());
-                        }
-                    }
-                }
-                Some("defenum") => {
-                    if let Some(enum_def) = self.parse_enum(expression) {
-                        if !value_names.insert(enum_def.name.clone()) {
-                            self.diagnostics.push(Diagnostic::error(
-                                "PTH2006",
-                                format!("duplicate top-level value/type name '{}'", enum_def.name),
-                                Some(enum_def.span),
-                            ));
-                        }
-                        if self
-                            .enums
-                            .insert(enum_def.name.clone(), enum_def.clone())
-                            .is_some()
-                        {
-                            self.diagnostics.push(Diagnostic::error(
-                                "PTH2015",
-                                format!("duplicate enum '{}'", enum_def.name),
-                                Some(enum_def.span),
-                            ));
-                        } else {
-                            enum_order.push(enum_def.name.clone());
+        // Registration pass: signatures of every module are registered before
+        // any body is checked, so definition order across modules is free.
+        for module in modules {
+            let batch = self.diagnostics.len();
+            self.current_module = module.name.clone();
+            self.current_imports = module.imports.clone();
+            self.current_path = module.path.clone();
+            self.current_type_params = Vec::new();
+            for expression in &module.expressions {
+                match expression.head_symbol() {
+                    Some("mod") | Some("defmacro") => {}
+                    Some("defstruct") => {
+                        if let Some(struct_def) = self.parse_struct(expression) {
+                            let key = canonical_key(&root, &module.name, &struct_def.name);
+                            if !value_names.insert(key.clone()) {
+                                self.diagnostics.push(Diagnostic::error(
+                                    "PTH2006",
+                                    format!("duplicate top-level value/type name '{}'", key),
+                                    Some(struct_def.span),
+                                ));
+                            }
+                            if self
+                                .structs
+                                .insert(key.clone(), struct_def.clone())
+                                .is_some()
+                            {
+                                self.diagnostics.push(Diagnostic::error(
+                                    "PTH2004",
+                                    format!("duplicate struct '{}'", key),
+                                    Some(struct_def.span),
+                                ));
+                            } else {
+                                struct_order.push(key);
+                            }
                         }
                     }
-                }
-                Some("defn") => {
-                    if let Some(function) = self.parse_function_signature(expression) {
-                        if !value_names.insert(function.name.clone()) {
-                            self.diagnostics.push(Diagnostic::error(
-                                "PTH2006",
-                                format!("duplicate top-level value/type name '{}'", function.name),
-                                Some(function.span),
-                            ));
-                        }
-                        if self
-                            .functions
-                            .insert(function.name.clone(), function.clone())
-                            .is_some()
-                        {
-                            self.diagnostics.push(Diagnostic::error(
-                                "PTH2005",
-                                format!("duplicate function '{}'", function.name),
-                                Some(function.span),
-                            ));
-                        } else {
-                            function_order.push(function.name.clone());
+                    Some("defenum") => {
+                        if let Some(enum_def) = self.parse_enum(expression) {
+                            let key = canonical_key(&root, &module.name, &enum_def.name);
+                            if !value_names.insert(key.clone()) {
+                                self.diagnostics.push(Diagnostic::error(
+                                    "PTH2006",
+                                    format!("duplicate top-level value/type name '{}'", key),
+                                    Some(enum_def.span),
+                                ));
+                            }
+                            if self.enums.insert(key.clone(), enum_def.clone()).is_some() {
+                                self.diagnostics.push(Diagnostic::error(
+                                    "PTH2015",
+                                    format!("duplicate enum '{}'", key),
+                                    Some(enum_def.span),
+                                ));
+                            } else {
+                                enum_order.push(key);
+                            }
                         }
                     }
-                }
-                Some(other) => {
-                    self.diagnostics.push(
-                        Diagnostic::error(
-                            "PTH2001",
-                            format!("invalid top-level form '{}'", other),
-                            Some(expression.span),
-                        )
-                        .expected("defstruct, defenum, or defn after macro expansion")
-                        .actual(other)
-                        .help("defmacro forms are consumed during expansion; every runtime top-level form must define a struct or function"),
-                    );
-                }
-                None => {
-                    self.diagnostics.push(
-                        Diagnostic::error(
-                            "PTH2001",
-                            "invalid top-level expression",
-                            Some(expression.span),
-                        )
-                        .expected("(defstruct ...), (defenum ...), or (defn ...)"),
-                    );
+                    Some("defn") => {
+                        if let Some(function) = self.parse_function_signature(expression) {
+                            let key = canonical_key(&root, &module.name, &function.name);
+                            if !value_names.insert(key.clone()) {
+                                self.diagnostics.push(Diagnostic::error(
+                                    "PTH2006",
+                                    format!("duplicate top-level value/type name '{}'", key),
+                                    Some(function.span),
+                                ));
+                            }
+                            if self
+                                .functions
+                                .insert(key.clone(), function.clone())
+                                .is_some()
+                            {
+                                self.diagnostics.push(Diagnostic::error(
+                                    "PTH2005",
+                                    format!("duplicate function '{}'", key),
+                                    Some(function.span),
+                                ));
+                            } else {
+                                function_order.push(key);
+                            }
+                        }
+                    }
+                    Some(other) => {
+                        self.diagnostics.push(
+                            Diagnostic::error(
+                                "PTH2001",
+                                format!("invalid top-level form '{}'", other),
+                                Some(expression.span),
+                            )
+                            .expected("defstruct, defenum, defn, or mod after macro expansion")
+                            .actual(other)
+                            .help("defmacro forms are consumed during expansion; every runtime top-level form must define a type or function"),
+                        );
+                    }
+                    None => {
+                        self.diagnostics.push(
+                            Diagnostic::error(
+                                "PTH2001",
+                                "invalid top-level expression",
+                                Some(expression.span),
+                            )
+                            .expected("(defstruct ...), (defenum ...), or (defn ...)"),
+                        );
+                    }
                 }
             }
+            self.stamp_file(batch, multi_file);
         }
 
         self.validate_type_parameter_shadowing();
@@ -211,30 +350,54 @@ impl Checker {
         self.validate_sized_type_cycles();
 
         let mut checked_structs = Vec::new();
-        for name in struct_order {
-            if let Some(struct_def) = self.structs.get(&name) {
+        for key in struct_order {
+            if let Some(struct_def) = self.structs.get(&key) {
                 checked_structs.push(struct_def.clone());
             }
         }
 
         let mut checked_enums = Vec::new();
-        for name in enum_order {
-            if let Some(enum_def) = self.enums.get(&name) {
+        for key in enum_order {
+            if let Some(enum_def) = self.enums.get(&key) {
                 checked_enums.push(enum_def.clone());
             }
         }
 
+        // Body pass: per module so unqualified resolution and file
+        // attribution are exact.
         let mut checked_functions = Vec::new();
-        for name in function_order {
-            if let Some(signature) = self.functions.get(&name).cloned()
-                && let Some(function) = self.check_function(&signature)
-            {
-                checked_functions.push(function);
+        for module in modules {
+            self.current_module = module.name.clone();
+            self.current_imports = module.imports.clone();
+            self.current_path = module.path.clone();
+            for key in &function_order {
+                let owned_by_module = self
+                    .functions
+                    .get(key)
+                    .is_some_and(|signature| signature.module == module.name);
+                if !owned_by_module {
+                    continue;
+                }
+                let batch = self.diagnostics.len();
+                if let Some(signature) = self.functions.get(key).cloned()
+                    && let Some(function) = self.check_function(&signature)
+                {
+                    checked_functions.push(function);
+                }
+                self.stamp_file(batch, multi_file);
             }
         }
 
         CheckOutput {
             program: CheckedProgram {
+                root_module: root.clone(),
+                modules: modules
+                    .iter()
+                    .map(|module| crate::typed::ModuleInfo {
+                        name: module.name.clone(),
+                        path: module.path.clone(),
+                    })
+                    .collect(),
                 type_references: std::mem::take(&mut self.type_references),
                 member_references: std::mem::take(&mut self.member_references),
                 structs: checked_structs,
@@ -247,24 +410,50 @@ impl Checker {
 
     fn parse_scoped_type(&mut self, expression: &Expr) -> Result<Type, Diagnostic> {
         let type_params = self.current_type_params.clone();
+        let ref_start = self.type_references.len();
         let parsed = parse_type_with_refs(expression, &mut self.type_references)
             .map(|ty| qualify_type_params(&ty, &type_params));
+        let root = self.root_module.clone();
+        let module = self.current_module.clone();
+        self.canonicalize_refs(ref_start, &type_params);
+        let parsed = parsed.map(|ty| canonicalize_type(&ty, &root, &module));
         if let Ok(ty) = &parsed {
             self.validate_type_use(ty, expression.span);
         }
         parsed
     }
 
+    /// Canonicalize freshly recorded type-reference names in place. Names
+    /// matching in-scope type parameters are left alone: they are not
+    /// references to user-defined types.
+    fn canonicalize_refs(&mut self, start: usize, type_params: &[String]) {
+        let root = self.root_module.clone();
+        let module = self.current_module.clone();
+        for reference in &mut self.type_references[start..] {
+            reference.module = module.clone();
+            if module == root
+                || reference.name.contains('/')
+                || type_params.contains(&reference.name)
+            {
+                continue;
+            }
+            reference.name = format!("{}/{}", module, reference.name);
+        }
+    }
+
     fn validate_type_use(&mut self, ty: &Type, span: Span) {
         let local_type_params: HashSet<String> = self.current_type_params.iter().cloned().collect();
         let mut diagnostics = Vec::new();
-        validate_named_type_usage(
+        validate_named_type_usage_in(
             ty,
             span,
             &self.structs,
             &self.enums,
             &local_type_params,
             &mut diagnostics,
+            &self.current_module.clone(),
+            &self.current_imports.clone(),
+            &self.root_module.clone(),
         );
         self.diagnostics.extend(diagnostics);
     }
@@ -382,8 +571,21 @@ impl Checker {
             );
             return None;
         }
+        let public = items[1].as_symbol() == Some("pub");
+        let name_index = if public { 2 } else { 1 };
+        if items.len() <= name_index {
+            self.diagnostics.push(
+                Diagnostic::error(
+                    "PTH2003",
+                    "defstruct pub requires a name",
+                    Some(expression.span),
+                )
+                .expected("(defstruct pub Name (field Type) ...)"),
+            );
+            return None;
+        }
         let Some((name, name_span, type_params)) =
-            self.parse_type_definition_name(&items[1], "struct")
+            self.parse_type_definition_name(&items[name_index], "struct")
         else {
             self.diagnostics.push(
                 Diagnostic::error(
@@ -412,7 +614,7 @@ impl Checker {
 
         let mut fields = Vec::new();
         let mut seen = HashSet::new();
-        for field_expr in &items[2..] {
+        for field_expr in &items[name_index + 1..] {
             let Some(field_items) = field_expr.as_list() else {
                 self.diagnostics.push(
                     Diagnostic::error(
@@ -458,9 +660,14 @@ impl Checker {
                     Some(field_items[0].span),
                 ));
             }
+            let ref_start = self.type_references.len();
             match parse_type_with_refs(&field_items[1], &mut self.type_references) {
                 Ok(ty) => {
                     let ty = qualify_type_params(&ty, &type_param_names);
+                    self.canonicalize_refs(ref_start, &type_param_names);
+                    let root = self.root_module.clone();
+                    let module = self.current_module.clone();
+                    let ty = canonicalize_type(&ty, &root, &module);
                     if contains_reference(&ty) {
                         self.diagnostics.push(
                             Diagnostic::error(
@@ -505,6 +712,8 @@ impl Checker {
         Some(CheckedStruct {
             name,
             name_span,
+            module: self.current_module.clone(),
+            public,
             type_params,
             fields,
             span: expression.span,
@@ -524,8 +733,21 @@ impl Checker {
             );
             return None;
         }
+        let public = items[1].as_symbol() == Some("pub");
+        let name_index = if public { 2 } else { 1 };
+        if items.len() <= name_index {
+            self.diagnostics.push(
+                Diagnostic::error(
+                    "PTH2003",
+                    "defenum pub requires a name",
+                    Some(expression.span),
+                )
+                .expected("(defenum pub Name (Variant Type...) ...)"),
+            );
+            return None;
+        }
         let Some((name, name_span, type_params)) =
-            self.parse_type_definition_name(&items[1], "enum")
+            self.parse_type_definition_name(&items[name_index], "enum")
         else {
             self.diagnostics.push(
                 Diagnostic::error(
@@ -554,7 +776,7 @@ impl Checker {
 
         let mut variants = Vec::new();
         let mut seen = HashSet::new();
-        for variant_expr in &items[2..] {
+        for variant_expr in &items[name_index + 1..] {
             let Some(variant_items) = variant_expr.as_list() else {
                 self.diagnostics.push(
                     Diagnostic::error(
@@ -601,9 +823,11 @@ impl Checker {
             }
             let mut fields = Vec::new();
             for field_type in &variant_items[1..] {
+                let ref_start = self.type_references.len();
                 match parse_type_with_refs(field_type, &mut self.type_references) {
                     Ok(ty) => {
                         let ty = qualify_type_params(&ty, &type_param_names);
+                        self.canonicalize_refs(ref_start, &type_param_names);
                         if contains_reference(&ty) {
                             self.diagnostics.push(
                                 Diagnostic::error(
@@ -657,6 +881,8 @@ impl Checker {
         Some(CheckedEnum {
             name,
             name_span,
+            module: self.current_module.clone(),
+            public,
             type_params,
             variants,
             span: expression.span,
@@ -665,16 +891,19 @@ impl Checker {
 
     fn parse_function_signature(&mut self, expression: &Expr) -> Option<FunctionSig> {
         let items = expression.as_list()?;
-        let has_type_params = items
-            .get(2)
-            .and_then(Expr::as_list)
-            .is_some_and(|parameters| {
-                !parameters.is_empty()
-                    && parameters
-                        .iter()
-                        .all(|parameter| parameter.as_symbol().is_some())
-            });
-        let param_index = if has_type_params { 3 } else { 2 };
+        let public = items.get(1).and_then(Expr::as_symbol) == Some("pub");
+        let base = if public { 1 } else { 0 };
+        let has_type_params =
+            items
+                .get(2 + base)
+                .and_then(Expr::as_list)
+                .is_some_and(|parameters| {
+                    !parameters.is_empty()
+                        && parameters
+                            .iter()
+                            .all(|parameter| parameter.as_symbol().is_some())
+                });
+        let param_index = if has_type_params { 3 + base } else { 2 + base };
         let return_index = param_index + 1;
         let body_index = return_index + 1;
         if items.len() <= body_index {
@@ -685,12 +914,12 @@ impl Checker {
             );
             return None;
         }
-        let Some(name) = items[1].as_symbol().map(str::to_owned) else {
+        let Some(name) = items[1 + base].as_symbol().map(str::to_owned) else {
             self.diagnostics.push(
                 Diagnostic::error(
                     "PTH2003",
                     "function name must be a symbol",
-                    Some(items[1].span),
+                    items.get(1 + base).map(|item| item.span),
                 )
                 .expected("a lowercase snake-case or kebab-case identifier"),
             );
@@ -700,12 +929,12 @@ impl Checker {
             self.diagnostics.push(Diagnostic::error(
                 "PTH2008",
                 format!("invalid function identifier '{}'", name),
-                Some(items[1].span),
+                Some(items[1 + base].span),
             ));
         }
 
         let type_params = if has_type_params {
-            self.parse_function_type_params(&items[2])
+            self.parse_function_type_params(&items[2 + base])
         } else {
             Vec::new()
         };
@@ -769,10 +998,17 @@ impl Checker {
                     Some(parts[0].span),
                 ));
             }
+            let ref_start = self.type_references.len();
             match parse_type_with_refs(&parts[1], &mut self.type_references) {
                 Ok(ty) => params.push(CheckedParam {
                     name: param_name,
-                    ty: qualify_type_params(&ty, &type_param_names),
+                    ty: {
+                        self.canonicalize_refs(ref_start, &type_param_names);
+                        let qualified = qualify_type_params(&ty, &type_param_names);
+                        let root = self.root_module.clone();
+                        let module = self.current_module.clone();
+                        canonicalize_type(&qualified, &root, &module)
+                    },
                     span: param_expr.span,
                     name_span: parts[0].span,
                     type_span: parts[1].span,
@@ -781,9 +1017,16 @@ impl Checker {
             }
         }
 
+        let ref_start = self.type_references.len();
         let return_type =
             match parse_type_with_refs(&items[return_index], &mut self.type_references) {
-                Ok(ty) => qualify_type_params(&ty, &type_param_names),
+                Ok(ty) => {
+                    self.canonicalize_refs(ref_start, &type_param_names);
+                    let qualified = qualify_type_params(&ty, &type_param_names);
+                    let root = self.root_module.clone();
+                    let module = self.current_module.clone();
+                    canonicalize_type(&qualified, &root, &module)
+                }
                 Err(diagnostic) => {
                     self.diagnostics.push(diagnostic);
                     Type::Error
@@ -814,7 +1057,9 @@ impl Checker {
         }
         Some(FunctionSig {
             name,
-            name_span: items[1].span,
+            name_span: items[1 + base].span,
+            module: self.current_module.clone(),
+            public,
             type_params,
             params,
             return_type,
@@ -826,10 +1071,11 @@ impl Checker {
     fn validate_sized_type_cycles(&mut self) {
         let mut edges: HashMap<String, Vec<(String, Span)>> = HashMap::new();
         for struct_def in self.structs.values() {
+            let owner_key = canonical_key(&self.root_module, &struct_def.module, &struct_def.name);
             for field in &struct_def.fields {
                 if let Some((target, _)) = field.ty.named_parts() {
                     edges
-                        .entry(struct_def.name.clone())
+                        .entry(owner_key.clone())
                         .or_default()
                         .push((target.to_owned(), field.span));
                 }
@@ -867,10 +1113,15 @@ impl Checker {
             .cloned()
             .collect();
         let mut diagnostics = Vec::new();
-        let mut validate_parameters = |owner: &str, parameters: &[CheckedTypeParam]| {
-            for parameter in parameters {
-                if type_names.contains(&parameter.name) {
-                    diagnostics.push(
+        let validate_parameters =
+            |owner: &str,
+             owner_module: &str,
+             parameters: &[CheckedTypeParam],
+             diagnostics: &mut Vec<Diagnostic>| {
+                for parameter in parameters {
+                    let shadowed = canonical_key(&self.root_module, owner_module, &parameter.name);
+                    if type_names.contains(&shadowed) {
+                        diagnostics.push(
                         Diagnostic::error(
                             "PTH2024",
                             format!(
@@ -882,15 +1133,16 @@ impl Checker {
                         .actual(owner.to_owned())
                         .help("rename the type parameter; shadowing user-defined types is rejected in v0 to keep type applications unambiguous"),
                     );
+                    }
                 }
-            }
-        };
+            };
         let mut owners = self
             .structs
             .values()
             .map(|definition| {
                 (
                     definition.name.clone(),
+                    definition.module.clone(),
                     definition.type_params.clone(),
                     definition.span.start,
                 )
@@ -898,6 +1150,7 @@ impl Checker {
             .chain(self.enums.values().map(|definition| {
                 (
                     definition.name.clone(),
+                    definition.module.clone(),
                     definition.type_params.clone(),
                     definition.span.start,
                 )
@@ -905,14 +1158,18 @@ impl Checker {
             .chain(self.functions.values().map(|definition| {
                 (
                     definition.name.clone(),
+                    definition.module.clone(),
                     definition.type_params.clone(),
                     definition.span.start,
                 )
             }))
             .collect::<Vec<_>>();
-        owners.sort_by_key(|owner| owner.2);
-        for (owner, type_params, _) in owners {
-            validate_parameters(&owner, &type_params);
+        owners.sort_by_key(|owner| owner.3);
+        for (owner, owner_module, type_params, _) in owners {
+            let mut batch = Vec::new();
+            validate_parameters(&owner, &owner_module, &type_params, &mut batch);
+            self.stamp_batch(&owner_module, &mut batch);
+            diagnostics.extend(batch);
         }
         self.diagnostics.extend(diagnostics);
     }
@@ -931,16 +1188,22 @@ impl Checker {
                 .iter()
                 .map(|param| param.name.clone())
                 .collect();
+            let mut batch = Vec::new();
             for field in &struct_def.fields {
-                validate_named_type_usage(
+                validate_named_type_usage_in(
                     &field.ty,
                     field.span,
                     &self.structs,
                     &self.enums,
                     &local_type_params,
-                    &mut diagnostics,
+                    &mut batch,
+                    &struct_def.module,
+                    &self.module_imports(&struct_def.module),
+                    &self.root_module.clone(),
                 );
             }
+            self.stamp_batch(&struct_def.module, &mut batch);
+            diagnostics.extend(batch);
         }
         for enum_def in enum_defs {
             let local_type_params: HashSet<String> = enum_def
@@ -948,18 +1211,24 @@ impl Checker {
                 .iter()
                 .map(|param| param.name.clone())
                 .collect();
+            let mut batch = Vec::new();
             for variant in &enum_def.variants {
                 for field in &variant.fields {
-                    validate_named_type_usage(
+                    validate_named_type_usage_in(
                         &field.ty,
                         field.span,
                         &self.structs,
                         &self.enums,
                         &local_type_params,
-                        &mut diagnostics,
+                        &mut batch,
+                        &enum_def.module,
+                        &self.module_imports(&enum_def.module),
+                        &self.root_module.clone(),
                     );
                 }
             }
+            self.stamp_batch(&enum_def.module, &mut batch);
+            diagnostics.extend(batch);
         }
         for function in function_defs {
             let local_type_params: HashSet<String> = function
@@ -967,24 +1236,33 @@ impl Checker {
                 .iter()
                 .map(|param| param.name.clone())
                 .collect();
+            let mut batch = Vec::new();
             for param in &function.params {
-                validate_named_type_usage(
+                validate_named_type_usage_in(
                     &param.ty,
                     param.type_span,
                     &self.structs,
                     &self.enums,
                     &local_type_params,
-                    &mut diagnostics,
+                    &mut batch,
+                    &function.module,
+                    &self.module_imports(&function.module),
+                    &self.root_module.clone(),
                 );
             }
-            validate_named_type_usage(
+            validate_named_type_usage_in(
                 &function.return_type,
                 function.span,
                 &self.structs,
                 &self.enums,
                 &local_type_params,
-                &mut diagnostics,
+                &mut batch,
+                &function.module,
+                &self.module_imports(&function.module),
+                &self.root_module.clone(),
             );
+            self.stamp_batch(&function.module, &mut batch);
+            diagnostics.extend(batch);
         }
         self.diagnostics.extend(diagnostics);
     }
@@ -1028,6 +1306,8 @@ impl Checker {
         Some(CheckedFunction {
             name: signature.name.clone(),
             name_span: signature.name_span,
+            module: signature.module.clone(),
+            public: signature.public,
             type_params: signature.type_params.clone(),
             params: signature.params.clone(),
             return_type: signature.return_type.clone(),
@@ -1524,6 +1804,7 @@ impl Checker {
                     name: field_name.clone(),
                     owner_type: struct_name.clone(),
                     span: items[2].span,
+                    module: self.current_module.clone(),
                 });
                 Some(TypedExpr {
                     kind: TypedExprKind::Field {
@@ -2531,6 +2812,7 @@ impl Checker {
             name: variant_name.clone(),
             owner_type: pattern_enum_name.clone(),
             span: items[0].span,
+            module: self.current_module.clone(),
         });
         Some(TypedPattern::Variant {
             enum_name: pattern_enum_name.clone(),
@@ -2636,6 +2918,7 @@ impl Checker {
                 name: field_name.clone(),
                 owner_type: struct_name.clone(),
                 span: parts[0].span,
+                module: self.current_module.clone(),
             });
             let mut value = self.check_expr(&parts[1], env, Some(&field_type));
             unify_or_report(
@@ -2738,6 +3021,7 @@ impl Checker {
             name: variant_name.clone(),
             owner_type: enum_name.clone(),
             span: constructor_items[0].span,
+            module: self.current_module.clone(),
         });
         let value_count = constructor_items.len() - 1;
         if value_count != variant.fields.len() {
@@ -2843,6 +3127,7 @@ impl Checker {
             name: field_name.clone(),
             owner_type: struct_name,
             span: args[1].span,
+            module: self.current_module.clone(),
         });
         TypedExpr {
             kind: TypedExprKind::Field {
@@ -3362,6 +3647,69 @@ impl Checker {
         }
     }
 
+    /// Resolve a possibly-qualified function reference to its canonical
+    /// registry key, enforcing the module rules: qualified references need a
+    /// direct `(mod ...)` declaration in the current file and a public target;
+    /// unqualified references resolve only within the current module.
+    fn resolve_function_name(&mut self, name: &str, span: Span) -> Option<String> {
+        if let Some((module, _simple)) = name.split_once('/') {
+            if name.matches('/').count() != 1 || module.is_empty() || name.ends_with('/') {
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        "PTH6006",
+                        format!("malformed qualified reference '{}'", name),
+                        Some(span),
+                    )
+                    .expected("module/name with exactly one slash"),
+                );
+                return None;
+            }
+            if module == self.current_module {
+                // Self-qualification is legal and means the same as the bare name.
+                return Some(canonical_key(
+                    &self.root_module,
+                    &self.current_module,
+                    name.split_once('/')
+                        .map(|(_, simple)| simple)
+                        .unwrap_or(name),
+                ));
+            }
+            if !self.current_imports.iter().any(|import| import == module) {
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        "PTH6007",
+                        format!("module '{}' is not declared in this file", module),
+                        Some(span),
+                    )
+                    .help(format!("add (mod {}) at top level to reference it", module)),
+                );
+                return None;
+            }
+            let key = canonical_key(
+                &self.root_module,
+                module,
+                name.split_once('/')
+                    .map(|(_, simple)| simple)
+                    .unwrap_or(name),
+            );
+            if let Some(signature) = self.functions.get(&key)
+                && !signature.public
+            {
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        "PTH6008",
+                        format!("function '{}' is private to module '{}'", name, module),
+                        Some(span),
+                    )
+                    .help("mark the definition pub: (defn pub name ...)"),
+                );
+                return None;
+            }
+            return Some(key);
+        }
+        Some(canonical_key(&self.root_module, &self.current_module, name))
+    }
+
     fn check_call(
         &mut self,
         expression: &Expr,
@@ -3371,10 +3719,17 @@ impl Checker {
         name_span: Span,
         expected: Option<&Type>,
     ) -> TypedExpr {
-        let Some(signature) = self.functions.get(name).cloned() else {
+        let Some(canonical) = self.resolve_function_name(name, expression.span) else {
+            return TypedExpr::error(expression.span);
+        };
+        let Some(signature) = self.functions.get(&canonical).cloned() else {
             self.diagnostics.push(
-                Diagnostic::error("PTH3002", format!("unknown function or builtin '{}'", name), Some(expression.span))
-                    .help("functions must be defined with defn before use in the same single-file program"),
+                Diagnostic::error(
+                    "PTH3002",
+                    format!("unknown function or builtin '{}'", name),
+                    Some(expression.span),
+                )
+                .help("functions must be defined with defn before use"),
             );
             return TypedExpr::error(expression.span);
         };
@@ -3418,7 +3773,7 @@ impl Checker {
             }
             return TypedExpr {
                 kind: TypedExprKind::Call {
-                    function: name.to_owned(),
+                    function: canonical.clone(),
                     name_span,
                     args: typed_args,
                 },
@@ -3509,7 +3864,7 @@ impl Checker {
 
         TypedExpr {
             kind: TypedExprKind::Call {
-                function: name.to_owned(),
+                function: canonical.clone(),
                 name_span,
                 args: typed_args,
             },
@@ -3575,14 +3930,65 @@ fn contains_type_param(ty: &Type) -> bool {
     !names.is_empty()
 }
 
-fn validate_named_type_usage(
+/// Validate type usage with module context: cross-module references must name
+/// a directly declared module and a public type. `referring_module` is the
+/// canonical module of the reference site; empty means the single-file crate
+/// root, where all references are local.
+#[allow(clippy::too_many_arguments)]
+fn validate_named_type_usage_in(
     ty: &Type,
     span: Span,
     structs: &HashMap<String, CheckedStruct>,
     enums: &HashMap<String, CheckedEnum>,
     local_type_params: &HashSet<String>,
     diagnostics: &mut Vec<Diagnostic>,
+    referring_module: &str,
+    referring_imports: &[String],
+    root_module: &str,
 ) {
+    // Cross-module access rules for one canonical named type. Bare canonical
+    // names are root-module types: local inside the root itself, but anywhere
+    // else they arise from explicit root-qualified syntax (`main/Token`) and
+    // obey the same import/visibility rules as other qualified references.
+    let check_access = |name: &str, diagnostics: &mut Vec<Diagnostic>| {
+        let module = match name.split_once('/') {
+            Some((module, _)) => module,
+            None => {
+                if referring_module.is_empty() || referring_module == root_module {
+                    return;
+                }
+                root_module
+            }
+        };
+        if module == referring_module || referring_module.is_empty() {
+            return;
+        }
+        if !referring_imports.iter().any(|import| import == module) {
+            diagnostics.push(
+                Diagnostic::error(
+                    "PTH6007",
+                    format!("module '{}' is not declared in this file", module),
+                    Some(span),
+                )
+                .help(format!("add (mod {}) at top level to reference it", module)),
+            );
+            return;
+        }
+        let public = structs
+            .get(name)
+            .map(|definition| definition.public)
+            .or_else(|| enums.get(name).map(|definition| definition.public));
+        if public == Some(false) {
+            diagnostics.push(
+                Diagnostic::error(
+                    "PTH6008",
+                    format!("type '{}' is private to module '{}'", name, module),
+                    Some(span),
+                )
+                .help("mark the definition pub: (defstruct pub Name ...)"),
+            );
+        }
+    };
     match ty {
         Type::Struct(name) => {
             let arity = structs
@@ -3594,7 +4000,7 @@ fn validate_named_type_usage(
                         .map(|definition| definition.type_params.len())
                 });
             match arity {
-                Some(0) => {}
+                Some(0) => check_access(name, diagnostics),
                 Some(expected) => {
                     diagnostics.push(
                         Diagnostic::error(
@@ -3641,7 +4047,7 @@ fn validate_named_type_usage(
                             .map(|definition| definition.type_params.len())
                     });
                 match arity {
-                    Some(expected) if expected == args.len() => {}
+                    Some(expected) if expected == args.len() => check_access(name, diagnostics),
                     Some(expected) => {
                         diagnostics.push(
                             Diagnostic::error(
@@ -3668,22 +4074,41 @@ fn validate_named_type_usage(
                 }
             }
             for argument in args {
-                validate_named_type_usage(
+                validate_named_type_usage_in(
                     argument,
                     span,
                     structs,
                     enums,
                     local_type_params,
                     diagnostics,
+                    referring_module,
+                    referring_imports,
+                    root_module,
                 );
             }
         }
-        Type::Vec(inner) => {
-            validate_named_type_usage(inner, span, structs, enums, local_type_params, diagnostics)
-        }
-        Type::Ref { inner, .. } => {
-            validate_named_type_usage(inner, span, structs, enums, local_type_params, diagnostics)
-        }
+        Type::Vec(inner) => validate_named_type_usage_in(
+            inner,
+            span,
+            structs,
+            enums,
+            local_type_params,
+            diagnostics,
+            referring_module,
+            referring_imports,
+            root_module,
+        ),
+        Type::Ref { inner, .. } => validate_named_type_usage_in(
+            inner,
+            span,
+            structs,
+            enums,
+            local_type_params,
+            diagnostics,
+            referring_module,
+            referring_imports,
+            root_module,
+        ),
         _ => {}
     }
 }

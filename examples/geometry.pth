@@ -1,0 +1,26 @@
+;; A small module: definitions are private unless marked pub. Other files
+;; bring this module into scope with (mod geometry) and refer to its public
+;; definitions with geometry/-qualified names.
+(defstruct pub
+  Point
+  (x f64)
+  (y f64))
+
+(defn square ((value f64)) f64
+  (* value value))
+
+(defn pub distance-from-origin ((point Point))
+  f64
+  (sqrt (+ (square (field point x)) (square (field point y)))))
+
+(defenum pub
+  (Maybe T)
+  (None)
+  (Some T))
+
+(defn pub unwrap-or (T)
+  ((value (Maybe T)) (default T))
+  T
+  (match value
+    ((Some x) x)
+    ((None) default)))
