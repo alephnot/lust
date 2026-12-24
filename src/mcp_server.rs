@@ -173,8 +173,10 @@ fn tool_definitions() -> Value {
                 "Apply a transactional patch to a source file. Operations address the original document: ",
                 "span edits (replace/insert/delete with byte positions), definition edits ",
                 "(insert-definition/replace-definition/delete-definition using inspect ids), and graph-aware rename. ",
-                "All edits are validated for overlap and applied atomically; the patched source is recompiled ",
-                "and diagnostics are returned. Include baseSha256 from a prior response for optimistic concurrency."
+                "Edits are validated for overlap and applied atomically across every file they touch: ",
+                "rename follows references into imported modules and rewrites all of them in one transaction ",
+                "(rolled back exactly if any write fails). The patched project is recompiled and diagnostics ",
+                "are returned. Include baseSha256 from a prior response for optimistic concurrency."
             ),
             "inputSchema": {
                 "type": "object",

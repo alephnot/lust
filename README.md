@@ -28,7 +28,7 @@ The examples in `examples/` compile and run. Implemented language features inclu
 - canonical formatting
 - native binaries through `rustc`
 
-The agent-facing tooling adds: a transactional patch API (byte-exact span operations, whole-definition operations, graph-aware rename with shadowing- and type-directed references) and an MCP stdio server exposing every compiler surface as tools.
+The agent-facing tooling adds: a transactional patch API (byte-exact span operations, whole-definition operations, graph-aware rename that follows references across module files and rewrites every file in one rolled-back transaction) and an MCP stdio server exposing every compiler surface as tools.
 
 Example:
 
@@ -194,7 +194,7 @@ for f in examples/*.pth; do cargo run --quiet -- check "$f" >/dev/null || exit 1
 
 Highest-value next steps:
 
-1. cross-file graph rename and multi-file patch transactions
+1. inside-form comment preservation in the formatter
 2. inside-form comment preservation in the formatter
 3. trait bounds and richer generic inference
 4. literal/or/guard patterns, closures, and explicit lifetimes

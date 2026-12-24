@@ -130,7 +130,7 @@ pub fn guide_json() -> Value {
                 "insert-definition": "{\"op\": \"insert-definition\", \"text\": \"(defn ...)\", \"after\": \"function/name\"}; before/after optional, defaults to end of file; blank-line separation is added automatically",
                 "replace-definition": "{\"op\": \"replace-definition\", \"id\": \"function/name\", \"text\": \"(defn ...)\"}; exact replacement of the top-level form",
                 "delete-definition": "{\"op\": \"delete-definition\", \"id\": \"function/name\"}; consumes separation whitespace cleanly",
-                "rename": "{\"op\": \"rename\", \"id\": \"function/name\", \"newName\": \"other\"}; graph-aware: rewrites the definition token plus every reference whose inspect target is the id, with correct shadowing semantics"
+                "rename": "{\"op\": \"rename\", \"id\": \"function/name\", \"newName\": \"other\"}; graph-aware: rewrites the definition token plus every reference whose inspect target is the id, with correct shadowing semantics; cross-file references rewrite in their own files as one rolled-back transaction"
             },
             "rules": [
                 "spans are UTF-8 byte offsets into the original file; overlapping edits are rejected atomically",
@@ -170,7 +170,6 @@ pub fn guide_json() -> Value {
         },
         "roadmap": [
             "full expansion-chain provenance instead of single-slot",
-            "cross-file graph rename and multi-file patch transactions",
             "trait bounds, richer generic inference, closures, and explicit lifetimes",
             "incremental compilation database and content-addressed definitions",
             "ownership inference above the rustc safety floor",

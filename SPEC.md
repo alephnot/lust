@@ -162,7 +162,6 @@ Compilation is whole-program: all modules compile together into a single Rust cr
 Current module limitations:
 
 - Macros are file-local: a `defmacro` in one module cannot be invoked from another, because expansion happens per-file before module resolution.
-- Graph rename across file boundaries is refused with `PTH8012`; a patch transaction rewrites exactly one file.
 - `expand` shows the expansion of the entry file only.
 
 ## Expression forms
@@ -404,11 +403,19 @@ Ids are stable within one inspected file revision, but they are not yet content 
 Semantics:
 
 - every byte span addresses the **original** document; operations never see each other's effects
-- edits are lowered to byte edits, validated pairwise for overlap, and applied atomically — a patch is all-or-nothing
+- edits are lowered to byte edits, validated pairwise for overlap within each file, and applied atomically — a patch is all-or-nothing
 - overlapping edits (including coincident inserts from two operations) are rejected with `PTH8005`
 - `baseSha256` is optimistic concurrency control: when present and the file's current digest differs, the patch is rejected with `PTH8002`; chain transactions by feeding each response's `patchedSha256` into the next `baseSha256`
-- the patched source is recompiled through the frontend and rustc (unless `--frontend-only`), and the response carries the resulting diagnostics plus `verificationOk`
+- the patched project is recompiled through the frontend and rustc (unless `--frontend-only`) with every patched file overlaid in memory, and the response carries the resulting diagnostics plus `verificationOk`
 - writing is the default once operations apply; `--dry-run` validates and returns `patchedSource` without writing; `--require-clean` refuses to write when error diagnostics remain
+
+Multi-file transactions:
+
+- span/definition operations target the patched file; `rename` follows references wherever they live and rewrites **every file the symbol touches** in one transaction
+- qualified references narrow to the symbol segment: rewriting `helper` in `(geometry/helper x)` replaces only the final segment, preserving the module prefix
+- before writing, every target file is re-read and compared against the content resolution used; a file that changed underneath the patch refuses the whole transaction with `PTH8013`
+- writes roll back exactly: because resolution captures every file's original content, a write failure partway through restores already-written files byte-for-byte — a transaction lands whole or not at all
+- responses carry `filesWritten` (paths), `patchedHashes` (per-file digests for chaining), and in `--dry-run` `patchedFiles` (per-file patched content) when more than one file is involved
 
 Graph-aware operations:
 
@@ -419,7 +426,7 @@ Graph-aware operations:
 - rename is **self-verifying**: every rewrite target must slice exactly to the old symbol text. Expansion keeps natural spans, so references inside macro arguments rewrite the invocation and references inside user templates rewrite the defmacro; references inside *prelude* template expansions are retargeted to invocation spans and therefore fail the slice check, refusing the rename with `PTH8008` rather than corrupting source
 - rename requires a frontend-clean original (`PTH8011` otherwise); definition operations require only a parse-clean original; raw span operations tolerate any content
 
-Patch diagnostics use the `PTH8xxx` range: `PTH8001` malformed document, `PTH8002` base hash mismatch, `PTH8003` unknown operation, `PTH8004` span out of bounds/inverted/mid-character, `PTH8005` overlapping edits, `PTH8006` unknown definition id, `PTH8007` unrenameable definition kind, `PTH8008` imprecise reference span, `PTH8009` invalid replacement identifier, `PTH8010` conflicting operation arguments, `PTH8011` graph/definitions unavailable.
+Patch diagnostics use the `PTH8xxx` range: `PTH8001` malformed document, `PTH8002` base hash mismatch, `PTH8003` unknown operation, `PTH8004` span out of bounds/inverted/mid-character, `PTH8005` overlapping edits, `PTH8006` unknown definition id, `PTH8007` unrenameable definition kind, `PTH8008` imprecise reference span, `PTH8009` invalid replacement identifier, `PTH8010` conflicting operation arguments, `PTH8011` graph/definitions unavailable, `PTH8013` write-time staleness or write failure.
 
 ## MCP server
 

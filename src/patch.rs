@@ -17,8 +17,7 @@ use crate::diagnostic::{Diagnostic, TextEdit};
 use crate::inspect::{Inspection, inspect_program};
 use crate::parser::parse_source;
 use crate::pipeline::{
-    CompileResult, compile_project_path, compile_project_path_with_overlay, compile_source,
-    has_errors,
+    CompileResult, compile_project_path, compile_project_with_overlays, compile_source, has_errors,
 };
 use crate::source::{SourceFile, Span};
 use crate::types::is_value_ident;
@@ -83,7 +82,22 @@ pub struct PatchDocument {
 #[derive(Clone, Debug)]
 pub struct ResolvedEdit {
     pub operation: usize,
+    /// Path key of the file this edit applies to, as the loader reports it.
+    /// Span/definition operations target the patched file; rename edits
+    /// distribute across the project because references live where they live.
+    pub file: String,
     pub edit: TextEdit,
+}
+
+/// One file's contribution to a patch transaction.
+#[derive(Clone, Debug)]
+pub struct PatchedFile {
+    pub path: String,
+    /// Content read at resolution time — the freshness baseline verified
+    /// again immediately before writing.
+    pub original_text: String,
+    pub patched_text: String,
+    pub patched_sha256: String,
 }
 
 pub struct PatchOutcome {
@@ -91,7 +105,12 @@ pub struct PatchOutcome {
     /// operations were valid and applied.
     pub diagnostics: Vec<Diagnostic>,
     pub resolved_edits: Vec<ResolvedEdit>,
+    /// Patched content of the primary file (kept for single-file callers);
+    /// the complete transaction is in `patched_files`.
     pub patched_text: Option<String>,
+    /// Every file the transaction rewrites, primary first. Usually one;
+    /// cross-file renames produce several.
+    pub patched_files: Vec<PatchedFile>,
     /// Frontend compile of the patched source, when application succeeded.
     pub compile: Option<CompileResult>,
     pub base_sha256: String,
@@ -110,15 +129,20 @@ fn compile_graph_source(path: &str, text: &str) -> CompileResult {
     }
 }
 
-/// Verify patched content. Existing files compile as a project with the
-/// patched text overlaid in memory, so edits inside one module are checked
+/// Verify patched content. Existing files compile as a project with every
+/// patched file overlaid in memory, so edits inside one module are checked
 /// against the real state of every other module without writing anything.
-fn compile_verification_source(path: &str, patched: &str) -> CompileResult {
+fn compile_verification_project(path: &str, patched_files: &[PatchedFile]) -> CompileResult {
     let disk = std::path::Path::new(path);
     if disk.exists() {
-        compile_project_path_with_overlay(disk, Some((disk, patched)))
+        let overlays = patched_files
+            .iter()
+            .map(|file| (file.path.clone(), file.patched_text.clone()))
+            .collect();
+        compile_project_with_overlays(disk, overlays)
     } else {
-        compile_source(path.to_owned(), patched.to_owned())
+        let primary = &patched_files[0].patched_text;
+        compile_source(path.to_owned(), primary.clone())
     }
 }
 
@@ -539,6 +563,7 @@ pub fn patch_source(path: &str, text: &str, document: &PatchDocument) -> PatchOu
             diagnostics,
             resolved_edits,
             patched_text: None,
+            patched_files: Vec::new(),
             compile: None,
             base_sha256,
             patched_sha256: None,
@@ -567,6 +592,8 @@ pub fn patch_source(path: &str, text: &str, document: &PatchDocument) -> PatchOu
             top_level = definitions;
         }
     }
+    let mut foreign_files: std::collections::HashMap<String, SourceFile> =
+        std::collections::HashMap::new();
     if needs_graph && diagnostics.is_empty() {
         let compile = compile_graph_source(path, text);
         if compile.has_errors() || compile.checked.is_none() {
@@ -578,6 +605,7 @@ pub fn patch_source(path: &str, text: &str, document: &PatchDocument) -> PatchOu
             .help("run pth check to see the errors that block graph resolution"));
         } else if let Some(checked) = &compile.checked {
             inspection = Some(inspect_program(&checked.program));
+            foreign_files = compile.files.clone();
         }
     }
 
@@ -591,6 +619,7 @@ pub fn patch_source(path: &str, text: &str, document: &PatchDocument) -> PatchOu
                     top_level: &top_level,
                     inspection: inspection.as_ref(),
                     path,
+                    foreign_files: &foreign_files,
                 },
                 &mut resolved_edits,
                 &mut diagnostics,
@@ -599,7 +628,13 @@ pub fn patch_source(path: &str, text: &str, document: &PatchDocument) -> PatchOu
     }
 
     if diagnostics.is_empty() {
-        validate_edit_layout(&resolved_edits, text, &mut diagnostics);
+        validate_edit_layout(
+            &resolved_edits,
+            path,
+            text,
+            &foreign_files,
+            &mut diagnostics,
+        );
     }
 
     if !diagnostics.is_empty() {
@@ -607,28 +642,75 @@ pub fn patch_source(path: &str, text: &str, document: &PatchDocument) -> PatchOu
             diagnostics,
             resolved_edits,
             patched_text: None,
+            patched_files: Vec::new(),
             compile: None,
             base_sha256,
             patched_sha256: None,
         };
     }
 
-    let mut ordered = resolved_edits.clone();
-    ordered.sort_by_key(|resolved| resolved.edit.start);
-    let mut patched = text.to_owned();
-    for resolved in ordered.iter().rev() {
-        patched.replace_range(
-            resolved.edit.start..resolved.edit.end,
-            &resolved.edit.replacement,
-        );
+    // Apply per file: the primary file starts from the caller-supplied text,
+    // foreign files from the contents the project loader read. Edits within
+    // one file address original-document coordinates and apply in reverse.
+    let mut by_file: std::collections::BTreeMap<String, Vec<&ResolvedEdit>> =
+        std::collections::BTreeMap::new();
+    for resolved in &resolved_edits {
+        by_file
+            .entry(resolved.file.clone())
+            .or_default()
+            .push(resolved);
     }
+    let mut patched_files = Vec::new();
+    let mut patched = text.to_owned();
+    for (file, edits) in &by_file {
+        let original = if file == path {
+            text.to_owned()
+        } else {
+            foreign_files
+                .get(file)
+                .map(|source| source.text.clone())
+                .unwrap_or_default()
+        };
+        let mut ordered = edits.clone();
+        ordered.sort_by_key(|resolved| resolved.edit.start);
+        let mut content = original.clone();
+        for resolved in ordered.iter().rev() {
+            content.replace_range(
+                resolved.edit.start..resolved.edit.end,
+                &resolved.edit.replacement,
+            );
+        }
+        if file == path {
+            patched = content.clone();
+        }
+        patched_files.push(PatchedFile {
+            path: file.clone(),
+            original_text: original,
+            patched_sha256: sha256_hex(&content),
+            patched_text: content,
+        });
+    }
+    // The primary file is part of every transaction, even when no edit
+    // touches it (a no-op or foreign-only patch still verifies as a unit).
+    if !patched_files.iter().any(|file| file.path == path) {
+        patched_files.push(PatchedFile {
+            path: path.to_owned(),
+            original_text: text.to_owned(),
+            patched_sha256: sha256_hex(text),
+            patched_text: text.to_owned(),
+        });
+    }
+    // The primary file is always first in the transaction, foreign files
+    // follow in deterministic path order.
+    patched_files.sort_by_key(|file| if file.path == path { 0 } else { 1 });
     let patched_sha256 = sha256_hex(&patched);
-    let compile = compile_verification_source(path, &patched);
+    let compile = compile_verification_project(path, &patched_files);
 
     PatchOutcome {
         diagnostics,
         resolved_edits,
         patched_text: Some(patched),
+        patched_files,
         compile: Some(compile),
         base_sha256,
         patched_sha256: Some(patched_sha256),
@@ -643,6 +725,9 @@ struct ResolveInput<'a> {
     top_level: &'a [TopLevelDefinition],
     inspection: Option<&'a Inspection>,
     path: &'a str,
+    /// Project file contents keyed by loader path strings, for cross-file
+    /// rename slice verification and application.
+    foreign_files: &'a std::collections::HashMap<String, SourceFile>,
 }
 
 fn resolve_operation(
@@ -654,9 +739,11 @@ fn resolve_operation(
 ) {
     let text = input.text;
     let top_level = input.top_level;
+    let primary = input.path.to_owned();
     let mut push = |edit: TextEdit| {
         edits.push(ResolvedEdit {
             operation: index,
+            file: primary.clone(),
             edit,
         })
     };
@@ -869,68 +956,82 @@ fn resolve_rename(
     // symbol being renamed. Macro expansion currently retargets spans to the
     // invocation site, so macro-generated references fail this check and the
     // rename is refused rather than silently corrupting source.
-    // Cross-file guard: in a modular project the graph spans every file,
-    // but a patch rewrites exactly one. A rename whose definition or any
-    // reference lives in another file would leave the project inconsistent,
-    // so it is refused with precise locations rather than partially applied.
-    let canonical_own = std::fs::canonicalize(path)
-        .map(|p| p.display().to_string())
-        .unwrap_or_else(|_| path.to_owned());
-    let file_matches = |file: &str| {
-        file.is_empty()
-            || std::fs::canonicalize(file)
-                .map(|p| p.display().to_string())
-                .unwrap_or_else(|_| file.to_owned())
-                == canonical_own
+    // Multi-file rename: the graph spans the whole project and the
+    // transaction rewrites every file the symbol touches. Each rewrite
+    // target is verified against the content of the file it lives in, so a
+    // foreign file that changed since the project was loaded fails the
+    // slice check and refuses the rename rather than corrupting it.
+    let content_of = |file: &str| -> Option<&str> {
+        if file.is_empty() || file == path {
+            Some(text)
+        } else {
+            input
+                .foreign_files
+                .get(file)
+                .map(|source| source.text.as_str())
+        }
     };
-    let mut foreign = Vec::new();
-    if !file_matches(&definition.file) {
-        foreign.push(format!("the definition itself is in {}", definition.file));
-    }
+
+    let mut targets: Vec<(String, Span, String)> = Vec::new();
+    let definition_file = if definition.file.is_empty() {
+        path.to_owned()
+    } else {
+        definition.file.clone()
+    };
+    targets.push((definition_file, name_span, "definition".to_owned()));
     for reference in &inspection.references {
-        if reference.target.as_deref() == Some(id) && !file_matches(&reference.file) {
-            foreign.push(format!(
-                "reference in {} ({})",
-                reference.owner, reference.file
+        if reference.target.as_deref() == Some(id) {
+            let file = if reference.file.is_empty() {
+                path.to_owned()
+            } else {
+                reference.file.clone()
+            };
+            targets.push((
+                file,
+                reference.span,
+                format!("reference in {}", reference.owner),
             ));
         }
     }
-    if !foreign.is_empty() {
-        diagnostics.push(
-            op_error(
-                index,
-                "PTH8012",
-                format!(
-                    "rename of '{}' crosses file boundaries and cannot be applied as a single-file patch",
-                    id
-                ),
-            )
-            .actual(foreign.join("; "))
-            .help("cross-file rename is not yet supported because a patch transaction rewrites exactly one file; use raw span operations per file"),
-        );
-        return;
-    }
+    targets.sort_by_key(|(file, span, _)| (file.clone(), span.start, span.end));
+    targets.dedup_by_key(|(file, span, _)| (file.clone(), span.start, span.end));
 
-    let mut targets = vec![(name_span, "definition".to_owned())];
-    for reference in &inspection.references {
-        if reference.target.as_deref() == Some(id) {
-            targets.push((reference.span, format!("reference in {}", reference.owner)));
-        }
-    }
-    targets.sort_by_key(|(span, _)| (span.start, span.end));
-    targets.dedup_by_key(|(span, _)| (span.start, span.end));
-
+    // Narrow qualified tokens: a reference written `geometry/helper` spans
+    // the whole token, but only the final segment is the symbol being
+    // renamed. Bare references are already exact.
     let mut imprecise = Vec::new();
-    for (span, origin) in &targets {
-        let slices_correctly = text
-            .get(span.start..span.end)
-            .is_some_and(|slice| slice == old_name);
-        if !slices_correctly {
+    let mut narrowed: Vec<(String, Span, String)> = Vec::new();
+    for (file, span, origin) in &targets {
+        let Some(content) = content_of(file) else {
+            imprecise.push((*span, format!("{} in unavailable file {}", origin, file)));
+            continue;
+        };
+        let Some(slice) = content.get(span.start..span.end) else {
             imprecise.push((*span, origin.clone()));
+            continue;
+        };
+        if slice == old_name {
+            narrowed.push((file.clone(), *span, origin.clone()));
+            continue;
         }
+        if let Some(slash) = slice.rfind('/')
+            && slice[slash + 1..] == *old_name
+        {
+            let narrowed_span = Span {
+                start: span.start + slash + 1,
+                end: span.end,
+            };
+            narrowed.push((file.clone(), narrowed_span, origin.clone()));
+            continue;
+        }
+        imprecise.push((*span, origin.clone()));
     }
     if !imprecise.is_empty() {
         let (span, origin) = &imprecise[0];
+        let content = targets
+            .iter()
+            .find(|(_, target_span, target_origin)| target_span == span && target_origin == origin)
+            .and_then(|(file, _, _)| content_of(file).map(|content| (file, content)));
         diagnostics.push(
             op_error(
                 index,
@@ -940,18 +1041,21 @@ fn resolve_rename(
                     origin, span.start, span.end, old_name
                 ),
             )
-            .actual(text
-                .get(span.start..span.end)
-                .map(|slice| format!("'{}'", slice))
-                .unwrap_or_else(|| "<out of bounds>".to_owned()))
-            .help("macro-expanded references currently carry coarse invocation spans; expand the macro manually or use raw span operations"),
+            .actual(
+                content
+                    .and_then(|(_, content)| content.get(span.start..span.end))
+                    .map(|slice| format!("'{}'", slice))
+                    .unwrap_or_else(|| "<out of bounds>".to_owned()),
+            )
+            .help("macro-expanded references can carry coarse invocation spans; expand the macro manually or use raw span operations"),
         );
         return;
     }
 
-    for (span, _) in targets {
+    for (file, span, _) in narrowed {
         edits.push(ResolvedEdit {
             operation: index,
+            file,
             edit: TextEdit {
                 start: span.start,
                 end: span.end,
@@ -994,32 +1098,59 @@ fn unknown_id_diagnostic(index: usize, id: &str, top_level: &[TopLevelDefinition
 /// All edits are expressed against the original document. Any overlap between
 /// edits from different operations (or within one operation) makes the
 /// transaction ambiguous and is rejected wholesale.
-fn validate_edit_layout(edits: &[ResolvedEdit], text: &str, diagnostics: &mut Vec<Diagnostic>) {
-    let mut ordered = edits.to_vec();
-    ordered.sort_by_key(|resolved| (resolved.edit.start, resolved.edit.end));
-    for pair in ordered.windows(2) {
-        let first = &pair[0];
-        let second = &pair[1];
-        let overlap = first.edit.end > second.edit.start;
-        let coincident_inserts = first.edit.start == first.edit.end
-            && second.edit.start == second.edit.end
-            && first.edit.start == second.edit.start;
-        if overlap || coincident_inserts {
-            diagnostics.push(
-                Diagnostic::error(
-                    "PTH8005",
-                    format!(
-                        "edits from operations {} and {} overlap at bytes {}..{}",
-                        first.operation,
-                        second.operation,
-                        second.edit.start,
-                        first.edit.end.min(text.len())
-                    ),
-                    None,
-                )
-                .help("express the combined change as a single operation or non-overlapping spans"),
-            );
-            return;
+fn validate_edit_layout(
+    edits: &[ResolvedEdit],
+    path: &str,
+    text: &str,
+    foreign_files: &std::collections::HashMap<String, SourceFile>,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    // Overlap is only meaningful within one file: byte coordinates are
+    // per-file, so edits in different files can never collide.
+    let mut by_file: std::collections::BTreeMap<&str, Vec<&ResolvedEdit>> =
+        std::collections::BTreeMap::new();
+    for resolved in edits {
+        by_file
+            .entry(resolved.file.as_str())
+            .or_default()
+            .push(resolved);
+    }
+    for (file, file_edits) in &by_file {
+        let file_len = if *file == path {
+            text.len()
+        } else {
+            foreign_files
+                .get(*file)
+                .map(|source| source.text.len())
+                .unwrap_or(0)
+        };
+        let mut ordered = file_edits.clone();
+        ordered.sort_by_key(|resolved| (resolved.edit.start, resolved.edit.end));
+        for pair in ordered.windows(2) {
+            let first = &pair[0];
+            let second = &pair[1];
+            let overlap = first.edit.end > second.edit.start;
+            let coincident_inserts = first.edit.start == first.edit.end
+                && second.edit.start == second.edit.end
+                && first.edit.start == second.edit.start;
+            if overlap || coincident_inserts {
+                diagnostics.push(
+                    Diagnostic::error(
+                        "PTH8005",
+                        format!(
+                            "edits from operations {} and {} overlap at bytes {}..{} in {}",
+                            first.operation,
+                            second.operation,
+                            second.edit.start,
+                            first.edit.end.min(file_len),
+                            file
+                        ),
+                        None,
+                    )
+                    .help("express the combined change as a single operation or non-overlapping spans"),
+                );
+                return;
+            }
         }
     }
 }

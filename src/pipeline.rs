@@ -89,7 +89,22 @@ pub fn compile_project_path_with_overlay(
     path: &std::path::Path,
     overlay: Option<(&std::path::Path, &str)>,
 ) -> CompileResult {
-    let project = crate::project::load_project_with_overlay(path, overlay);
+    compile_project_with_overlays(
+        path,
+        overlay
+            .map(|(overlay_path, text)| (overlay_path.display().to_string(), text.to_owned()))
+            .into_iter()
+            .collect(),
+    )
+}
+
+/// Compile a project with several files overlaid in memory — multi-file
+/// patch verification.
+pub fn compile_project_with_overlays(
+    path: &std::path::Path,
+    overlays: std::collections::HashMap<String, String>,
+) -> CompileResult {
+    let project = crate::project::load_project_with_overlays(path, overlays);
     let files = project.files();
     let mut diagnostics = Vec::new();
     for module in &project.modules {

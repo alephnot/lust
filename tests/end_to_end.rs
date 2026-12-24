@@ -1032,16 +1032,19 @@ fn inspect_ids_are_qualified_across_modules() {
 }
 
 #[test]
-fn cross_file_rename_is_refused_precisely() {
+fn rename_of_unknown_id_is_refused_without_writes() {
     let temp = tempfile::tempdir().unwrap();
     let main = write_module_project(
         temp.path(),
         "(defn pub helper ((a i64)) i64\n  (+ a 1))\n",
         "(mod geometry)\n\n(defn main () unit\n  (println (geometry/helper 41)))\n",
     );
-    let patch = r#"{"schemaVersion": 1, "operations": [{"op": "rename", "id": "function/geometry/helper", "newName": "assist"}]}"#;
+    let original = fs::read_to_string(&main).unwrap();
     let patch_path = temp.path().join("patch.json");
-    write(&patch_path, patch);
+    write(
+        &patch_path,
+        r#"{"schemaVersion": 1, "operations": [{"op": "rename", "id": "function/geometry/nonexistent", "newName": "assist"}]}"#,
+    );
     let output = run_pth(
         &[
             "patch",
@@ -1059,15 +1062,11 @@ fn cross_file_rename_is_refused_precisely() {
             .as_array()
             .unwrap()
             .iter()
-            .any(|d| d["code"] == "PTH8012"),
-        "expected PTH8012 cross-file refusal: {}",
+            .any(|d| d["code"] == "PTH8006"),
+        "expected PTH8006 unknown id: {}",
         serde_json::to_string_pretty(&json["diagnostics"]).unwrap()
     );
-    // Nothing was written.
-    assert_eq!(
-        fs::read_to_string(&main).unwrap(),
-        "(mod geometry)\n\n(defn main () unit\n  (println (geometry/helper 41)))\n"
-    );
+    assert_eq!(fs::read_to_string(&main).unwrap(), original);
 }
 
 #[test]
@@ -1204,5 +1203,235 @@ fn module_files_check_standalone_as_libraries() {
             .any(|d| d["code"] == "PTH2014"),
         "build requires main: {}",
         serde_json::to_string_pretty(&json["diagnostics"]).unwrap()
+    );
+}
+
+#[test]
+fn cross_file_rename_rewrites_project_atomically() {
+    let temp = tempfile::tempdir().unwrap();
+    let main = write_module_project(
+        temp.path(),
+        "(defn pub helper ((a i64)) i64\n  (+ a 1))\n\n(defn pub use-helper ((x i64)) i64\n  (helper x))\n",
+        "(mod geometry)\n\n(defn main () unit\n  (println (geometry/helper 41))\n  (println (geometry/use-helper 1)))\n",
+    );
+    let patch_path = temp.path().join("patch.json");
+    write(
+        &patch_path,
+        r#"{"schemaVersion": 1, "operations": [{"op": "rename", "id": "function/geometry/helper", "newName": "assist"}]}"#,
+    );
+    let output = run_pth(
+        &[
+            "patch",
+            main.to_str().unwrap(),
+            "--ops",
+            patch_path.to_str().unwrap(),
+            "--json",
+        ],
+        temp.path(),
+    );
+    let json = json_stdout(&output);
+    assert!(
+        json["ok"] == true,
+        "patch succeeds: {}",
+        serde_json::to_string_pretty(&json["diagnostics"]).unwrap()
+    );
+    assert_eq!(json["written"], true);
+    let files_written: Vec<&str> = json["filesWritten"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f.as_str().unwrap())
+        .collect();
+    assert_eq!(
+        files_written.len(),
+        2,
+        "both files written: {:?}",
+        files_written
+    );
+
+    // Qualified reference narrows to the final segment; bare same-module
+    // reference and the definition itself rewrite too.
+    let main_text = fs::read_to_string(&main).unwrap();
+    let geometry_text = fs::read_to_string(temp.path().join("geometry.pth")).unwrap();
+    assert!(
+        main_text.contains("(geometry/assist 41)"),
+        "main: {}",
+        main_text
+    );
+    assert!(
+        geometry_text.contains("(defn pub assist"),
+        "geometry: {}",
+        geometry_text
+    );
+    assert!(
+        geometry_text.contains("(assist x)"),
+        "geometry: {}",
+        geometry_text
+    );
+    assert!(!main_text.contains("helper") || main_text.contains("use-helper"));
+
+    // And the rewritten project compiles and runs correctly.
+    let output = run_pth(&["run", main.to_str().unwrap(), "--json"], temp.path());
+    let json = json_stdout(&output);
+    assert_eq!(json["stdout"], "42\n2\n");
+}
+
+#[test]
+fn cross_file_type_rename_follows_fields_and_annotations() {
+    let temp = tempfile::tempdir().unwrap();
+    let main = write_module_project(
+        temp.path(),
+        "(defstruct pub Point (x f64) (y f64))\n\n(defn pub get-x ((p Point)) f64\n  (field p x))\n",
+        "(mod geometry)\n\n(defn main () unit\n  (let ((p geometry/Point (make geometry/Point (x 3.0) (y 4.0))))\n    (println (geometry/get-x p))))\n",
+    );
+    let patch_path = temp.path().join("patch.json");
+    write(
+        &patch_path,
+        r#"{"schemaVersion": 1, "operations": [{"op": "rename", "id": "struct/geometry/Point", "newName": "Vec2"}]}"#,
+    );
+    let output = run_pth(
+        &[
+            "patch",
+            main.to_str().unwrap(),
+            "--ops",
+            patch_path.to_str().unwrap(),
+            "--json",
+        ],
+        temp.path(),
+    );
+    let json = json_stdout(&output);
+    assert!(
+        json["ok"] == true,
+        "type rename succeeds: {}",
+        serde_json::to_string_pretty(&json["diagnostics"]).unwrap()
+    );
+    let main_text = fs::read_to_string(&main).unwrap();
+    let geometry_text = fs::read_to_string(temp.path().join("geometry.pth")).unwrap();
+    assert!(main_text.contains("geometry/Vec2"), "main: {}", main_text);
+    assert!(
+        geometry_text.contains("(defstruct pub Vec2"),
+        "geometry: {}",
+        geometry_text
+    );
+    assert!(
+        geometry_text.contains("((p Vec2))"),
+        "geometry: {}",
+        geometry_text
+    );
+
+    let output = run_pth(&["run", main.to_str().unwrap(), "--json"], temp.path());
+    let json = json_stdout(&output);
+    assert_eq!(json["stdout"], "3\n");
+}
+
+#[test]
+fn failed_multi_file_write_rolls_back_exactly() {
+    let temp = tempfile::tempdir().unwrap();
+    let main = write_module_project(
+        temp.path(),
+        "(defn pub helper ((a i64)) i64\n  (+ a 1))\n",
+        "(mod geometry)\n\n(defn main () unit\n  (println (geometry/helper 41)))\n",
+    );
+    let geometry = temp.path().join("geometry.pth");
+    let original_main = fs::read_to_string(&main).unwrap();
+    let original_geometry = fs::read_to_string(&geometry).unwrap();
+
+    // Make the foreign file unwritable: the transaction must fail there and
+    // roll back the primary file it already wrote.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&geometry, fs::Permissions::from_mode(0o444)).unwrap();
+    }
+    let patch_path = temp.path().join("patch.json");
+    write(
+        &patch_path,
+        r#"{"schemaVersion": 1, "operations": [{"op": "rename", "id": "function/geometry/helper", "newName": "assist"}]}"#,
+    );
+    let output = run_pth(
+        &[
+            "patch",
+            main.to_str().unwrap(),
+            "--ops",
+            patch_path.to_str().unwrap(),
+            "--json",
+        ],
+        temp.path(),
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&geometry, fs::Permissions::from_mode(0o644)).unwrap();
+    }
+    let json = json_stdout(&output);
+    assert_eq!(json["written"], false);
+    assert!(
+        json["diagnostics"].as_array().unwrap().iter().any(
+            |d| d["code"] == "PTH0001" || d["message"].as_str().unwrap_or("").contains("write")
+        ),
+        "write failure reported: {}",
+        serde_json::to_string_pretty(&json["diagnostics"]).unwrap()
+    );
+    assert_eq!(
+        fs::read_to_string(&main).unwrap(),
+        original_main,
+        "primary file rolled back exactly"
+    );
+    assert_eq!(
+        fs::read_to_string(&geometry).unwrap(),
+        original_geometry,
+        "foreign file untouched"
+    );
+}
+
+#[test]
+fn cross_file_rename_dry_run_reports_all_files() {
+    let temp = tempfile::tempdir().unwrap();
+    let main = write_module_project(
+        temp.path(),
+        "(defn pub helper ((a i64)) i64\n  (+ a 1))\n",
+        "(mod geometry)\n\n(defn main () unit\n  (println (geometry/helper 41)))\n",
+    );
+    let patch_path = temp.path().join("patch.json");
+    write(
+        &patch_path,
+        r#"{"schemaVersion": 1, "operations": [{"op": "rename", "id": "function/geometry/helper", "newName": "assist"}]}"#,
+    );
+    let output = run_pth(
+        &[
+            "patch",
+            main.to_str().unwrap(),
+            "--ops",
+            patch_path.to_str().unwrap(),
+            "--dry-run",
+            "--json",
+        ],
+        temp.path(),
+    );
+    let json = json_stdout(&output);
+    assert_eq!(json["ok"], true);
+    let patched_files = json["patchedFiles"]
+        .as_array()
+        .expect("patchedFiles present");
+    assert_eq!(patched_files.len(), 2);
+    assert!(
+        patched_files.iter().any(|f| f["patchedSource"]
+            .as_str()
+            .unwrap()
+            .contains("(geometry/assist 41)")),
+        "primary patched content in dry-run"
+    );
+    assert!(
+        patched_files.iter().any(|f| f["patchedSource"]
+            .as_str()
+            .unwrap()
+            .contains("(defn pub assist")),
+        "foreign patched content in dry-run"
+    );
+    // Nothing written in dry-run.
+    assert!(
+        fs::read_to_string(&main)
+            .unwrap()
+            .contains("geometry/helper")
     );
 }

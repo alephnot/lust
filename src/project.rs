@@ -52,11 +52,21 @@ pub fn load_project(path: &Path) -> Project {
 /// Load the graph with one file's content supplied from memory instead of
 /// disk. Patch verification uses this to type-check edits before writing.
 pub fn load_project_with_overlay(path: &Path, overlay: Option<(&Path, &str)>) -> Project {
+    let overlays: HashMap<String, String> = overlay
+        .map(|(overlay_path, text)| (overlay_path.display().to_string(), text.to_owned()))
+        .into_iter()
+        .collect();
+    load_project_with_overlays(path, overlays)
+}
+
+/// Load the graph with several files' contents supplied from memory.
+/// Multi-file patch verification uses this to type-check a cross-file
+/// transaction before writing any of it.
+pub fn load_project_with_overlays(path: &Path, overlays: HashMap<String, String>) -> Project {
     let mut loader = Loader {
         modules: Vec::new(),
         indices: HashMap::new(),
-        overlay: overlay
-            .map(|(overlay_path, text)| (overlay_path.display().to_string(), text.to_owned())),
+        overlay: overlays,
     };
     loader.load(path, None);
     Project {
@@ -69,7 +79,7 @@ struct Loader {
     modules: Vec<ModuleUnit>,
     /// Module name → index, for deduplication and cycle cutting.
     indices: HashMap<String, usize>,
-    overlay: Option<(String, String)>,
+    overlay: HashMap<String, String>,
 }
 
 impl Loader {
@@ -95,11 +105,7 @@ impl Loader {
             diagnostics: Vec::new(),
         });
 
-        let overlaid = self
-            .overlay
-            .as_ref()
-            .filter(|(overlay_path, _)| overlay_path == &path.display().to_string())
-            .map(|(_, text)| text.clone());
+        let overlaid = self.overlay.get(&path.display().to_string()).cloned();
         let text = match overlaid.or_else(|| std::fs::read_to_string(path).ok()) {
             Some(text) => text,
             None => {

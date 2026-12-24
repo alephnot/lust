@@ -658,6 +658,7 @@ fn patch_execute(
                 .iter()
                 .map(|resolved| json!({
                     "operation": resolved.operation,
+                    "file": resolved.file,
                     "startByte": resolved.edit.start,
                     "endByte": resolved.edit.end,
                     "replacement": resolved.edit.replacement,
@@ -718,15 +719,81 @@ fn patch_execute(
     let blocked = require_clean && !verification_ok;
     let mut written = false;
     let mut write_diagnostic = None;
-    if !dry_run
-        && !blocked
-        && let Err(error) = fs::write(file, &patched_text)
-    {
-        write_diagnostic = Some(io_diagnostic(file, "write patched source", &error));
-    } else if !dry_run && !blocked {
-        written = true;
+    let mut files_written: Vec<String> = Vec::new();
+    if !dry_run && !blocked {
+        // Multi-file transaction: every file is re-read immediately before
+        // writing and compared against the content resolution used. A file
+        // that changed underneath the patch refuses the whole transaction —
+        // partial application would leave the project inconsistent.
+        let mut stale = Vec::new();
+        for patched_file in &outcome.patched_files {
+            let on_disk = fs::read_to_string(&patched_file.path).ok();
+            if on_disk.as_deref() != Some(patched_file.original_text.as_str()) {
+                stale.push(patched_file.path.clone());
+            }
+        }
+        if !stale.is_empty() {
+            write_diagnostic = Some(
+                Diagnostic::error(
+                    "PTH8013",
+                    format!(
+                        "write refused: {} changed since the patch was resolved",
+                        stale.join(", ")
+                    ),
+                    None,
+                )
+                .help("re-read the project, recompute the patch, and retry the transaction"),
+            );
+        } else {
+            let mut io_failure = None;
+            let mut failed_path = String::new();
+            for patched_file in &outcome.patched_files {
+                if let Err(error) = fs::write(&patched_file.path, &patched_file.patched_text) {
+                    io_failure = Some(io_diagnostic(
+                        Path::new(&patched_file.path),
+                        "write patched source",
+                        &error,
+                    ));
+                    failed_path = patched_file.path.clone();
+                    break;
+                }
+                files_written.push(patched_file.path.clone());
+            }
+            if let Some(failure) = io_failure {
+                // Roll back: resolution captured every file's original
+                // content, so already-written files can be restored exactly.
+                // A transaction either lands whole or not at all.
+                let mut rollback_failures = Vec::new();
+                for written_path in &files_written {
+                    if let Some(original) = outcome
+                        .patched_files
+                        .iter()
+                        .find(|patched_file| &patched_file.path == written_path)
+                        && let Err(error) = fs::write(written_path, &original.original_text)
+                    {
+                        rollback_failures.push(format!("{}: {}", written_path, error));
+                    }
+                }
+                files_written.clear();
+                write_diagnostic = Some(if rollback_failures.is_empty() {
+                    failure.help(format!(
+                        "write at {} failed; the transaction was rolled back and no files were modified",
+                        failed_path
+                    ))
+                } else {
+                    failure.help(format!(
+                        "write at {} failed and rollback itself failed for {}; manual repair required",
+                        failed_path,
+                        rollback_failures.join(", ")
+                    ))
+                });
+            } else {
+                written = true;
+            }
+        }
     }
     extra.insert("written".to_owned(), json!(written));
+    extra.insert("filesWritten".to_owned(), json!(files_written));
     if blocked {
         extra.insert(
             "writeBlocked".to_owned(),
@@ -735,6 +802,37 @@ fn patch_execute(
     }
     if dry_run {
         extra.insert("patchedSource".to_owned(), json!(patched_text));
+        if outcome.patched_files.len() > 1 {
+            extra.insert(
+                "patchedFiles".to_owned(),
+                json!(
+                    outcome
+                        .patched_files
+                        .iter()
+                        .map(|patched_file| json!({
+                            "path": patched_file.path,
+                            "patchedSource": patched_file.patched_text,
+                            "patchedSha256": patched_file.patched_sha256,
+                        }))
+                        .collect::<Vec<_>>()
+                ),
+            );
+        }
+    }
+    if outcome.patched_files.len() > 1 {
+        extra.insert(
+            "patchedHashes".to_owned(),
+            json!(
+                outcome
+                    .patched_files
+                    .iter()
+                    .map(|patched_file| json!({
+                        "path": patched_file.path,
+                        "patchedSha256": patched_file.patched_sha256,
+                    }))
+                    .collect::<Vec<_>>()
+            ),
+        );
     }
     let mut diagnostics = compile.diagnostics.clone();
     if let Some(diagnostic) = write_diagnostic.clone() {
