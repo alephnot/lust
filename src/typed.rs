@@ -53,6 +53,7 @@ pub struct CheckedVariantField {
 #[derive(Clone, Debug)]
 pub struct CheckedFunction {
     pub name: String,
+    pub name_span: Span,
     pub type_params: Vec<CheckedTypeParam>,
     pub params: Vec<CheckedParam>,
     pub return_type: Type,
@@ -187,6 +188,7 @@ pub enum TypedExprKind {
     Return(Option<Box<TypedExpr>>),
     Call {
         function: String,
+        name_span: Span,
         args: Vec<TypedExpr>,
     },
     Binary {

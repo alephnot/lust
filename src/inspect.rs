@@ -13,6 +13,8 @@ pub struct DefinitionInfo {
     pub owner: Option<String>,
     pub signature: Option<String>,
     pub span: Span,
+    /// Exact span of the identifier token when it is known precisely.
+    pub name_span: Option<Span>,
 }
 
 #[derive(Clone, Debug)]
@@ -53,6 +55,7 @@ pub fn inspect_program(program: &CheckedProgram) -> Inspection {
                     .join(" ")
             )),
             span: struct_def.span,
+            name_span: None,
         });
         for field in &struct_def.fields {
             inspection.definitions.push(DefinitionInfo {
@@ -62,6 +65,7 @@ pub fn inspect_program(program: &CheckedProgram) -> Inspection {
                 owner: Some(struct_id.clone()),
                 signature: Some(field.ty.to_string()),
                 span: field.span,
+                name_span: None,
             });
         }
     }
@@ -83,6 +87,7 @@ pub fn inspect_program(program: &CheckedProgram) -> Inspection {
                     .join(" | ")
             )),
             span: enum_def.span,
+            name_span: None,
         });
         for variant in &enum_def.variants {
             inspection.definitions.push(DefinitionInfo {
@@ -99,6 +104,7 @@ pub fn inspect_program(program: &CheckedProgram) -> Inspection {
                         .join(" "),
                 ),
                 span: variant.span,
+                name_span: None,
             });
         }
     }
@@ -128,6 +134,7 @@ pub fn inspect_program(program: &CheckedProgram) -> Inspection {
             owner: None,
             signature: Some(signature),
             span: function.span,
+            name_span: Some(function.name_span),
         });
         let mut scopes = ScopeStack::default();
         scopes.push();
@@ -140,6 +147,7 @@ pub fn inspect_program(program: &CheckedProgram) -> Inspection {
                 owner: Some(function_id.clone()),
                 signature: Some(param.ty.to_string()),
                 span: param.span,
+                name_span: Some(param.name_span),
             });
             scopes.insert(param.name.clone(), id);
         }
@@ -265,6 +273,7 @@ fn inspect_expr(
                 owner: Some(owner.to_owned()),
                 signature: Some(binding_type.to_string()),
                 span: *binding_span,
+                name_span: Some(*binding_span),
             });
             scopes.insert(binding.clone(), id);
             inspect_expr(body, owner, scopes, inspection);
@@ -275,14 +284,18 @@ fn inspect_expr(
                 inspect_expr(value, owner, scopes, inspection);
             }
         }
-        TypedExprKind::Call { function, args } => {
+        TypedExprKind::Call {
+            function,
+            name_span,
+            args,
+        } => {
             inspection.references.push(ReferenceInfo {
                 kind: "call",
                 name: function.clone(),
                 target: Some(format!("function/{}", function)),
                 owner: owner.to_owned(),
                 ty: expression.ty.to_string(),
-                span: expression.span,
+                span: *name_span,
             });
             for argument in args {
                 inspect_expr(argument, owner, scopes, inspection);
@@ -376,6 +389,7 @@ fn inspect_pattern(
                 owner: Some(owner.to_owned()),
                 signature: Some(binding.ty.to_string()),
                 span: binding.span,
+                name_span: Some(binding.span),
             });
             scopes.insert(binding.name.clone(), id);
         }
@@ -402,6 +416,7 @@ fn inspect_binding(
         owner: Some(owner.to_owned()),
         signature: Some(binding.ty.to_string()),
         span: binding.span,
+        name_span: Some(binding.name_span),
     });
     scopes.insert(binding.name.clone(), id);
 }
@@ -443,6 +458,7 @@ pub fn inspection_json(source: &SourceFile, inspection: &Inspection) -> Value {
                 "owner": definition.owner,
                 "signature": definition.signature,
                 "span": span_json(source, definition.span),
+                "nameSpan": definition.name_span.map(|span| span_json(source, span)),
             })
         }).collect::<Vec<_>>(),
         "references": inspection.references.iter().map(|reference| {

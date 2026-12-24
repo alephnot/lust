@@ -27,6 +27,8 @@ The examples in `examples/` compile and run. Implemented language features inclu
 - canonical formatting
 - native binaries through `rustc`
 
+The agent-facing tooling adds: a transactional patch API (byte-exact span operations, whole-definition operations, graph-aware rename with shadowing-correct references) and an MCP stdio server exposing every compiler surface as tools.
+
 Example:
 
 ```lisp
@@ -91,11 +93,11 @@ Diagnostics have stable `PTH....` codes, source spans in both byte and line/colu
 The agent loop is deliberately explicit:
 
 1. `pth check file.pth --json` obtains normalized frontend and rustc diagnostics.
-2. `pth inspect file.pth --json` obtains resolved definitions and references.
-3. `pth expand file.pth` inspects macro expansion without guessing what a macro did.
-4. `pth fix file.pth --dry-run --json` previews mechanical repairs.
-5. A manual-review rustc repair can be selected with `--fix-id`, or all first-choice reviewed repairs can be applied with `--apply-reviewed`.
-6. `fix` re-verifies the repaired virtual source and reports `verificationOk`.
+2. `pth inspect file.pth --json` obtains resolved definitions and references with token-exact spans.
+3. `pth patch` applies transactional edits — byte-exact span operations, whole-definition operations, and graph-aware rename — against original-document coordinates, then recompiles and reports `verificationOk`. Optional `baseSha256` chaining prevents silently clobbering concurrent edits.
+4. `pth mcp` serves all compiler surfaces as MCP tools over stdio for direct agent-harness integration.
+5. `pth expand file.pth` inspects macro expansion without guessing what a macro did.
+6. `pth fix file.pth --dry-run --json` previews mechanical repairs; `fix` re-verifies the repaired virtual source and reports `verificationOk`.
 
 A key detail: backend suggestions are translated back to Parenthium rather than copied blindly. Rust's postfix `.clone()` suggestion becomes surface syntax `(clone value)` before it is applied.
 
@@ -111,6 +113,8 @@ A key detail: backend suggestions are translated back to Parenthium rather than 
 | `pth fmt FILE [--check] [--write] [--json]` | canonical formatting |
 | `pth fix FILE [--dry-run] [--fix-id ID] [--apply-reviewed] [--json]` | structured repair and verification |
 | `pth inspect FILE [--json]` | resolved symbol/reference graph |
+| `pth patch FILE [--ops PATCH.json] [--dry-run] [--require-clean] [--json]` | transactional exact edits: spans, definitions, graph-aware rename |
+| `pth mcp` | serve compiler tools over Model Context Protocol stdio |
 | `pth guide [--json]` | embedded versioned language guide |
 
 `pth guide --json` is the most compact way for an agent to discover the implemented grammar without reading the compiler.
@@ -150,7 +154,7 @@ Compilation speed inherits Rust compile times. The frontend itself is small, but
 - no trait bounds, closures, modules, or user-visible lifetime syntax yet; generic inference is deliberately local
 - reading with `at` requires copyable element types; non-copy reads use `at-ref` plus explicit `clone`
 - formatter preserves top-level and trailing comments, but not comments inside forms yet
-- generated-code source mapping is good enough for the examples and tests, but exact macro provenance remains unfinished
+- generated-code source mapping is good enough for the examples and tests, but exact macro provenance remains unfinished; consequently graph-aware rename refuses references produced inside macro expansion rather than risking corruption
 - “ultra fast” is a credible performance model, not yet a validated benchmark claim
 
 ## Repository layout
@@ -189,8 +193,8 @@ for f in examples/*.pth; do cargo run --quiet -- check "$f" >/dev/null || exit 1
 
 Highest-value next steps:
 
-1. macro expansion provenance (invocation/template span pairs)
-2. exact AST/graph patch API and MCP server
+1. macro expansion provenance (invocation/template span pairs) — also unblocks rename inside macro-using code
+2. type-level rename and struct/field references in the inspect graph
 3. inside-form comment preservation in the formatter
 4. modules and separate compilation
 5. trait bounds and richer generic inference

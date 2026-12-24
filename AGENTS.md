@@ -42,4 +42,6 @@ for f in examples/*.pth; do cargo run --quiet -- check "$f" >/dev/null || exit 1
 - modules/traits/closures/explicit lifetimes are absent; initial generics support type parameters on structs/enums/functions with local inference, but no trait bounds or higher-kinded parameters
 - named struct/enum definitions intentionally reject direct reference-typed fields with `PTH2017` until lifetimes exist; references can instantiate generic type arguments when rustc can track them
 - direct nominal type recursion is rejected with `PTH2018`; recursion must cross vector indirection in v0
-- `src/main.rs` contains most CLI orchestration and is due for modularization as the protocol grows
+- `src/main.rs` contains most CLI orchestration and is due for modularization as the protocol grows; `src/mcp_server.rs` is a bin-crate module sharing its helpers, and the patch engine itself lives in the library at `src/patch.rs`
+- graph-aware rename verifies every rewrite target slices exactly to the old symbol; macro-expanded references fail this check in v0 because expansion retargets spans to invocation sites, so rename refuses rather than corrupting source
+- patch operations all address original-document byte coordinates and apply atomically; see SPEC.md "Patch transactions" before touching `src/patch.rs`

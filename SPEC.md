@@ -318,8 +318,57 @@ Rust postfix suggestions are not inserted literally into Lisp source. In particu
 - definitions with stable intra-file ids such as `function/fib`, `function/fib/param/n`, and `function/main/local/x@123`
 - references classified as `read`, `write`, or `call`
 - owner ids, target ids, inferred/static types, and exact spans
+- `nameSpan` on definitions: the exact identifier token, precise enough for graph-aware rename; call references likewise span exactly the callee symbol
 
 Ids are stable within one inspected file revision, but they are not yet content hashes and should not be treated as globally durable across edits.
+
+## Patch transactions
+
+`pth patch FILE [--ops PATCH.json|-] [--dry-run] [--require-clean] [--frontend-only] [--json]` applies a versioned JSON patch document atomically. With `--ops` omitted the document is read from stdin; `pth mcp` exposes the same engine as the `patch` tool.
+
+```json
+{
+  "schemaVersion": 1,
+  "baseSha256": "optional hex digest of current content",
+  "operations": [
+    {"op": "replace", "span": {"startByte": 10, "endByte": 42}, "text": "(+ x 1)"},
+    {"op": "insert", "atByte": 100, "text": "..."},
+    {"op": "delete", "span": {"startByte": 5, "endByte": 9}},
+    {"op": "insert-definition", "text": "(defn foo () unit pass)", "after": "function/main"},
+    {"op": "replace-definition", "id": "function/foo", "text": "(defn foo () unit pass)"},
+    {"op": "delete-definition", "id": "function/foo"},
+    {"op": "rename", "id": "function/foo", "newName": "bar"}
+  ]
+}
+```
+
+Semantics:
+
+- every byte span addresses the **original** document; operations never see each other's effects
+- edits are lowered to byte edits, validated pairwise for overlap, and applied atomically — a patch is all-or-nothing
+- overlapping edits (including coincident inserts from two operations) are rejected with `PTH8005`
+- `baseSha256` is optimistic concurrency control: when present and the file's current digest differs, the patch is rejected with `PTH8002`; chain transactions by feeding each response's `patchedSha256` into the next `baseSha256`
+- the patched source is recompiled through the frontend and rustc (unless `--frontend-only`), and the response carries the resulting diagnostics plus `verificationOk`
+- writing is the default once operations apply; `--dry-run` validates and returns `patchedSource` without writing; `--require-clean` refuses to write when error diagnostics remain
+
+Graph-aware operations:
+
+- definition ids follow inspect's scheme: `function/<name>`, `struct/<Name>`, `enum/<Name>`, `macro/<name>`, resolved against the parsed surface syntax so they work even when the program does not type-check
+- `insert-definition` adds blank-line separation automatically; position defaults to end of file, or use `before`/`after` with a definition id
+- `delete-definition` consumes separation whitespace so the result stays conventionally formatted
+- `rename` rewrites the definition token and every reference whose resolved inspect target is the id — shadowing is respected because resolution is scope-aware. Renameable kinds: functions, parameters, local/match/for bindings. Type-level rename (structs, enums, fields, variants) is rejected with `PTH8007` until type-annotation span tracking exists.
+- rename is **self-verifying**: every rewrite target must slice exactly to the old symbol text. Macro expansion currently retargets spans to the invocation site, so a reference produced by expansion fails this check and the rename is refused with `PTH8008` rather than silently corrupting source
+- rename requires a frontend-clean original (`PTH8011` otherwise); definition operations require only a parse-clean original; raw span operations tolerate any content
+
+Patch diagnostics use the `PTH8xxx` range: `PTH8001` malformed document, `PTH8002` base hash mismatch, `PTH8003` unknown operation, `PTH8004` span out of bounds/inverted/mid-character, `PTH8005` overlapping edits, `PTH8006` unknown definition id, `PTH8007` unrenameable definition kind, `PTH8008` imprecise (macro-coarsened) reference span, `PTH8009` invalid replacement identifier, `PTH8010` conflicting operation arguments, `PTH8011` graph/definitions unavailable.
+
+## MCP server
+
+`pth mcp` runs a Model Context Protocol server over the stdio binding: newline-delimited JSON-RPC 2.0, one message per line, no embedded newlines, nothing but protocol messages on stdout. Protocol version `2025-06-18`. EOF on stdin shuts the server down; the server is sequential.
+
+Tools: `check`, `inspect`, `expand`, `run`, `patch`, `fmt`, `guide`. Every tool returns the same versioned envelope as the corresponding CLI command, both as serialized text content and as `structuredContent`. Tool-level failures (compile errors, invalid patches) are reported inside results with `isError: true` — never as JSON-RPC protocol errors — so calling agents can read diagnostics and self-correct. The `patch` tool takes `operations` and `baseSha256` directly as arguments rather than a document file.
+
+`run`/`build` artifacts are written under `target/pth` of the server's working directory, matching CLI behavior.
 
 ## Canonical formatting
 

@@ -485,3 +485,250 @@ fn inspect_reports_generic_signatures_and_instantiated_types() {
         json["definitions"]
     );
 }
+
+#[test]
+fn patch_cli_renames_and_verifies() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("patch.pth");
+    write(
+        &source,
+        "(defn helper ((x i64)) i64 (+ x 1))\n\n(defn main () unit\n  (println (helper 2)))\n",
+    );
+    let patch = r#"{"schemaVersion": 1, "operations": [
+        {"op": "rename", "id": "function/helper", "newName": "assist"}
+    ]}"#;
+    let mut child = Command::new(env!("CARGO_BIN_EXE_parenthium"))
+        .args(["patch", source.to_str().unwrap(), "--json"])
+        .current_dir(temp.path())
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .expect("patch spawns");
+    use std::io::Write as _;
+    child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(patch.as_bytes())
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let json = json_stdout(&output);
+    assert_eq!(json["ok"], true);
+    assert_eq!(json["written"], true);
+    assert_eq!(json["verificationOk"], true);
+    assert_eq!(json["appliedOperations"], 1);
+    let patched = fs::read_to_string(&source).unwrap();
+    assert!(patched.contains("(defn assist"));
+    assert!(patched.contains("(assist 2)"));
+    // The patchedSha256 enables chained transactions.
+    assert!(json["patchedSha256"].as_str().unwrap().len() == 64);
+}
+
+#[test]
+fn patch_cli_dry_run_does_not_write() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("dry.pth");
+    let original = "(defn main () unit\n  (println 1))\n";
+    write(&source, original);
+    let patch = r#"{"schemaVersion": 1, "operations": [
+        {"op": "insert-definition", "text": "(defn extra () unit pass)"}
+    ]}"#;
+    let mut child = Command::new(env!("CARGO_BIN_EXE_parenthium"))
+        .args(["patch", source.to_str().unwrap(), "--dry-run", "--json"])
+        .current_dir(temp.path())
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .expect("patch spawns");
+    use std::io::Write as _;
+    child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(patch.as_bytes())
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    let json = json_stdout(&output);
+    assert_eq!(json["ok"], true);
+    assert_eq!(json["written"], false);
+    assert!(
+        json["patchedSource"]
+            .as_str()
+            .unwrap()
+            .contains("(defn extra () unit pass)")
+    );
+    assert_eq!(fs::read_to_string(&source).unwrap(), original);
+}
+
+#[test]
+fn patch_cli_rejects_stale_base_hash() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("stale.pth");
+    write(&source, "(defn main () unit pass)\n");
+    let patch = r#"{"schemaVersion": 1, "baseSha256": "0000", "operations": [
+        {"op": "delete", "span": {"startByte": 0, "endByte": 1}}
+    ]}"#;
+    let mut child = Command::new(env!("CARGO_BIN_EXE_parenthium"))
+        .args(["patch", source.to_str().unwrap(), "--json"])
+        .current_dir(temp.path())
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .expect("patch spawns");
+    use std::io::Write as _;
+    child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(patch.as_bytes())
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(!output.status.success());
+    let json = json_stdout(&output);
+    assert!(
+        json["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|diagnostic| diagnostic["code"] == "PTH8002")
+    );
+}
+
+/// Drive a full MCP session over newline-delimited JSON-RPC: initialize,
+/// list tools, check, patch, and verify the transactional response.
+#[test]
+fn mcp_session_serves_compiler_tools() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("mcp.pth");
+    write(
+        &source,
+        "(defn helper ((x i64)) i64 (+ x 1))\n\n(defn main () unit\n  (println (helper 2)))\n",
+    );
+    let mut child = Command::new(env!("CARGO_BIN_EXE_parenthium"))
+        .arg("mcp")
+        .current_dir(temp.path())
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .expect("mcp server spawns");
+    let path = source.display().to_string();
+    let check_call = format!(
+        r#"{{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{{"name":"check","arguments":{{"path":"{}"}}}}}}"#,
+        path
+    );
+    let patch_call = format!(
+        r#"{{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{{"name":"patch","arguments":{{"path":"{}","operations":[{{"op":"rename","id":"function/helper","newName":"assist"}}]}}}}}}"#,
+        path
+    );
+    let session = format!(
+        "{}\n{}\n{}\n{}\n{}\n",
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"0"}}}"#,
+        r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+        r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#,
+        check_call,
+        patch_call,
+    );
+    use std::io::Write as _;
+    {
+        let stdin = child.stdin.as_mut().unwrap();
+        stdin.write_all(session.as_bytes()).unwrap();
+        // Closing stdin is the MCP shutdown signal.
+        drop(child.stdin.take());
+    }
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let responses: Vec<Value> = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("each line is a JSON-RPC message"))
+        .collect();
+    assert_eq!(responses.len(), 4, "{:?}", responses);
+
+    let initialize = &responses[0];
+    assert_eq!(initialize["id"], 1);
+    assert_eq!(initialize["result"]["protocolVersion"], "2025-06-18");
+    assert_eq!(initialize["result"]["serverInfo"]["name"], "parenthium");
+
+    let tools = &responses[1];
+    let names: Vec<&str> = tools["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| tool["name"].as_str().unwrap())
+        .collect();
+    for expected in ["check", "inspect", "expand", "run", "patch", "fmt", "guide"] {
+        assert!(names.contains(&expected), "missing tool {}", expected);
+    }
+
+    let check = &responses[2];
+    assert_eq!(check["id"], 3);
+    assert_eq!(check["result"]["structuredContent"]["ok"], true);
+    assert_eq!(check["result"]["isError"], false);
+
+    let patch = &responses[3];
+    assert_eq!(patch["id"], 4);
+    assert_eq!(patch["result"]["structuredContent"]["ok"], true);
+    assert_eq!(patch["result"]["structuredContent"]["written"], true);
+    assert_eq!(patch["result"]["structuredContent"]["verificationOk"], true);
+    // Every response is one line with no embedded newlines, per the MCP
+    // stdio framing rules.
+    assert!(
+        String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .all(|line| !line.is_empty())
+    );
+    let patched = fs::read_to_string(&source).unwrap();
+    assert!(patched.contains("(defn assist"));
+}
+
+#[test]
+fn mcp_reports_tool_errors_inside_results() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("broken.pth");
+    write(&source, "(defn main () unit\n  (undefined-fn))\n");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_parenthium"))
+        .arg("mcp")
+        .current_dir(temp.path())
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .expect("mcp server spawns");
+    let check_call = format!(
+        r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"check","arguments":{{"path":"{}"}}}}}}"#,
+        source.display()
+    );
+    let session = format!("{}\n", check_call);
+    use std::io::Write as _;
+    {
+        let stdin = child.stdin.as_mut().unwrap();
+        stdin.write_all(session.as_bytes()).unwrap();
+        drop(child.stdin.take());
+    }
+    let output = child.wait_with_output().unwrap();
+    let response: Value = serde_json::from_slice(
+        String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .next()
+            .unwrap()
+            .as_bytes(),
+    )
+    .unwrap();
+    // Tool-level failures arrive as isError results, not JSON-RPC errors, so
+    // the calling agent can read diagnostics and self-correct.
+    assert_eq!(response["result"]["isError"], true);
+    assert!(
+        response["result"]["structuredContent"]["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|diagnostic| diagnostic["code"] == "PTH3002")
+    );
+}

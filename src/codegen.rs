@@ -317,7 +317,7 @@ impl Emitter {
                     self.emit_expr(value);
                 }
             }
-            TypedExprKind::Call { function, args } => {
+            TypedExprKind::Call { function, args, .. } => {
                 self.write(&rust_value_ident(function));
                 self.write("(");
                 for (index, argument) in args.iter().enumerate() {

@@ -115,6 +115,49 @@ pub fn guide_json() -> Value {
             "visibleCosts": "clone is explicit; vector at requires copy data; use (clone (at-ref xs i)) for intentional copies",
             "currentLimitation": "Parenthium does not yet implement ownership inference or lifetime annotations; named structs/enums cannot directly declare reference fields in v0, and direct infinitely sized type recursion is rejected"
         },
+        "patching": {
+            "document": {
+                "schemaVersion": 1,
+                "baseSha256": "optional hex digest of the current file content for optimistic concurrency",
+                "operations": "array applied atomically; every span addresses the ORIGINAL document"
+            },
+            "operations": {
+                "replace": "{\"op\": \"replace\", \"span\": {\"startByte\": 0, \"endByte\": 5}, \"text\": \"...\"}",
+                "insert": "{\"op\": \"insert\", \"atByte\": 10, \"text\": \"...\"}",
+                "delete": "{\"op\": \"delete\", \"span\": {\"startByte\": 0, \"endByte\": 5}}",
+                "insert-definition": "{\"op\": \"insert-definition\", \"text\": \"(defn ...)\", \"after\": \"function/name\"}; before/after optional, defaults to end of file; blank-line separation is added automatically",
+                "replace-definition": "{\"op\": \"replace-definition\", \"id\": \"function/name\", \"text\": \"(defn ...)\"}; exact replacement of the top-level form",
+                "delete-definition": "{\"op\": \"delete-definition\", \"id\": \"function/name\"}; consumes separation whitespace cleanly",
+                "rename": "{\"op\": \"rename\", \"id\": \"function/name\", \"newName\": \"other\"}; graph-aware: rewrites the definition token plus every reference whose inspect target is the id, with correct shadowing semantics"
+            },
+            "rules": [
+                "spans are UTF-8 byte offsets into the original file; overlapping edits are rejected atomically",
+                "rename supports functions, parameters, and local/match/for bindings; type-level rename is not yet supported",
+                "rename is refused when any reference span does not slice exactly to the symbol (macro-expanded references carry coarse invocation spans in v0)",
+                "definition ids come from inspect: function/<name>, struct/<Name>, enum/<Name>, macro/<name>",
+                "the patched source is recompiled; read diagnostics and verificationOk in the response",
+                "chain transactions by passing patchedSha256 as the next baseSha256"
+            ],
+            "response": {
+                "ok": "operations applied and the file written when requested",
+                "verificationOk": "no error diagnostics in the patched source",
+                "resolvedEdits": "exact byte edits that were applied, per operation",
+                "patchedSha256": "hash of the new content; use for chained baseSha256",
+                "patchedSource": "only in dryRun responses"
+            }
+        },
+        "mcp": {
+            "command": "pth mcp",
+            "transport": "newline-delimited JSON-RPC 2.0 over stdio (MCP stdio binding); one message per line, no embedded newlines",
+            "protocolVersion": "2025-06-18",
+            "tools": ["check", "inspect", "expand", "run", "patch", "fmt", "guide"],
+            "notes": [
+                "every tool returns the same envelope as the CLI in both text content and structuredContent",
+                "tool failures arrive as isError results with diagnostics, not protocol errors, so agents can self-correct",
+                "the patch tool takes operations and baseSha256 directly as arguments",
+                "the server is sequential; stdin EOF shuts it down"
+            ]
+        },
         "examples": {
             "hello": "(defn main () unit\n  (println \"hello\"))",
             "fibonacci": "(defn fib ((n i64)) i64\n  (if (< n 2)\n    n\n    (+ (fib (- n 1)) (fib (- n 2)))))",
@@ -123,7 +166,7 @@ pub fn guide_json() -> Value {
         },
         "roadmap": [
             "expansion provenance with macro invocation and template labels",
-            "exact graph/AST patch API and MCP server",
+            "type-level rename via type-annotation span tracking",
             "trait bounds, richer generic inference, closures, modules, and explicit lifetimes",
             "incremental compilation database and content-addressed definitions",
             "ownership inference above the rustc safety floor",

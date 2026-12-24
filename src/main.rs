@@ -7,12 +7,15 @@ use parenthium::format::{format_program, format_program_with_comments};
 use parenthium::guide::{guide_human, guide_json};
 use parenthium::inspect::{inspect_program, inspection_json};
 use parenthium::parser::parse_source;
+use parenthium::patch::{parse_patch_document, patch_source};
 use parenthium::pipeline::{CompileResult, compile_source, validate_entrypoint};
 use parenthium::source::SourceFile;
 use serde_json::{Map, Value, json};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
+
+mod mcp_server;
 
 #[derive(Parser)]
 #[command(name = "pth", version, about = "Parenthium: a Rust-native agentic Lisp", long_about = None)]
@@ -93,6 +96,26 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+    /// Apply a transactional JSON patch document to a source file
+    Patch {
+        file: PathBuf,
+        /// Patch document path; omit or pass - to read from stdin
+        #[arg(long)]
+        ops: Option<PathBuf>,
+        /// Validate and report without writing the file
+        #[arg(long)]
+        dry_run: bool,
+        /// Refuse to write when the patched source has error diagnostics
+        #[arg(long)]
+        require_clean: bool,
+        /// Skip rustc validation of the patched source
+        #[arg(long)]
+        frontend_only: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Run a Model Context Protocol server over stdio
+    Mcp,
     /// Emit the versioned language guide for humans or agents
     Guide {
         #[arg(long)]
@@ -135,6 +158,22 @@ fn main() -> ExitCode {
             json,
         } => fix_command(&file, dry_run, apply_reviewed, fix_id.as_deref(), json),
         Commands::Inspect { file, json } => inspect_command(&file, json),
+        Commands::Patch {
+            file,
+            ops,
+            dry_run,
+            require_clean,
+            frontend_only,
+            json,
+        } => patch_command(
+            &file,
+            ops.as_deref(),
+            dry_run,
+            require_clean,
+            frontend_only,
+            json,
+        ),
+        Commands::Mcp => mcp_server::serve(),
         Commands::Guide { json } => {
             if json {
                 println!(
@@ -558,6 +597,255 @@ fn fix_command(
     exit_for(ok)
 }
 
+/// Shared patch execution for the CLI and the MCP server. Returns the full
+/// JSON envelope plus its ok flag; IO of the patch document itself belongs to
+/// the caller.
+fn patch_execute(
+    file: &Path,
+    document_json: &Value,
+    dry_run: bool,
+    require_clean: bool,
+    frontend_only: bool,
+) -> (Value, PatchExecution) {
+    let (source, io_failure) = match read_source(file) {
+        Ok(source) => (source, None),
+        Err((source, diagnostic)) => (source, Some(diagnostic)),
+    };
+    let mut extra = Map::new();
+    extra.insert("dryRun".to_owned(), json!(dry_run));
+    extra.insert("requireClean".to_owned(), json!(require_clean));
+
+    if let Some(diagnostic) = io_failure {
+        let diagnostics = vec![diagnostic];
+        return (
+            command_json_value("patch", file, &source, &diagnostics, false, extra),
+            PatchExecution::failed(&source, diagnostics),
+        );
+    }
+
+    let (document, parse_diagnostics) = parse_patch_document(document_json);
+    let Some(document) = document else {
+        return (
+            command_json_value("patch", file, &source, &parse_diagnostics, false, extra),
+            PatchExecution::failed(&source, parse_diagnostics.clone()),
+        );
+    };
+
+    let outcome = patch_source(&file.display().to_string(), &source.text, &document);
+    extra.insert("baseSha256".to_owned(), json!(outcome.base_sha256));
+    if let Some(hash) = &outcome.patched_sha256 {
+        extra.insert("patchedSha256".to_owned(), json!(hash));
+    }
+    extra.insert(
+        "resolvedEdits".to_owned(),
+        json!(
+            outcome
+                .resolved_edits
+                .iter()
+                .map(|resolved| json!({
+                    "operation": resolved.operation,
+                    "startByte": resolved.edit.start,
+                    "endByte": resolved.edit.end,
+                    "replacement": resolved.edit.replacement,
+                }))
+                .collect::<Vec<_>>()
+        ),
+    );
+    extra.insert(
+        "appliedOperations".to_owned(),
+        json!(if outcome.patched_text.is_some() {
+            document.operations.len()
+        } else {
+            0
+        }),
+    );
+
+    if !outcome.diagnostics.is_empty() {
+        return (
+            command_json_value("patch", file, &source, &outcome.diagnostics, false, extra),
+            PatchExecution::failed(&source, outcome.diagnostics.clone()),
+        );
+    }
+    let Some(patched_text) = outcome.patched_text else {
+        return (
+            command_json_value(
+                "patch",
+                file,
+                &source,
+                &[Diagnostic::error(
+                    "PTH8001",
+                    "patch produced no result",
+                    None,
+                )],
+                false,
+                extra,
+            ),
+            PatchExecution::failed(
+                &source,
+                vec![Diagnostic::error(
+                    "PTH8001",
+                    "patch produced no result",
+                    None,
+                )],
+            ),
+        );
+    };
+
+    // Validate the patched source with the same pipeline check uses, so the
+    // response tells the agent exactly what the compiler thinks of the edit.
+    let patched_source = SourceFile::new(file.display().to_string(), patched_text.clone());
+    let mut compile = outcome.compile.expect("compile present when patch applied");
+    compile.diagnostics.extend(validate_entrypoint(&compile));
+    if !frontend_only {
+        attach_backend_diagnostics(&mut compile);
+    }
+    let verification_ok = !compile.has_errors();
+    extra.insert("verificationOk".to_owned(), json!(verification_ok));
+
+    let blocked = require_clean && !verification_ok;
+    let mut written = false;
+    let mut write_diagnostic = None;
+    if !dry_run
+        && !blocked
+        && let Err(error) = fs::write(file, &patched_text)
+    {
+        write_diagnostic = Some(io_diagnostic(file, "write patched source", &error));
+    } else if !dry_run && !blocked {
+        written = true;
+    }
+    extra.insert("written".to_owned(), json!(written));
+    if blocked {
+        extra.insert(
+            "writeBlocked".to_owned(),
+            json!("require-clean refused: patched source has error diagnostics"),
+        );
+    }
+    if dry_run {
+        extra.insert("patchedSource".to_owned(), json!(patched_text));
+    }
+    let mut diagnostics = compile.diagnostics.clone();
+    if let Some(diagnostic) = write_diagnostic.clone() {
+        diagnostics.insert(0, diagnostic);
+    }
+    // ok reflects the transaction the caller asked for: operations applied,
+    // the file written when writing was requested, and the require-clean
+    // gate satisfied when set. verificationOk separately carries the
+    // compiler's opinion of the patched source.
+    let ok = write_diagnostic.is_none() && !blocked && (dry_run || written);
+    (
+        command_json_value("patch", file, &patched_source, &diagnostics, ok, extra),
+        PatchExecution {
+            envelope_ok: ok,
+            diagnostics,
+            patched_source,
+            written,
+        },
+    )
+}
+
+pub struct PatchExecution {
+    pub envelope_ok: bool,
+    pub diagnostics: Vec<Diagnostic>,
+    pub patched_source: SourceFile,
+    pub written: bool,
+}
+
+impl PatchExecution {
+    fn failed(source: &SourceFile, diagnostics: Vec<Diagnostic>) -> Self {
+        Self {
+            envelope_ok: false,
+            diagnostics,
+            patched_source: SourceFile::new(source.path.clone(), source.text.clone()),
+            written: false,
+        }
+    }
+}
+
+fn patch_command(
+    file: &Path,
+    ops: Option<&Path>,
+    dry_run: bool,
+    require_clean: bool,
+    frontend_only: bool,
+    json_output: bool,
+) -> ExitCode {
+    let document_text = match ops {
+        Some(path) if path != Path::new("-") => match fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(error) => {
+                let source = read_source(file).unwrap_or_else(|(source, _)| source);
+                let diagnostic = io_diagnostic(path, "read patch document", &error);
+                if json_output {
+                    print_command_json("patch", file, &source, &[diagnostic], false, Map::new());
+                } else {
+                    print_human_diagnostics(&source, &[diagnostic]);
+                }
+                return ExitCode::FAILURE;
+            }
+        },
+        _ => {
+            use std::io::Read;
+            let mut buffer = String::new();
+            match std::io::stdin().read_to_string(&mut buffer) {
+                Ok(_) => buffer,
+                Err(error) => {
+                    eprintln!("failed to read patch document from stdin: {}", error);
+                    return ExitCode::FAILURE;
+                }
+            }
+        }
+    };
+    let document_json: Value = match serde_json::from_str(&document_text) {
+        Ok(value) => value,
+        Err(error) => {
+            let source = read_source(file).unwrap_or_else(|(source, _)| source);
+            let diagnostic = Diagnostic::error(
+                "PTH8001",
+                format!("patch document is not valid JSON: {}", error),
+                None,
+            );
+            if json_output {
+                print_command_json("patch", file, &source, &[diagnostic], false, Map::new());
+            } else {
+                print_human_diagnostics(&source, &[diagnostic]);
+            }
+            return ExitCode::FAILURE;
+        }
+    };
+    let (envelope, execution) =
+        patch_execute(file, &document_json, dry_run, require_clean, frontend_only);
+    if json_output {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&envelope).expect("envelope serializes")
+        );
+    } else {
+        print_human_diagnostics(&execution.patched_source, &execution.diagnostics);
+        println!(
+            "patch: {} operation(s) applied{}{}",
+            envelope
+                .get("appliedOperations")
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
+            if execution.written {
+                ", file written"
+            } else {
+                ""
+            },
+            if envelope
+                .get("verificationOk")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            {
+                ", verification ok"
+            } else {
+                ""
+            }
+        );
+    }
+    exit_for(execution.envelope_ok)
+}
+
 fn inspect_command(file: &Path, json_output: bool) -> ExitCode {
     let result = compile_file(file);
     let mut extra = Map::new();
@@ -701,14 +989,14 @@ fn finish(
     exit_for(ok)
 }
 
-fn print_command_json(
+fn command_json_value(
     command: &str,
     file: &Path,
     source: &SourceFile,
     diagnostics: &[Diagnostic],
     ok: bool,
     extra: Map<String, Value>,
-) {
+) -> Value {
     let diagnostic_values = diagnostics
         .iter()
         .map(|diagnostic| {
@@ -727,9 +1015,28 @@ fn print_command_json(
     object.insert("ok".to_owned(), json!(ok));
     object.insert("diagnostics".to_owned(), Value::Array(diagnostic_values));
     object.extend(extra);
+    Value::Object(object)
+}
+
+fn print_command_json(
+    command: &str,
+    file: &Path,
+    source: &SourceFile,
+    diagnostics: &[Diagnostic],
+    ok: bool,
+    extra: Map<String, Value>,
+) {
     println!(
         "{}",
-        serde_json::to_string_pretty(&Value::Object(object)).expect("result serializes")
+        serde_json::to_string_pretty(&command_json_value(
+            command,
+            file,
+            source,
+            diagnostics,
+            ok,
+            extra
+        ))
+        .expect("result serializes")
     );
 }
 

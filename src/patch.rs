@@ -1,0 +1,1339 @@
+//! Exact, transactional source patching for agents.
+//!
+//! A patch document is a versioned JSON value describing operations against a
+//! single `.pth` source file. Operations come in two tiers:
+//!
+//! - span operations (`replace`/`insert`/`delete`) address raw byte ranges of
+//!   the original document;
+//! - graph operations (`rename`, `replace-definition`, `insert-definition`,
+//!   `delete-definition`) address inspect-graph definition ids and are lowered
+//!   to exact byte edits before application.
+//!
+//! All edits are expressed against the original document, validated for
+//! overlap, and applied atomically. The patched result is recompiled so the
+//! caller can report exactly what the compiler thinks of the new source.
+
+use crate::diagnostic::{Diagnostic, TextEdit};
+use crate::inspect::{Inspection, inspect_program};
+use crate::parser::parse_source;
+use crate::pipeline::{CompileResult, compile_source, has_errors};
+use crate::source::{SourceFile, Span};
+use crate::types::is_value_ident;
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum PatchOperation {
+    Replace {
+        start: usize,
+        end: usize,
+        text: String,
+    },
+    Insert {
+        at: usize,
+        text: String,
+    },
+    Delete {
+        start: usize,
+        end: usize,
+    },
+    ReplaceDefinition {
+        id: String,
+        text: String,
+    },
+    InsertDefinition {
+        text: String,
+        before: Option<String>,
+        after: Option<String>,
+    },
+    DeleteDefinition {
+        id: String,
+    },
+    Rename {
+        id: String,
+        new_name: String,
+    },
+}
+
+impl PatchOperation {
+    fn needs_graph(&self) -> bool {
+        matches!(self, PatchOperation::Rename { .. })
+    }
+
+    fn needs_definitions(&self) -> bool {
+        matches!(
+            self,
+            PatchOperation::ReplaceDefinition { .. }
+                | PatchOperation::InsertDefinition { .. }
+                | PatchOperation::DeleteDefinition { .. }
+                | PatchOperation::Rename { .. }
+        )
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct PatchDocument {
+    pub operations: Vec<PatchOperation>,
+    pub base_sha256: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ResolvedEdit {
+    pub operation: usize,
+    pub edit: TextEdit,
+}
+
+pub struct PatchOutcome {
+    /// PTH8xxx patch-protocol diagnostics. Empty means the document and all
+    /// operations were valid and applied.
+    pub diagnostics: Vec<Diagnostic>,
+    pub resolved_edits: Vec<ResolvedEdit>,
+    pub patched_text: Option<String>,
+    /// Frontend compile of the patched source, when application succeeded.
+    pub compile: Option<CompileResult>,
+    pub base_sha256: String,
+    pub patched_sha256: Option<String>,
+}
+
+pub fn sha256_hex(text: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(text.as_bytes());
+    hasher
+        .finalize()
+        .iter()
+        .map(|byte| format!("{:02x}", byte))
+        .collect()
+}
+
+/// Parse a patch document from JSON, collecting every malformed-operation
+/// error rather than failing fast; agents benefit from complete feedback.
+pub fn parse_patch_document(document: &Value) -> (Option<PatchDocument>, Vec<Diagnostic>) {
+    let mut diagnostics = Vec::new();
+    let Some(object) = document.as_object() else {
+        return (
+            None,
+            vec![
+                Diagnostic::error("PTH8001", "patch document must be a JSON object", None)
+                    .expected(r#"{"schemaVersion": 1, "operations": [...]}"#),
+            ],
+        );
+    };
+    match object.get("schemaVersion").and_then(Value::as_i64) {
+        Some(1) => {}
+        Some(other) => diagnostics.push(
+            Diagnostic::error(
+                "PTH8001",
+                format!("unsupported patch schemaVersion {}", other),
+                None,
+            )
+            .expected("1"),
+        ),
+        None => diagnostics.push(
+            Diagnostic::error("PTH8001", "patch document requires schemaVersion: 1", None)
+                .help("the version field lets the protocol evolve without breaking agents"),
+        ),
+    }
+    let base_sha256 = match object.get("baseSha256") {
+        None => None,
+        Some(value) => match value.as_str() {
+            Some(hash) => Some(hash.to_owned()),
+            None => {
+                diagnostics.push(Diagnostic::error(
+                    "PTH8001",
+                    "baseSha256 must be a hex string",
+                    None,
+                ));
+                None
+            }
+        },
+    };
+    let mut operations = Vec::new();
+    match object.get("operations").and_then(Value::as_array) {
+        Some(list) => {
+            for (index, operation) in list.iter().enumerate() {
+                match parse_operation(index, operation) {
+                    Ok(operation) => operations.push(operation),
+                    Err(mut errors) => diagnostics.append(&mut errors),
+                }
+            }
+        }
+        None => diagnostics.push(
+            Diagnostic::error(
+                "PTH8001",
+                "patch document requires an operations array",
+                None,
+            )
+            .expected(r#"{"op": "replace", "span": {...}, "text": "..."} entries"#),
+        ),
+    }
+    if operations.is_empty() && diagnostics.is_empty() {
+        diagnostics.push(Diagnostic::error(
+            "PTH8001",
+            "patch document contains no operations",
+            None,
+        ));
+    }
+    if diagnostics.is_empty() {
+        (
+            Some(PatchDocument {
+                operations,
+                base_sha256,
+            }),
+            diagnostics,
+        )
+    } else {
+        (None, diagnostics)
+    }
+}
+
+fn op_error(index: usize, code: &str, message: impl Into<String>) -> Diagnostic {
+    Diagnostic::error(
+        code,
+        format!("operation {}: {}", index, message.into()),
+        None,
+    )
+}
+
+fn parse_operation(index: usize, value: &Value) -> Result<PatchOperation, Vec<Diagnostic>> {
+    let mut errors = Vec::new();
+    let Some(object) = value.as_object() else {
+        return Err(vec![op_error(
+            index,
+            "PTH8001",
+            "operation must be a JSON object",
+        )]);
+    };
+    let Some(op) = object.get("op").and_then(Value::as_str) else {
+        return Err(vec![op_error(
+            index,
+            "PTH8001",
+            "operation requires an \"op\" string",
+        )
+        .expected(
+            "replace | insert | delete | replace-definition | insert-definition | delete-definition | rename",
+        )]);
+    };
+    let span = |errors: &mut Vec<Diagnostic>| -> Option<(usize, usize)> {
+        let span = object.get("span")?;
+        let start = span.get("startByte").and_then(Value::as_u64);
+        let end = span.get("endByte").and_then(Value::as_u64);
+        match (start, end) {
+            (Some(start), Some(end)) => Some((start as usize, end as usize)),
+            _ => {
+                errors.push(op_error(
+                    index,
+                    "PTH8001",
+                    "span requires integer startByte and endByte",
+                ));
+                None
+            }
+        }
+    };
+    let text = |errors: &mut Vec<Diagnostic>| -> Option<String> {
+        match object.get("text").and_then(Value::as_str) {
+            Some(text) => Some(text.to_owned()),
+            None => {
+                errors.push(op_error(
+                    index,
+                    "PTH8001",
+                    "operation requires a \"text\" string",
+                ));
+                None
+            }
+        }
+    };
+    let id = |errors: &mut Vec<Diagnostic>| -> Option<String> {
+        match object.get("id").and_then(Value::as_str) {
+            Some(id) => Some(id.to_owned()),
+            None => {
+                errors.push(op_error(
+                    index,
+                    "PTH8001",
+                    "operation requires an \"id\" string such as function/main",
+                ));
+                None
+            }
+        }
+    };
+    match op {
+        "replace" => {
+            let span = span(&mut errors);
+            let text = text(&mut errors);
+            if errors.is_empty() {
+                let (start, end) = span.expect("validated");
+                Ok(PatchOperation::Replace {
+                    start,
+                    end,
+                    text: text.expect("validated"),
+                })
+            } else {
+                Err(errors)
+            }
+        }
+        "insert" => match object.get("atByte").and_then(Value::as_u64) {
+            Some(at) => {
+                let text = text(&mut errors);
+                if errors.is_empty() {
+                    Ok(PatchOperation::Insert {
+                        at: at as usize,
+                        text: text.expect("validated"),
+                    })
+                } else {
+                    Err(errors)
+                }
+            }
+            None => Err(vec![op_error(
+                index,
+                "PTH8001",
+                "insert requires an integer atByte",
+            )]),
+        },
+        "delete" => {
+            let span = span(&mut errors);
+            if errors.is_empty() {
+                let (start, end) = span.expect("validated");
+                Ok(PatchOperation::Delete { start, end })
+            } else {
+                Err(errors)
+            }
+        }
+        "replace-definition" => {
+            let id = id(&mut errors);
+            let text = text(&mut errors);
+            if errors.is_empty() {
+                Ok(PatchOperation::ReplaceDefinition {
+                    id: id.expect("validated"),
+                    text: text.expect("validated"),
+                })
+            } else {
+                Err(errors)
+            }
+        }
+        "insert-definition" => {
+            let text = text(&mut errors);
+            let before = object
+                .get("before")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let after = object
+                .get("after")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            if before.is_some() && after.is_some() {
+                errors.push(op_error(
+                    index,
+                    "PTH8010",
+                    "insert-definition accepts either before or after, not both",
+                ));
+            }
+            if errors.is_empty() {
+                Ok(PatchOperation::InsertDefinition {
+                    text: text.expect("validated"),
+                    before,
+                    after,
+                })
+            } else {
+                Err(errors)
+            }
+        }
+        "delete-definition" => {
+            let id = id(&mut errors);
+            if errors.is_empty() {
+                Ok(PatchOperation::DeleteDefinition {
+                    id: id.expect("validated"),
+                })
+            } else {
+                Err(errors)
+            }
+        }
+        "rename" => {
+            let id = id(&mut errors);
+            let new_name = match object.get("newName").and_then(Value::as_str) {
+                Some(name) => Some(name.to_owned()),
+                None => {
+                    errors.push(op_error(
+                        index,
+                        "PTH8001",
+                        "rename requires a \"newName\" string",
+                    ));
+                    None
+                }
+            };
+            if errors.is_empty() {
+                Ok(PatchOperation::Rename {
+                    id: id.expect("validated"),
+                    new_name: new_name.expect("validated"),
+                })
+            } else {
+                Err(errors)
+            }
+        }
+        other => Err(vec![op_error(
+            index,
+            "PTH8003",
+            format!("unknown operation '{}'", other),
+        )
+        .expected(
+            "replace | insert | delete | replace-definition | insert-definition | delete-definition | rename",
+        )]),
+    }
+}
+
+/// A top-level definition visible to definition-level patch operations.
+struct TopLevelDefinition {
+    id: String,
+    span: Span,
+}
+
+/// Scan the parsed (pre-expansion) surface syntax for top-level definitions.
+/// Definition operations intentionally work on surface syntax so they remain
+/// available for macro-using and even type-incorrect programs.
+fn scan_top_level_definitions(source: &SourceFile) -> (Vec<TopLevelDefinition>, bool) {
+    let parsed = parse_source(source);
+    let clean = !has_errors(&parsed.diagnostics);
+    let mut definitions = Vec::new();
+    for expression in &parsed.expressions {
+        let Some(items) = expression.as_list() else {
+            continue;
+        };
+        let Some(head) = items.first().and_then(crate::ast::Expr::as_symbol) else {
+            continue;
+        };
+        let kind = match head {
+            "defn" => Some("function"),
+            "defstruct" => Some("struct"),
+            "defenum" => Some("enum"),
+            "defmacro" => Some("macro"),
+            _ => None,
+        };
+        let Some(kind) = kind else {
+            continue;
+        };
+        let Some(name_expr) = items.get(1) else {
+            continue;
+        };
+        // Generic type definitions use (Name T ...) in the name position; the
+        // type name is the first symbol inside that form.
+        let name = name_expr.as_symbol().map(str::to_owned).or_else(|| {
+            name_expr
+                .as_list()
+                .and_then(|parts| parts.first())
+                .and_then(crate::ast::Expr::as_symbol)
+                .map(str::to_owned)
+        });
+        if let Some(name) = name {
+            definitions.push(TopLevelDefinition {
+                id: format!("{}/{}", kind, name),
+                span: expression.span,
+            });
+        }
+    }
+    (definitions, clean)
+}
+
+fn whitespace_aware_insertion(text: &str, at: usize, insertion: &str) -> String {
+    let before = if at == 0 {
+        ""
+    } else if text[..at].ends_with('\n') {
+        "\n"
+    } else {
+        "\n\n"
+    };
+    let after = if at >= text.len() {
+        "\n"
+    } else if text[at..].starts_with('\n') {
+        ""
+    } else {
+        "\n\n"
+    };
+    format!("{}{}{}", before, insertion, after)
+}
+
+/// Compute the exact edit for removing a top-level form. Whitespace handling
+/// is positional: middle/first forms consume the following separation, while
+/// a final form consumes its preceding separation and leaves the file
+/// newline-terminated.
+fn deletion_edit_for_form(text: &str, start: usize, end: usize) -> TextEdit {
+    let rest = &text[end..];
+    let trailing_whitespace = rest.len() - rest.trim_start().len();
+    let reaches_eof = end + trailing_whitespace >= text.len();
+
+    if !reaches_eof {
+        return TextEdit {
+            start,
+            end: end + trailing_whitespace,
+            replacement: String::new(),
+        };
+    }
+
+    // Final form in the file: consume preceding whitespace back toward the
+    // previous form, and keep the result newline-terminated.
+    let before = &text[..start];
+    let preceding_whitespace = before.len() - before.trim_end().len();
+    let ws_start = start - preceding_whitespace;
+    if ws_start == 0 {
+        // The file contains only this form (plus whitespace): the result is empty.
+        return TextEdit {
+            start: 0,
+            end: text.len(),
+            replacement: String::new(),
+        };
+    }
+    TextEdit {
+        start: ws_start,
+        end: text.len(),
+        replacement: "\n".to_owned(),
+    }
+}
+
+/// Resolve and apply a patch document against source text.
+///
+/// The outcome is purely computational: callers decide whether to write the
+/// patched text to disk and whether to augment it with rustc diagnostics.
+pub fn patch_source(path: &str, text: &str, document: &PatchDocument) -> PatchOutcome {
+    let base_sha256 = sha256_hex(text);
+    let mut diagnostics = Vec::new();
+    let mut resolved_edits = Vec::new();
+
+    if let Some(expected) = &document.base_sha256
+        && expected != &base_sha256
+    {
+        diagnostics.push(
+            Diagnostic::error(
+                "PTH8002",
+                "base hash mismatch: the file changed since the patch was computed",
+                None,
+            )
+            .expected(expected.clone())
+            .actual(base_sha256.clone())
+            .help("re-read the file, recompute the patch, and include the fresh baseSha256"),
+        );
+        return PatchOutcome {
+            diagnostics,
+            resolved_edits,
+            patched_text: None,
+            compile: None,
+            base_sha256,
+            patched_sha256: None,
+        };
+    }
+
+    let needs_definitions = document
+        .operations
+        .iter()
+        .any(PatchOperation::needs_definitions);
+    let needs_graph = document.operations.iter().any(PatchOperation::needs_graph);
+
+    let source = SourceFile::new(path.to_owned(), text.to_owned());
+    let mut top_level = Vec::new();
+    let mut inspection: Option<Inspection> = None;
+
+    if needs_definitions {
+        let (definitions, parse_clean) = scan_top_level_definitions(&source);
+        if !parse_clean {
+            diagnostics.push(Diagnostic::error(
+                "PTH8011",
+                "definition and rename operations require a syntactically valid original file",
+                None,
+            ).help("repair syntax first (pth fix), or use raw span operations which tolerate broken surroundings"));
+        } else {
+            top_level = definitions;
+        }
+    }
+    if needs_graph && diagnostics.is_empty() {
+        let compile = compile_source(path.to_owned(), text.to_owned());
+        if compile.has_errors() || compile.checked.is_none() {
+            diagnostics.push(Diagnostic::error(
+                "PTH8011",
+                "rename requires a frontend-clean original file so the reference graph is accurate",
+                None,
+            )
+            .help("run pth check to see the errors that block graph resolution"));
+        } else if let Some(checked) = &compile.checked {
+            inspection = Some(inspect_program(&checked.program));
+        }
+    }
+
+    if diagnostics.is_empty() {
+        for (index, operation) in document.operations.iter().enumerate() {
+            resolve_operation(
+                index,
+                operation,
+                text,
+                &top_level,
+                inspection.as_ref(),
+                &mut resolved_edits,
+                &mut diagnostics,
+            );
+        }
+    }
+
+    if diagnostics.is_empty() {
+        validate_edit_layout(&resolved_edits, text, &mut diagnostics);
+    }
+
+    if !diagnostics.is_empty() {
+        return PatchOutcome {
+            diagnostics,
+            resolved_edits,
+            patched_text: None,
+            compile: None,
+            base_sha256,
+            patched_sha256: None,
+        };
+    }
+
+    let mut ordered = resolved_edits.clone();
+    ordered.sort_by_key(|resolved| resolved.edit.start);
+    let mut patched = text.to_owned();
+    for resolved in ordered.iter().rev() {
+        patched.replace_range(
+            resolved.edit.start..resolved.edit.end,
+            &resolved.edit.replacement,
+        );
+    }
+    let patched_sha256 = sha256_hex(&patched);
+    let compile = compile_source(path.to_owned(), patched.clone());
+
+    PatchOutcome {
+        diagnostics,
+        resolved_edits,
+        patched_text: Some(patched),
+        compile: Some(compile),
+        base_sha256,
+        patched_sha256: Some(patched_sha256),
+    }
+}
+
+fn resolve_operation(
+    index: usize,
+    operation: &PatchOperation,
+    text: &str,
+    top_level: &[TopLevelDefinition],
+    inspection: Option<&Inspection>,
+    edits: &mut Vec<ResolvedEdit>,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    let mut push = |edit: TextEdit| {
+        edits.push(ResolvedEdit {
+            operation: index,
+            edit,
+        })
+    };
+    match operation {
+        PatchOperation::Replace {
+            start,
+            end,
+            text: replacement,
+        } => {
+            if valid_span(text, *start, *end) {
+                push(TextEdit {
+                    start: *start,
+                    end: *end,
+                    replacement: replacement.clone(),
+                });
+            } else {
+                diagnostics.push(invalid_span_diagnostic(index, *start, *end, text.len()));
+            }
+        }
+        PatchOperation::Insert {
+            at,
+            text: insertion,
+        } => {
+            if *at <= text.len() && text.is_char_boundary(*at) {
+                push(TextEdit {
+                    start: *at,
+                    end: *at,
+                    replacement: insertion.clone(),
+                });
+            } else {
+                diagnostics.push(
+                    op_error(
+                        index,
+                        "PTH8004",
+                        format!("insert position {} is out of bounds or mid-character", at),
+                    )
+                    .actual(format!("document length {} bytes", text.len())),
+                );
+            }
+        }
+        PatchOperation::Delete { start, end } => {
+            if valid_span(text, *start, *end) {
+                push(TextEdit {
+                    start: *start,
+                    end: *end,
+                    replacement: String::new(),
+                });
+            } else {
+                diagnostics.push(invalid_span_diagnostic(index, *start, *end, text.len()));
+            }
+        }
+        PatchOperation::ReplaceDefinition {
+            id,
+            text: replacement,
+        } => match top_level.iter().find(|definition| &definition.id == id) {
+            Some(definition) => push(TextEdit {
+                start: definition.span.start,
+                end: definition.span.end,
+                replacement: replacement.clone(),
+            }),
+            None => diagnostics.push(unknown_id_diagnostic(index, id, top_level)),
+        },
+        PatchOperation::DeleteDefinition { id } => {
+            match top_level.iter().find(|definition| &definition.id == id) {
+                Some(definition) => push(deletion_edit_for_form(
+                    text,
+                    definition.span.start,
+                    definition.span.end,
+                )),
+                None => diagnostics.push(unknown_id_diagnostic(index, id, top_level)),
+            }
+        }
+        PatchOperation::InsertDefinition {
+            text: insertion,
+            before,
+            after,
+        } => {
+            let point = if let Some(id) = before {
+                match top_level.iter().find(|definition| &definition.id == id) {
+                    Some(definition) => Some(definition.span.start),
+                    None => {
+                        diagnostics.push(unknown_id_diagnostic(index, id, top_level));
+                        None
+                    }
+                }
+            } else if let Some(id) = after {
+                match top_level.iter().find(|definition| &definition.id == id) {
+                    Some(definition) => Some(definition.span.end),
+                    None => {
+                        diagnostics.push(unknown_id_diagnostic(index, id, top_level));
+                        None
+                    }
+                }
+            } else {
+                Some(text.len())
+            };
+            if let Some(point) = point {
+                let insertion = whitespace_aware_insertion(text, point, insertion);
+                push(TextEdit {
+                    start: point,
+                    end: point,
+                    replacement: insertion,
+                });
+            }
+        }
+        PatchOperation::Rename { id, new_name } => {
+            resolve_rename(index, id, new_name, text, inspection, edits, diagnostics);
+        }
+    }
+}
+
+fn resolve_rename(
+    index: usize,
+    id: &str,
+    new_name: &str,
+    text: &str,
+    inspection: Option<&Inspection>,
+    edits: &mut Vec<ResolvedEdit>,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    let Some(inspection) = inspection else {
+        diagnostics.push(op_error(
+            index,
+            "PTH8011",
+            "rename requires the reference graph but it is unavailable",
+        ));
+        return;
+    };
+    if !is_value_ident(new_name) {
+        diagnostics.push(
+            op_error(
+                index,
+                "PTH8009",
+                format!("'{}' is not a valid Parenthium value identifier", new_name),
+            )
+            .help("use lowercase snake_case ASCII names such as total-count"),
+        );
+        return;
+    }
+    let Some(definition) = inspection
+        .definitions
+        .iter()
+        .find(|definition| definition.id == id)
+    else {
+        diagnostics.push(
+            op_error(
+                index,
+                "PTH8006",
+                format!("no graph definition with id '{}'", id),
+            )
+            .help("run pth inspect --json and use an id from definitions"),
+        );
+        return;
+    };
+    let renameable = matches!(
+        definition.kind,
+        "function"
+            | "parameter"
+            | "local"
+            | "mutable-local"
+            | "match-binding"
+            | "for-binding"
+            | "mutable-for-binding"
+    );
+    if !renameable {
+        diagnostics.push(
+            op_error(
+                index,
+                "PTH8007",
+                format!(
+                    "renaming {} definitions is not yet supported",
+                    definition.kind
+                ),
+            )
+            .help("type-level rename needs type-annotation span tracking; use raw span replace operations for now"),
+        );
+        return;
+    }
+    let Some(name_span) = definition.name_span else {
+        diagnostics.push(op_error(
+            index,
+            "PTH8007",
+            "the compiler does not know the exact identifier span for this definition",
+        ));
+        return;
+    };
+    let old_name = &definition.name;
+
+    // Self-verifying rename: every rewrite target must slice exactly to the
+    // symbol being renamed. Macro expansion currently retargets spans to the
+    // invocation site, so macro-generated references fail this check and the
+    // rename is refused rather than silently corrupting source.
+    let mut targets = vec![(name_span, "definition".to_owned())];
+    for reference in &inspection.references {
+        if reference.target.as_deref() == Some(id) {
+            targets.push((reference.span, format!("reference in {}", reference.owner)));
+        }
+    }
+    targets.sort_by_key(|(span, _)| (span.start, span.end));
+    targets.dedup_by_key(|(span, _)| (span.start, span.end));
+
+    let mut imprecise = Vec::new();
+    for (span, origin) in &targets {
+        let slices_correctly = text
+            .get(span.start..span.end)
+            .is_some_and(|slice| slice == old_name);
+        if !slices_correctly {
+            imprecise.push((*span, origin.clone()));
+        }
+    }
+    if !imprecise.is_empty() {
+        let (span, origin) = &imprecise[0];
+        diagnostics.push(
+            op_error(
+                index,
+                "PTH8008",
+                format!(
+                    "rename refused: {} at bytes {}..{} does not slice exactly to '{}'",
+                    origin, span.start, span.end, old_name
+                ),
+            )
+            .actual(text
+                .get(span.start..span.end)
+                .map(|slice| format!("'{}'", slice))
+                .unwrap_or_else(|| "<out of bounds>".to_owned()))
+            .help("macro-expanded references currently carry coarse invocation spans; expand the macro manually or use raw span operations"),
+        );
+        return;
+    }
+
+    for (span, _) in targets {
+        edits.push(ResolvedEdit {
+            operation: index,
+            edit: TextEdit {
+                start: span.start,
+                end: span.end,
+                replacement: new_name.to_owned(),
+            },
+        });
+    }
+}
+
+fn valid_span(text: &str, start: usize, end: usize) -> bool {
+    start <= end && end <= text.len() && text.is_char_boundary(start) && text.is_char_boundary(end)
+}
+
+fn invalid_span_diagnostic(index: usize, start: usize, end: usize, len: usize) -> Diagnostic {
+    op_error(
+        index,
+        "PTH8004",
+        format!(
+            "span {}..{} is out of bounds, inverted, or mid-character",
+            start, end
+        ),
+    )
+    .actual(format!("document length {} bytes", len))
+}
+
+fn unknown_id_diagnostic(index: usize, id: &str, top_level: &[TopLevelDefinition]) -> Diagnostic {
+    let available = top_level
+        .iter()
+        .map(|definition| definition.id.clone())
+        .collect::<Vec<_>>()
+        .join(", ");
+    op_error(
+        index,
+        "PTH8006",
+        format!("no top-level definition with id '{}'", id),
+    )
+    .help(format!("available definitions: {}", available))
+}
+
+/// All edits are expressed against the original document. Any overlap between
+/// edits from different operations (or within one operation) makes the
+/// transaction ambiguous and is rejected wholesale.
+fn validate_edit_layout(edits: &[ResolvedEdit], text: &str, diagnostics: &mut Vec<Diagnostic>) {
+    let mut ordered = edits.to_vec();
+    ordered.sort_by_key(|resolved| (resolved.edit.start, resolved.edit.end));
+    for pair in ordered.windows(2) {
+        let first = &pair[0];
+        let second = &pair[1];
+        let overlap = first.edit.end > second.edit.start;
+        let coincident_inserts = first.edit.start == first.edit.end
+            && second.edit.start == second.edit.end
+            && first.edit.start == second.edit.start;
+        if overlap || coincident_inserts {
+            diagnostics.push(
+                Diagnostic::error(
+                    "PTH8005",
+                    format!(
+                        "edits from operations {} and {} overlap at bytes {}..{}",
+                        first.operation,
+                        second.operation,
+                        second.edit.start,
+                        first.edit.end.min(text.len())
+                    ),
+                    None,
+                )
+                .help("express the combined change as a single operation or non-overlapping spans"),
+            );
+            return;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn document(value: Value) -> PatchDocument {
+        let (document, diagnostics) = parse_patch_document(&value);
+        assert!(diagnostics.is_empty(), "{:?}", diagnostics);
+        document.expect("valid document")
+    }
+
+    fn patch(text: &str, value: Value) -> PatchOutcome {
+        patch_source("test.pth", text, &document(value))
+    }
+
+    const SAMPLE: &str = "(defn helper ((x i64)) i64 (+ x 1))\n\n(defn main () unit\n  (let ((y i64 (helper 2)))\n    (println (helper y))))\n";
+
+    #[test]
+    fn replace_insert_delete_apply_against_original_spans() {
+        let outcome = patch(
+            "abcdef",
+            json!({"schemaVersion": 1, "operations": [
+                {"op": "replace", "span": {"startByte": 0, "endByte": 1}, "text": "X"},
+                {"op": "insert", "atByte": 3, "text": "-"},
+                {"op": "delete", "span": {"startByte": 4, "endByte": 5}}
+            ]}),
+        );
+        assert!(outcome.diagnostics.is_empty(), "{:?}", outcome.diagnostics);
+        // Original coordinates: a->X, insert at 3 (after c), delete e.
+        assert_eq!(outcome.patched_text.as_deref(), Some("Xbc-df"));
+    }
+
+    #[test]
+    fn overlapping_edits_are_rejected() {
+        let outcome = patch(
+            "abcdef",
+            json!({"schemaVersion": 1, "operations": [
+                {"op": "replace", "span": {"startByte": 0, "endByte": 3}, "text": "X"},
+                {"op": "delete", "span": {"startByte": 2, "endByte": 4}}
+            ]}),
+        );
+        assert!(
+            outcome
+                .diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.code == "PTH8005"),
+            "{:?}",
+            outcome.diagnostics
+        );
+        assert!(outcome.patched_text.is_none());
+    }
+
+    #[test]
+    fn base_hash_mismatch_is_rejected() {
+        let outcome = patch(
+            "abcdef",
+            json!({"schemaVersion": 1, "baseSha256": "deadbeef", "operations": [
+                {"op": "delete", "span": {"startByte": 0, "endByte": 1}}
+            ]}),
+        );
+        assert!(
+            outcome
+                .diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.code == "PTH8002"),
+            "{:?}",
+            outcome.diagnostics
+        );
+        assert!(outcome.patched_text.is_none());
+    }
+
+    #[test]
+    fn matching_base_hash_is_accepted() {
+        let hash = sha256_hex("abcdef");
+        let outcome = patch(
+            "abcdef",
+            json!({"schemaVersion": 1, "baseSha256": hash, "operations": [
+                {"op": "delete", "span": {"startByte": 0, "endByte": 1}}
+            ]}),
+        );
+        assert!(outcome.diagnostics.is_empty(), "{:?}", outcome.diagnostics);
+        assert_eq!(outcome.patched_text.as_deref(), Some("bcdef"));
+    }
+
+    #[test]
+    fn rename_function_rewrites_definition_and_call_sites() {
+        let outcome = patch(
+            SAMPLE,
+            json!({"schemaVersion": 1, "operations": [
+                {"op": "rename", "id": "function/helper", "newName": "assist"}
+            ]}),
+        );
+        assert!(outcome.diagnostics.is_empty(), "{:?}", outcome.diagnostics);
+        let patched = outcome.patched_text.expect("patched");
+        assert!(patched.contains("(defn assist"));
+        assert!(patched.contains("(assist 2)"));
+        assert!(patched.contains("(assist y)"));
+        assert!(!patched.contains("helper"));
+        let compile = outcome.compile.expect("compile");
+        assert!(!compile.has_errors(), "{:?}", compile.diagnostics);
+    }
+
+    #[test]
+    fn rename_local_respects_shadowing() {
+        let source = "(defn main () unit\n  (let ((x i64 1))\n    (let ((x i64 2))\n      (println x))\n    (println x)))\n";
+        // Rename the outer x: find its id via inspect first.
+        let compile = compile_source("test.pth".to_owned(), source.to_owned());
+        let inspection = inspect_program(&compile.checked.expect("checked").program);
+        let outer = inspection
+            .definitions
+            .iter()
+            .find(|definition| definition.name == "x")
+            .expect("outer x");
+        let outcome = patch(
+            source,
+            json!({"schemaVersion": 1, "operations": [
+                {"op": "rename", "id": outer.id, "newName": "outer-x"}
+            ]}),
+        );
+        assert!(outcome.diagnostics.is_empty(), "{:?}", outcome.diagnostics);
+        let patched = outcome.patched_text.expect("patched");
+        // The outer binding and the outer println reference are renamed;
+        // the inner shadowing binding and its reference are untouched.
+        assert!(patched.contains("(outer-x i64 1)"));
+        assert!(patched.contains("(x i64 2)"));
+        assert!(patched.matches("outer-x").count() == 2, "{}", patched);
+        assert!(patched.matches("(println x)").count() == 1, "{}", patched);
+    }
+
+    #[test]
+    fn rename_refuses_macro_coarse_references() {
+        let source = "(defmacro twice (body)\n  (quasiquote (do (unquote body) (unquote body))))\n\n(defn helper ((x i64)) i64 (+ x 1))\n\n(defn main () unit\n  (twice (println (helper 1))))\n";
+        let outcome = patch(
+            source,
+            json!({"schemaVersion": 1, "operations": [
+                {"op": "rename", "id": "function/helper", "newName": "assist"}
+            ]}),
+        );
+        assert!(
+            outcome
+                .diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.code == "PTH8008"),
+            "{:?}",
+            outcome.diagnostics
+        );
+        assert!(outcome.patched_text.is_none());
+    }
+
+    #[test]
+    fn insert_definition_at_eof_uses_blank_line_separation() {
+        let outcome = patch(
+            SAMPLE,
+            json!({"schemaVersion": 1, "operations": [
+                {"op": "insert-definition", "text": "(defn extra () unit pass)"}
+            ]}),
+        );
+        assert!(outcome.diagnostics.is_empty(), "{:?}", outcome.diagnostics);
+        let patched = outcome.patched_text.expect("patched");
+        assert!(
+            patched.ends_with("    (println (helper y))))\n\n(defn extra () unit pass)\n"),
+            "{}",
+            patched
+        );
+    }
+
+    #[test]
+    fn insert_definition_after_anchor() {
+        let outcome = patch(
+            SAMPLE,
+            json!({"schemaVersion": 1, "operations": [
+                {"op": "insert-definition", "text": "(defn extra () unit pass)", "after": "function/helper"}
+            ]}),
+        );
+        assert!(outcome.diagnostics.is_empty(), "{:?}", outcome.diagnostics);
+        let patched = outcome.patched_text.expect("patched");
+        assert!(
+            patched.contains("(+ x 1))\n\n(defn extra () unit pass)\n\n(defn main"),
+            "{}",
+            patched
+        );
+    }
+
+    #[test]
+    fn delete_definition_consumes_separation_whitespace() {
+        let outcome = patch(
+            SAMPLE,
+            json!({"schemaVersion": 1, "operations": [
+                {"op": "delete-definition", "id": "function/helper"}
+            ]}),
+        );
+        assert!(outcome.diagnostics.is_empty(), "{:?}", outcome.diagnostics);
+        assert_eq!(
+            outcome.patched_text.as_deref(),
+            Some("(defn main () unit\n  (let ((y i64 (helper 2)))\n    (println (helper y))))\n")
+        );
+    }
+
+    #[test]
+    fn delete_last_definition_keeps_single_trailing_newline() {
+        let outcome = patch(
+            SAMPLE,
+            json!({"schemaVersion": 1, "operations": [
+                {"op": "delete-definition", "id": "function/main"}
+            ]}),
+        );
+        assert!(outcome.diagnostics.is_empty(), "{:?}", outcome.diagnostics);
+        assert_eq!(
+            outcome.patched_text.as_deref(),
+            Some("(defn helper ((x i64)) i64 (+ x 1))\n")
+        );
+    }
+
+    #[test]
+    fn replace_definition_is_exact() {
+        let outcome = patch(
+            SAMPLE,
+            json!({"schemaVersion": 1, "operations": [
+                {"op": "replace-definition", "id": "function/helper", "text": "(defn helper ((x i64)) i64 (+ x 2))"}
+            ]}),
+        );
+        assert!(outcome.diagnostics.is_empty(), "{:?}", outcome.diagnostics);
+        let patched = outcome.patched_text.expect("patched");
+        assert!(patched.contains("(+ x 2)"));
+        assert!(patched.starts_with("(defn helper ((x i64)) i64 (+ x 2))\n\n(defn main"));
+    }
+
+    #[test]
+    fn patched_result_is_recompiled() {
+        let outcome = patch(
+            SAMPLE,
+            json!({"schemaVersion": 1, "operations": [
+                {"op": "replace", "span": {"startByte": 25, "endByte": 26}, "text": "str"}
+            ]}),
+        );
+        assert!(outcome.diagnostics.is_empty(), "{:?}", outcome.diagnostics);
+        let compile = outcome.compile.expect("compile");
+        // x is declared i64 but annotated str now: the patched compile must
+        // report the mismatch so agents see consequences immediately.
+        assert!(compile.has_errors(), "{:?}", compile.diagnostics);
+    }
+
+    #[test]
+    fn malformed_operations_collect_errors() {
+        let (_, diagnostics) = parse_patch_document(&json!({"schemaVersion": 1, "operations": [
+            {"op": "replace", "span": {"startByte": 0}},
+            {"op": "frobnicate"},
+            {"text": "x"}
+        ]}));
+        assert!(diagnostics.len() >= 3, "{:?}", diagnostics);
+        assert!(
+            diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.code == "PTH8003"),
+            "{:?}",
+            diagnostics
+        );
+    }
+
+    #[test]
+    fn unknown_definition_id_lists_available() {
+        let outcome = patch(
+            SAMPLE,
+            json!({"schemaVersion": 1, "operations": [
+                {"op": "delete-definition", "id": "function/nope"}
+            ]}),
+        );
+        assert!(
+            outcome
+                .diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.code == "PTH8006"),
+            "{:?}",
+            outcome.diagnostics
+        );
+    }
+
+    #[test]
+    fn mid_character_spans_are_rejected() {
+        // é is two bytes in UTF-8.
+        let outcome = patch(
+            "éabc",
+            json!({"schemaVersion": 1, "operations": [
+                {"op": "delete", "span": {"startByte": 1, "endByte": 3}}
+            ]}),
+        );
+        assert!(
+            outcome
+                .diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.code == "PTH8004"),
+            "{:?}",
+            outcome.diagnostics
+        );
+    }
+
+    #[test]
+    fn rename_parameter_rewrites_annotation_and_body_references() {
+        let outcome = patch(
+            SAMPLE,
+            json!({"schemaVersion": 1, "operations": [
+                {"op": "rename", "id": "function/helper/param/x", "newName": "value"}
+            ]}),
+        );
+        assert!(outcome.diagnostics.is_empty(), "{:?}", outcome.diagnostics);
+        let patched = outcome.patched_text.expect("patched");
+        assert!(
+            patched.contains("(defn helper ((value i64)) i64 (+ value 1))"),
+            "{}",
+            patched
+        );
+        // main's local y is untouched.
+        assert!(patched.contains("(y i64"));
+        let compile = outcome.compile.expect("compile");
+        assert!(!compile.has_errors(), "{:?}", compile.diagnostics);
+    }
+
+    #[test]
+    fn rename_match_binding() {
+        let source = "(defenum Maybe (None) (Some i64))\n\n(defn main () unit\n  (match (make Maybe (Some 1))\n    ((Some x) (println x))\n    ((None) pass)))\n";
+        let compile = compile_source("test.pth".to_owned(), source.to_owned());
+        let inspection = inspect_program(&compile.checked.expect("checked").program);
+        let binding = inspection
+            .definitions
+            .iter()
+            .find(|definition| definition.kind == "match-binding")
+            .expect("match binding");
+        let outcome = patch(
+            source,
+            json!({"schemaVersion": 1, "operations": [
+                {"op": "rename", "id": binding.id, "newName": "inner"}
+            ]}),
+        );
+        assert!(outcome.diagnostics.is_empty(), "{:?}", outcome.diagnostics);
+        let patched = outcome.patched_text.expect("patched");
+        assert!(
+            patched.contains("(Some inner) (println inner)"),
+            "{}",
+            patched
+        );
+    }
+
+    #[test]
+    fn rename_overlapping_span_edit_is_rejected() {
+        // A span edit covering the whole defn overlaps the rename's edits.
+        let outcome = patch(
+            SAMPLE,
+            json!({"schemaVersion": 1, "operations": [
+                {"op": "rename", "id": "function/helper", "newName": "assist"},
+                {"op": "replace", "span": {"startByte": 0, "endByte": 20}, "text": "(defn x"}
+            ]}),
+        );
+        assert!(
+            outcome
+                .diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.code == "PTH8005"),
+            "{:?}",
+            outcome.diagnostics
+        );
+    }
+
+    #[test]
+    fn rename_rejects_invalid_identifier() {
+        let outcome = patch(
+            SAMPLE,
+            json!({"schemaVersion": 1, "operations": [
+                {"op": "rename", "id": "function/helper", "newName": "not valid"}
+            ]}),
+        );
+        assert!(
+            outcome
+                .diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.code == "PTH8009"),
+            "{:?}",
+            outcome.diagnostics
+        );
+    }
+
+    #[test]
+    fn generic_definition_ids_resolve() {
+        let source = "(defstruct (Box T) (value T))\n\n(defn main () unit pass)\n";
+        let outcome = patch(
+            source,
+            json!({"schemaVersion": 1, "operations": [
+                {"op": "delete-definition", "id": "struct/Box"}
+            ]}),
+        );
+        assert!(outcome.diagnostics.is_empty(), "{:?}", outcome.diagnostics);
+        assert_eq!(
+            outcome.patched_text.as_deref(),
+            Some("(defn main () unit pass)\n")
+        );
+    }
+
+    #[test]
+    fn type_level_rename_is_refused_with_guidance() {
+        let source = "(defstruct Point (x f64) (y f64))\n\n(defn main () unit pass)\n";
+        let outcome = patch(
+            source,
+            json!({"schemaVersion": 1, "operations": [
+                {"op": "rename", "id": "struct/Point", "newName": "point2"}
+            ]}),
+        );
+        assert!(
+            outcome
+                .diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.code == "PTH8007"),
+            "{:?}",
+            outcome.diagnostics
+        );
+    }
+}

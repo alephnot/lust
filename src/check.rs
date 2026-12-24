@@ -24,6 +24,7 @@ pub fn check_program(expressions: &[Expr]) -> CheckOutput {
 #[derive(Clone)]
 struct FunctionSig {
     name: String,
+    name_span: Span,
     type_params: Vec<CheckedTypeParam>,
     params: Vec<CheckedParam>,
     return_type: Type,
@@ -796,6 +797,7 @@ impl Checker {
         }
         Some(FunctionSig {
             name,
+            name_span: items[1].span,
             type_params,
             params,
             return_type,
@@ -1008,6 +1010,7 @@ impl Checker {
         self.current_type_params.clear();
         Some(CheckedFunction {
             name: signature.name.clone(),
+            name_span: signature.name_span,
             type_params: signature.type_params.clone(),
             params: signature.params.clone(),
             return_type: signature.return_type.clone(),
@@ -1208,7 +1211,7 @@ impl Checker {
                 ));
                 TypedExpr::error(expression.span)
             }
-            _ => self.check_call(expression, args, env, head, expected),
+            _ => self.check_call(expression, args, env, head, items[0].span, expected),
         }
     }
 
@@ -3293,6 +3296,7 @@ impl Checker {
         args: &[Expr],
         env: &mut Env,
         name: &str,
+        name_span: Span,
         expected: Option<&Type>,
     ) -> TypedExpr {
         let Some(signature) = self.functions.get(name).cloned() else {
@@ -3343,6 +3347,7 @@ impl Checker {
             return TypedExpr {
                 kind: TypedExprKind::Call {
                     function: name.to_owned(),
+                    name_span,
                     args: typed_args,
                 },
                 ty: signature.return_type,
@@ -3433,6 +3438,7 @@ impl Checker {
         TypedExpr {
             kind: TypedExprKind::Call {
                 function: name.to_owned(),
+                name_span,
                 args: typed_args,
             },
             ty: substitute_type(&signature.return_type, &substitutions),
