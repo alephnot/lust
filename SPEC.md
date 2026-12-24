@@ -74,13 +74,45 @@ Functions declare type parameters in a separate list before value parameters:
 
 Type arguments are inferred structurally from call arguments and from the expected result type. For example, `(let ((small u8 (identity 4))) ...)` infers `T = u8`. When no constraint exists, unresolved integer literals still default to `i64` and float literals to `f64`. Inference is intentionally local; a nested generic call may occasionally need an explicit intermediate binding or numeric cast.
 
+### Trait bounds
+
+Function type parameters may declare trait bounds in `(Name Trait ...)` form:
+
+```lisp
+(defn same-value? ((T PartialEq)) ((x T) (y T)) bool
+  (= x y))
+
+(defn clone-or ((T Clone)) ((value (Maybe T)) (fallback T)) T
+  (clone (unwrap-or value fallback)))
+```
+
+The supported bounds are the marker traits generated data types derive: `Clone`, `Copy`, `PartialEq`, `Eq`, `PartialOrd`, `Ord`, `Display`, and `Debug`. Stronger traits imply weaker ones the way Rust does: `Copy` implies `Clone`, `Eq` implies `PartialEq`, and `Ord` implies `PartialOrd` and `PartialEq`.
+
+Bounds enable operations that otherwise refuse type parameters:
+
+| Operation | Required bound |
+|---|---|
+| `(clone x)` | `Clone` |
+| `(= x y)` / `(!= x y)` | `PartialEq` |
+| `<`, `<=`, `>`, `>=` | `PartialOrd` |
+| `(at xs i)` implicit element copy | `Copy` |
+| `(println x)` / `(print x)` / `(panic x)` | `Debug` |
+| `(string x)` | `Display` |
+
+Capabilities propagate through composite types the way Rust's derived implementations do: `(vec T)` is `Clone` when `T` is, and `(Maybe T)` is `PartialEq` when `T` is. Shared references are always `Clone`/`Copy` regardless of their target. Calls that pass the caller's own type parameters into a bounded generic are validated at the instantiation site — the caller must declare at least the callee's bounds — so bound errors surface as frontend `PTH3034` diagnostics with the declaration syntax in the help text rather than as remapped rustc errors.
+
+v0 limits:
+
+- bounds exist only on function type parameters, not on struct/enum definitions; generated data types already derive every supported trait, and conditional-impl rejection is deferred to rustc
+- `PartialEq`/`PartialOrd` are the practical requirements; `Eq`/`Ord` act as shorthands implying the weaker traits
+- there are no user-defined traits, higher-ranked types, associated types, variance controls, or user-written lifetimes
+
 v0 generics are Rust-like parametric generics, not full type inference or trait polymorphism:
 
 - struct/enum type parameters must occur in at least one field (`PTH2023`), and function type parameters must occur in the value-parameter or return signature (`PTH2026`)
 - missing or incorrect type arguments are frontend errors (`PTH2022`/`PTH2021`)
 - type parameters are type-scoped, cannot themselves be type constructors, and may not shadow user-defined type names
-- there are no trait bounds, higher-ranked types, associated types, variance controls, or user-written lifetimes
-- operations that would require bounds, such as `clone` or equality directly on a type parameter, are rejected with `PTH3034`; perform them at concrete instantiations instead
+- operations on type parameters require declared bounds as described above; perform them at concrete instantiations otherwise
 
 Generic construction, field access, mutable places, vector operations, enum construction, nested patterns, and reference matching all substitute the instantiated field/variant types.
 

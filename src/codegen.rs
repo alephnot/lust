@@ -221,6 +221,16 @@ fn emit_function(emitter: &mut Emitter, function: &crate::typed::CheckedFunction
     emitter.writeln("");
 }
 
+// Marker traits like Clone and PartialEq live in the Rust prelude, but
+// Display and Debug do not; emitted bounds always use fully-qualified paths.
+fn rust_trait_path(name: &str) -> String {
+    match name {
+        "Display" => "std::fmt::Display".to_string(),
+        "Debug" => "std::fmt::Debug".to_string(),
+        other => other.to_string(),
+    }
+}
+
 fn generic_params(type_params: &[CheckedTypeParam]) -> String {
     if type_params.is_empty() {
         String::new()
@@ -229,7 +239,22 @@ fn generic_params(type_params: &[CheckedTypeParam]) -> String {
             "<{}>",
             type_params
                 .iter()
-                .map(|param| rust_type_ident(&param.name))
+                .map(|param| {
+                    if param.bounds.is_empty() {
+                        rust_type_ident(&param.name)
+                    } else {
+                        format!(
+                            "{}: {}",
+                            rust_type_ident(&param.name),
+                            param
+                                .bounds
+                                .iter()
+                                .map(|bound| rust_trait_path(&bound.name))
+                                .collect::<Vec<_>>()
+                                .join(" + ")
+                        )
+                    }
+                })
                 .collect::<Vec<_>>()
                 .join(", ")
         )

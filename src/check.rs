@@ -37,6 +37,57 @@ pub fn check_modules(modules: &[ModuleInput]) -> CheckOutput {
 }
 
 /// Canonical registry key for a definition: root-module definitions stay
+/// The traits v0 understands as bounds. Each gates concrete operations in
+/// the language; rustc remains the authority on instantiation validity.
+const KNOWN_TRAITS: &[&str] = &[
+    "Clone",
+    "Copy",
+    "PartialEq",
+    "Eq",
+    "PartialOrd",
+    "Ord",
+    "Display",
+    "Debug",
+];
+
+fn is_known_trait(name: &str) -> bool {
+    KNOWN_TRAITS.contains(&name)
+}
+
+/// Rust supertrait relationships among the known traits: the key implies
+/// the values. Satisfaction is the transitive closure.
+fn supertraits(name: &str) -> &'static [&'static str] {
+    match name {
+        "Copy" => &["Clone"],
+        "Eq" => &["PartialEq"],
+        "Ord" => &["PartialOrd", "Eq"],
+        _ => &[],
+    }
+}
+
+/// Whether a bounds list satisfies a capability, directly or through
+/// supertraits: `Ord` satisfies `PartialOrd` and `PartialEq` requirements,
+/// `Copy` satisfies `Clone`, and so on.
+fn bounds_satisfy(bounds: &[String], capability: &str) -> bool {
+    bounds.iter().any(|bound| {
+        bound == capability || {
+            let mut worklist = vec![bound.as_str()];
+            let mut visited = HashSet::new();
+            let mut found = false;
+            while let Some(current) = worklist.pop() {
+                if current == capability {
+                    found = true;
+                    break;
+                }
+                if visited.insert(current) {
+                    worklist.extend(supertraits(current));
+                }
+            }
+            found
+        }
+    })
+}
+
 /// bare (so single-file programs are unchanged), others qualify.
 fn canonical_key(root: &str, module: &str, name: &str) -> String {
     if module == root {
@@ -136,6 +187,8 @@ struct Checker {
     diagnostics: Vec<Diagnostic>,
     current_return: Option<Type>,
     current_type_params: Vec<String>,
+    /// Bounds of the in-scope type parameters, for capability checking.
+    current_type_bounds: HashMap<String, Vec<String>>,
     loop_depth: usize,
     type_references: Vec<TypeNameRef>,
     member_references: Vec<MemberReference>,
@@ -157,6 +210,7 @@ impl Checker {
             diagnostics: Vec::new(),
             current_return: None,
             current_type_params: Vec::new(),
+            current_type_bounds: HashMap::new(),
             loop_depth: 0,
             type_references: Vec::new(),
             member_references: Vec::new(),
@@ -458,6 +512,36 @@ impl Checker {
         self.diagnostics.extend(diagnostics);
     }
 
+    /// Whether operations requiring `capability` (a trait name) are valid on
+    /// `ty` in the current scope. Concrete types defer to rustc; type
+    /// parameters require the bound structurally, propagating through
+    /// composite types the way Rust's derived implementations do. Shared
+    /// references are always Clone/Copy regardless of their target.
+    fn capability_satisfied(&self, ty: &Type, capability: &str) -> bool {
+        match ty {
+            Type::Param(name) => self
+                .current_type_bounds
+                .get(name)
+                .is_some_and(|bounds| bounds_satisfy(bounds, capability)),
+            Type::Vec(inner) => self.capability_satisfied(inner, capability),
+            Type::Ref { mutable, inner } => {
+                if !mutable && (capability == "Clone" || capability == "Copy") {
+                    true
+                } else {
+                    self.capability_satisfied(inner, capability)
+                }
+            }
+            Type::Struct(_) => true,
+            Type::Generic { args, .. } => args
+                .iter()
+                .all(|argument| self.capability_satisfied(argument, capability)),
+            _ => true,
+        }
+    }
+
+    /// Whether a type mentions any type parameter, for capability gating.
+    /// The gates only fire when params are involved; concrete instantiation
+    /// checking stays with rustc.
     fn validate_type_param(&mut self, name: &str, span: Span, seen: &mut HashSet<String>) -> bool {
         if !is_type_name(name) {
             self.diagnostics.push(
@@ -520,6 +604,17 @@ impl Checker {
         let mut seen = HashSet::new();
         let mut type_params = Vec::new();
         for parameter in &items[1..] {
+            if parameter.as_list().is_some() {
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        "PTH2028",
+                        "trait bounds belong on function type parameters, not data types",
+                        Some(parameter.span),
+                    )
+                    .help("Rust discourages bounds on data types because they infect every use; derived trait implementations already require the bound at instantiation"),
+                );
+                continue;
+            }
             let Some(param_name) = parameter.as_symbol().map(str::to_owned) else {
                 self.diagnostics.push(Diagnostic::error(
                     "PTH2019",
@@ -532,6 +627,7 @@ impl Checker {
             type_params.push(CheckedTypeParam {
                 name: param_name,
                 span: parameter.span,
+                bounds: Vec::new(),
             });
         }
         Some((name, items[0].span, type_params))
@@ -541,18 +637,78 @@ impl Checker {
         let mut type_params = Vec::new();
         let mut seen = HashSet::new();
         for parameter in expression.as_list().unwrap_or(&[]) {
-            let Some(name) = parameter.as_symbol().map(str::to_owned) else {
+            // Entries are bare `T` or bounded `(T Trait ...)` forms.
+            let (name, name_span, bound_exprs) = if let Some(name) = parameter.as_symbol() {
+                (name.to_owned(), parameter.span, &[][..])
+            } else if let Some(items) = parameter.as_list() {
+                if items.is_empty() {
+                    self.diagnostics.push(Diagnostic::error(
+                        "PTH2019",
+                        "type parameter bound form must not be empty",
+                        Some(parameter.span),
+                    ));
+                    continue;
+                }
+                let Some(name) = items[0].as_symbol().map(str::to_owned) else {
+                    self.diagnostics.push(
+                        Diagnostic::error(
+                            "PTH2019",
+                            "type parameter bound form must start with the parameter name",
+                            Some(items[0].span),
+                        )
+                        .expected("(T Clone PartialEq)"),
+                    );
+                    continue;
+                };
+                (name, items[0].span, &items[1..])
+            } else {
                 self.diagnostics.push(Diagnostic::error(
                     "PTH2019",
-                    "type parameter must be a symbol",
+                    "type parameter must be a symbol or (Name Trait...) form",
                     Some(parameter.span),
                 ));
                 continue;
             };
-            self.validate_type_param(&name, parameter.span, &mut seen);
+            self.validate_type_param(&name, name_span, &mut seen);
+            let mut bounds = Vec::new();
+            let mut seen_bounds = HashSet::new();
+            for bound_expr in bound_exprs {
+                let Some(bound_name) = bound_expr.as_symbol().map(str::to_owned) else {
+                    self.diagnostics.push(Diagnostic::error(
+                        "PTH2027",
+                        "trait bound must be a symbol",
+                        Some(bound_expr.span),
+                    ));
+                    continue;
+                };
+                if !is_known_trait(&bound_name) {
+                    self.diagnostics.push(
+                        Diagnostic::error(
+                            "PTH2027",
+                            format!("unknown trait bound '{}'", bound_name),
+                            Some(bound_expr.span),
+                        )
+                        .help(format!("v0 supports exactly: {}", KNOWN_TRAITS.join(", "))),
+                    );
+                    continue;
+                }
+                if !seen_bounds.insert(bound_name.clone()) {
+                    self.diagnostics.push(Diagnostic::error(
+                        "PTH2027",
+                        format!("duplicate trait bound '{}'", bound_name),
+                        Some(bound_expr.span),
+                    ));
+                    continue;
+                }
+                bounds.push(crate::typed::CheckedBound {
+                    name: bound_name,
+                    span: bound_expr.span,
+                });
+            }
             type_params.push(CheckedTypeParam {
                 name,
-                span: parameter.span,
+                span: name_span,
+                bounds,
             });
         }
         type_params
@@ -893,15 +1049,22 @@ impl Checker {
         let items = expression.as_list()?;
         let public = items.get(1).and_then(Expr::as_symbol) == Some("pub");
         let base = if public { 1 } else { 0 };
+        // The type-parameter list follows the name. Entries are bare
+        // UpperCamelCase symbols or bounded (T Trait...) forms; either way
+        // the head is capitalized, which function parameters (lowercase
+        // value identifiers) never are.
+        let type_param_entry = |entry: &Expr| {
+            entry.as_symbol().is_some_and(is_type_name)
+                || entry.as_list().is_some_and(|entry_items| {
+                    !entry_items.is_empty() && entry_items[0].as_symbol().is_some_and(is_type_name)
+                })
+        };
         let has_type_params =
             items
                 .get(2 + base)
                 .and_then(Expr::as_list)
                 .is_some_and(|parameters| {
-                    !parameters.is_empty()
-                        && parameters
-                            .iter()
-                            .all(|parameter| parameter.as_symbol().is_some())
+                    !parameters.is_empty() && parameters.iter().all(type_param_entry)
                 });
         let param_index = if has_type_params { 3 + base } else { 2 + base };
         let return_index = param_index + 1;
@@ -1285,6 +1448,20 @@ impl Checker {
             .iter()
             .map(|param| param.name.clone())
             .collect();
+        self.current_type_bounds = signature
+            .type_params
+            .iter()
+            .map(|param| {
+                (
+                    param.name.clone(),
+                    param
+                        .bounds
+                        .iter()
+                        .map(|bound| bound.name.clone())
+                        .collect(),
+                )
+            })
+            .collect();
         self.loop_depth = 0;
         let mut body = self.check_sequence(
             &signature.body,
@@ -1303,6 +1480,7 @@ impl Checker {
         default_inference(&mut body);
         self.current_return = None;
         self.current_type_params.clear();
+        self.current_type_bounds.clear();
         Some(CheckedFunction {
             name: signature.name.clone(),
             name_span: signature.name_span,
@@ -2318,18 +2496,25 @@ impl Checker {
         );
         force_type(&mut index, &Type::Usize);
         default_inference(&mut index);
-        if !by_ref && !element_type.is_copy() {
-            self.diagnostics.push(
-                Diagnostic::error(
-                    "PTH3019",
-                    format!(
-                        "at cannot move or copy non-copy element type {}",
-                        element_type
-                    ),
-                    Some(expression.span),
-                )
-                .help("use (clone (at-ref xs index)) when copying is intentional"),
+        // A Copy bound makes implicit element copies valid, the same as a
+        // concrete copy type; otherwise copying stays explicit.
+        let copy_capable =
+            contains_type_param(&element_type) && self.capability_satisfied(&element_type, "Copy");
+        if !by_ref && !element_type.is_copy() && !copy_capable {
+            let diagnostic = Diagnostic::error(
+                "PTH3019",
+                format!(
+                    "at cannot move or copy non-copy element type {}",
+                    element_type
+                ),
+                Some(expression.span),
             );
+            let diagnostic = if contains_type_param(&element_type) {
+                diagnostic.help("declare a Copy bound, or use (clone (at-ref xs index)) when copying is intentional")
+            } else {
+                diagnostic.help("use (clone (at-ref xs index)) when copying is intentional")
+            };
+            self.diagnostics.push(diagnostic);
         }
         let ty = if by_ref {
             Type::Ref {
@@ -3199,15 +3384,15 @@ impl Checker {
                 format!("type {} cannot be cloned", ty),
                 Some(args[0].span),
             ));
-        } else if contains_type_param(&ty) {
+        } else if contains_type_param(&ty) && !self.capability_satisfied(&ty, "Clone") {
             self.diagnostics.push(
                 Diagnostic::error(
                     "PTH3034",
-                    "clone on type parameters requires trait bounds, which are not yet supported",
+                    format!("clone requires a Clone bound on the type parameter in {}", ty),
                     Some(args[0].span),
                 )
                 .actual(ty.to_string())
-                .help("clone at a concrete call site or wait for trait bounds"),
+                .help("declare the bound on the function: (defn name ((T Clone)) ...) — Copy implies Clone"),
             );
         }
         TypedExpr {
@@ -3309,6 +3494,22 @@ impl Checker {
         }
         let mut value = self.check_expr(&args[0], env, None);
         default_inference(&mut value);
+        // Params print through the {:?} fallback (is_display is false for
+        // type parameters), so printing requires a Debug bound.
+        if contains_type_param(&value.ty) && !self.capability_satisfied(&value.ty, "Debug") {
+            self.diagnostics.push(
+                Diagnostic::error(
+                    "PTH3034",
+                    format!(
+                        "{} requires a Debug bound on the type parameter in {}",
+                        form, value.ty
+                    ),
+                    Some(args[0].span),
+                )
+                .actual(value.ty.to_string())
+                .help("declare the bound on the function: (defn name ((T Debug)) ...)"),
+            );
+        }
         TypedExpr {
             kind: TypedExprKind::Print {
                 newline,
@@ -3338,6 +3539,21 @@ impl Checker {
         }
         let mut value = self.check_expr(&args[0], env, None);
         default_inference(&mut value);
+        // panic prints through {:?} for parametric types, same as println.
+        if contains_type_param(&value.ty) && !self.capability_satisfied(&value.ty, "Debug") {
+            self.diagnostics.push(
+                Diagnostic::error(
+                    "PTH3034",
+                    format!(
+                        "panic requires a Debug bound on the type parameter in {}",
+                        value.ty
+                    ),
+                    Some(args[0].span),
+                )
+                .actual(value.ty.to_string())
+                .help("declare the bound on the function: (defn name ((T Debug)) ...)"),
+            );
+        }
         TypedExpr {
             kind: TypedExprKind::Panic(Box::new(value)),
             ty: Type::Never,
@@ -3386,17 +3602,24 @@ impl Checker {
         }
         let mut value = self.check_expr(&args[0], env, None);
         default_inference(&mut value);
-        if !value.ty.is_display() {
-            self.diagnostics.push(
-                Diagnostic::error(
-                    "PTH3004",
-                    format!("type {} cannot be converted with string", value.ty),
-                    Some(args[0].span),
-                )
-                .help(
-                    "use fmt with a debug placeholder {:?} or implement display conversion later",
-                ),
+        // A bare type parameter converts when a Display bound is declared
+        // (.to_string() requires Display in Rust); composites do not.
+        let display_capable =
+            matches!(value.ty, Type::Param(_)) && self.capability_satisfied(&value.ty, "Display");
+        if !value.ty.is_display() && !display_capable {
+            let diagnostic = Diagnostic::error(
+                "PTH3004",
+                format!("type {} cannot be converted with string", value.ty),
+                Some(args[0].span),
             );
+            let diagnostic = if contains_type_param(&value.ty) {
+                diagnostic.help("declare the bound on the function: (defn name ((T Display)) ...)")
+            } else {
+                diagnostic.help(
+                    "use fmt with a debug placeholder {:?} or implement display conversion later",
+                )
+            };
+            self.diagnostics.push(diagnostic);
         }
         TypedExpr {
             kind: TypedExprKind::ToString(Box::new(value)),
@@ -3594,31 +3817,61 @@ impl Checker {
             }
         };
         let ordering = matches!(head, "<" | "<=" | ">" | ">=");
+        // Ordering on type-parametric types is valid with a PartialOrd bound;
+        // the numeric/string fast path is unchanged.
+        let parametric_ordering = ordering
+            && contains_type_param(&unified)
+            && self.capability_satisfied(&unified, "PartialOrd");
         if ordering
+            && !parametric_ordering
             && !unified.is_numeric()
             && !matches!(
                 unified,
                 Type::Str | Type::String | Type::InferInt | Type::InferFloat | Type::Error
             )
         {
-            self.diagnostics.push(Diagnostic::error(
-                "PTH3004",
-                format!(
-                    "ordering comparison requires numbers or strings, got {}",
-                    unified
-                ),
-                Some(expression.span),
-            ));
+            let (code, message, extra) = if contains_type_param(&unified) {
+                (
+                    "PTH3034",
+                    format!(
+                        "ordering requires a PartialOrd bound on the type parameter in {}",
+                        unified
+                    ),
+                    Some(
+                        "declare the bound on the function: (defn name ((T PartialOrd)) ...) — Ord implies PartialOrd",
+                    ),
+                )
+            } else {
+                (
+                    "PTH3004",
+                    format!(
+                        "ordering comparison requires numbers or strings, got {}",
+                        unified
+                    ),
+                    None,
+                )
+            };
+            let mut diagnostic = Diagnostic::error(code, message, Some(expression.span));
+            if let Some(help) = extra {
+                diagnostic = diagnostic.help(help);
+            }
+            self.diagnostics.push(diagnostic);
         }
-        if !ordering && contains_type_param(&unified) {
+        if !ordering
+            && contains_type_param(&unified)
+            && !self.capability_satisfied(&unified, "PartialEq")
+        {
             self.diagnostics.push(
                 Diagnostic::error(
                     "PTH3034",
-                    "equality on type parameters requires trait bounds, which are not yet supported",
+                    format!(
+                        "equality requires a PartialEq bound on the type parameter in {}",
+                        unified
+                    ),
                     Some(expression.span),
                 )
                 .actual(unified.to_string())
-                .help("move equality to a concrete instantiation or wait for trait bounds"),
+                .help("declare the bound on the function: (defn name ((T PartialEq)) ...) — Eq implies PartialEq"),
             );
         }
         if unified.is_numeric() || unified.is_infer_numeric() {
@@ -3842,6 +4095,41 @@ impl Checker {
                 );
             }
             substitutions.insert(type_param.name.clone(), Type::Error);
+        }
+
+        // Validate declared trait bounds at the instantiation site. When a
+        // caller passes its own type parameters into a bounded generic, the
+        // caller must carry at least the callee's bounds — the same rule as
+        // Rust's. Concrete instantiation defers to rustc, since generated
+        // data types derive the supported traits.
+        for type_param in &signature.type_params {
+            if type_param.bounds.is_empty() {
+                continue;
+            }
+            let Some(instantiated) = substitutions.get(&type_param.name) else {
+                continue;
+            };
+            if matches!(instantiated, Type::Error) || !contains_type_param(instantiated) {
+                continue;
+            }
+            for bound in &type_param.bounds {
+                if !self.capability_satisfied(instantiated, &bound.name) {
+                    self.diagnostics.push(
+                        Diagnostic::error(
+                            "PTH3034",
+                            format!(
+                                "type parameter in {} does not satisfy the {} bound required by '{}'",
+                                instantiated, bound.name, name
+                            ),
+                            Some(expression.span),
+                        )
+                        .help(format!(
+                            "declare the bound on the enclosing function: (defn name ((T {})) ...)",
+                            bound.name
+                        )),
+                    );
+                }
+            }
         }
 
         for (index, typed) in typed_args.iter_mut().enumerate() {
@@ -5071,6 +5359,140 @@ mod tests {
             .filter(|diagnostic| diagnostic.code == "PTH3034")
             .count();
         assert_eq!(count, 2, "{:?}", output.diagnostics);
+    }
+
+    #[test]
+    fn bounded_type_parameters_permit_trait_operations() {
+        let output = check(
+            "(defn same ((T PartialEq)) ((x T) (y T)) bool (= x y))
+             (defn copy ((T Clone)) ((x T)) T (clone x))
+             (defn ordered ((T PartialOrd)) ((x T) (y T)) bool (<= x y))
+             (defn show ((T Debug)) ((x T)) unit (println x))",
+        );
+        assert!(output.diagnostics.is_empty(), "{:?}", output.diagnostics);
+    }
+
+    #[test]
+    fn supertrait_bounds_imply_weaker_capabilities() {
+        let output = check(
+            "(defn compare ((T Ord)) ((x T) (y T)) bool (and (<= x y) (= x y)))
+             (defn duplicate ((T Copy)) ((x T)) T (clone x))",
+        );
+        assert!(output.diagnostics.is_empty(), "{:?}", output.diagnostics);
+    }
+
+    #[test]
+    fn capability_propagates_through_composite_types() {
+        let output = check(
+            "(defenum (Maybe T)
+               (None)
+               (Some T))
+             (defn copy-vec ((T Clone)) ((xs (vec T))) (vec T) (clone xs))
+             (defn same-maybe ((T PartialEq Clone)) ((a (Maybe T)) (b (Maybe T))) bool
+               (= (clone a) b))",
+        );
+        assert!(output.diagnostics.is_empty(), "{:?}", output.diagnostics);
+    }
+
+    #[test]
+    fn unbounded_composite_types_still_refuse_trait_operations() {
+        let output = check("(defn copy-vec (T) ((xs (vec T))) (vec T) (clone xs))");
+        assert!(
+            output
+                .diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.code == "PTH3034"),
+            "{:?}",
+            output.diagnostics
+        );
+    }
+
+    #[test]
+    fn instantiation_validates_callee_bounds_against_caller_capabilities() {
+        let negative = check(
+            "(defn same ((T PartialEq)) ((x T) (y T)) bool (= x y))
+             (defn outer (T) ((x T) (y T)) bool (same x y))",
+        );
+        assert!(
+            negative
+                .diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.code == "PTH3034"),
+            "{:?}",
+            negative.diagnostics
+        );
+        let positive = check(
+            "(defn same ((T PartialEq)) ((x T) (y T)) bool (= x y))
+             (defn outer ((T PartialEq)) ((x T) (y T)) bool (same x y))
+             (defn outer-ord ((T Ord)) ((x T) (y T)) bool (same x y))",
+        );
+        assert!(
+            positive.diagnostics.is_empty(),
+            "{:?}",
+            positive.diagnostics
+        );
+    }
+
+    #[test]
+    fn copy_bound_permits_implicit_element_copies() {
+        let output = check(
+            "(defn first-or ((T Copy)) ((xs (vec T)) (fallback T)) T
+               (if (> (len xs) 0) (at xs 0) fallback))",
+        );
+        assert!(output.diagnostics.is_empty(), "{:?}", output.diagnostics);
+        let negative = check(
+            "(defn first-or ((T Clone)) ((xs (vec T)) (fallback T)) T
+               (at xs 0))",
+        );
+        assert!(
+            negative
+                .diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.code == "PTH3019"),
+            "{:?}",
+            negative.diagnostics
+        );
+    }
+
+    #[test]
+    fn rejects_unknown_duplicate_and_malformed_trait_bounds() {
+        let unknown = check("(defn f ((T Hashable)) ((x T)) T x)");
+        assert!(
+            unknown
+                .diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.code == "PTH2027"),
+            "{:?}",
+            unknown.diagnostics
+        );
+        let duplicate = check("(defn f ((T Clone Clone)) ((x T)) T x)");
+        assert!(
+            duplicate
+                .diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.message.contains("duplicate trait bound")),
+            "{:?}",
+            duplicate.diagnostics
+        );
+    }
+
+    #[test]
+    fn rejects_trait_bounds_on_data_type_parameters() {
+        let output = check("(defstruct (Box (T Clone)) (value T))");
+        assert!(
+            output
+                .diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.code == "PTH2028"),
+            "{:?}",
+            output.diagnostics
+        );
+    }
+
+    #[test]
+    fn string_conversion_permitted_with_display_bound() {
+        let output = check("(defn text ((T Display)) ((x T)) string (string x))");
+        assert!(output.diagnostics.is_empty(), "{:?}", output.diagnostics);
     }
 
     #[test]

@@ -65,10 +65,21 @@ pub fn guide_json() -> Value {
             "functionDefinition": "(defn identity (T) ((x T)) T x)",
             "instantiation": "write concrete applications such as (Pair2 i64 str) in annotations and make forms",
             "inference": "call type arguments are inferred structurally from argument types and expected return context; inference is local, so nested generic numeric calls may need an intermediate annotation or cast",
+            "traitBounds": {
+                "syntax": "(defn same ((T PartialEq)) ((x T) (y T)) bool (= x y)); multiple bounds share one entry: ((T Clone PartialEq))",
+                "supported": ["Clone", "Copy", "PartialEq", "Eq", "PartialOrd", "Ord", "Display", "Debug"],
+                "implication": "Copy implies Clone; Eq implies PartialEq; Ord implies PartialOrd and PartialEq",
+                "requirements": {
+                    "clone": "Clone", "equality = / !=": "PartialEq", "ordering < <= > >=": "PartialOrd",
+                    "at implicit element copy": "Copy", "println/print/panic": "Debug", "string conversion": "Display"
+                },
+                "propagation": "capabilities propagate through (vec T), references, and instantiated user types the way derived Rust implementations do; callers passing their own type parameters into bounded generics must declare at least the callee's bounds",
+                "dataTypes": "bounds belong on function type parameters only; generated structs/enums already derive every supported trait"
+            },
             "limitations": [
-                "no trait bounds, higher-ranked types, associated types, variance controls, or type constructor parameters",
+                "no user-defined traits, higher-ranked types, associated types, variance controls, or type constructor parameters",
                 "struct/enum type parameters must be used by a field/variant; function type parameters must occur in the signature",
-                "clone and equality directly on type parameters are rejected because they would require trait bounds"
+                "operations on type parameters require the declared bounds listed in traitBounds"
             ]
         },
         "forms": {
@@ -166,11 +177,12 @@ pub fn guide_json() -> Value {
             "hello": "(defn main () unit\n  (println \"hello\"))",
             "fibonacci": "(defn fib ((n i64)) i64\n  (if (< n 2)\n    n\n    (+ (fib (- n 1)) (fib (- n 2)))))",
             "enumMatch": "(defenum Maybe\n  (None)\n  (Some i64))\n\n(defn unwrap-or ((value Maybe) (default i64)) i64\n  (match value\n    ((Some x) x)\n    ((None) default)))",
-            "generics": "(defenum (Maybe T)\n  (None)\n  (Some T))\n\n(defn unwrap-or (T) ((value (Maybe T)) (default T)) T\n  (match value\n    ((Some x) x)\n    ((None) default)))"
+            "generics": "(defenum (Maybe T)\n  (None)\n  (Some T))\n\n(defn unwrap-or (T) ((value (Maybe T)) (default T)) T\n  (match value\n    ((Some x) x)\n    ((None) default)))",
+            "traitBounds": "(defn first-or ((T Copy)) ((xs (vec T)) (fallback T)) T\n  (if (> (len xs) 0)\n    (at xs 0)\n    fallback))"
         },
         "roadmap": [
             "full expansion-chain provenance instead of single-slot",
-            "trait bounds, richer generic inference, closures, and explicit lifetimes",
+            "richer generic inference, closures, and explicit lifetimes",
             "incremental compilation database and content-addressed definitions",
             "ownership inference above the rustc safety floor",
             "effect/capability annotations for agent-safe automation"

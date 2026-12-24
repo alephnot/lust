@@ -39,7 +39,7 @@ for f in examples/*.pth; do cargo run --quiet -- check "$f" >/dev/null || exit 1
 
 - macro provenance is single-slot and expansion is unhygienic; prelude template pieces are retargeted to invocation spans because synthetic `<prelude>` coordinates are meaningless in user files
 - formatter preserves only top-level/trailing comments, not inside-form comments
-- modules exist (single-directory, whole-program, circular imports tolerated) but macros are file-local and separate compilation is absent; traits/closures/explicit lifetimes are absent; generics support type parameters on structs/enums/functions with local inference, but no trait bounds or higher-kinded parameters
+- modules exist (single-directory, whole-program, circular imports tolerated) but macros are file-local and separate compilation is absent; traits/closures/explicit lifetimes are absent; generics support type parameters on structs/enums/functions with local inference and trait bounds on function type parameters (Clone/Copy/PartialEq/Eq/PartialOrd/Ord/Display/Debug), but no user-defined traits or higher-kinded parameters
 - named struct/enum definitions intentionally reject direct reference-typed fields with `PTH2017` until lifetimes exist; references can instantiate generic type arguments when rustc can track them
 - direct nominal type recursion is rejected with `PTH2018`; recursion must cross vector indirection in v0
 - `src/main.rs` contains most CLI orchestration and is due for modularization as the protocol grows; `src/mcp_server.rs` is a bin-crate module sharing its helpers, and the patch engine itself lives in the library at `src/patch.rs`

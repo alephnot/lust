@@ -1435,3 +1435,129 @@ fn cross_file_rename_dry_run_reports_all_files() {
             .contains("geometry/helper")
     );
 }
+
+#[test]
+fn bounded_generic_functions_compile_and_run() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("bounds.pth");
+    write(
+        &source,
+        "(defenum (Maybe T)\n  (None)\n  (Some T))\n\n(defn same ((T PartialEq)) ((x T) (y T)) bool\n  (= x y))\n\n(defn copy-twice ((T Clone)) ((x T)) T\n  (clone x))\n\n(defn sorted-pair ((T PartialOrd)) ((a T) (b T)) bool\n  (<= a b))\n\n(defn same-maybe ((T PartialEq Clone)) ((a (Maybe T)) (b (Maybe T))) bool\n  (= (clone a) b))\n\n(defn main () unit\n  (println (same 2 2))\n  (println (copy-twice 41))\n  (println (sorted-pair 1 2))\n  (println (same-maybe (make (Maybe i64) (Some 1)) (make (Maybe i64) (Some 1)))))\n",
+    );
+    let output = run_pth(&["run", source.to_str().unwrap(), "--json"], temp.path());
+    let json = json_stdout(&output);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(json["stdout"], "true\n41\ntrue\ntrue\n");
+}
+
+#[test]
+fn unbounded_type_parameters_report_actionable_errors() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("bounds.pth");
+    write(
+        &source,
+        "(defn same (T) ((x T) (y T)) bool\n  (= x y))\n\n(defn main () unit pass)\n",
+    );
+    let output = run_pth(&["check", source.to_str().unwrap(), "--json"], temp.path());
+    assert!(!output.status.success());
+    let json = json_stdout(&output);
+    let diagnostics = json["diagnostics"].as_array().unwrap();
+    let gate = diagnostics
+        .iter()
+        .find(|diagnostic| diagnostic["code"] == "PTH3034")
+        .expect("PTH3034 diagnostic");
+    assert!(
+        gate["message"]
+            .as_str()
+            .unwrap()
+            .contains("PartialEq bound"),
+        "{}",
+        gate["message"]
+    );
+    assert!(
+        gate["help"].as_str().unwrap().contains("((T PartialEq))"),
+        "{}",
+        gate["help"]
+    );
+}
+
+#[test]
+fn instantiation_requires_caller_side_bounds() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("propagate.pth");
+    write(
+        &source,
+        "(defn same ((T PartialEq)) ((x T) (y T)) bool\n  (= x y))\n\n(defn outer (T) ((x T) (y T)) bool\n  (same x y))\n\n(defn main () unit pass)\n",
+    );
+    let output = run_pth(&["check", source.to_str().unwrap(), "--json"], temp.path());
+    assert!(!output.status.success());
+    let json = json_stdout(&output);
+    let diagnostics = json["diagnostics"].as_array().unwrap();
+    assert!(
+        diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic["code"] == "PTH3034"
+                && diagnostic["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("required by 'same'")),
+        "{diagnostics:?}"
+    );
+    // Declaring the bound on the caller fixes it.
+    write(
+        &source,
+        "(defn same ((T PartialEq)) ((x T) (y T)) bool\n  (= x y))\n\n(defn outer ((T PartialEq)) ((x T) (y T)) bool\n  (same x y))\n\n(defn main () unit\n  (println (outer 1 1)))\n",
+    );
+    let output = run_pth(&["run", source.to_str().unwrap(), "--json"], temp.path());
+    let json = json_stdout(&output);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(json["stdout"], "true\n");
+}
+
+#[test]
+fn copy_bound_unlocks_implicit_vector_element_copies() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("copyat.pth");
+    write(
+        &source,
+        "(defn first-or ((T Copy)) ((xs (vec T)) (fallback T)) T\n  (if (> (len xs) 0)\n    (at xs 0)\n    fallback))\n\n(defn main () unit\n  (println (first-or (vector i64 7 8) 0)))\n",
+    );
+    let output = run_pth(&["run", source.to_str().unwrap(), "--json"], temp.path());
+    let json = json_stdout(&output);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(json["stdout"], "7\n");
+}
+
+#[test]
+fn bounded_generics_work_across_modules() {
+    let temp = tempfile::tempdir().unwrap();
+    write(
+        &temp.path().join("util.pth"),
+        "(defn pub same ((T PartialEq)) ((x T) (y T)) bool\n  (= x y))\n",
+    );
+    let main = temp.path().join("main.pth");
+    write(
+        &main,
+        "(mod util)\n\n(defn outer ((T PartialEq Clone)) ((x T)) bool\n  (util/same (clone x) x))\n\n(defn main () unit\n  (println (outer 3)))\n",
+    );
+    let output = run_pth(&["run", main.to_str().unwrap(), "--json"], temp.path());
+    let json = json_stdout(&output);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(json["stdout"], "true\n");
+}

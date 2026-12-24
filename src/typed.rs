@@ -46,6 +46,15 @@ pub enum MemberReferenceKind {
 pub struct CheckedTypeParam {
     pub name: String,
     pub span: Span,
+    /// Trait bounds declared on this parameter, in surface order.
+    /// Empty means unconstrained.
+    pub bounds: Vec<CheckedBound>,
+}
+
+#[derive(Clone, Debug)]
+pub struct CheckedBound {
+    pub name: String,
+    pub span: Span,
 }
 
 #[derive(Clone, Debug)]

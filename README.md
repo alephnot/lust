@@ -152,7 +152,7 @@ Compilation speed inherits Rust compile times. The frontend itself is small, but
 - explicit annotations are safer for agents but more verbose than inference-first Lisp designs
 - template macros are currently unhygienic and cannot run arbitrary compile-time code
 - modules are single-directory, whole-program compilations; no nested module trees, separate compilation, or package manager yet
-- no trait bounds, closures, or user-visible lifetime syntax yet; generic inference is deliberately local
+- no user-defined traits, closures, or user-visible lifetime syntax yet; generic inference is deliberately local
 - reading with `at` requires copyable element types; non-copy reads use `at-ref` plus explicit `clone`
 - formatter preserves top-level and trailing comments, but not comments inside forms yet
 - macro expansion is unhygienic and file-local (macros do not cross module boundaries); provenance is single-slot (one expansion context per node) rather than a full chain
