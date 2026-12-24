@@ -39,6 +39,7 @@ for f in examples/*.pth; do cargo run --quiet -- check "$f" >/dev/null || exit 1
 
 - macro provenance is coarse
 - formatter preserves only top-level/trailing comments, not inside-form comments
-- modules/generics/traits/closures/explicit lifetimes are absent; enums support one-level reference matching but remain concrete, flat-pattern-only, and not generic
+- modules/generics/traits/closures/explicit lifetimes are absent; enums support recursive patterns and one-level reference matching but remain concrete and not generic
 - named struct/enum definitions intentionally reject stored references with `PTH2017` until lifetimes exist
+- direct nominal type recursion is rejected with `PTH2018`; recursion must cross vector indirection in v0
 - `src/main.rs` contains most CLI orchestration and is due for modularization as the protocol grows

@@ -303,25 +303,7 @@ fn inspect_expr(
             inspect_expr(scrutinee, owner, scopes, inspection);
             for arm in arms {
                 scopes.push();
-                if let TypedPattern::Variant { bindings, .. } = &arm.pattern {
-                    for binding in bindings {
-                        if binding.name != "_" {
-                            let id = format!(
-                                "{}/match-local/{}@{}",
-                                owner, binding.name, binding.span.start
-                            );
-                            inspection.definitions.push(DefinitionInfo {
-                                id: id.clone(),
-                                kind: "match-binding",
-                                name: binding.name.clone(),
-                                owner: Some(owner.to_owned()),
-                                signature: Some(binding.ty.to_string()),
-                                span: binding.span,
-                            });
-                            scopes.insert(binding.name.clone(), id);
-                        }
-                    }
-                }
+                inspect_pattern(&arm.pattern, owner, scopes, inspection);
                 inspect_expr(&arm.body, owner, scopes, inspection);
                 scopes.pop();
             }
@@ -342,6 +324,37 @@ fn inspect_expr(
         | TypedExprKind::Pass
         | TypedExprKind::Break
         | TypedExprKind::Continue => {}
+    }
+}
+
+fn inspect_pattern(
+    pattern: &TypedPattern,
+    owner: &str,
+    scopes: &mut ScopeStack,
+    inspection: &mut Inspection,
+) {
+    match pattern {
+        TypedPattern::Variant { fields, .. } => {
+            for field in fields {
+                inspect_pattern(field, owner, scopes, inspection);
+            }
+        }
+        TypedPattern::Binding(binding) => {
+            let id = format!(
+                "{}/match-local/{}@{}",
+                owner, binding.name, binding.span.start
+            );
+            inspection.definitions.push(DefinitionInfo {
+                id: id.clone(),
+                kind: "match-binding",
+                name: binding.name.clone(),
+                owner: Some(owner.to_owned()),
+                signature: Some(binding.ty.to_string()),
+                span: binding.span,
+            });
+            scopes.insert(binding.name.clone(), id);
+        }
+        TypedPattern::Wildcard { .. } => {}
     }
 }
 

@@ -1,5 +1,5 @@
 use crate::ast::{Expr, ExprKind};
-use crate::diagnostic::Diagnostic;
+use crate::diagnostic::{Diagnostic, Severity};
 use crate::source::Span;
 use crate::typed::{
     BinaryOp, CheckedEnum, CheckedField, CheckedFunction, CheckedParam, CheckedProgram,
@@ -195,6 +195,7 @@ impl Checker {
         }
 
         self.validate_struct_references();
+        self.validate_sized_type_cycles();
 
         let mut checked_structs = Vec::new();
         for name in struct_order {
@@ -430,7 +431,9 @@ impl Checker {
                                     "enum variant fields cannot yet store references",
                                     Some(field_type.span),
                                 )
-                                .help("user-defined lifetimes are planned; store owned values or static str in v0"),
+                                .help(
+                                    "user-defined lifetimes are planned; store owned values or static str in v0",
+                                ),
                             );
                         }
                         fields.push(CheckedVariantField {
@@ -567,6 +570,42 @@ impl Checker {
         })
     }
 
+    fn validate_sized_type_cycles(&mut self) {
+        let mut edges: HashMap<String, Vec<(String, Span)>> = HashMap::new();
+        for struct_def in self.structs.values() {
+            for field in &struct_def.fields {
+                if let Type::Struct(target) = &field.ty {
+                    edges
+                        .entry(struct_def.name.clone())
+                        .or_default()
+                        .push((target.clone(), field.span));
+                }
+            }
+        }
+        for enum_def in self.enums.values() {
+            for variant in &enum_def.variants {
+                for field in &variant.fields {
+                    if let Type::Struct(target) = &field.ty {
+                        edges
+                            .entry(enum_def.name.clone())
+                            .or_default()
+                            .push((target.clone(), field.span));
+                    }
+                }
+            }
+        }
+
+        let mut states = HashMap::new();
+        let mut path = Vec::new();
+        let mut nodes = edges.keys().cloned().collect::<Vec<_>>();
+        nodes.sort();
+        for node in nodes {
+            if !states.contains_key(&node) {
+                visit_type_node(&node, &edges, &mut states, &mut path, &mut self.diagnostics);
+            }
+        }
+    }
+
     fn validate_struct_references(&mut self) {
         let known: HashSet<String> = self
             .structs
@@ -588,32 +627,12 @@ impl Checker {
         for struct_def in self.structs.values() {
             for field in &struct_def.fields {
                 validate(&field.ty, field.span, &mut self.diagnostics);
-                if matches!(field.ty, Type::Str) {
-                    self.diagnostics.push(
-                        Diagnostic::error(
-                            "PTH2012",
-                            "str fields are not supported in v0 because they require lifetimes",
-                            Some(field.span),
-                        )
-                        .help("use owned string instead; borrowed string fields are planned with explicit lifetimes"),
-                    );
-                }
             }
         }
         for enum_def in self.enums.values() {
             for variant in &enum_def.variants {
                 for field in &variant.fields {
                     validate(&field.ty, field.span, &mut self.diagnostics);
-                    if matches!(field.ty, Type::Str) {
-                        self.diagnostics.push(
-                            Diagnostic::error(
-                                "PTH2012",
-                                "str fields are not supported in v0 because they require lifetimes",
-                                Some(field.span),
-                            )
-                            .help("use owned string instead; borrowed string fields are planned with explicit lifetimes"),
-                        );
-                    }
                 }
             }
         }
@@ -1768,7 +1787,7 @@ impl Checker {
                     "match requires a scrutinee and at least one arm",
                     Some(expression.span),
                 )
-                .expected("(match value ((Variant binding...) body ...) ... (_ body ...))"),
+                .expected("(match value ((Variant pattern...) body ...) ... (_ body ...))"),
             );
             return TypedExpr::error(expression.span);
         }
@@ -1798,7 +1817,7 @@ impl Checker {
                         Some(args[0].span),
                     )
                     .actual(other.to_string())
-                    .help("nested patterns are planned; v0 matches one enum variant at a time"),
+                    .help("patterns are type-directed; v0 matches enum variants, bindings, and wildcards"),
                 );
                 return TypedExpr::error(expression.span);
             }
@@ -1814,11 +1833,11 @@ impl Checker {
             );
             return TypedExpr::error(expression.span);
         };
+        let scrutinee_pattern_type = Type::Struct(enum_name.clone());
 
         let mut arms = Vec::new();
-        let mut seen_variants = HashSet::new();
-        let mut saw_wildcard = false;
-        for (arm_index, arm_expr) in args[1..].iter().enumerate() {
+        let mut saw_catchall = false;
+        for arm_expr in &args[1..] {
             let Some(arm_items) = arm_expr.as_list() else {
                 self.diagnostics.push(
                     Diagnostic::error(
@@ -1826,7 +1845,7 @@ impl Checker {
                         "match arm must be a (pattern body...) list",
                         Some(arm_expr.span),
                     )
-                    .expected("((Variant binding...) body ...) or (_ body ...)"),
+                    .expected("((Variant pattern...) body ...) or (_ body ...)"),
                 );
                 continue;
             };
@@ -1837,170 +1856,30 @@ impl Checker {
                         "match arm requires a pattern and at least one body expression",
                         Some(arm_expr.span),
                     )
-                    .expected("((Variant binding...) body ...)"),
+                    .expected("((Variant pattern...) body ...)"),
                 );
                 continue;
             }
-            if saw_wildcard {
+            if saw_catchall {
                 self.diagnostics.push(Diagnostic::error(
                     "PTH3028",
-                    "match arm is unreachable because a wildcard arm already appeared",
+                    "match arm is unreachable because a catch-all arm already appeared",
                     Some(arm_expr.span),
                 ));
             }
 
-            let pattern_expr = &arm_items[0];
             env.push_scope();
-            let pattern = if pattern_expr.as_symbol() == Some("_") {
-                saw_wildcard = true;
-                Some(TypedPattern::Wildcard {
-                    span: pattern_expr.span,
-                })
-            } else {
-                match pattern_expr.as_list() {
-                    None => {
-                        self.diagnostics.push(
-                            Diagnostic::error(
-                                "PTH3003",
-                                "match pattern must be (Variant binding...) or _",
-                                Some(pattern_expr.span),
-                            )
-                            .help("nested patterns are planned; v0 matches one enum variant at a time"),
-                        );
-                        None
-                    }
-                    Some(pattern_items) => {
-                        if pattern_items.is_empty() {
-                            self.diagnostics.push(Diagnostic::error(
-                                "PTH3003",
-                                "match pattern must not be empty",
-                                Some(pattern_expr.span),
-                            ));
-                            None
-                        } else if let Some(variant_name) =
-                            pattern_items[0].as_symbol().map(str::to_owned)
-                        {
-                            if let Some(variant) = enum_def
-                                .variants
-                                .iter()
-                                .find(|variant| variant.name == variant_name)
-                                .cloned()
-                            {
-                                if !seen_variants.insert(variant_name.clone()) {
-                                    self.diagnostics.push(Diagnostic::error(
-                                        "PTH3027",
-                                        format!(
-                                            "duplicate match arm for variant '{}'",
-                                            variant_name
-                                        ),
-                                        Some(pattern_items[0].span),
-                                    ));
-                                }
-                                let binding_count = pattern_items.len() - 1;
-                                if binding_count != variant.fields.len() {
-                                    self.diagnostics.push(
-                                Diagnostic::error(
-                                    "PTH3003",
-                                    format!(
-                                        "variant '{}' expects {} binding(s) but pattern has {}",
-                                        variant_name,
-                                        variant.fields.len(),
-                                        binding_count
-                                    ),
-                                    Some(pattern_expr.span),
-                                )
-                                .expected(variant.fields.len().to_string())
-                                .actual(binding_count.to_string()),
-                            );
-                                }
-                                let mut bindings = Vec::new();
-                                let mut binding_names = HashSet::new();
-                                for (field_index, binding_expr) in
-                                    pattern_items[1..].iter().enumerate()
-                                {
-                                    let Some(binding_name) =
-                                        binding_expr.as_symbol().map(str::to_owned)
-                                    else {
-                                        self.diagnostics.push(Diagnostic::error(
-                                            "PTH3003",
-                                            "match binding must be a symbol",
-                                            Some(binding_expr.span),
-                                        ));
-                                        continue;
-                                    };
-                                    if !is_value_ident(&binding_name) {
-                                        self.diagnostics.push(Diagnostic::error(
-                                            "PTH2008",
-                                            format!(
-                                                "invalid match binding identifier '{}'",
-                                                binding_name
-                                            ),
-                                            Some(binding_expr.span),
-                                        ));
-                                    }
-                                    if binding_name != "_"
-                                        && !binding_names.insert(binding_name.clone())
-                                    {
-                                        self.diagnostics.push(Diagnostic::error(
-                                            "PTH2010",
-                                            format!("duplicate match binding '{}'", binding_name),
-                                            Some(binding_expr.span),
-                                        ));
-                                    }
-                                    let ty = variant
-                                        .fields
-                                        .get(field_index)
-                                        .map(|field| match match_reference_mutability {
-                                            Some(mutable) => Type::Ref {
-                                                mutable,
-                                                inner: Box::new(field.ty.clone()),
-                                            },
-                                            None => field.ty.clone(),
-                                        })
-                                        .unwrap_or(Type::Error);
-                                    if binding_name != "_" {
-                                        env.insert(
-                                            binding_name.clone(),
-                                            VarInfo {
-                                                ty: ty.clone(),
-                                                mutable: false,
-                                            },
-                                        );
-                                    }
-                                    bindings.push(TypedPatternBinding {
-                                        name: binding_name,
-                                        ty,
-                                        span: binding_expr.span,
-                                    });
-                                }
-                                Some(TypedPattern::Variant {
-                                    variant: variant_name,
-                                    bindings,
-                                    span: pattern_expr.span,
-                                })
-                            } else {
-                                self.diagnostics.push(
-                            Diagnostic::error(
-                                "PTH3026",
-                                format!("enum '{}' has no variant '{}'", enum_name, variant_name),
-                                Some(pattern_items[0].span),
-                            )
-                            .help("variant names are UpperCamelCase and scoped through the matched enum type"),
-                        );
-                                None
-                            }
-                        } else {
-                            self.diagnostics.push(Diagnostic::error(
-                                "PTH3003",
-                                "match variant pattern must begin with a symbol",
-                                Some(pattern_items[0].span),
-                            ));
-                            None
-                        }
-                    }
-                }
-            };
-
+            let mut binding_names = HashSet::new();
+            let pattern = self.check_pattern(
+                &arm_items[0],
+                &scrutinee_pattern_type,
+                match_reference_mutability,
+                &mut binding_names,
+                env,
+            );
+            if pattern.as_ref().is_some_and(TypedPattern::is_catch_all) {
+                saw_catchall = true;
+            }
             let body = self.check_sequence(&arm_items[1..], env, expected, arm_expr.span);
             env.pop_scope();
             if let Some(pattern) = pattern {
@@ -2010,7 +1889,6 @@ impl Checker {
                     span: arm_expr.span,
                 });
             }
-            let _ = arm_index;
         }
 
         let mut result_type: Option<Type> = None;
@@ -2046,26 +1924,47 @@ impl Checker {
             force_type(&mut arm.body, &unified);
         }
 
-        if !saw_wildcard {
+        let patterns = arms
+            .iter()
+            .map(|arm| arm.pattern.clone())
+            .collect::<Vec<_>>();
+        let no_errors_so_far = !self
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.severity == Severity::Error);
+        if no_errors_so_far
+            && !patterns_are_exhaustive(&patterns, &scrutinee_pattern_type, &self.enums)
+        {
+            let represented = patterns
+                .iter()
+                .filter_map(|pattern| match pattern {
+                    TypedPattern::Variant { variant, .. } => Some(variant.clone()),
+                    _ => None,
+                })
+                .collect::<HashSet<_>>();
             let missing = enum_def
                 .variants
                 .iter()
-                .filter(|variant| !seen_variants.contains(&variant.name))
+                .filter(|variant| !represented.contains(&variant.name))
                 .map(|variant| variant.name.clone())
                 .collect::<Vec<_>>();
-            if !missing.is_empty() {
-                self.diagnostics.push(
-                    Diagnostic::error(
-                        "PTH3029",
-                        format!(
-                            "non-exhaustive match; missing variant(s): {}",
-                            missing.join(", ")
-                        ),
-                        Some(expression.span),
-                    )
-                    .help("cover every variant or add a final (_ ...) arm"),
-                );
+            let witness = missing_pattern_witness(&patterns, &scrutinee_pattern_type, &self.enums);
+            let mut message = if missing.is_empty() {
+                "non-exhaustive match; nested patterns do not cover every value".to_owned()
+            } else {
+                format!(
+                    "non-exhaustive match; missing variant(s): {}",
+                    missing.join(", ")
+                )
+            };
+            if let Some(witness) = witness {
+                message.push_str(&format!("; for example, no arm covers {}", witness));
             }
+            self.diagnostics.push(
+                Diagnostic::error("PTH3029", message, Some(expression.span)).help(
+                    "cover every variant, complete nested coverage, or add a final (_ ...) arm",
+                ),
+            );
         }
 
         TypedExpr {
@@ -2076,6 +1975,171 @@ impl Checker {
             ty: unified,
             span: expression.span,
         }
+    }
+
+    fn check_pattern(
+        &mut self,
+        pattern_expr: &Expr,
+        expected_type: &Type,
+        reference_mutability: Option<bool>,
+        binding_names: &mut HashSet<String>,
+        env: &mut Env,
+    ) -> Option<TypedPattern> {
+        if let Some(name) = pattern_expr.as_symbol().map(str::to_owned) {
+            if name == "_" {
+                return Some(TypedPattern::Wildcard {
+                    span: pattern_expr.span,
+                });
+            }
+            if !is_value_ident(&name) {
+                self.diagnostics.push(Diagnostic::error(
+                    "PTH2008",
+                    format!("invalid match binding identifier '{}'", name),
+                    Some(pattern_expr.span),
+                ));
+            }
+            if !binding_names.insert(name.clone()) {
+                self.diagnostics.push(Diagnostic::error(
+                    "PTH2010",
+                    format!("duplicate match binding '{}'", name),
+                    Some(pattern_expr.span),
+                ));
+            }
+            let ty = match reference_mutability {
+                Some(mutable) if *expected_type != Type::Error => Type::Ref {
+                    mutable,
+                    inner: Box::new(expected_type.clone()),
+                },
+                _ => expected_type.clone(),
+            };
+            env.insert(
+                name.clone(),
+                VarInfo {
+                    ty: ty.clone(),
+                    mutable: false,
+                },
+            );
+            return Some(TypedPattern::Binding(TypedPatternBinding {
+                name,
+                ty,
+                span: pattern_expr.span,
+            }));
+        }
+
+        let Some(items) = pattern_expr.as_list() else {
+            self.diagnostics.push(
+                Diagnostic::error(
+                    "PTH3031",
+                    "literal patterns are not yet supported",
+                    Some(pattern_expr.span),
+                )
+                .expected("a binding, _, or (Variant pattern...)"),
+            );
+            return None;
+        };
+        if items.is_empty() {
+            self.diagnostics.push(Diagnostic::error(
+                "PTH3003",
+                "match pattern must not be empty",
+                Some(pattern_expr.span),
+            ));
+            return None;
+        }
+        let Some(variant_name) = items[0].as_symbol().map(str::to_owned) else {
+            self.diagnostics.push(Diagnostic::error(
+                "PTH3003",
+                "match variant pattern must begin with a symbol",
+                Some(items[0].span),
+            ));
+            return None;
+        };
+        let Type::Struct(pattern_enum_name) = expected_type else {
+            self.diagnostics.push(
+                Diagnostic::error(
+                    "PTH3031",
+                    "constructor patterns require an enum-typed value",
+                    Some(pattern_expr.span),
+                )
+                .actual(expected_type.to_string()),
+            );
+            return None;
+        };
+        let Some(pattern_enum) = self.enums.get(pattern_enum_name).cloned() else {
+            self.diagnostics.push(
+                Diagnostic::error(
+                    "PTH3031",
+                    format!("type '{}' is not an enum", pattern_enum_name),
+                    Some(pattern_expr.span),
+                )
+                .help("only enum constructors can appear in constructor patterns"),
+            );
+            return None;
+        };
+        let Some(variant) = pattern_enum
+            .variants
+            .iter()
+            .find(|variant| variant.name == variant_name)
+            .cloned()
+        else {
+            self.diagnostics.push(
+                Diagnostic::error(
+                    "PTH3026",
+                    format!(
+                        "enum '{}' has no variant '{}'",
+                        pattern_enum_name, variant_name
+                    ),
+                    Some(items[0].span),
+                )
+                .help("variant names are UpperCamelCase and scoped by the type being matched"),
+            );
+            return None;
+        };
+
+        let pattern_count = items.len() - 1;
+        if pattern_count != variant.fields.len() {
+            self.diagnostics.push(
+                Diagnostic::error(
+                    "PTH3003",
+                    format!(
+                        "variant '{}' expects {} nested pattern(s) but received {}",
+                        variant_name,
+                        variant.fields.len(),
+                        pattern_count
+                    ),
+                    Some(pattern_expr.span),
+                )
+                .expected(variant.fields.len().to_string())
+                .actual(pattern_count.to_string()),
+            );
+        }
+
+        let mut fields = Vec::new();
+        for (field_index, nested_expr) in items[1..].iter().enumerate() {
+            let nested_type = variant
+                .fields
+                .get(field_index)
+                .map(|field| field.ty.clone())
+                .unwrap_or(Type::Error);
+            if let Some(nested) = self.check_pattern(
+                nested_expr,
+                &nested_type,
+                reference_mutability,
+                binding_names,
+                env,
+            ) {
+                fields.push(nested);
+            } else {
+                fields.push(TypedPattern::Wildcard {
+                    span: nested_expr.span,
+                });
+            }
+        }
+        Some(TypedPattern::Variant {
+            enum_name: pattern_enum_name.clone(),
+            variant: variant_name,
+            fields,
+            span: pattern_expr.span,
+        })
     }
 
     fn check_make(&mut self, expression: &Expr, args: &[Expr], env: &mut Env) -> TypedExpr {
@@ -2937,6 +3001,212 @@ impl Checker {
     }
 }
 
+fn visit_type_node(
+    node: &str,
+    edges: &HashMap<String, Vec<(String, Span)>>,
+    states: &mut HashMap<String, u8>,
+    path: &mut Vec<String>,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    states.insert(node.to_owned(), 1);
+    path.push(node.to_owned());
+    if let Some(outgoing) = edges.get(node) {
+        for (target, span) in outgoing {
+            match states.get(target).copied().unwrap_or(0) {
+                0 => visit_type_node(target, edges, states, path, diagnostics),
+                1 => {
+                    if let Some(position) = path.iter().position(|item| item == target) {
+                        let mut cycle = path[position..].to_vec();
+                        cycle.push(target.clone());
+                        diagnostics.push(
+                            Diagnostic::error(
+                                "PTH2018",
+                                "recursive type definition has infinite size",
+                                Some(*span),
+                            )
+                            .actual(cycle.join(" -> "))
+                            .help("use (vec T) or another form of indirection for recursive data; direct infinitely nested values are impossible"),
+                        );
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    path.pop();
+    states.insert(node.to_owned(), 2);
+}
+
+fn patterns_are_exhaustive(
+    patterns: &[TypedPattern],
+    scrutinee_type: &Type,
+    enums: &HashMap<String, CheckedEnum>,
+) -> bool {
+    let matrix = patterns
+        .iter()
+        .map(|pattern| vec![pattern.clone()])
+        .collect::<Vec<_>>();
+    pattern_matrix_exhaustive(matrix, std::slice::from_ref(scrutinee_type), enums, 0)
+}
+
+fn missing_pattern_witness(
+    patterns: &[TypedPattern],
+    scrutinee_type: &Type,
+    enums: &HashMap<String, CheckedEnum>,
+) -> Option<String> {
+    let matrix = patterns
+        .iter()
+        .map(|pattern| vec![pattern.clone()])
+        .collect::<Vec<_>>();
+    missing_matrix_witness(matrix, std::slice::from_ref(scrutinee_type), enums, 0)
+        .and_then(|columns| columns.first().cloned())
+}
+
+fn pattern_matrix_exhaustive(
+    matrix: Vec<Vec<TypedPattern>>,
+    types: &[Type],
+    enums: &HashMap<String, CheckedEnum>,
+    depth: usize,
+) -> bool {
+    if depth > 64 {
+        return false;
+    }
+    if types.is_empty() {
+        return !matrix.is_empty();
+    }
+    if matrix
+        .iter()
+        .any(|row| row.len() == types.len() && row.iter().all(TypedPattern::is_catch_all))
+    {
+        return true;
+    }
+    let first_type = &types[0];
+    if matches!(first_type, Type::Error) {
+        return true;
+    }
+    let Type::Struct(enum_name) = first_type else {
+        return false;
+    };
+    let Some(enum_def) = enums.get(enum_name) else {
+        return true;
+    };
+
+    for variant in &enum_def.variants {
+        let specialized_matrix = specialize_pattern_matrix(&matrix, enum_name, variant);
+        let mut specialized_types = variant
+            .fields
+            .iter()
+            .map(|field| field.ty.clone())
+            .collect::<Vec<_>>();
+        specialized_types.extend(types[1..].iter().cloned());
+        if !pattern_matrix_exhaustive(specialized_matrix, &specialized_types, enums, depth + 1) {
+            return false;
+        }
+    }
+    true
+}
+
+fn missing_matrix_witness(
+    matrix: Vec<Vec<TypedPattern>>,
+    types: &[Type],
+    enums: &HashMap<String, CheckedEnum>,
+    depth: usize,
+) -> Option<Vec<String>> {
+    if depth > 64 {
+        return None;
+    }
+    if types.is_empty() {
+        return if matrix.is_empty() {
+            Some(Vec::new())
+        } else {
+            None
+        };
+    }
+    if matrix
+        .iter()
+        .any(|row| row.len() == types.len() && row.iter().all(TypedPattern::is_catch_all))
+    {
+        return None;
+    }
+    let first_type = &types[0];
+    if matches!(first_type, Type::Error) {
+        return None;
+    }
+    let Type::Struct(enum_name) = first_type else {
+        return Some(vec!["_".to_owned()]);
+    };
+    let enum_def = enums.get(enum_name)?;
+
+    for variant in &enum_def.variants {
+        let specialized_matrix = specialize_pattern_matrix(&matrix, enum_name, variant);
+        let mut specialized_types = variant
+            .fields
+            .iter()
+            .map(|field| field.ty.clone())
+            .collect::<Vec<_>>();
+        specialized_types.extend(types[1..].iter().cloned());
+        if let Some(witness_columns) =
+            missing_matrix_witness(specialized_matrix, &specialized_types, enums, depth + 1)
+        {
+            let field_count = variant.fields.len();
+            if witness_columns.len() < field_count {
+                continue;
+            }
+            let rest_columns = witness_columns[field_count..].to_vec();
+            let field_columns = &witness_columns[..field_count];
+            let constructor = if field_columns.is_empty() {
+                format!("({})", variant.name)
+            } else {
+                format!("({} {})", variant.name, field_columns.join(" "))
+            };
+            let mut result = vec![constructor];
+            result.extend(rest_columns);
+            return Some(result);
+        }
+    }
+    None
+}
+
+fn specialize_pattern_matrix(
+    matrix: &[Vec<TypedPattern>],
+    enum_name: &str,
+    variant: &CheckedVariant,
+) -> Vec<Vec<TypedPattern>> {
+    let mut specialized_matrix = Vec::new();
+    for row in matrix {
+        if row.is_empty() {
+            continue;
+        }
+        let specialized = match &row[0] {
+            TypedPattern::Variant {
+                enum_name: pattern_enum,
+                variant: pattern_variant,
+                fields,
+                ..
+            } if pattern_enum == enum_name && pattern_variant == &variant.name => {
+                let mut next = fields.clone();
+                next.extend(row[1..].iter().cloned());
+                Some(next)
+            }
+            pattern if pattern.is_catch_all() => {
+                let mut next = vec![
+                    TypedPattern::Wildcard {
+                        span: Span::default(),
+                    };
+                    variant.fields.len()
+                ];
+                next.extend(row[1..].iter().cloned());
+                Some(next)
+            }
+            _ => None,
+        };
+        if let Some(specialized) = specialized {
+            specialized_matrix.push(specialized);
+        }
+    }
+    specialized_matrix
+}
+
 fn numeric_unify(left: &Type, right: &Type) -> Option<Type> {
     let unified = unify(left, right)?;
     if unified.is_numeric() || unified.is_infer_numeric() || unified == Type::Error {
@@ -3391,5 +3661,115 @@ mod tests {
             "{:?}",
             output.diagnostics
         );
+    }
+    #[test]
+    fn checks_nested_patterns_with_complementary_coverage() {
+        let output = check(
+            "(defenum Maybe (None) (Some i64))
+             (defenum Response (Empty) (Single Maybe) (Pair Maybe Maybe))
+             (defn score ((response Response)) i64
+               (match response
+                 ((Empty) -1)
+                 ((Single (Some x)) x)
+                 ((Single (None)) 0)
+                 ((Pair (Some x) (Some y)) (+ x y))
+                 ((Pair _ _) 9)))",
+        );
+        assert!(output.diagnostics.is_empty(), "{:?}", output.diagnostics);
+    }
+
+    #[test]
+    fn reports_incomplete_nested_pattern_coverage() {
+        let output = check(
+            "(defenum Maybe (None) (Some i64))
+             (defenum Response (Empty) (Single Maybe))
+             (defn score ((response Response)) i64
+               (match response
+                 ((Empty) -1)
+                 ((Single (Some x)) x)))",
+        );
+        assert!(
+            output.diagnostics.iter().any(|diagnostic| {
+                diagnostic.code == "PTH3029"
+                    && diagnostic.message.contains("nested patterns")
+                    && diagnostic.message.contains("(Single (None))")
+            }),
+            "{:?}",
+            output.diagnostics
+        );
+    }
+
+    #[test]
+    fn nested_reference_match_bindings_are_references() {
+        let output = check(
+            "(defenum Maybe (None) (Some i64))
+             (defenum Response (Empty) (Single Maybe))
+             (defn increment ((response (mutref Response))) unit
+               (match response
+                 ((Single (Some x)) (set! (deref x) (+ (deref x) 1)))
+                 ((Single (None)) pass)
+                 ((Empty) pass)))",
+        );
+        assert!(output.diagnostics.is_empty(), "{:?}", output.diagnostics);
+    }
+
+    #[test]
+    fn rejects_duplicate_nested_match_binding() {
+        let output = check(
+            "(defenum Maybe (None) (Some i64))
+             (defenum Response (Pair Maybe Maybe))
+             (defn f ((response Response)) i64
+               (match response
+                 ((Pair (Some x) (Some x)) x)
+                 ((Pair _ _) 0)))",
+        );
+        assert!(
+            output
+                .diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.code == "PTH2010"),
+            "{:?}",
+            output.diagnostics
+        );
+    }
+    #[test]
+    fn rejects_infinite_size_type_recursion_without_overflowing() {
+        let output = check(
+            "(defenum E (Node E) (Leaf))
+             (defn f ((value E)) i64
+               (match value
+                 ((Leaf) 0)
+                 ((Node (Leaf)) 1)))",
+        );
+        assert!(
+            output
+                .diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.code == "PTH2018"),
+            "{:?}",
+            output.diagnostics
+        );
+    }
+
+    #[test]
+    fn permits_recursive_data_behind_vector_indirection() {
+        let output = check(
+            "(defstruct Node (value i64) (children (vec Node)))
+             (defn main () unit
+               (let ((leaf Node (make Node (value 1) (children (vector Node)))))
+                 (println (field leaf value))))",
+        );
+        assert!(output.diagnostics.is_empty(), "{:?}", output.diagnostics);
+    }
+    #[test]
+    fn permits_static_str_in_named_types() {
+        let output = check(
+            "(defstruct Label (text str))
+             (defenum Note (Empty) (Text str))
+             (defn main () unit
+               (let ((label Label (make Label (text \"hello\"))))
+                 (println (field label text))))",
+        );
+        assert!(output.diagnostics.is_empty(), "{:?}", output.diagnostics);
     }
 }

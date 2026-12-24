@@ -42,7 +42,8 @@ pub fn guide_json() -> Value {
             "defenum": "(defenum TypeName (Variant Type...) ...)",
             "defn": "(defn name ((param Type) ...) ReturnType body ...)",
             "defmacro": "(defmacro name (param rest-param ...) (quasiquote template))",
-            "expression": "literal | variable | (operator operand ...)"
+            "expression": "literal | variable | (operator operand ...)",
+            "pattern": "binding | _ | (Variant pattern ...)"
         },
         "types": {
             "primitives": ["unit", "bool", "i8", "i16", "i32", "i64", "i128", "isize", "u8", "u16", "u32", "u64", "u128", "usize", "f32", "f64"],
@@ -70,7 +71,7 @@ pub fn guide_json() -> Value {
             "at-ref": "(at-ref vector usize-index) returns (ref T)",
             "push!": "(push! mutable-vector-place value)",
             "make": "(make Type (field value) ...) for structs; (make Enum (Variant value...)) for enums",
-            "match": "(match enum-value-or-ref ((Variant binding...) body...) ... (_ body...)); one shared/mutable reference layer is supported and bindings become references",
+            "match": "(match enum-value-or-ref ((Variant nested-pattern...) body...) ... (_ body...)); patterns are recursive, coverage is exact, and one shared/mutable reference layer is supported",
             "field": "(field struct-or-ref field-name)",
             "ref": "(ref expr)",
             "mutref": "(mutref expr)",
@@ -100,7 +101,7 @@ pub fn guide_json() -> Value {
         "ownership": {
             "model": "Rust ownership, moves, borrowing, lifetimes, and drops are enforced by rustc on generated Rust",
             "visibleCosts": "clone is explicit; vector at requires copy data; use (clone (at-ref xs i)) for intentional copies",
-            "currentLimitation": "Parenthium does not yet implement ownership inference or lifetime annotations; named structs/enums cannot store references in v0"
+            "currentLimitation": "Parenthium does not yet implement ownership inference or lifetime annotations; named structs/enums cannot store references in v0, and direct infinitely sized type recursion is rejected"
         },
         "examples": {
             "hello": "(defn main () unit\n  (println \"hello\"))",

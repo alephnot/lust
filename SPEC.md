@@ -65,6 +65,8 @@ A runnable program currently requires:
 (defn main () unit ...)
 ```
 
+Direct struct/enum recursion without indirection is rejected with `PTH2018` because it would have infinite size in Rust. Recursive data can use vector indirection, for example `(children (vec Node))`.
+
 ## Expression forms
 
 - `(do expr ...)` — sequence; value of final expression
@@ -82,7 +84,7 @@ A runnable program currently requires:
 - `(push! mutable-vector-place value)`
 - `(make Type (field value) ...)` for structs
 - `(make Enum (Variant value ...))` for enum construction
-- `(match enum-value ((Variant binding ...) body ...) ... (_ body ...))`
+- `(match enum-value-or-ref ((Variant pattern ...) body ...) ... (_ body ...))`
 - `(field struct-expr field-name)`
 - `(ref expr)`, `(mutref expr)`, `(deref expr)`, `(clone expr)`
 - `(as numeric-expr numeric-type)`
@@ -142,7 +144,9 @@ The frontend rejects obvious immutable/shared-reference mutation and rustc remai
 
 Construction is explicit and type-scoped: `(make Maybe (Some 1))` or `(make Maybe (None))`.
 
-`match` is an expression. v0 patterns are one variant with flat positional bindings, or a final wildcard `_`. Every variant must be covered unless a wildcard exists. Duplicate and unreachable arms are frontend errors. The scrutinee may be an owned enum, `(ref enum-value)`, or `(mutref enum-value)`; bindings through references are `(ref field-type)` or `(mutref field-type)` respectively. Nested references, nested patterns, or-patterns, and guards are roadmap items. Match bindings are immutable in v0.
+`match` is an expression. Patterns are recursive and type-directed: a pattern may be a binding, `_`, or `(Variant pattern ...)`. Any value identifier other than `_` binds the whole value at that position; constructor patterns must belong to the enum type expected at that position. Literal, or-patterns, and guards are not yet supported.
+
+Every value must be covered. The frontend uses a constructor-matrix exhaustiveness check, so complementary nested patterns such as `(Pair (Some x) (Some y))` followed by `(Pair _ _)` are understood precisely. Incomplete coverage reports a concrete witness such as `(Single (None))`. Duplicate bindings and unreachable arms after a catch-all are frontend errors. The scrutinee may be an owned enum, `(ref enum-value)`, or `(mutref enum-value)`; bindings through references are `(ref field-type)` or `(mutref field-type)` respectively. Nested references are a roadmap item. Match bindings are immutable in v0.
 
 Example reference match:
 
@@ -151,6 +155,23 @@ Example reference match:
   (match value
     ((Some x) (deref x))
     ((None) default)))
+```
+
+Nested example:
+
+```lisp
+(defenum Response
+  (Empty)
+  (Single Maybe)
+  (Pair Maybe Maybe))
+
+(defn score ((response Response)) i64
+  (match response
+    ((Empty) -1)
+    ((Single (Some x)) x)
+    ((Single (None)) 0)
+    ((Pair (Some x) (Some y)) (+ x y))
+    ((Pair _ _) 9)))
 ```
 
 ## Macros

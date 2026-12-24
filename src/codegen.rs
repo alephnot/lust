@@ -399,14 +399,6 @@ impl Emitter {
                 }
             }
             TypedExprKind::Match { scrutinee, arms } => {
-                let enum_name = match &scrutinee.ty {
-                    Type::Struct(name) => name.clone(),
-                    Type::Ref { inner, .. } => match &**inner {
-                        Type::Struct(name) => name.clone(),
-                        _ => "UnknownEnum".to_owned(),
-                    },
-                    _ => "UnknownEnum".to_owned(),
-                };
                 self.write("match ");
                 self.emit_expr(scrutinee);
                 self.write(
@@ -416,31 +408,7 @@ impl Emitter {
                 self.indent += 1;
                 for arm in arms {
                     self.write_indent();
-                    match &arm.pattern {
-                        TypedPattern::Variant {
-                            variant, bindings, ..
-                        } => {
-                            self.write(&format!(
-                                "{}::{}",
-                                rust_type_ident(&enum_name),
-                                rust_type_ident(variant)
-                            ));
-                            if !bindings.is_empty() {
-                                self.write("(");
-                                for (index, binding) in bindings.iter().enumerate() {
-                                    if index > 0 {
-                                        self.write(", ");
-                                    }
-                                    self.write_spanned(
-                                        &rust_value_ident(&binding.name),
-                                        binding.span,
-                                    );
-                                }
-                                self.write(")");
-                            }
-                        }
-                        TypedPattern::Wildcard { .. } => self.write("_"),
-                    }
+                    self.emit_pattern(&arm.pattern);
                     self.write(" => ");
                     self.emit_expression_block(&arm.body);
                     self.write(
@@ -530,6 +498,37 @@ impl Emitter {
             }
         }
         self.record(start, expression.span);
+    }
+
+    fn emit_pattern(&mut self, pattern: &TypedPattern) {
+        match pattern {
+            TypedPattern::Variant {
+                enum_name,
+                variant,
+                fields,
+                ..
+            } => {
+                self.write(&format!(
+                    "{}::{}",
+                    rust_type_ident(enum_name),
+                    rust_type_ident(variant)
+                ));
+                if !fields.is_empty() {
+                    self.write("(");
+                    for (index, field) in fields.iter().enumerate() {
+                        if index > 0 {
+                            self.write(", ");
+                        }
+                        self.emit_pattern(field);
+                    }
+                    self.write(")");
+                }
+            }
+            TypedPattern::Binding(binding) => {
+                self.write_spanned(&rust_value_ident(&binding.name), binding.span)
+            }
+            TypedPattern::Wildcard { .. } => self.write("_"),
+        }
     }
 
     fn emit_do(&mut self, items: &[TypedExpr]) {

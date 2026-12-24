@@ -20,7 +20,7 @@ The examples in `examples/` compile and run. Implemented language features inclu
 - explicit `ref`, `mutref`, `deref`, and `clone`
 - vector construction/indexing/iteration/pushing, struct construction and field access
 - assignment through mutable variables, fields, vector indices, and mutable references
-- concrete tuple variants plus exhaustive expression-oriented `match`, including matching through shared/mutable references
+- concrete tuple variants plus exhaustive expression-oriented `match` with nested type-directed patterns and reference matching
 - no implicit numeric conversion; explicit numeric `as` casts
 - template macros with `quasiquote`, `unquote`, and `unquote-splicing`
 - built-in `when` and `unless` prelude macros
@@ -131,7 +131,7 @@ Compilation speed inherits Rust compile times. The frontend itself is small, but
 - explicit annotations are safer for agents but more verbose than inference-first Lisp designs
 - template macros are currently unhygienic and cannot run arbitrary compile-time code
 - single-file programs only; no modules or package manager yet
-- no generic types, traits, closures, nested patterns, or user-visible lifetime syntax yet
+- no generic types, traits, closures, or user-visible lifetime syntax yet
 - reading with `at` requires copyable element types; non-copy reads use `at-ref` plus explicit `clone`
 - formatter preserves top-level and trailing comments, but not comments inside forms yet
 - generated-code source mapping is good enough for the examples and tests, but exact macro provenance remains unfinished
@@ -177,7 +177,7 @@ Highest-value next steps:
 2. exact AST/graph patch API and MCP server
 3. inside-form comment preservation in the formatter
 4. modules and separate compilation
-5. generic sum types and nested patterns
+5. generic sum types, literal/or/guard patterns
 6. generics, traits, closures, and explicit lifetimes
 7. benchmark suite and compile-time latency measurements
 8. ownership inference layered above the explicit/rustc safety floor

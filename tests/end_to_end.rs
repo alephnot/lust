@@ -321,3 +321,80 @@ fn matches_through_references_without_moving() {
     );
     assert_eq!(json["stdout"], "41\n42\n");
 }
+
+#[test]
+fn nested_patterns_execute_and_mutate_through_references() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("patterns.pth");
+    write(
+        &source,
+        "(defenum Maybe\n  (None)\n  (Some i64))\n\n(defenum Response\n  (Empty)\n  (Single Maybe)\n  (Pair Maybe Maybe))\n\n(defn score ((response Response)) i64\n  (match response\n    ((Empty) -1)\n    ((Single (Some x)) x)\n    ((Single (None)) 0)\n    ((Pair (Some x) (Some y)) (+ x y))\n    ((Pair _ _) 9)))\n\n(defn increment ((response (mutref Response))) unit\n  (match response\n    ((Single (Some x)) (set! (deref x) (+ (deref x) 1)))\n    ((Single (None)) pass)\n    ((Pair _ _) pass)\n    ((Empty) pass)))\n\n(defn main () unit\n  (println (score (make Response (Empty))))\n  (let ((mut response Response (make Response (Single (make Maybe (Some 4))))))\n    (increment (mutref response))\n    (println (score response)))\n  (println (score (make Response (Pair (make Maybe (Some 2)) (make Maybe (Some 3))))))\n  (println (score (make Response (Pair (make Maybe (None)) (make Maybe (Some 3)))))))\n",
+    );
+    let output = run_pth(&["run", source.to_str().unwrap(), "--json"], temp.path());
+    let json = json_stdout(&output);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert_eq!(json["stdout"], "-1\n5\n5\n9\n");
+}
+
+#[test]
+fn incomplete_nested_pattern_coverage_is_a_frontend_diagnostic() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("bad-nested-match.pth");
+    write(
+        &source,
+        "(defenum Maybe\n  (None)\n  (Some i64))\n\n(defenum Response\n  (Empty)\n  (Single Maybe))\n\n(defn score ((response Response)) i64\n  (match response\n    ((Empty) -1)\n    ((Single (Some x)) x)))\n\n(defn main () unit pass)\n",
+    );
+    let output = run_pth(&["check", source.to_str().unwrap(), "--json"], temp.path());
+    assert!(!output.status.success());
+    let json = json_stdout(&output);
+    assert!(
+        json["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|diagnostic| {
+                diagnostic["code"] == "PTH3029"
+                    && diagnostic["message"]
+                        .as_str()
+                        .unwrap()
+                        .contains("nested patterns")
+            })
+    );
+}
+
+#[test]
+fn inspect_reports_nested_match_binding_reference_types() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("inspect-nested.pth");
+    write(
+        &source,
+        "(defenum Maybe\n  (None)\n  (Some i64))\n\n(defenum Response\n  (Empty)\n  (Single Maybe))\n\n(defn f ((response (ref Response))) i64\n  (match response\n    ((Single (Some x)) (deref x))\n    ((Single (None)) 0)\n    ((Empty) -1)))\n\n(defn main () unit pass)\n",
+    );
+    let output = run_pth(
+        &["inspect", source.to_str().unwrap(), "--json"],
+        temp.path(),
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let json = json_stdout(&output);
+    assert!(
+        json["definitions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|definition| {
+                definition["kind"] == "match-binding"
+                    && definition["name"] == "x"
+                    && definition["signature"] == "(ref i64)"
+            }),
+        "{}",
+        json["definitions"]
+    );
+}

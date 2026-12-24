@@ -1,0 +1,32 @@
+; Nested type-directed enum patterns with exact coverage checking.
+(defenum Maybe
+  (None)
+  (Some i64))
+
+(defenum Response
+  (Empty)
+  (Single Maybe)
+  (Pair Maybe Maybe))
+
+(defn score ((response Response)) i64
+  (match response
+    ((Empty) -1)
+    ((Single (Some x)) x)
+    ((Single (None)) 0)
+    ((Pair (Some x) (Some y)) (+ x y))
+    ((Pair _ _) 9)))
+
+(defn increment ((response (mutref Response))) unit
+  (match response
+    ((Single (Some x)) (set! (deref x) (+ (deref x) 1)))
+    ((Single (None)) pass)
+    ((Pair _ _) pass)
+    ((Empty) pass)))
+
+(defn main () unit
+  (println (score (make Response (Empty))))
+  (let ((mut response Response (make Response (Single (make Maybe (Some 4))))))
+    (increment (mutref response))
+    (println (score response)))
+  (println (score (make Response (Pair (make Maybe (Some 2)) (make Maybe (Some 3))))))
+  (println (score (make Response (Pair (make Maybe (None)) (make Maybe (Some 3)))))))

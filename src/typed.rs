@@ -81,10 +81,12 @@ pub struct TypedPatternBinding {
 #[derive(Clone, Debug)]
 pub enum TypedPattern {
     Variant {
+        enum_name: String,
         variant: String,
-        bindings: Vec<TypedPatternBinding>,
+        fields: Vec<TypedPattern>,
         span: Span,
     },
+    Binding(TypedPatternBinding),
     Wildcard {
         span: Span,
     },
@@ -94,7 +96,15 @@ impl TypedPattern {
     pub fn span(&self) -> Span {
         match self {
             TypedPattern::Variant { span, .. } | TypedPattern::Wildcard { span } => *span,
+            TypedPattern::Binding(binding) => binding.span,
         }
+    }
+
+    pub fn is_catch_all(&self) -> bool {
+        matches!(
+            self,
+            TypedPattern::Binding(_) | TypedPattern::Wildcard { .. }
+        )
     }
 }
 
