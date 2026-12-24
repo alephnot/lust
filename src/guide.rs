@@ -107,8 +107,9 @@ pub fn guide_json() -> Value {
             "limitations": [
                 "templates are data substitution, not arbitrary compile-time programs",
                 "macro expansion is currently unhygienic",
-                "expanded forms are retargeted to the invocation span until expansion provenance lands"
-            ]
+                "provenance is single-slot rather than a full expansion chain"
+            ],
+            "provenance": "expansion keeps natural spans: argument copies point at invocation argument text, user template pieces point at the defmacro body, and prelude template pieces retarget to the invocation; diagnostics carry an expansion field naming the macro and invocation span"
         },
         "ownership": {
             "model": "Rust ownership, moves, borrowing, lifetimes, and drops are enforced by rustc on generated Rust",
@@ -133,7 +134,7 @@ pub fn guide_json() -> Value {
             "rules": [
                 "spans are UTF-8 byte offsets into the original file; overlapping edits are rejected atomically",
                 "rename supports functions, parameters, and local/match/for bindings; type-level rename is not yet supported",
-                "rename is refused when any reference span does not slice exactly to the symbol (macro-expanded references carry coarse invocation spans in v0)",
+                "rename is refused when any reference span does not slice exactly to the symbol (rare since expansion keeps natural spans; prelude-template references cannot occur in practice)",
                 "definition ids come from inspect: function/<name>, struct/<Name>, enum/<Name>, macro/<name>",
                 "the patched source is recompiled; read diagnostics and verificationOk in the response",
                 "chain transactions by passing patchedSha256 as the next baseSha256"
@@ -165,7 +166,7 @@ pub fn guide_json() -> Value {
             "generics": "(defenum (Maybe T)\n  (None)\n  (Some T))\n\n(defn unwrap-or (T) ((value (Maybe T)) (default T)) T\n  (match value\n    ((Some x) x)\n    ((None) default)))"
         },
         "roadmap": [
-            "expansion provenance with macro invocation and template labels",
+            "full expansion-chain provenance instead of single-slot",
             "type-level rename via type-annotation span tracking",
             "trait bounds, richer generic inference, closures, modules, and explicit lifetimes",
             "incremental compilation database and content-addressed definitions",

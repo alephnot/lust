@@ -1,7 +1,7 @@
 use crate::source::{SourceFile, Span};
 use serde::Serialize;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Severity {
     Error,
@@ -35,6 +35,12 @@ pub struct Fix {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExpansionContext {
+    pub macro_name: String,
+    pub invocation_span: Span,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Diagnostic {
     pub severity: Severity,
     pub code: String,
@@ -45,6 +51,8 @@ pub struct Diagnostic {
     pub help: Option<String>,
     pub backend_code: Option<String>,
     pub fixes: Vec<Fix>,
+    /// Macro expansion that produced the offending code, when diagnosable.
+    pub expansion: Option<ExpansionContext>,
 }
 
 impl Diagnostic {
@@ -59,6 +67,7 @@ impl Diagnostic {
             help: None,
             backend_code: None,
             fixes: Vec::new(),
+            expansion: None,
         }
     }
 
@@ -77,6 +86,7 @@ impl Diagnostic {
             help: None,
             backend_code: None,
             fixes: Vec::new(),
+            expansion: None,
         }
     }
 
@@ -123,6 +133,15 @@ pub struct DiagnosticJson {
     pub backend_code: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub fixes: Vec<Fix>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expansion: Option<ExpansionContextJson>,
+}
+
+#[derive(Serialize)]
+pub struct ExpansionContextJson {
+    #[serde(rename = "macro")]
+    pub macro_name: String,
+    pub invocation: SpanJson,
 }
 
 #[derive(Serialize)]
@@ -154,6 +173,23 @@ pub fn diagnostic_json(source: &SourceFile, diagnostic: &Diagnostic) -> Diagnost
             end_column,
         }
     });
+    let expansion = diagnostic.expansion.as_ref().map(|context| {
+        let span = context.invocation_span;
+        let (line, column) = source.line_col(span.start);
+        let (end_line, end_column) = source.line_col(span.end);
+        ExpansionContextJson {
+            macro_name: context.macro_name.clone(),
+            invocation: SpanJson {
+                path: source.path.clone(),
+                start_byte: span.start,
+                end_byte: span.end,
+                line,
+                column,
+                end_line,
+                end_column,
+            },
+        }
+    });
     DiagnosticJson {
         severity: diagnostic.severity,
         code: diagnostic.code.clone(),
@@ -164,6 +200,7 @@ pub fn diagnostic_json(source: &SourceFile, diagnostic: &Diagnostic) -> Diagnost
         help: diagnostic.help.clone(),
         backend_code: diagnostic.backend_code.clone(),
         fixes: diagnostic.fixes.clone(),
+        expansion,
     }
 }
 
@@ -204,6 +241,13 @@ pub fn render_human(source: &SourceFile, diagnostic: &Diagnostic) -> String {
     }
     if let Some(backend) = &diagnostic.backend_code {
         output.push_str(&format!("   = rust diagnostic: {}\n", backend));
+    }
+    if let Some(context) = &diagnostic.expansion {
+        let (line, column) = source.line_col(context.invocation_span.start);
+        output.push_str(&format!(
+            "   = in expansion of macro '{}' invoked at {}:{}:{}\n",
+            context.macro_name, source.path, line, column
+        ));
     }
     if let Some(help) = &diagnostic.help {
         output.push_str(&format!("   = help: {}\n", help));

@@ -1052,7 +1052,10 @@ mod tests {
     }
 
     #[test]
-    fn rename_refuses_macro_coarse_references() {
+    fn rename_inside_macro_arguments_uses_natural_spans() {
+        // Expansion keeps argument spans precise, so references inside macro
+        // arguments slice exactly and rename proceeds; the rewritten source
+        // re-expands to the new name in every substituted copy.
         let source = "(defmacro twice (body)\n  (quasiquote (do (unquote body) (unquote body))))\n\n(defn helper ((x i64)) i64 (+ x 1))\n\n(defn main () unit\n  (twice (println (helper 1))))\n";
         let outcome = patch(
             source,
@@ -1060,15 +1063,37 @@ mod tests {
                 {"op": "rename", "id": "function/helper", "newName": "assist"}
             ]}),
         );
+        assert!(outcome.diagnostics.is_empty(), "{:?}", outcome.diagnostics);
+        let patched = outcome.patched_text.expect("patched");
         assert!(
-            outcome
-                .diagnostics
-                .iter()
-                .any(|diagnostic| diagnostic.code == "PTH8008"),
-            "{:?}",
-            outcome.diagnostics
+            patched.contains("(twice (println (assist 1)))"),
+            "{}",
+            patched
         );
-        assert!(outcome.patched_text.is_none());
+        assert!(patched.contains("(defn assist"));
+        let compile = outcome.compile.expect("compile");
+        assert!(!compile.has_errors(), "{:?}", compile.diagnostics);
+    }
+
+    #[test]
+    fn rename_inside_macro_templates_rewrites_the_definition() {
+        // Template-generated references slice into the defmacro body, so
+        // renaming rewrites the template itself and every invocation picks up
+        // the new name on re-expansion.
+        let source = "(defmacro call-it ()\n  (quasiquote (helper 1)))\n\n(defn helper ((x i64)) i64 (+ x 1))\n\n(defn main () unit\n  (println (call-it)))\n";
+        let outcome = patch(
+            source,
+            json!({"schemaVersion": 1, "operations": [
+                {"op": "rename", "id": "function/helper", "newName": "assist"}
+            ]}),
+        );
+        assert!(outcome.diagnostics.is_empty(), "{:?}", outcome.diagnostics);
+        let patched = outcome.patched_text.expect("patched");
+        assert!(patched.contains("(quasiquote (assist 1))"), "{}", patched);
+        assert!(patched.contains("(defn assist"));
+        assert!(patched.contains("(println (call-it))"), "{}", patched);
+        let compile = outcome.compile.expect("compile");
+        assert!(!compile.has_errors(), "{:?}", compile.diagnostics);
     }
 
     #[test]

@@ -231,12 +231,20 @@ Macros are template macros over s-expression data. `...` marks a repeated/rest p
 
 The prelude defines `when` and `unless` using this mechanism.
 
+Expansion keeps **natural spans**: substituted argument copies point at the actual argument text in the invocation, and template skeleton nodes point at the defmacro body. Every expanded node carries provenance recording which macro produced it and where that macro was invoked. Diagnostics surface this as `expansion` in JSON (`macro` plus `invocation` span) and as an `in expansion of macro 'name' invoked at ...` note in human output. Consequences:
+
+- errors in arguments point at the argument, errors in user templates point at the template — both with the invocation note
+- because substitution duplicates expressions, exact duplicate diagnostics (same severity, code, message, and span) are collapsed, keeping the first expansion context
+- prelude macros (`when`/`unless`) are defined in synthetic source, so their template pieces cannot meaningfully point anywhere; those nodes alone are retargeted to the invocation span. Arguments still keep precise spans
+- rustc diagnostics remapped through the source map recover expansion context post-hoc by exact span match against the expanded program
+- graph-aware rename works inside macro-using code: references in arguments rewrite the invocation, references in templates rewrite the defmacro
+
 Current limitations:
 
 - expansion is unhygienic
 - templates are data substitution, not arbitrary compile-time programs
 - recursive macros are rejected by a recursion depth limit
-- expanded nodes currently point at invocation spans rather than detailed expansion provenance
+- provenance is single-slot: a node records one expansion context rather than a full chain, and nodes copied through several expansions keep their earliest assigned context
 
 ## Ownership semantics
 
@@ -357,7 +365,7 @@ Graph-aware operations:
 - `insert-definition` adds blank-line separation automatically; position defaults to end of file, or use `before`/`after` with a definition id
 - `delete-definition` consumes separation whitespace so the result stays conventionally formatted
 - `rename` rewrites the definition token and every reference whose resolved inspect target is the id — shadowing is respected because resolution is scope-aware. Renameable kinds: functions, parameters, local/match/for bindings. Type-level rename (structs, enums, fields, variants) is rejected with `PTH8007` until type-annotation span tracking exists.
-- rename is **self-verifying**: every rewrite target must slice exactly to the old symbol text. Macro expansion currently retargets spans to the invocation site, so a reference produced by expansion fails this check and the rename is refused with `PTH8008` rather than silently corrupting source
+- rename is **self-verifying**: every rewrite target must slice exactly to the old symbol text. Expansion keeps natural spans, so references inside macro arguments rewrite the invocation and references inside user templates rewrite the defmacro; references inside *prelude* template expansions are retargeted to invocation spans and therefore fail the slice check, refusing the rename with `PTH8008` rather than corrupting source
 - rename requires a frontend-clean original (`PTH8011` otherwise); definition operations require only a parse-clean original; raw span operations tolerate any content
 
 Patch diagnostics use the `PTH8xxx` range: `PTH8001` malformed document, `PTH8002` base hash mismatch, `PTH8003` unknown operation, `PTH8004` span out of bounds/inverted/mid-character, `PTH8005` overlapping edits, `PTH8006` unknown definition id, `PTH8007` unrenameable definition kind, `PTH8008` imprecise (macro-coarsened) reference span, `PTH8009` invalid replacement identifier, `PTH8010` conflicting operation arguments, `PTH8011` graph/definitions unavailable.

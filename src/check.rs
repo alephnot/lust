@@ -1070,7 +1070,32 @@ impl Checker {
         }
     }
 
+    /// Universal expression entry point. Besides dispatching, this wrapper
+    /// backfills expansion provenance on diagnostics created while checking
+    /// the expression subtree: the nearest enclosing macro-produced node wins,
+    /// because expansion tagging runs post-order and never overwrites.
     fn check_expr(
+        &mut self,
+        expression: &Expr,
+        env: &mut Env,
+        expected: Option<&Type>,
+    ) -> TypedExpr {
+        let before = self.diagnostics.len();
+        let result = self.check_expr_dispatch(expression, env, expected);
+        if let Some(provenance) = &expression.provenance {
+            for diagnostic in &mut self.diagnostics[before..] {
+                if diagnostic.expansion.is_none() {
+                    diagnostic.expansion = Some(crate::diagnostic::ExpansionContext {
+                        macro_name: provenance.macro_name.clone(),
+                        invocation_span: provenance.invocation_span,
+                    });
+                }
+            }
+        }
+        result
+    }
+
+    fn check_expr_dispatch(
         &mut self,
         expression: &Expr,
         env: &mut Env,

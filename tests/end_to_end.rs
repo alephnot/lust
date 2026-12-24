@@ -732,3 +732,84 @@ fn mcp_reports_tool_errors_inside_results() {
             .any(|diagnostic| diagnostic["code"] == "PTH3002")
     );
 }
+
+#[test]
+fn expansion_provenance_appears_in_diagnostics_json() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("prov.pth");
+    write(
+        &source,
+        "(defmacro twice (body)\n  (quasiquote (do (unquote body) (unquote body))))\n\n(defn main () unit\n  (twice (println (undefined-fn 1))))\n",
+    );
+    let output = run_pth(&["check", source.to_str().unwrap(), "--json"], temp.path());
+    assert!(!output.status.success());
+    let json = json_stdout(&output);
+    let diagnostics = json["diagnostics"].as_array().unwrap();
+    // Duplicated substitution produces exactly one diagnostic.
+    let type_errors: Vec<_> = diagnostics
+        .iter()
+        .filter(|diagnostic| diagnostic["code"] == "PTH3002")
+        .collect();
+    assert_eq!(type_errors.len(), 1, "{}", json["diagnostics"]);
+    let diagnostic = type_errors[0];
+    // The span slices exactly to the argument in the invocation.
+    let text = fs::read_to_string(&source).unwrap();
+    let span = &diagnostic["span"];
+    assert_eq!(
+        &text[span["startByte"].as_u64().unwrap() as usize
+            ..span["endByte"].as_u64().unwrap() as usize],
+        "(undefined-fn 1)"
+    );
+    // And the expansion context names the macro and invocation.
+    assert_eq!(diagnostic["expansion"]["macro"], "twice");
+    assert_eq!(diagnostic["expansion"]["invocation"]["line"], 5);
+}
+
+#[test]
+fn user_template_errors_point_into_defmacro_with_invocation_note() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("template-err.pth");
+    write(
+        &source,
+        "(defmacro bad (body)\n  (quasiquote (+ (unquote body) \"text\")))\n\n(defn main () unit\n  (println (bad 3)))\n",
+    );
+    let output = run_pth(&["check", source.to_str().unwrap(), "--json"], temp.path());
+    assert!(!output.status.success());
+    let json = json_stdout(&output);
+    let diagnostic = json["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|diagnostic| diagnostic["code"] == "PTH3004")
+        .expect("type error diagnostic");
+    let span = &diagnostic["span"];
+    let text = fs::read_to_string(&source).unwrap();
+    assert_eq!(
+        &text[span["startByte"].as_u64().unwrap() as usize
+            ..span["endByte"].as_u64().unwrap() as usize],
+        "\"text\"",
+        "template type errors point at the responsible template text"
+    );
+    assert_eq!(diagnostic["expansion"]["macro"], "bad");
+}
+
+#[test]
+fn prelude_template_errors_point_at_invocation_not_synthetic_spans() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("prelude.pth");
+    write(&source, "(defn main () unit\n  (when true 1))\n");
+    let output = run_pth(&["check", source.to_str().unwrap(), "--json"], temp.path());
+    assert!(!output.status.success());
+    let json = json_stdout(&output);
+    let text = fs::read_to_string(&source).unwrap();
+    for diagnostic in json["diagnostics"].as_array().unwrap() {
+        let span = &diagnostic["span"];
+        let end = span["endByte"].as_u64().unwrap() as usize;
+        assert!(
+            end <= text.len(),
+            "span {}..{} must be inside the user file, not synthetic prelude coordinates",
+            span["startByte"],
+            end
+        );
+    }
+}

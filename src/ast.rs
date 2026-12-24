@@ -5,6 +5,16 @@ use std::fmt;
 pub struct Expr {
     pub kind: ExprKind,
     pub span: Span,
+    /// Nearest macro-expansion context that produced this node, when the node
+    /// came out of template instantiation. Spans inside still point at real
+    /// source text; provenance records *why* the node exists in the program.
+    pub provenance: Option<Box<MacroProvenance>>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct MacroProvenance {
+    pub macro_name: String,
+    pub invocation_span: Span,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -19,7 +29,11 @@ pub enum ExprKind {
 
 impl Expr {
     pub fn new(kind: ExprKind, span: Span) -> Self {
-        Self { kind, span }
+        Self {
+            kind,
+            span,
+            provenance: None,
+        }
     }
 
     pub fn symbol(value: impl Into<String>, span: Span) -> Self {
@@ -48,11 +62,16 @@ impl Expr {
         self.as_list()?.first()?.as_symbol()
     }
 
-    pub fn retarget_spans(&mut self, span: Span) {
-        self.span = span;
+    /// Tag every node that does not already carry expansion provenance with
+    /// the given macro context. Nodes copied out of an inner expansion keep
+    /// their existing (nearer or upstream) provenance.
+    pub fn tag_provenance(&mut self, provenance: &MacroProvenance) {
+        if self.provenance.is_none() {
+            self.provenance = Some(Box::new(provenance.clone()));
+        }
         if let ExprKind::List(items) = &mut self.kind {
             for item in items {
-                item.retarget_spans(span);
+                item.tag_provenance(provenance);
             }
         }
     }

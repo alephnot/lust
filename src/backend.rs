@@ -65,6 +65,17 @@ fn rustc_result_from_output(
             }
         }
     }
+    // Expanded macro copies remap to identical source spans; collapse exact
+    // duplicates before fix ids are assigned so numbering stays stable.
+    let mut seen = std::collections::HashSet::new();
+    diagnostics.retain(|diagnostic| {
+        seen.insert((
+            diagnostic.severity,
+            diagnostic.code.clone(),
+            diagnostic.message.clone(),
+            diagnostic.span,
+        ))
+    });
     for (diagnostic_index, diagnostic) in diagnostics.iter_mut().enumerate() {
         for fix in &mut diagnostic.fixes {
             fix.id = format!("{}-d{}", fix.id, diagnostic_index);

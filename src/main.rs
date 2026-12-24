@@ -205,7 +205,14 @@ fn attach_backend_diagnostics(result: &mut CompileResult) {
                 return;
             }
             match rustc_check_or_build(&generated, rust, None, tempdir.path(), false) {
-                Ok(rustc) => result.diagnostics.extend(rustc.diagnostics),
+                Ok(rustc) => {
+                    let mut backend_diagnostics = rustc.diagnostics;
+                    parenthium::pipeline::apply_expansion_context(
+                        &result.expanded,
+                        &mut backend_diagnostics,
+                    );
+                    result.diagnostics.extend(backend_diagnostics);
+                }
                 Err(error) => result.diagnostics.push(io_diagnostic(
                     Path::new(&result.source.path),
                     "invoke rustc",
@@ -910,7 +917,14 @@ fn build_internal(
         return (result, binary, generated);
     }
     match rustc_check_or_build(&generated, rust, Some(&binary), &build_dir, release) {
-        Ok(rustc) => result.diagnostics.extend(rustc.diagnostics),
+        Ok(rustc) => {
+            let mut backend_diagnostics = rustc.diagnostics;
+            parenthium::pipeline::apply_expansion_context(
+                &result.expanded,
+                &mut backend_diagnostics,
+            );
+            result.diagnostics.extend(backend_diagnostics);
+        }
         Err(error) => result
             .diagnostics
             .push(io_diagnostic(file, "invoke rustc", &error)),

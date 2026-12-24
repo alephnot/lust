@@ -1,4 +1,4 @@
-use crate::ast::{Expr, ExprKind};
+use crate::ast::{Expr, ExprKind, MacroProvenance};
 use crate::diagnostic::Diagnostic;
 use crate::source::Span;
 use std::collections::HashMap;
@@ -17,6 +17,12 @@ struct MacroDef {
     fixed_params: Vec<String>,
     rest_param: Option<String>,
     template: Expr,
+    /// Prelude macros are defined in synthetic source, so their template
+    /// spans are meaningless in user-file coordinates. Template-derived
+    /// nodes of internal macros are retargeted to the invocation span —
+    /// the most honest location available — while substituted arguments
+    /// always keep their precise user-code spans.
+    internal: bool,
 }
 
 #[derive(Clone)]
@@ -58,7 +64,7 @@ impl Expander {
         );
         for expression in &parsed.expressions {
             let before = expander.diagnostics.len();
-            if let Some((name, macro_def)) = expander.parse_macro(expression) {
+            if let Some((name, macro_def)) = expander.parse_macro(expression, true) {
                 expander.macros.insert(name, macro_def);
             }
             debug_assert_eq!(
@@ -74,7 +80,7 @@ impl Expander {
         let mut output = Vec::new();
         for expression in expressions {
             if expression.head_symbol() == Some("defmacro") {
-                if let Some(macro_def) = self.parse_macro(expression) {
+                if let Some(macro_def) = self.parse_macro(expression, false) {
                     self.macros.insert(macro_def.0, macro_def.1);
                 }
             } else {
@@ -87,7 +93,7 @@ impl Expander {
         }
     }
 
-    fn parse_macro(&mut self, expression: &Expr) -> Option<(String, MacroDef)> {
+    fn parse_macro(&mut self, expression: &Expr, internal: bool) -> Option<(String, MacroDef)> {
         let items = expression.as_list()?;
         if items.len() != 4 {
             self.diagnostics.push(
@@ -179,6 +185,7 @@ impl Expander {
                 fixed_params,
                 rest_param,
                 template,
+                internal,
             },
         ))
     }
@@ -205,17 +212,30 @@ impl Expander {
             let mut expanded = instantiate_template(
                 &macro_def.template,
                 &bindings,
-                expression.span,
+                if macro_def.internal {
+                    Some(expression.span)
+                } else {
+                    None
+                },
                 &mut self.diagnostics,
             );
-            expanded.retarget_spans(expression.span);
+            // Expansion keeps natural spans: template skeleton nodes point at
+            // the defmacro body and substituted arguments point at the actual
+            // argument text, so diagnostics and reference resolution stay
+            // byte-exact. Provenance records which macro produced each node.
+            expanded.tag_provenance(&MacroProvenance {
+                macro_name: head.to_owned(),
+                invocation_span: expression.span,
+            });
             return self.expand_expr(&expanded, depth + 1);
         }
         let expanded_items = items
             .iter()
             .map(|item| self.expand_expr(item, depth))
             .collect::<Vec<_>>();
-        Expr::new(ExprKind::List(expanded_items), expression.span)
+        let mut rebuilt = Expr::new(ExprKind::List(expanded_items), expression.span);
+        rebuilt.provenance = expression.provenance.clone();
+        rebuilt
     }
 
     fn bind_macro_args(
@@ -287,9 +307,18 @@ fn parse_quasiquote_template(expression: &Expr) -> Result<Expr, Diagnostic> {
 fn instantiate_template(
     template: &Expr,
     bindings: &HashMap<String, MacroValue>,
-    invocation_span: Span,
+    retarget_template: Option<Span>,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Expr {
+    // Nodes produced from the template itself are retargeted when the macro
+    // is internal (prelude spans are meaningless in user coordinates);
+    // substituted argument values are never retargeted.
+    fn retarget(mut expression: Expr, retarget_template: Option<Span>) -> Expr {
+        if let Some(span) = retarget_template {
+            expression.span = span;
+        }
+        expression
+    }
     match &template.kind {
         ExprKind::List(items) => {
             if items.first().is_some_and(|head| head.is_symbol("unquote")) {
@@ -371,14 +400,20 @@ fn instantiate_template(
                     output.push(instantiate_template(
                         item,
                         bindings,
-                        invocation_span,
+                        retarget_template,
                         diagnostics,
                     ));
                 }
             }
-            Expr::new(ExprKind::List(output), invocation_span)
+            // The list node mirrors a list that textually exists in the
+            // template, so it keeps the template span even when splicing
+            // changed its contents.
+            retarget(
+                Expr::new(ExprKind::List(output), template.span),
+                retarget_template,
+            )
         }
-        _ => template.clone(),
+        _ => retarget(template.clone(), retarget_template),
     }
 }
 
@@ -468,5 +503,62 @@ mod tests {
                 .iter()
                 .any(|diagnostic| diagnostic.code == "PTH4003")
         );
+    }
+    #[test]
+    fn expansion_keeps_natural_spans_and_tags_provenance() {
+        let output = expand(
+            "(defmacro twice (body) (quasiquote (do (unquote body) (unquote body))))
+             (defn main () unit (twice (println 1)))",
+        );
+        assert!(output.diagnostics.is_empty(), "{:?}", output.diagnostics);
+        // Find the println call inside the expansion: its span must slice to
+        // the argument text in the invocation, not the invocation itself.
+        let source = "(defmacro twice (body) (quasiquote (do (unquote body) (unquote body))))
+             (defn main () unit (twice (println 1)))";
+        fn find<'a>(expression: &'a Expr, head: &str) -> Option<&'a Expr> {
+            if expression.head_symbol() == Some(head) {
+                return Some(expression);
+            }
+            expression
+                .as_list()
+                .and_then(|items| items.iter().find_map(|item| find(item, head)))
+        }
+        let println_expr = find(&output.expressions[0], "println").expect("println in expansion");
+        assert_eq!(
+            &source[println_expr.span.start..println_expr.span.end],
+            "(println 1)",
+            "argument copies keep their precise invocation-argument span"
+        );
+        assert!(
+            println_expr
+                .provenance
+                .as_ref()
+                .is_some_and(|provenance| provenance.macro_name == "twice"),
+            "expansion nodes carry macro provenance"
+        );
+    }
+
+    #[test]
+    fn user_template_nodes_keep_template_spans() {
+        let output = expand(
+            "(defmacro scoped () (quasiquote (+ 1 2)))
+             (defn main () unit (println (scoped)))",
+        );
+        assert!(output.diagnostics.is_empty(), "{:?}", output.diagnostics);
+        let source = "(defmacro scoped () (quasiquote (+ 1 2)))
+             (defn main () unit (println (scoped)))";
+        // The expanded (+ 1 2) list node should point at the template text.
+        fn first_list_with_head<'a>(expression: &'a Expr, head: &str) -> Option<&'a Expr> {
+            if expression.head_symbol() == Some(head) {
+                return Some(expression);
+            }
+            expression.as_list().and_then(|items| {
+                items
+                    .iter()
+                    .find_map(|item| first_list_with_head(item, head))
+            })
+        }
+        let plus = first_list_with_head(&output.expressions[0], "+").expect("+ in expansion");
+        assert_eq!(&source[plus.span.start..plus.span.end], "(+ 1 2)");
     }
 }

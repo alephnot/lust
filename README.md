@@ -22,7 +22,7 @@ The examples in `examples/` compile and run. Implemented language features inclu
 - assignment through mutable variables, fields, vector indices, and mutable references
 - parameterized tuple variants plus exhaustive expression-oriented `match` with nested type-directed patterns and reference matching
 - no implicit numeric conversion; explicit numeric `as` casts
-- template macros with `quasiquote`, `unquote`, and `unquote-splicing`
+- template macros with `quasiquote`, `unquote`, and `unquote-splicing`, plus natural-span expansion provenance surfaced in diagnostics
 - built-in `when` and `unless` prelude macros
 - canonical formatting
 - native binaries through `rustc`
@@ -154,7 +154,7 @@ Compilation speed inherits Rust compile times. The frontend itself is small, but
 - no trait bounds, closures, modules, or user-visible lifetime syntax yet; generic inference is deliberately local
 - reading with `at` requires copyable element types; non-copy reads use `at-ref` plus explicit `clone`
 - formatter preserves top-level and trailing comments, but not comments inside forms yet
-- generated-code source mapping is good enough for the examples and tests, but exact macro provenance remains unfinished; consequently graph-aware rename refuses references produced inside macro expansion rather than risking corruption
+- macro expansion is unhygienic and single-file only; provenance is single-slot (one expansion context per node) rather than a full chain
 - “ultra fast” is a credible performance model, not yet a validated benchmark claim
 
 ## Repository layout
@@ -193,14 +193,13 @@ for f in examples/*.pth; do cargo run --quiet -- check "$f" >/dev/null || exit 1
 
 Highest-value next steps:
 
-1. macro expansion provenance (invocation/template span pairs) — also unblocks rename inside macro-using code
-2. type-level rename and struct/field references in the inspect graph
-3. inside-form comment preservation in the formatter
-4. modules and separate compilation
-5. trait bounds and richer generic inference
-6. literal/or/guard patterns, closures, and explicit lifetimes
-7. benchmark suite and compile-time latency measurements
-8. ownership inference layered above the explicit/rustc safety floor
-9. effects/capabilities for agent-safe automation
+1. type-level rename and struct/field references in the inspect graph
+2. inside-form comment preservation in the formatter
+3. modules and separate compilation
+4. trait bounds and richer generic inference
+5. literal/or/guard patterns, closures, and explicit lifetimes
+6. benchmark suite and compile-time latency measurements
+7. ownership inference layered above the explicit/rustc safety floor
+8. effects/capabilities for agent-safe automation
 
 See `SPEC.md` for the v0 language and protocol contract.

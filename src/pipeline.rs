@@ -1,4 +1,4 @@
-use crate::ast::Expr;
+use crate::ast::{Expr, ExprKind};
 use crate::check::{CheckOutput, check_program};
 use crate::codegen::{RustOutput, emit_rust};
 use crate::diagnostic::{Diagnostic, Severity};
@@ -45,6 +45,22 @@ pub fn compile_source(path: impl Into<String>, text: impl Into<String>) -> Compi
         }
         checked = Some(check_output);
     }
+
+    // Macro substitution can legitimately duplicate diagnostics: an argument
+    // spliced into several positions produces the same error at the same span
+    // once per copy. Exact duplicates carry no extra information, so collapse
+    // them while preserving order. Expansion context is intentionally ignored
+    // for identity: an error inside a template is the same error no matter
+    // which invocation surfaced it, and the first note is representative.
+    let mut seen = std::collections::HashSet::new();
+    diagnostics.retain(|diagnostic| {
+        seen.insert((
+            diagnostic.severity,
+            diagnostic.code.clone(),
+            diagnostic.message.clone(),
+            diagnostic.span,
+        ))
+    });
 
     CompileResult {
         source,
@@ -98,4 +114,66 @@ pub fn validate_entrypoint(result: &CompileResult) -> Vec<Diagnostic> {
         }
     }
     diagnostics
+}
+
+/// Build a span-to-expansion-context index over expanded expressions. Backend
+/// (rustc) diagnostics bypass the checker, so their expansion context is
+/// recovered post-hoc by exact span match. When several expansion copies share
+/// one span, the first context in document order wins — mirroring the
+/// duplicate-diagnostic collapse, which also keeps the first occurrence.
+pub fn expansion_context_index(
+    expanded: &[Expr],
+) -> std::collections::HashMap<(usize, usize), crate::diagnostic::ExpansionContext> {
+    let mut index = std::collections::HashMap::new();
+    fn walk(
+        expression: &Expr,
+        index: &mut std::collections::HashMap<(usize, usize), crate::diagnostic::ExpansionContext>,
+    ) {
+        if let Some(provenance) = &expression.provenance {
+            index
+                .entry((expression.span.start, expression.span.end))
+                .or_insert_with(|| crate::diagnostic::ExpansionContext {
+                    macro_name: provenance.macro_name.clone(),
+                    invocation_span: provenance.invocation_span,
+                });
+        }
+        if let ExprKind::List(items) = &expression.kind {
+            for item in items {
+                walk(item, index);
+            }
+        }
+    }
+    for expression in expanded {
+        walk(expression, &mut index);
+    }
+    index
+}
+
+/// Attach expansion context to diagnostics that do not already carry it,
+/// using exact span matches against expanded expressions. Used for rustc
+/// diagnostics remapped through the source map.
+pub fn apply_expansion_context(
+    expanded: &[Expr],
+    diagnostics: &mut [crate::diagnostic::Diagnostic],
+) {
+    if diagnostics
+        .iter()
+        .all(|diagnostic| diagnostic.expansion.is_some())
+    {
+        return;
+    }
+    let index = expansion_context_index(expanded);
+    if index.is_empty() {
+        return;
+    }
+    for diagnostic in diagnostics.iter_mut() {
+        if diagnostic.expansion.is_some() {
+            continue;
+        }
+        if let Some(span) = diagnostic.span
+            && let Some(context) = index.get(&(span.start, span.end))
+        {
+            diagnostic.expansion = Some(context.clone());
+        }
+    }
 }
