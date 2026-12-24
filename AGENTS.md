@@ -1,0 +1,43 @@
+# Agent notes for the Parenthium repository
+
+## Fast verification tiers
+
+Use the narrowest tier first; `./verify` is the full local gate:
+
+1. `cargo check` — fast compile validation
+2. `cargo test --lib` — parser/expander/checker/codegen unit tests
+3. `cargo test --test end_to_end` — CLI, JSON, macro, ownership-remap, and repair tests
+4. `cargo clippy --all-targets -- -D warnings` — lint gate (currently clean)
+5. `cargo test` — full suite
+
+Example matrix when language semantics change:
+
+```sh
+for f in examples/*.pth; do cargo run --quiet -- check "$f" >/dev/null || exit 1; done
+```
+
+## Invariants that matter
+
+- Do not weaken explicit type annotations, explicit `clone`, or the no-implicit-numeric-conversion rules without an explicit design decision.
+- rustc is the ownership/borrow authority. Do not implement ad hoc ownership guessing in the frontend.
+- Never expose raw generated-Rust text edits as Parenthium fixes without translating them into valid `.pth` surface syntax.
+- Source spans are part of the compiler contract. When adding typed AST nodes or codegen forms, preserve fine-grained spans for names, types, and expressions.
+- Backend fixes remain `manual-review` by default even when rustc says they are machine-applicable; ownership repairs can have real cost.
+- `schemaVersion` changes require a compatibility decision. Consumers may rely on additive unknown-field tolerance.
+- `fmt --write` must not silently delete comments; inside-form comments are currently rejected rather than reordered.
+- Generated Rust in `target/pth` is an artifact; edit `.pth` sources or `src/codegen.rs`, never the generated output.
+
+## Useful machine surfaces
+
+- `pth guide --json` — machine-readable implemented grammar and roadmap
+- `pth check FILE --json` — normalized frontend/backend diagnostics
+- `pth inspect FILE --json` — resolved definitions/references
+- `pth expand FILE` — macro-expanded source
+- `pth fix FILE --dry-run --json` — repair preview and verification result
+
+## Current implementation risks
+
+- macro provenance is coarse
+- formatter preserves only top-level/trailing comments, not inside-form comments
+- modules/generics/traits/closures are absent; enums exist but are concrete, flat-pattern-only, and not generic
+- `src/main.rs` contains most CLI orchestration and is due for modularization as the protocol grows

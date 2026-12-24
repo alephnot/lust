@@ -1,0 +1,7 @@
+(defn increment ((value (mutref i64))) unit
+  (set! (deref value) (+ (deref value) 1)))
+
+(defn main () unit
+  (let ((mut number i64 41))
+    (increment (mutref number))
+    (println number)))

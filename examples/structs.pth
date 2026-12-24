@@ -1,0 +1,13 @@
+(defstruct Point
+  (x f64)
+  (y f64))
+
+(defn square ((x f64)) f64
+  (* x x))
+
+(defn distance ((a (ref Point)) (b (ref Point))) f64
+  (sqrt (+ (square (- (field b x) (field a x))) (square (- (field b y) (field a y))))))
+
+(defn main () unit
+  (let ((a Point (make Point (x 0.0) (y 0.0))) (b Point (make Point (x 3.0) (y 4.0))))
+    (println (fmt "distance = {}" (distance (ref a) (ref b))))))

@@ -1,0 +1,126 @@
+use serde_json::{Value, json};
+
+pub fn guide_json() -> Value {
+    json!({
+        "schemaVersion": 1,
+        "language": {
+            "name": "Parenthium",
+            "version": "0.1.0",
+            "fileExtension": ".pth",
+            "status": "experimental vertical slice"
+        },
+        "agentContract": {
+            "principles": [
+                "one canonical parentheses-only surface syntax; [ ] are accepted as input but formatted away",
+                "stable machine-readable diagnostic codes",
+                "explicit types at function and local binding boundaries",
+                "no implicit numeric conversion and no hidden cloning",
+                "macro expansion is inspectable with the expand command",
+                "Rust performs final type, borrow, ownership, and optimization checking"
+            ],
+            "commands": {
+                "check": "parse, macro-expand, type-check, compile metadata through rustc, and report normalized diagnostics",
+                "expand": "print macro-expanded Parenthium source",
+                "emit": "print generated Rust source",
+                "build": "build a native optimized binary through rustc",
+                "run": "build and execute a program",
+                "fmt": "check or rewrite canonical formatting",
+                "fix": "apply mechanical fixes, selected --fix-id repairs, or reviewed rustc translations, then verify the repaired source",
+                "inspect": "emit resolved definitions and references with source spans, types, owners, and stable intra-file ids",
+                "guide": "emit this versioned machine-readable language guide"
+            },
+            "jsonEnvelope": {
+                "schemaVersion": 1,
+                "requiredFields": ["schemaVersion", "tool", "command", "ok", "diagnostics"],
+                "diagnosticFields": ["severity", "code", "message", "span", "expected", "actual", "help", "backendCode", "fixes"]
+            }
+        },
+        "grammar": {
+            "program": "topLevelForm*",
+            "topLevelForm": "defstruct | defenum | defn | defmacro",
+            "defstruct": "(defstruct TypeName (field Type) ...)",
+            "defenum": "(defenum TypeName (Variant Type...) ...)",
+            "defn": "(defn name ((param Type) ...) ReturnType body ...)",
+            "defmacro": "(defmacro name (param rest-param ...) (quasiquote template))",
+            "expression": "literal | variable | (operator operand ...)"
+        },
+        "types": {
+            "primitives": ["unit", "bool", "i8", "i16", "i32", "i64", "i128", "isize", "u8", "u16", "u32", "u64", "u128", "usize", "f32", "f64"],
+            "stringTypes": {
+                "str": "borrowed static string slice in v0",
+                "string": "owned Rust String"
+            },
+            "constructors": {
+                "(vec T)": "owned Vec<T>",
+                "(ref T)": "shared reference &T",
+                "(mutref T)": "mutable reference &mut T"
+            },
+            "inference": "integer literals default to i64 and float literals to f64 only when no surrounding type constrains them"
+        },
+        "forms": {
+            "do": "(do expr ...) evaluates in order and returns the final expression",
+            "let": "(let ((name Type init) (mut name Type init) ...) body ...); bindings are sequential",
+            "set!": "(set! mutable-name expr) or (set! (deref mutable-reference) expr)",
+            "if": "(if condition then-expr else-expr); both branches required",
+            "while": "(while condition body ...)",
+            "return": "(return expr) or (return)",
+            "vector": "(vector Type element ...)",
+            "at": "(at vector usize-index); v0 requires copy element types",
+            "at-ref": "(at-ref vector usize-index) returns (ref T)",
+            "push!": "(push! mutable-vector value)",
+            "make": "(make Type (field value) ...) for structs; (make Enum (Variant value...)) for enums",
+            "match": "(match enum-value ((Variant binding...) body...) ... (_ body...))",
+            "field": "(field struct-or-ref field-name)",
+            "ref": "(ref expr)",
+            "mutref": "(mutref expr)",
+            "deref": "(deref ref-expr)",
+            "clone": "(clone expr); explicit because allocation/copying is never hidden",
+            "as": "(as numeric-expr numeric-type)",
+            "fmt": "(fmt \"literal {} template\" arg ...) returns string",
+            "print": "(print expr)",
+            "println": "(println expr)",
+            "assert": "(assert bool-expr)",
+            "panic": "(panic display-expr)",
+            "arithmetic": ["+", "-", "*", "/", "%"],
+            "comparison": ["=", "!=", "<", "<=", ">", ">="],
+            "boolean": ["and", "or", "not"],
+            "numeric": ["sqrt"]
+        },
+        "macros": {
+            "kind": "template macros over homoiconic s-expressions",
+            "prelude": ["when", "unless"],
+            "example": "(defmacro whenever (condition body ...) (quasiquote (if (unquote condition) (do (unquote-splicing body)) pass)))",
+            "limitations": [
+                "templates are data substitution, not arbitrary compile-time programs",
+                "macro expansion is currently unhygienic",
+                "expanded forms are retargeted to the invocation span until expansion provenance lands"
+            ]
+        },
+        "ownership": {
+            "model": "Rust ownership, moves, borrowing, lifetimes, and drops are enforced by rustc on generated Rust",
+            "visibleCosts": "clone is explicit; vector at requires copy data; use (clone (at-ref xs i)) for intentional copies",
+            "currentLimitation": "Parenthium does not yet implement its own ownership inference or lifetime annotations"
+        },
+        "examples": {
+            "hello": "(defn main () unit\n  (println \"hello\"))",
+            "fibonacci": "(defn fib ((n i64)) i64\n  (if (< n 2)\n    n\n    (+ (fib (- n 1)) (fib (- n 2)))))",
+            "enumMatch": "(defenum Maybe\n  (None)\n  (Some i64))\n\n(defn unwrap-or ((value Maybe) (default i64)) i64\n  (match value\n    ((Some x) x)\n    ((None) default)))"
+        },
+        "roadmap": [
+            "expansion provenance with macro invocation and template labels",
+            "exact graph/AST patch API and MCP server",
+            "generic sum types, traits, closures, modules, and explicit lifetimes",
+            "incremental compilation database and content-addressed definitions",
+            "ownership inference above the rustc safety floor",
+            "effect/capability annotations for agent-safe automation"
+        ]
+    })
+}
+
+pub fn guide_human() -> String {
+    "Parenthium v0.1 — Rust-native agentic Lisp\n\
+     \n\
+     Core forms: defn, defstruct, defenum, match, defmacro, let, if, while, vector, make, field, ref, clone, fmt.\n\
+     Agent contract: stable JSON diagnostics, canonical formatting, explicit types, inspectable macro expansion.\n\
+     Run `pth guide --json` for the complete versioned machine-readable grammar.\n".to_owned()
+}

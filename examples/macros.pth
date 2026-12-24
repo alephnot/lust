@@ -1,0 +1,8 @@
+(defmacro whenever (condition body ...)
+  (quasiquote
+    (if (unquote condition)
+      (do (unquote-splicing body))
+      pass)))
+
+(defn main () unit
+  (whenever true (println "macro expansion works")))

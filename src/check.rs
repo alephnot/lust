@@ -1,0 +1,2901 @@
+use crate::ast::{Expr, ExprKind};
+use crate::diagnostic::Diagnostic;
+use crate::source::Span;
+use crate::typed::{
+    BinaryOp, CheckedEnum, CheckedField, CheckedFunction, CheckedParam, CheckedProgram,
+    CheckedStruct, CheckedVariant, CheckedVariantField, TypedBinding, TypedExpr, TypedExprKind,
+    TypedMatchArm, TypedPattern, TypedPatternBinding,
+};
+use crate::types::{Type, is_type_name, is_value_ident, parse_type, unify};
+use std::collections::{HashMap, HashSet};
+
+pub struct CheckOutput {
+    pub program: CheckedProgram,
+    pub diagnostics: Vec<Diagnostic>,
+}
+
+pub fn check_program(expressions: &[Expr]) -> CheckOutput {
+    Checker::new().check_program(expressions)
+}
+
+#[derive(Clone)]
+struct FunctionSig {
+    name: String,
+    params: Vec<CheckedParam>,
+    return_type: Type,
+    body: Vec<Expr>,
+    span: Span,
+}
+
+#[derive(Clone)]
+struct VarInfo {
+    ty: Type,
+    mutable: bool,
+}
+
+#[derive(Default)]
+struct Env {
+    scopes: Vec<HashMap<String, VarInfo>>,
+}
+
+impl Env {
+    fn push_scope(&mut self) {
+        self.scopes.push(HashMap::new());
+    }
+
+    fn pop_scope(&mut self) {
+        self.scopes.pop();
+    }
+
+    fn insert(&mut self, name: String, info: VarInfo) {
+        if self.scopes.is_empty() {
+            self.push_scope();
+        }
+        self.scopes
+            .last_mut()
+            .expect("scope exists")
+            .insert(name, info);
+    }
+
+    fn lookup(&self, name: &str) -> Option<VarInfo> {
+        self.scopes
+            .iter()
+            .rev()
+            .find_map(|scope| scope.get(name).cloned())
+    }
+}
+
+struct Checker {
+    structs: HashMap<String, CheckedStruct>,
+    enums: HashMap<String, CheckedEnum>,
+    functions: HashMap<String, FunctionSig>,
+    diagnostics: Vec<Diagnostic>,
+    current_return: Option<Type>,
+    loop_depth: usize,
+}
+
+impl Checker {
+    fn new() -> Self {
+        Self {
+            structs: HashMap::new(),
+            enums: HashMap::new(),
+            functions: HashMap::new(),
+            diagnostics: Vec::new(),
+            current_return: None,
+            loop_depth: 0,
+        }
+    }
+
+    fn check_program(mut self, expressions: &[Expr]) -> CheckOutput {
+        let mut struct_order = Vec::new();
+        let mut enum_order = Vec::new();
+        let mut function_order = Vec::new();
+        let mut value_names = HashSet::new();
+
+        for expression in expressions {
+            match expression.head_symbol() {
+                Some("defstruct") => {
+                    if let Some(struct_def) = self.parse_struct(expression) {
+                        if !value_names.insert(struct_def.name.clone()) {
+                            self.diagnostics.push(Diagnostic::error(
+                                "PTH2006",
+                                format!(
+                                    "duplicate top-level value/type name '{}'",
+                                    struct_def.name
+                                ),
+                                Some(struct_def.span),
+                            ));
+                        }
+                        if self
+                            .structs
+                            .insert(struct_def.name.clone(), struct_def.clone())
+                            .is_some()
+                        {
+                            self.diagnostics.push(Diagnostic::error(
+                                "PTH2004",
+                                format!("duplicate struct '{}'", struct_def.name),
+                                Some(struct_def.span),
+                            ));
+                        } else {
+                            struct_order.push(struct_def.name.clone());
+                        }
+                    }
+                }
+                Some("defenum") => {
+                    if let Some(enum_def) = self.parse_enum(expression) {
+                        if !value_names.insert(enum_def.name.clone()) {
+                            self.diagnostics.push(Diagnostic::error(
+                                "PTH2006",
+                                format!("duplicate top-level value/type name '{}'", enum_def.name),
+                                Some(enum_def.span),
+                            ));
+                        }
+                        if self
+                            .enums
+                            .insert(enum_def.name.clone(), enum_def.clone())
+                            .is_some()
+                        {
+                            self.diagnostics.push(Diagnostic::error(
+                                "PTH2015",
+                                format!("duplicate enum '{}'", enum_def.name),
+                                Some(enum_def.span),
+                            ));
+                        } else {
+                            enum_order.push(enum_def.name.clone());
+                        }
+                    }
+                }
+                Some("defn") => {
+                    if let Some(function) = self.parse_function_signature(expression) {
+                        if !value_names.insert(function.name.clone()) {
+                            self.diagnostics.push(Diagnostic::error(
+                                "PTH2006",
+                                format!("duplicate top-level value/type name '{}'", function.name),
+                                Some(function.span),
+                            ));
+                        }
+                        if self
+                            .functions
+                            .insert(function.name.clone(), function.clone())
+                            .is_some()
+                        {
+                            self.diagnostics.push(Diagnostic::error(
+                                "PTH2005",
+                                format!("duplicate function '{}'", function.name),
+                                Some(function.span),
+                            ));
+                        } else {
+                            function_order.push(function.name.clone());
+                        }
+                    }
+                }
+                Some(other) => {
+                    self.diagnostics.push(
+                        Diagnostic::error(
+                            "PTH2001",
+                            format!("invalid top-level form '{}'", other),
+                            Some(expression.span),
+                        )
+                        .expected("defstruct, defenum, or defn after macro expansion")
+                        .actual(other)
+                        .help("defmacro forms are consumed during expansion; every runtime top-level form must define a struct or function"),
+                    );
+                }
+                None => {
+                    self.diagnostics.push(
+                        Diagnostic::error(
+                            "PTH2001",
+                            "invalid top-level expression",
+                            Some(expression.span),
+                        )
+                        .expected("(defstruct ...), (defenum ...), or (defn ...)"),
+                    );
+                }
+            }
+        }
+
+        self.validate_struct_references();
+
+        let mut checked_structs = Vec::new();
+        for name in struct_order {
+            if let Some(struct_def) = self.structs.get(&name) {
+                checked_structs.push(struct_def.clone());
+            }
+        }
+
+        let mut checked_enums = Vec::new();
+        for name in enum_order {
+            if let Some(enum_def) = self.enums.get(&name) {
+                checked_enums.push(enum_def.clone());
+            }
+        }
+
+        let mut checked_functions = Vec::new();
+        for name in function_order {
+            if let Some(signature) = self.functions.get(&name).cloned()
+                && let Some(function) = self.check_function(&signature)
+            {
+                checked_functions.push(function);
+            }
+        }
+
+        CheckOutput {
+            program: CheckedProgram {
+                structs: checked_structs,
+                enums: checked_enums,
+                functions: checked_functions,
+            },
+            diagnostics: self.diagnostics,
+        }
+    }
+
+    fn parse_struct(&mut self, expression: &Expr) -> Option<CheckedStruct> {
+        let items = expression.as_list()?;
+        if items.len() < 2 {
+            self.diagnostics.push(
+                Diagnostic::error(
+                    "PTH2003",
+                    "defstruct requires a name",
+                    Some(expression.span),
+                )
+                .expected("(defstruct Name (field Type) ...)"),
+            );
+            return None;
+        }
+        let Some(name) = items[1].as_symbol().map(str::to_owned) else {
+            self.diagnostics.push(
+                Diagnostic::error(
+                    "PTH2003",
+                    "struct name must be a symbol",
+                    Some(items[1].span),
+                )
+                .expected("an UpperCamelCase struct name"),
+            );
+            return None;
+        };
+        if !is_type_name(&name) {
+            self.diagnostics.push(
+                Diagnostic::error(
+                    "PTH2007",
+                    format!("struct name '{}' is not UpperCamelCase", name),
+                    Some(items[1].span),
+                )
+                .help("use ASCII UpperCamelCase for types so generated Rust remains idiomatic and predictable"),
+            );
+        }
+
+        let mut fields = Vec::new();
+        let mut seen = HashSet::new();
+        for field_expr in &items[2..] {
+            let Some(field_items) = field_expr.as_list() else {
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        "PTH2003",
+                        "struct field must be a (name Type) list",
+                        Some(field_expr.span),
+                    )
+                    .expected("(field-name Type)"),
+                );
+                continue;
+            };
+            if field_items.len() != 2 {
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        "PTH2003",
+                        "struct field must contain exactly a name and a type",
+                        Some(field_expr.span),
+                    )
+                    .expected("(field-name Type)")
+                    .actual(format!("{} items", field_items.len())),
+                );
+                continue;
+            }
+            let Some(field_name) = field_items[0].as_symbol().map(str::to_owned) else {
+                self.diagnostics.push(Diagnostic::error(
+                    "PTH2003",
+                    "struct field name must be a symbol",
+                    Some(field_items[0].span),
+                ));
+                continue;
+            };
+            if !is_value_ident(&field_name) {
+                self.diagnostics.push(Diagnostic::error(
+                    "PTH2008",
+                    format!("invalid field identifier '{}'", field_name),
+                    Some(field_items[0].span),
+                ));
+            }
+            if !seen.insert(field_name.clone()) {
+                self.diagnostics.push(Diagnostic::error(
+                    "PTH2009",
+                    format!("duplicate field '{}'", field_name),
+                    Some(field_items[0].span),
+                ));
+            }
+            match parse_type(&field_items[1]) {
+                Ok(ty) => fields.push(CheckedField {
+                    name: field_name,
+                    ty,
+                    span: field_expr.span,
+                }),
+                Err(diagnostic) => self.diagnostics.push(diagnostic),
+            }
+        }
+
+        Some(CheckedStruct {
+            name,
+            fields,
+            span: expression.span,
+        })
+    }
+
+    fn parse_enum(&mut self, expression: &Expr) -> Option<CheckedEnum> {
+        let items = expression.as_list()?;
+        if items.len() < 3 {
+            self.diagnostics.push(
+                Diagnostic::error(
+                    "PTH2003",
+                    "defenum requires a name and at least one variant",
+                    Some(expression.span),
+                )
+                .expected("(defenum Name (Variant Type...) ...)"),
+            );
+            return None;
+        }
+        let Some(name) = items[1].as_symbol().map(str::to_owned) else {
+            self.diagnostics.push(
+                Diagnostic::error("PTH2003", "enum name must be a symbol", Some(items[1].span))
+                    .expected("an UpperCamelCase enum name"),
+            );
+            return None;
+        };
+        if !is_type_name(&name) {
+            self.diagnostics.push(
+                Diagnostic::error(
+                    "PTH2007",
+                    format!("enum name '{}' is not UpperCamelCase", name),
+                    Some(items[1].span),
+                )
+                .help("use ASCII UpperCamelCase for types so generated Rust remains idiomatic and predictable"),
+            );
+        }
+
+        let mut variants = Vec::new();
+        let mut seen = HashSet::new();
+        for variant_expr in &items[2..] {
+            let Some(variant_items) = variant_expr.as_list() else {
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        "PTH2003",
+                        "enum variant must be a (Variant Type...) list",
+                        Some(variant_expr.span),
+                    )
+                    .expected("(Variant Type...)"),
+                );
+                continue;
+            };
+            if variant_items.is_empty() {
+                self.diagnostics.push(Diagnostic::error(
+                    "PTH2003",
+                    "enum variant must not be empty",
+                    Some(variant_expr.span),
+                ));
+                continue;
+            }
+            let Some(variant_name) = variant_items[0].as_symbol().map(str::to_owned) else {
+                self.diagnostics.push(Diagnostic::error(
+                    "PTH2003",
+                    "enum variant name must be a symbol",
+                    Some(variant_items[0].span),
+                ));
+                continue;
+            };
+            if !is_type_name(&variant_name) {
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        "PTH2007",
+                        format!("enum variant '{}' is not UpperCamelCase", variant_name),
+                        Some(variant_items[0].span),
+                    )
+                    .help("use ASCII UpperCamelCase for variants because they become Rust enum variants"),
+                );
+            }
+            if !seen.insert(variant_name.clone()) {
+                self.diagnostics.push(Diagnostic::error(
+                    "PTH2016",
+                    format!("duplicate variant '{}'", variant_name),
+                    Some(variant_items[0].span),
+                ));
+            }
+            let mut fields = Vec::new();
+            for field_type in &variant_items[1..] {
+                match parse_type(field_type) {
+                    Ok(ty) => fields.push(CheckedVariantField {
+                        ty,
+                        span: field_type.span,
+                    }),
+                    Err(diagnostic) => self.diagnostics.push(diagnostic),
+                }
+            }
+            variants.push(CheckedVariant {
+                name: variant_name,
+                fields,
+                span: variant_expr.span,
+            });
+        }
+
+        Some(CheckedEnum {
+            name,
+            variants,
+            span: expression.span,
+        })
+    }
+
+    fn parse_function_signature(&mut self, expression: &Expr) -> Option<FunctionSig> {
+        let items = expression.as_list()?;
+        if items.len() < 5 {
+            self.diagnostics.push(
+                Diagnostic::error("PTH2003", "malformed defn", Some(expression.span))
+                    .expected("(defn name ((param Type) ...) ReturnType body ...)")
+                    .help("even a parameterless function requires the empty parameter list: (defn main () unit ...)"),
+            );
+            return None;
+        }
+        let Some(name) = items[1].as_symbol().map(str::to_owned) else {
+            self.diagnostics.push(
+                Diagnostic::error(
+                    "PTH2003",
+                    "function name must be a symbol",
+                    Some(items[1].span),
+                )
+                .expected("a lowercase snake-case or kebab-case identifier"),
+            );
+            return None;
+        };
+        if !is_value_ident(&name) {
+            self.diagnostics.push(Diagnostic::error(
+                "PTH2008",
+                format!("invalid function identifier '{}'", name),
+                Some(items[1].span),
+            ));
+        }
+
+        let Some(param_items) = items[2].as_list() else {
+            self.diagnostics.push(
+                Diagnostic::error(
+                    "PTH2003",
+                    "function parameters must form a list",
+                    Some(items[2].span),
+                )
+                .expected("((param Type) ...)"),
+            );
+            return None;
+        };
+        let mut params = Vec::new();
+        let mut seen = HashSet::new();
+        for param_expr in param_items {
+            let Some(parts) = param_expr.as_list() else {
+                self.diagnostics.push(Diagnostic::error(
+                    "PTH2003",
+                    "parameter must be a (name Type) list",
+                    Some(param_expr.span),
+                ));
+                continue;
+            };
+            if parts.len() != 2 {
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        "PTH2003",
+                        "parameter must contain exactly a name and a type",
+                        Some(param_expr.span),
+                    )
+                    .expected("(name Type)"),
+                );
+                continue;
+            }
+            let Some(param_name) = parts[0].as_symbol().map(str::to_owned) else {
+                self.diagnostics.push(Diagnostic::error(
+                    "PTH2003",
+                    "parameter name must be a symbol",
+                    Some(parts[0].span),
+                ));
+                continue;
+            };
+            if !is_value_ident(&param_name) {
+                self.diagnostics.push(Diagnostic::error(
+                    "PTH2008",
+                    format!("invalid parameter identifier '{}'", param_name),
+                    Some(parts[0].span),
+                ));
+            }
+            if !seen.insert(param_name.clone()) {
+                self.diagnostics.push(Diagnostic::error(
+                    "PTH2010",
+                    format!("duplicate parameter '{}'", param_name),
+                    Some(parts[0].span),
+                ));
+            }
+            match parse_type(&parts[1]) {
+                Ok(ty) => params.push(CheckedParam {
+                    name: param_name,
+                    ty,
+                    span: param_expr.span,
+                    name_span: parts[0].span,
+                    type_span: parts[1].span,
+                }),
+                Err(diagnostic) => self.diagnostics.push(diagnostic),
+            }
+        }
+
+        let return_type = match parse_type(&items[3]) {
+            Ok(ty) => ty,
+            Err(diagnostic) => {
+                self.diagnostics.push(diagnostic);
+                Type::Error
+            }
+        };
+        Some(FunctionSig {
+            name,
+            params,
+            return_type,
+            body: items[4..].to_vec(),
+            span: expression.span,
+        })
+    }
+
+    fn validate_struct_references(&mut self) {
+        let known: HashSet<String> = self
+            .structs
+            .keys()
+            .chain(self.enums.keys())
+            .cloned()
+            .collect();
+        let validate = |ty: &Type, span: Span, diagnostics: &mut Vec<Diagnostic>| {
+            for referenced in referenced_structs(ty) {
+                if !known.contains(&referenced) {
+                    diagnostics.push(Diagnostic::error(
+                        "PTH2011",
+                        format!("unknown struct type '{}'", referenced),
+                        Some(span),
+                    ));
+                }
+            }
+        };
+        for struct_def in self.structs.values() {
+            for field in &struct_def.fields {
+                validate(&field.ty, field.span, &mut self.diagnostics);
+                if matches!(field.ty, Type::Str) {
+                    self.diagnostics.push(
+                        Diagnostic::error(
+                            "PTH2012",
+                            "str fields are not supported in v0 because they require lifetimes",
+                            Some(field.span),
+                        )
+                        .help("use owned string instead; borrowed string fields are planned with explicit lifetimes"),
+                    );
+                }
+            }
+        }
+        for enum_def in self.enums.values() {
+            for variant in &enum_def.variants {
+                for field in &variant.fields {
+                    validate(&field.ty, field.span, &mut self.diagnostics);
+                    if matches!(field.ty, Type::Str) {
+                        self.diagnostics.push(
+                            Diagnostic::error(
+                                "PTH2012",
+                                "str fields are not supported in v0 because they require lifetimes",
+                                Some(field.span),
+                            )
+                            .help("use owned string instead; borrowed string fields are planned with explicit lifetimes"),
+                        );
+                    }
+                }
+            }
+        }
+        for function in self.functions.values() {
+            for param in &function.params {
+                validate(&param.ty, param.span, &mut self.diagnostics);
+            }
+            validate(&function.return_type, function.span, &mut self.diagnostics);
+        }
+    }
+
+    fn check_function(&mut self, signature: &FunctionSig) -> Option<CheckedFunction> {
+        let mut env = Env::default();
+        env.push_scope();
+        for param in &signature.params {
+            env.insert(
+                param.name.clone(),
+                VarInfo {
+                    ty: param.ty.clone(),
+                    mutable: false,
+                },
+            );
+        }
+        self.current_return = Some(signature.return_type.clone());
+        self.loop_depth = 0;
+        let mut body = self.check_sequence(
+            &signature.body,
+            &mut env,
+            Some(&signature.return_type),
+            signature.span,
+        );
+        unify_or_report(
+            &mut self.diagnostics,
+            &body.ty,
+            &signature.return_type,
+            body.span,
+            "function result",
+        );
+        force_type(&mut body, &signature.return_type);
+        default_inference(&mut body);
+        self.current_return = None;
+        Some(CheckedFunction {
+            name: signature.name.clone(),
+            params: signature.params.clone(),
+            return_type: signature.return_type.clone(),
+            body,
+            span: signature.span,
+        })
+    }
+
+    fn check_sequence(
+        &mut self,
+        expressions: &[Expr],
+        env: &mut Env,
+        expected: Option<&Type>,
+        fallback_span: Span,
+    ) -> TypedExpr {
+        if expressions.is_empty() {
+            return TypedExpr {
+                kind: TypedExprKind::Pass,
+                ty: Type::Unit,
+                span: fallback_span,
+            };
+        }
+        let span = expressions
+            .first()
+            .map(|first| first.span)
+            .unwrap_or(fallback_span)
+            .join(
+                expressions
+                    .last()
+                    .map(|last| last.span)
+                    .unwrap_or(fallback_span),
+            );
+        let mut typed = Vec::new();
+        for (index, expression) in expressions.iter().enumerate() {
+            let is_last = index + 1 == expressions.len();
+            let item = self.check_expr(expression, env, if is_last { expected } else { None });
+            if !is_last && !matches!(item.ty, Type::Unit | Type::Never | Type::Error) {
+                self.diagnostics.push(
+                    Diagnostic::warning(
+                        "PTH3501",
+                        format!("discarding a non-unit value of type {}", item.ty),
+                        Some(item.span),
+                    )
+                    .help("bind it with let, return it, or make the side effect explicit"),
+                );
+            }
+            typed.push(item);
+        }
+        let ty = typed
+            .last()
+            .map(|last| last.ty.clone())
+            .unwrap_or(Type::Unit);
+        TypedExpr {
+            kind: TypedExprKind::Do(typed),
+            ty,
+            span,
+        }
+    }
+
+    fn check_expr(
+        &mut self,
+        expression: &Expr,
+        env: &mut Env,
+        expected: Option<&Type>,
+    ) -> TypedExpr {
+        match &expression.kind {
+            ExprKind::Integer(value) => {
+                let ty = expected
+                    .filter(|ty| ty.is_integer())
+                    .cloned()
+                    .unwrap_or(Type::InferInt);
+                TypedExpr {
+                    kind: TypedExprKind::Integer(value.clone()),
+                    ty,
+                    span: expression.span,
+                }
+            }
+            ExprKind::Float(value) => {
+                let ty = expected
+                    .filter(|ty| ty.is_float())
+                    .cloned()
+                    .unwrap_or(Type::InferFloat);
+                TypedExpr {
+                    kind: TypedExprKind::Float(value.clone()),
+                    ty,
+                    span: expression.span,
+                }
+            }
+            ExprKind::Bool(value) => TypedExpr {
+                kind: TypedExprKind::Bool(*value),
+                ty: Type::Bool,
+                span: expression.span,
+            },
+            ExprKind::String(value) => TypedExpr {
+                kind: TypedExprKind::String(value.clone()),
+                ty: Type::Str,
+                span: expression.span,
+            },
+            ExprKind::Symbol(name) => {
+                if name == "pass" {
+                    return TypedExpr {
+                        kind: TypedExprKind::Pass,
+                        ty: Type::Unit,
+                        span: expression.span,
+                    };
+                }
+                if let Some(info) = env.lookup(name) {
+                    return TypedExpr {
+                        kind: TypedExprKind::Variable(name.clone()),
+                        ty: info.ty,
+                        span: expression.span,
+                    };
+                }
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        "PTH3001",
+                        format!("unknown variable '{}'", name),
+                        Some(expression.span),
+                    )
+                    .expected("a visible local, parameter, or pass")
+                    .actual(name.clone()),
+                );
+                TypedExpr::error(expression.span)
+            }
+            ExprKind::List(items) => self.check_list(expression, items, env, expected),
+        }
+    }
+
+    fn check_list(
+        &mut self,
+        expression: &Expr,
+        items: &[Expr],
+        env: &mut Env,
+        expected: Option<&Type>,
+    ) -> TypedExpr {
+        if items.is_empty() {
+            self.diagnostics.push(
+                Diagnostic::error(
+                    "PTH3009",
+                    "empty list is not a value",
+                    Some(expression.span),
+                )
+                .help("use pass for the unit value"),
+            );
+            return TypedExpr::error(expression.span);
+        }
+        let Some(head) = items[0].as_symbol() else {
+            self.diagnostics.push(
+                Diagnostic::error("PTH3010", "callee position must be a symbol in v0", Some(items[0].span))
+                    .help("higher-order functions and closures are planned; call a named function or builtin for now"),
+            );
+            return TypedExpr::error(expression.span);
+        };
+        let args = &items[1..];
+        match head {
+            "do" => self.check_sequence(args, env, expected, expression.span),
+            "let" => self.check_let(expression, args, env, expected),
+            "set!" => self.check_assign(expression, args, env),
+            "if" => self.check_if(expression, args, env, expected),
+            "while" => self.check_while(expression, args, env),
+            "break" => self.check_loop_control(expression, args, true),
+            "continue" => self.check_loop_control(expression, args, false),
+            "return" => self.check_return(expression, args, env),
+            "vector" => self.check_vector(expression, args, env),
+            "at" => self.check_index(expression, args, env, false),
+            "at-ref" => self.check_index(expression, args, env, true),
+            "len" => self.check_len(expression, args, env),
+            "push!" => self.check_push(expression, args, env),
+            "make" => self.check_make(expression, args, env),
+            "match" => self.check_match(expression, args, env, expected),
+            "field" => self.check_field(expression, args, env),
+            "ref" => self.check_ref(expression, args, env, false),
+            "mutref" => self.check_ref(expression, args, env, true),
+            "deref" => self.check_deref(expression, args, env),
+            "clone" => self.check_clone(expression, args, env),
+            "as" => self.check_cast(expression, args, env),
+            "fmt" => self.check_format(expression, args, env),
+            "print" => self.check_print(expression, args, env, false),
+            "println" => self.check_print(expression, args, env, true),
+            "assert" => self.check_assert(expression, args, env),
+            "panic" => self.check_panic(expression, args, env),
+            "sqrt" => self.check_sqrt(expression, args, env, expected),
+            "string" => self.check_string(expression, args, env),
+            "not" => self.check_not(expression, args, env),
+            "and" | "or" => self.check_logical(expression, args, env, head),
+            "+" | "-" | "*" | "/" | "%" => {
+                self.check_arithmetic(expression, args, env, head, expected)
+            }
+            "=" | "!=" | "<" | "<=" | ">" | ">=" => {
+                self.check_comparison(expression, args, env, head)
+            }
+            "quasiquote" | "unquote" | "unquote-splicing" => {
+                self.diagnostics.push(Diagnostic::error(
+                    "PTH4005",
+                    format!("{} is only valid inside a macro template", head),
+                    Some(expression.span),
+                ));
+                TypedExpr::error(expression.span)
+            }
+            _ => self.check_call(expression, args, env, head),
+        }
+    }
+
+    fn check_let(
+        &mut self,
+        expression: &Expr,
+        args: &[Expr],
+        env: &mut Env,
+        expected: Option<&Type>,
+    ) -> TypedExpr {
+        if args.len() < 2 {
+            self.diagnostics.push(
+                Diagnostic::error(
+                    "PTH3003",
+                    "let requires bindings and at least one body expression",
+                    Some(expression.span),
+                )
+                .expected("(let ((name Type init) ...) body ...)"),
+            );
+            return TypedExpr::error(expression.span);
+        }
+        let Some(binding_exprs) = args[0].as_list() else {
+            self.diagnostics.push(
+                Diagnostic::error(
+                    "PTH3003",
+                    "let bindings must form a list",
+                    Some(args[0].span),
+                )
+                .expected("((name Type init) ...)"),
+            );
+            return TypedExpr::error(expression.span);
+        };
+        env.push_scope();
+        let mut bindings = Vec::new();
+        for binding_expr in binding_exprs {
+            let Some(parts) = binding_expr.as_list() else {
+                self.diagnostics.push(Diagnostic::error(
+                    "PTH3003",
+                    "let binding must be (name Type init) or (mut name Type init)",
+                    Some(binding_expr.span),
+                ));
+                continue;
+            };
+            let (mutable, offset) = if parts.first().is_some_and(|part| part.is_symbol("mut")) {
+                (true, 1)
+            } else {
+                (false, 0)
+            };
+            if parts.len() != offset + 3 {
+                self.diagnostics.push(
+                    Diagnostic::error("PTH3003", "malformed let binding", Some(binding_expr.span))
+                        .expected(if mutable {
+                            "(mut name Type init)"
+                        } else {
+                            "(name Type init)"
+                        }),
+                );
+                continue;
+            }
+            let Some(name) = parts[offset].as_symbol().map(str::to_owned) else {
+                self.diagnostics.push(Diagnostic::error(
+                    "PTH3003",
+                    "let binding name must be a symbol",
+                    Some(parts[offset].span),
+                ));
+                continue;
+            };
+            if !is_value_ident(&name) {
+                self.diagnostics.push(Diagnostic::error(
+                    "PTH2008",
+                    format!("invalid binding identifier '{}'", name),
+                    Some(parts[offset].span),
+                ));
+            }
+            let declared = match parse_type(&parts[offset + 1]) {
+                Ok(ty) => ty,
+                Err(diagnostic) => {
+                    self.diagnostics.push(diagnostic);
+                    Type::Error
+                }
+            };
+            let mut value = self.check_expr(&parts[offset + 2], env, Some(&declared));
+            unify_or_report(
+                &mut self.diagnostics,
+                &value.ty,
+                &declared,
+                parts[offset + 2].span,
+                "let initializer",
+            );
+            force_type(&mut value, &declared);
+            default_inference(&mut value);
+            env.insert(
+                name.clone(),
+                VarInfo {
+                    ty: declared.clone(),
+                    mutable,
+                },
+            );
+            bindings.push(TypedBinding {
+                name,
+                mutable,
+                ty: declared,
+                value,
+                span: binding_expr.span,
+                name_span: parts[offset].span,
+                type_span: parts[offset + 1].span,
+            });
+        }
+        let body = self.check_sequence(&args[1..], env, expected, expression.span);
+        env.pop_scope();
+        let ty = body.ty.clone();
+        TypedExpr {
+            kind: TypedExprKind::Let {
+                bindings,
+                body: Box::new(body),
+            },
+            ty,
+            span: expression.span,
+        }
+    }
+
+    fn check_assign(&mut self, expression: &Expr, args: &[Expr], env: &mut Env) -> TypedExpr {
+        if args.len() != 2 {
+            return self.arity_error(expression, "set!", 2, args.len());
+        }
+        let Some((target, target_type)) = self.check_assign_target(&args[0], env) else {
+            return TypedExpr::error(expression.span);
+        };
+        let mut value = self.check_expr(&args[1], env, Some(&target_type));
+        unify_or_report(
+            &mut self.diagnostics,
+            &value.ty,
+            &target_type,
+            args[1].span,
+            "assignment",
+        );
+        force_type(&mut value, &target_type);
+        default_inference(&mut value);
+        TypedExpr {
+            kind: TypedExprKind::Assign {
+                target: Box::new(target),
+                value: Box::new(value),
+            },
+            ty: Type::Unit,
+            span: expression.span,
+        }
+    }
+
+    fn check_assign_target(
+        &mut self,
+        expression: &Expr,
+        env: &mut Env,
+    ) -> Option<(TypedExpr, Type)> {
+        if let Some(name) = expression.as_symbol() {
+            let Some(info) = env.lookup(name) else {
+                self.diagnostics.push(Diagnostic::error(
+                    "PTH3001",
+                    format!("unknown variable '{}'", name),
+                    Some(expression.span),
+                ));
+                return None;
+            };
+            if !info.mutable {
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        "PTH3005",
+                        format!("cannot assign to immutable binding '{}'", name),
+                        Some(expression.span),
+                    )
+                    .help("declare it as (mut name Type init) if mutation is intentional"),
+                );
+                return None;
+            }
+            let target = TypedExpr {
+                kind: TypedExprKind::Variable(name.to_owned()),
+                ty: info.ty.clone(),
+                span: expression.span,
+            };
+            return Some((target, info.ty));
+        }
+
+        if expression.head_symbol() == Some("deref") {
+            let items = expression.as_list()?;
+            if items.len() != 2 {
+                self.diagnostics.push(Diagnostic::error(
+                    "PTH3003",
+                    "deref assignment target requires exactly one reference",
+                    Some(expression.span),
+                ));
+                return None;
+            }
+            let reference = self.check_expr(&items[1], env, None);
+            let Type::Ref { mutable, inner } = reference.ty.clone() else {
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        "PTH3004",
+                        "deref assignment requires a mutable reference",
+                        Some(items[1].span),
+                    )
+                    .actual(reference.ty.to_string()),
+                );
+                return None;
+            };
+            if !mutable {
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        "PTH3005",
+                        "cannot assign through a shared reference",
+                        Some(expression.span),
+                    )
+                    .help("use mutref at the original call site when mutation is intentional"),
+                );
+                return None;
+            }
+            let target_type = (*inner).clone();
+            let target = TypedExpr {
+                kind: TypedExprKind::Deref(Box::new(reference)),
+                ty: target_type.clone(),
+                span: expression.span,
+            };
+            return Some((target, target_type));
+        }
+
+        self.diagnostics.push(
+            Diagnostic::error(
+                "PTH3024",
+                "unsupported assignment target",
+                Some(expression.span),
+            )
+            .expected("a mutable variable or (deref mutable-reference)")
+            .help("field assignment and arbitrary place expressions are planned"),
+        );
+        None
+    }
+
+    fn check_if(
+        &mut self,
+        expression: &Expr,
+        args: &[Expr],
+        env: &mut Env,
+        expected: Option<&Type>,
+    ) -> TypedExpr {
+        if args.len() != 3 {
+            return self.arity_error(expression, "if", 3, args.len());
+        }
+        let mut condition = self.check_expr(&args[0], env, Some(&Type::Bool));
+        self.require_bool(&mut condition);
+        let mut then_branch = self.check_expr(&args[1], env, expected);
+        let mut else_branch = self.check_expr(&args[2], env, expected);
+        let unified = match unify(&then_branch.ty, &else_branch.ty) {
+            Some(ty) => ty,
+            None => {
+                self.diagnostics.push(
+                    Diagnostic::error("PTH3004", "if branches have incompatible types", Some(expression.span))
+                        .expected(then_branch.ty.to_string())
+                        .actual(else_branch.ty.to_string())
+                        .help("if is an expression in Parenthium, so both branches are required and must agree"),
+                );
+                Type::Error
+            }
+        };
+        if unified.is_infer_numeric()
+            && let Some(expected) = expected
+            && unify(&unified, expected).is_some()
+        {
+            force_type(&mut then_branch, expected);
+            force_type(&mut else_branch, expected);
+            return TypedExpr {
+                kind: TypedExprKind::If {
+                    condition: Box::new(condition),
+                    then_branch: Box::new(then_branch),
+                    else_branch: Box::new(else_branch),
+                },
+                ty: expected.clone(),
+                span: expression.span,
+            };
+        }
+        if !unified.is_infer_numeric() {
+            force_type(&mut then_branch, &unified);
+            force_type(&mut else_branch, &unified);
+        }
+        TypedExpr {
+            kind: TypedExprKind::If {
+                condition: Box::new(condition),
+                then_branch: Box::new(then_branch),
+                else_branch: Box::new(else_branch),
+            },
+            ty: unified,
+            span: expression.span,
+        }
+    }
+
+    fn check_while(&mut self, expression: &Expr, args: &[Expr], env: &mut Env) -> TypedExpr {
+        if args.len() < 2 {
+            self.diagnostics.push(
+                Diagnostic::error(
+                    "PTH3003",
+                    "while requires a condition and at least one body expression",
+                    Some(expression.span),
+                )
+                .expected("(while condition body ...)"),
+            );
+            return TypedExpr::error(expression.span);
+        }
+        let mut condition = self.check_expr(&args[0], env, Some(&Type::Bool));
+        self.require_bool(&mut condition);
+        env.push_scope();
+        self.loop_depth += 1;
+        let body = self.check_sequence(&args[1..], env, Some(&Type::Unit), expression.span);
+        self.loop_depth -= 1;
+        env.pop_scope();
+        TypedExpr {
+            kind: TypedExprKind::While {
+                condition: Box::new(condition),
+                body: Box::new(body),
+            },
+            ty: Type::Unit,
+            span: expression.span,
+        }
+    }
+
+    fn check_loop_control(
+        &mut self,
+        expression: &Expr,
+        args: &[Expr],
+        is_break: bool,
+    ) -> TypedExpr {
+        let name = if is_break { "break" } else { "continue" };
+        if !args.is_empty() {
+            return self.arity_error(expression, name, 0, args.len());
+        }
+        if self.loop_depth == 0 {
+            self.diagnostics.push(Diagnostic::error(
+                "PTH3018",
+                format!("{} used outside a while loop", name),
+                Some(expression.span),
+            ));
+        }
+        TypedExpr {
+            kind: if is_break {
+                TypedExprKind::Break
+            } else {
+                TypedExprKind::Continue
+            },
+            ty: Type::Never,
+            span: expression.span,
+        }
+    }
+
+    fn check_return(&mut self, expression: &Expr, args: &[Expr], env: &mut Env) -> TypedExpr {
+        if args.len() > 1 {
+            return self.arity_error(expression, "return", 1, args.len());
+        }
+        let return_type = self.current_return.clone().unwrap_or(Type::Error);
+        let value = if args.is_empty() {
+            if return_type != Type::Unit {
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        "PTH3004",
+                        "bare return in non-unit function",
+                        Some(expression.span),
+                    )
+                    .expected(return_type.to_string())
+                    .actual("unit"),
+                );
+            }
+            None
+        } else {
+            let mut typed = self.check_expr(&args[0], env, Some(&return_type));
+            unify_or_report(
+                &mut self.diagnostics,
+                &typed.ty,
+                &return_type,
+                args[0].span,
+                "return value",
+            );
+            force_type(&mut typed, &return_type);
+            default_inference(&mut typed);
+            Some(Box::new(typed))
+        };
+        TypedExpr {
+            kind: TypedExprKind::Return(value),
+            ty: Type::Never,
+            span: expression.span,
+        }
+    }
+
+    fn check_vector(&mut self, expression: &Expr, args: &[Expr], env: &mut Env) -> TypedExpr {
+        if args.is_empty() {
+            self.diagnostics.push(
+                Diagnostic::error(
+                    "PTH3003",
+                    "vector requires an element type",
+                    Some(expression.span),
+                )
+                .expected("(vector Type element ...)"),
+            );
+            return TypedExpr::error(expression.span);
+        }
+        let element_type = match parse_type(&args[0]) {
+            Ok(ty) => ty,
+            Err(diagnostic) => {
+                self.diagnostics.push(diagnostic);
+                Type::Error
+            }
+        };
+        let mut elements = Vec::new();
+        for element_expr in &args[1..] {
+            let mut element = self.check_expr(element_expr, env, Some(&element_type));
+            unify_or_report(
+                &mut self.diagnostics,
+                &element.ty,
+                &element_type,
+                element_expr.span,
+                "vector element",
+            );
+            force_type(&mut element, &element_type);
+            default_inference(&mut element);
+            elements.push(element);
+        }
+        TypedExpr {
+            kind: TypedExprKind::Vector {
+                element_type: element_type.clone(),
+                elements,
+            },
+            ty: Type::Vec(Box::new(element_type)),
+            span: expression.span,
+        }
+    }
+
+    fn check_index(
+        &mut self,
+        expression: &Expr,
+        args: &[Expr],
+        env: &mut Env,
+        by_ref: bool,
+    ) -> TypedExpr {
+        let form = if by_ref { "at-ref" } else { "at" };
+        if args.len() != 2 {
+            return self.arity_error(expression, form, 2, args.len());
+        }
+        let vector = self.check_expr(&args[0], env, None);
+        let element_type = match vector_element_type(&vector.ty) {
+            Some(ty) => ty,
+            None => {
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        "PTH3004",
+                        format!("{} requires a vector", form),
+                        Some(args[0].span),
+                    )
+                    .expected("(vec T) or a reference to one")
+                    .actual(vector.ty.to_string()),
+                );
+                Type::Error
+            }
+        };
+        let mut index = self.check_expr(&args[1], env, Some(&Type::Usize));
+        unify_or_report(
+            &mut self.diagnostics,
+            &index.ty,
+            &Type::Usize,
+            args[1].span,
+            "vector index",
+        );
+        force_type(&mut index, &Type::Usize);
+        default_inference(&mut index);
+        if !by_ref && !element_type.is_copy() {
+            self.diagnostics.push(
+                Diagnostic::error(
+                    "PTH3019",
+                    format!(
+                        "at cannot move or copy non-copy element type {}",
+                        element_type
+                    ),
+                    Some(expression.span),
+                )
+                .help("use (clone (at-ref xs index)) when copying is intentional"),
+            );
+        }
+        let ty = if by_ref {
+            Type::Ref {
+                mutable: false,
+                inner: Box::new(element_type),
+            }
+        } else {
+            element_type
+        };
+        let kind = if by_ref {
+            TypedExprKind::IndexRef {
+                vector: Box::new(vector),
+                index: Box::new(index),
+            }
+        } else {
+            TypedExprKind::Index {
+                vector: Box::new(vector),
+                index: Box::new(index),
+            }
+        };
+        TypedExpr {
+            kind,
+            ty,
+            span: expression.span,
+        }
+    }
+
+    fn check_len(&mut self, expression: &Expr, args: &[Expr], env: &mut Env) -> TypedExpr {
+        if args.len() != 1 {
+            return self.arity_error(expression, "len", 1, args.len());
+        }
+        let value = self.check_expr(&args[0], env, None);
+        if !is_sequence_like(&value.ty) {
+            self.diagnostics.push(
+                Diagnostic::error(
+                    "PTH3004",
+                    "len requires a vector or string",
+                    Some(args[0].span),
+                )
+                .actual(value.ty.to_string()),
+            );
+        }
+        TypedExpr {
+            kind: TypedExprKind::Len(Box::new(value)),
+            ty: Type::Usize,
+            span: expression.span,
+        }
+    }
+
+    fn check_push(&mut self, expression: &Expr, args: &[Expr], env: &mut Env) -> TypedExpr {
+        if args.len() != 2 {
+            return self.arity_error(expression, "push!", 2, args.len());
+        }
+        let Some(name) = args[0].as_symbol().map(str::to_owned) else {
+            self.diagnostics.push(
+                Diagnostic::error("PTH3020", "push! requires a mutable vector variable as its first argument", Some(args[0].span))
+                    .help("v0 intentionally keeps mutation places explicit; nested place mutation is planned"),
+            );
+            return TypedExpr::error(expression.span);
+        };
+        let Some(info) = env.lookup(&name) else {
+            self.diagnostics.push(Diagnostic::error(
+                "PTH3001",
+                format!("unknown variable '{}'", name),
+                Some(args[0].span),
+            ));
+            return TypedExpr::error(expression.span);
+        };
+        if !info.mutable {
+            self.diagnostics.push(
+                Diagnostic::error(
+                    "PTH3005",
+                    format!("cannot mutate immutable binding '{}'", name),
+                    Some(args[0].span),
+                )
+                .help("declare it as (mut xs (vec T) ...)"),
+            );
+        }
+        let Type::Vec(element_type) = info.ty.clone() else {
+            self.diagnostics.push(
+                Diagnostic::error(
+                    "PTH3004",
+                    "push! requires a vector variable",
+                    Some(args[0].span),
+                )
+                .actual(info.ty.to_string()),
+            );
+            return TypedExpr::error(expression.span);
+        };
+        let mut value = self.check_expr(&args[1], env, Some(&element_type));
+        unify_or_report(
+            &mut self.diagnostics,
+            &value.ty,
+            &element_type,
+            args[1].span,
+            "pushed value",
+        );
+        force_type(&mut value, &element_type);
+        default_inference(&mut value);
+        TypedExpr {
+            kind: TypedExprKind::Push {
+                vector: name,
+                value: Box::new(value),
+            },
+            ty: Type::Unit,
+            span: expression.span,
+        }
+    }
+
+    fn check_match(
+        &mut self,
+        expression: &Expr,
+        args: &[Expr],
+        env: &mut Env,
+        expected: Option<&Type>,
+    ) -> TypedExpr {
+        if args.len() < 2 {
+            self.diagnostics.push(
+                Diagnostic::error(
+                    "PTH3003",
+                    "match requires a scrutinee and at least one arm",
+                    Some(expression.span),
+                )
+                .expected("(match value ((Variant binding...) body ...) ... (_ body ...))"),
+            );
+            return TypedExpr::error(expression.span);
+        }
+        let scrutinee = self.check_expr(&args[0], env, None);
+        let Type::Struct(enum_name) = scrutinee.ty.clone() else {
+            self.diagnostics.push(
+                Diagnostic::error(
+                    "PTH3025",
+                    "match currently requires a direct enum value",
+                    Some(args[0].span),
+                )
+                .actual(scrutinee.ty.to_string())
+                .help("matching through references and nested patterns are planned"),
+            );
+            return TypedExpr::error(expression.span);
+        };
+        let Some(enum_def) = self.enums.get(&enum_name).cloned() else {
+            self.diagnostics.push(
+                Diagnostic::error(
+                    "PTH3025",
+                    format!("type '{}' is not an enum", enum_name),
+                    Some(args[0].span),
+                )
+                .help("use field access for structs or define the type with defenum"),
+            );
+            return TypedExpr::error(expression.span);
+        };
+
+        let mut arms = Vec::new();
+        let mut seen_variants = HashSet::new();
+        let mut saw_wildcard = false;
+        for (arm_index, arm_expr) in args[1..].iter().enumerate() {
+            let Some(arm_items) = arm_expr.as_list() else {
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        "PTH3003",
+                        "match arm must be a (pattern body...) list",
+                        Some(arm_expr.span),
+                    )
+                    .expected("((Variant binding...) body ...) or (_ body ...)"),
+                );
+                continue;
+            };
+            if arm_items.len() < 2 {
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        "PTH3003",
+                        "match arm requires a pattern and at least one body expression",
+                        Some(arm_expr.span),
+                    )
+                    .expected("((Variant binding...) body ...)"),
+                );
+                continue;
+            }
+            if saw_wildcard {
+                self.diagnostics.push(Diagnostic::error(
+                    "PTH3028",
+                    "match arm is unreachable because a wildcard arm already appeared",
+                    Some(arm_expr.span),
+                ));
+            }
+
+            let pattern_expr = &arm_items[0];
+            env.push_scope();
+            let pattern = if pattern_expr.as_symbol() == Some("_") {
+                saw_wildcard = true;
+                Some(TypedPattern::Wildcard {
+                    span: pattern_expr.span,
+                })
+            } else {
+                match pattern_expr.as_list() {
+                    None => {
+                        self.diagnostics.push(
+                            Diagnostic::error(
+                                "PTH3003",
+                                "match pattern must be (Variant binding...) or _",
+                                Some(pattern_expr.span),
+                            )
+                            .help("nested patterns are planned; v0 matches one enum variant at a time"),
+                        );
+                        None
+                    }
+                    Some(pattern_items) => {
+                        if pattern_items.is_empty() {
+                            self.diagnostics.push(Diagnostic::error(
+                                "PTH3003",
+                                "match pattern must not be empty",
+                                Some(pattern_expr.span),
+                            ));
+                            None
+                        } else if let Some(variant_name) =
+                            pattern_items[0].as_symbol().map(str::to_owned)
+                        {
+                            if let Some(variant) = enum_def
+                                .variants
+                                .iter()
+                                .find(|variant| variant.name == variant_name)
+                                .cloned()
+                            {
+                                if !seen_variants.insert(variant_name.clone()) {
+                                    self.diagnostics.push(Diagnostic::error(
+                                        "PTH3027",
+                                        format!(
+                                            "duplicate match arm for variant '{}'",
+                                            variant_name
+                                        ),
+                                        Some(pattern_items[0].span),
+                                    ));
+                                }
+                                let binding_count = pattern_items.len() - 1;
+                                if binding_count != variant.fields.len() {
+                                    self.diagnostics.push(
+                                Diagnostic::error(
+                                    "PTH3003",
+                                    format!(
+                                        "variant '{}' expects {} binding(s) but pattern has {}",
+                                        variant_name,
+                                        variant.fields.len(),
+                                        binding_count
+                                    ),
+                                    Some(pattern_expr.span),
+                                )
+                                .expected(variant.fields.len().to_string())
+                                .actual(binding_count.to_string()),
+                            );
+                                }
+                                let mut bindings = Vec::new();
+                                let mut binding_names = HashSet::new();
+                                for (field_index, binding_expr) in
+                                    pattern_items[1..].iter().enumerate()
+                                {
+                                    let Some(binding_name) =
+                                        binding_expr.as_symbol().map(str::to_owned)
+                                    else {
+                                        self.diagnostics.push(Diagnostic::error(
+                                            "PTH3003",
+                                            "match binding must be a symbol",
+                                            Some(binding_expr.span),
+                                        ));
+                                        continue;
+                                    };
+                                    if !is_value_ident(&binding_name) {
+                                        self.diagnostics.push(Diagnostic::error(
+                                            "PTH2008",
+                                            format!(
+                                                "invalid match binding identifier '{}'",
+                                                binding_name
+                                            ),
+                                            Some(binding_expr.span),
+                                        ));
+                                    }
+                                    if binding_name != "_"
+                                        && !binding_names.insert(binding_name.clone())
+                                    {
+                                        self.diagnostics.push(Diagnostic::error(
+                                            "PTH2010",
+                                            format!("duplicate match binding '{}'", binding_name),
+                                            Some(binding_expr.span),
+                                        ));
+                                    }
+                                    let ty = variant
+                                        .fields
+                                        .get(field_index)
+                                        .map(|field| field.ty.clone())
+                                        .unwrap_or(Type::Error);
+                                    if binding_name != "_" {
+                                        env.insert(
+                                            binding_name.clone(),
+                                            VarInfo {
+                                                ty: ty.clone(),
+                                                mutable: false,
+                                            },
+                                        );
+                                    }
+                                    bindings.push(TypedPatternBinding {
+                                        name: binding_name,
+                                        ty,
+                                        span: binding_expr.span,
+                                    });
+                                }
+                                Some(TypedPattern::Variant {
+                                    variant: variant_name,
+                                    bindings,
+                                    span: pattern_expr.span,
+                                })
+                            } else {
+                                self.diagnostics.push(
+                            Diagnostic::error(
+                                "PTH3026",
+                                format!("enum '{}' has no variant '{}'", enum_name, variant_name),
+                                Some(pattern_items[0].span),
+                            )
+                            .help("variant names are UpperCamelCase and scoped through the matched enum type"),
+                        );
+                                None
+                            }
+                        } else {
+                            self.diagnostics.push(Diagnostic::error(
+                                "PTH3003",
+                                "match variant pattern must begin with a symbol",
+                                Some(pattern_items[0].span),
+                            ));
+                            None
+                        }
+                    }
+                }
+            };
+
+            let body = self.check_sequence(&arm_items[1..], env, expected, arm_expr.span);
+            env.pop_scope();
+            if let Some(pattern) = pattern {
+                arms.push(TypedMatchArm {
+                    pattern,
+                    body,
+                    span: arm_expr.span,
+                });
+            }
+            let _ = arm_index;
+        }
+
+        let mut result_type: Option<Type> = None;
+        for arm in &arms {
+            result_type = Some(match result_type {
+                None => arm.body.ty.clone(),
+                Some(existing) => match unify(&existing, &arm.body.ty) {
+                    Some(ty) => ty,
+                    None => {
+                        self.diagnostics.push(
+                            Diagnostic::error(
+                                "PTH3004",
+                                "match arms have incompatible types",
+                                Some(arm.span),
+                            )
+                            .expected(existing.to_string())
+                            .actual(arm.body.ty.to_string())
+                            .help("match is an expression in Parenthium, so every arm must agree"),
+                        );
+                        Type::Error
+                    }
+                },
+            });
+        }
+        let mut unified = result_type.unwrap_or(Type::Error);
+        if unified.is_infer_numeric()
+            && let Some(expected) = expected
+            && unify(&unified, expected).is_some()
+        {
+            unified = expected.clone();
+        }
+        for arm in &mut arms {
+            force_type(&mut arm.body, &unified);
+        }
+
+        if !saw_wildcard {
+            let missing = enum_def
+                .variants
+                .iter()
+                .filter(|variant| !seen_variants.contains(&variant.name))
+                .map(|variant| variant.name.clone())
+                .collect::<Vec<_>>();
+            if !missing.is_empty() {
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        "PTH3029",
+                        format!(
+                            "non-exhaustive match; missing variant(s): {}",
+                            missing.join(", ")
+                        ),
+                        Some(expression.span),
+                    )
+                    .help("cover every variant or add a final (_ ...) arm"),
+                );
+            }
+        }
+
+        TypedExpr {
+            kind: TypedExprKind::Match {
+                scrutinee: Box::new(scrutinee),
+                arms,
+            },
+            ty: unified,
+            span: expression.span,
+        }
+    }
+
+    fn check_make(&mut self, expression: &Expr, args: &[Expr], env: &mut Env) -> TypedExpr {
+        if args.len() < 2 {
+            self.diagnostics.push(
+                Diagnostic::error(
+                    "PTH3003",
+                    "make requires a struct type and fields",
+                    Some(expression.span),
+                )
+                .expected("(make Type (field value) ...)"),
+            );
+            return TypedExpr::error(expression.span);
+        }
+        let struct_type = match parse_type(&args[0]) {
+            Ok(Type::Struct(name)) => Some(name),
+            Ok(other) => {
+                self.diagnostics.push(
+                    Diagnostic::error("PTH3004", "make requires a struct type", Some(args[0].span))
+                        .actual(other.to_string()),
+                );
+                None
+            }
+            Err(diagnostic) => {
+                self.diagnostics.push(diagnostic);
+                None
+            }
+        };
+        let Some(struct_name) = struct_type else {
+            return TypedExpr::error(expression.span);
+        };
+        if self.enums.contains_key(&struct_name) {
+            return self.check_make_enum(expression, args, env, &struct_name);
+        }
+        let Some(struct_def) = self.structs.get(&struct_name).cloned() else {
+            self.diagnostics.push(Diagnostic::error(
+                "PTH3006",
+                format!("unknown struct '{}'", struct_name),
+                Some(args[0].span),
+            ));
+            return TypedExpr::error(expression.span);
+        };
+        let expected_fields: HashMap<String, Type> = struct_def
+            .fields
+            .iter()
+            .map(|field| (field.name.clone(), field.ty.clone()))
+            .collect();
+        let mut seen = HashSet::new();
+        let mut fields = Vec::new();
+        for field_init in &args[1..] {
+            let Some(parts) = field_init.as_list() else {
+                self.diagnostics.push(Diagnostic::error(
+                    "PTH3003",
+                    "struct initializer field must be (name value)",
+                    Some(field_init.span),
+                ));
+                continue;
+            };
+            if parts.len() != 2 {
+                self.diagnostics.push(Diagnostic::error(
+                    "PTH3003",
+                    "struct initializer field must contain exactly a name and value",
+                    Some(field_init.span),
+                ));
+                continue;
+            }
+            let Some(field_name) = parts[0].as_symbol().map(str::to_owned) else {
+                self.diagnostics.push(Diagnostic::error(
+                    "PTH3003",
+                    "struct initializer field name must be a symbol",
+                    Some(parts[0].span),
+                ));
+                continue;
+            };
+            if !seen.insert(field_name.clone()) {
+                self.diagnostics.push(Diagnostic::error(
+                    "PTH3007",
+                    format!("duplicate initializer for field '{}'", field_name),
+                    Some(parts[0].span),
+                ));
+            }
+            let Some(field_type) = expected_fields.get(&field_name).cloned() else {
+                self.diagnostics.push(Diagnostic::error(
+                    "PTH3006",
+                    format!("struct '{}' has no field '{}'", struct_name, field_name),
+                    Some(parts[0].span),
+                ));
+                continue;
+            };
+            let mut value = self.check_expr(&parts[1], env, Some(&field_type));
+            unify_or_report(
+                &mut self.diagnostics,
+                &value.ty,
+                &field_type,
+                parts[1].span,
+                "struct field",
+            );
+            force_type(&mut value, &field_type);
+            default_inference(&mut value);
+            fields.push((field_name, value));
+        }
+        for required in expected_fields.keys() {
+            if !seen.contains(required) {
+                self.diagnostics.push(Diagnostic::error(
+                    "PTH3008",
+                    format!("missing initializer for field '{}'", required),
+                    Some(expression.span),
+                ));
+            }
+        }
+        TypedExpr {
+            kind: TypedExprKind::Make {
+                struct_name: struct_name.clone(),
+                fields,
+            },
+            ty: Type::Struct(struct_name),
+            span: expression.span,
+        }
+    }
+
+    fn check_make_enum(
+        &mut self,
+        expression: &Expr,
+        args: &[Expr],
+        env: &mut Env,
+        enum_name: &str,
+    ) -> TypedExpr {
+        if args.len() != 2 {
+            self.diagnostics.push(
+                Diagnostic::error(
+                    "PTH3003",
+                    "enum construction requires exactly a type and one variant form",
+                    Some(expression.span),
+                )
+                .expected("(make Enum (Variant value ...))"),
+            );
+            return TypedExpr::error(expression.span);
+        }
+        let Some(enum_def) = self.enums.get(enum_name).cloned() else {
+            return TypedExpr::error(expression.span);
+        };
+        let Some(constructor_items) = args[1].as_list() else {
+            self.diagnostics.push(
+                Diagnostic::error(
+                    "PTH3003",
+                    "enum constructor must be a (Variant value...) list",
+                    Some(args[1].span),
+                )
+                .expected("(Variant value ...)"),
+            );
+            return TypedExpr::error(expression.span);
+        };
+        let Some(variant_name) = constructor_items
+            .first()
+            .and_then(Expr::as_symbol)
+            .map(str::to_owned)
+        else {
+            self.diagnostics.push(Diagnostic::error(
+                "PTH3003",
+                "enum constructor must begin with a variant symbol",
+                Some(args[1].span),
+            ));
+            return TypedExpr::error(expression.span);
+        };
+        let Some(variant) = enum_def
+            .variants
+            .iter()
+            .find(|variant| variant.name == variant_name)
+            .cloned()
+        else {
+            self.diagnostics.push(Diagnostic::error(
+                "PTH3026",
+                format!("enum '{}' has no variant '{}'", enum_name, variant_name),
+                Some(constructor_items[0].span),
+            ));
+            return TypedExpr::error(expression.span);
+        };
+        let value_count = constructor_items.len() - 1;
+        if value_count != variant.fields.len() {
+            self.diagnostics.push(
+                Diagnostic::error(
+                    "PTH3003",
+                    format!(
+                        "variant '{}' expects {} value(s) but received {}",
+                        variant_name,
+                        variant.fields.len(),
+                        value_count
+                    ),
+                    Some(args[1].span),
+                )
+                .expected(variant.fields.len().to_string())
+                .actual(value_count.to_string()),
+            );
+        }
+        let mut values = Vec::new();
+        for (index, value_expr) in constructor_items[1..].iter().enumerate() {
+            if let Some(field) = variant.fields.get(index) {
+                let mut value = self.check_expr(value_expr, env, Some(&field.ty));
+                unify_or_report(
+                    &mut self.diagnostics,
+                    &value.ty,
+                    &field.ty,
+                    value_expr.span,
+                    "enum variant field",
+                );
+                force_type(&mut value, &field.ty);
+                default_inference(&mut value);
+                values.push(value);
+            } else {
+                let mut value = self.check_expr(value_expr, env, None);
+                default_inference(&mut value);
+                values.push(value);
+            }
+        }
+        TypedExpr {
+            kind: TypedExprKind::MakeEnum {
+                enum_name: enum_name.to_owned(),
+                variant: variant_name,
+                args: values,
+            },
+            ty: Type::Struct(enum_name.to_owned()),
+            span: expression.span,
+        }
+    }
+
+    fn check_field(&mut self, expression: &Expr, args: &[Expr], env: &mut Env) -> TypedExpr {
+        if args.len() != 2 {
+            return self.arity_error(expression, "field", 2, args.len());
+        }
+        let base = self.check_expr(&args[0], env, None);
+        let Some(field_name) = args[1].as_symbol().map(str::to_owned) else {
+            self.diagnostics.push(Diagnostic::error(
+                "PTH3003",
+                "field name must be a symbol",
+                Some(args[1].span),
+            ));
+            return TypedExpr::error(expression.span);
+        };
+        let base_type = peel_references(&base.ty);
+        let Type::Struct(struct_name) = base_type else {
+            self.diagnostics.push(
+                Diagnostic::error(
+                    "PTH3004",
+                    "field access requires a struct value or reference",
+                    Some(args[0].span),
+                )
+                .actual(base.ty.to_string()),
+            );
+            return TypedExpr::error(expression.span);
+        };
+        let Some(struct_def) = self.structs.get(&struct_name) else {
+            self.diagnostics.push(Diagnostic::error(
+                "PTH3006",
+                format!("unknown struct '{}'", struct_name),
+                Some(args[0].span),
+            ));
+            return TypedExpr::error(expression.span);
+        };
+        let Some(field) = struct_def
+            .fields
+            .iter()
+            .find(|field| field.name == field_name)
+        else {
+            self.diagnostics.push(Diagnostic::error(
+                "PTH3006",
+                format!("struct '{}' has no field '{}'", struct_name, field_name),
+                Some(args[1].span),
+            ));
+            return TypedExpr::error(expression.span);
+        };
+        TypedExpr {
+            kind: TypedExprKind::Field {
+                base: Box::new(base),
+                field: field_name,
+            },
+            ty: field.ty.clone(),
+            span: expression.span,
+        }
+    }
+
+    fn check_ref(
+        &mut self,
+        expression: &Expr,
+        args: &[Expr],
+        env: &mut Env,
+        mutable: bool,
+    ) -> TypedExpr {
+        let form = if mutable { "mutref" } else { "ref" };
+        if args.len() != 1 {
+            return self.arity_error(expression, form, 1, args.len());
+        }
+        let base = self.check_expr(&args[0], env, None);
+        let ty = Type::Ref {
+            mutable,
+            inner: Box::new(base.ty.clone()),
+        };
+        TypedExpr {
+            kind: TypedExprKind::Ref {
+                mutable,
+                base: Box::new(base),
+            },
+            ty,
+            span: expression.span,
+        }
+    }
+
+    fn check_deref(&mut self, expression: &Expr, args: &[Expr], env: &mut Env) -> TypedExpr {
+        if args.len() != 1 {
+            return self.arity_error(expression, "deref", 1, args.len());
+        }
+        let base = self.check_expr(&args[0], env, None);
+        let Type::Ref { inner, .. } = base.ty.clone() else {
+            self.diagnostics.push(
+                Diagnostic::error("PTH3004", "deref requires a reference", Some(args[0].span))
+                    .actual(base.ty.to_string()),
+            );
+            return TypedExpr::error(expression.span);
+        };
+        TypedExpr {
+            kind: TypedExprKind::Deref(Box::new(base)),
+            ty: *inner,
+            span: expression.span,
+        }
+    }
+
+    fn check_clone(&mut self, expression: &Expr, args: &[Expr], env: &mut Env) -> TypedExpr {
+        if args.len() != 1 {
+            return self.arity_error(expression, "clone", 1, args.len());
+        }
+        let base = self.check_expr(&args[0], env, None);
+        let ty = match &base.ty {
+            Type::Ref { inner, .. } => (**inner).clone(),
+            other => other.clone(),
+        };
+        if matches!(ty, Type::Never | Type::Error) {
+            self.diagnostics.push(Diagnostic::error(
+                "PTH3004",
+                format!("type {} cannot be cloned", ty),
+                Some(args[0].span),
+            ));
+        }
+        TypedExpr {
+            kind: TypedExprKind::Clone(Box::new(base)),
+            ty,
+            span: expression.span,
+        }
+    }
+
+    fn check_cast(&mut self, expression: &Expr, args: &[Expr], env: &mut Env) -> TypedExpr {
+        if args.len() != 2 {
+            return self.arity_error(expression, "as", 2, args.len());
+        }
+        let target = match parse_type(&args[1]) {
+            Ok(ty) => ty,
+            Err(diagnostic) => {
+                self.diagnostics.push(diagnostic);
+                Type::Error
+            }
+        };
+        let mut base = self.check_expr(&args[0], env, Some(&target));
+        if !base.ty.is_numeric() || !target.is_numeric() {
+            self.diagnostics.push(
+                Diagnostic::error(
+                    "PTH3021",
+                    "as currently supports only numeric-to-numeric casts",
+                    Some(expression.span),
+                )
+                .expected("numeric source and target")
+                .actual(format!("{} as {}", base.ty, target)),
+            );
+        }
+        force_type(&mut base, &target);
+        TypedExpr {
+            kind: TypedExprKind::Cast {
+                base: Box::new(base),
+                target: target.clone(),
+            },
+            ty: target,
+            span: expression.span,
+        }
+    }
+
+    fn check_format(&mut self, expression: &Expr, args: &[Expr], env: &mut Env) -> TypedExpr {
+        if args.is_empty() {
+            self.diagnostics.push(
+                Diagnostic::error(
+                    "PTH3003",
+                    "fmt requires a string literal template",
+                    Some(expression.span),
+                )
+                .expected("(fmt \"template {}\" value ...)"),
+            );
+            return TypedExpr::error(expression.span);
+        }
+        let ExprKind::String(template) = &args[0].kind else {
+            self.diagnostics.push(
+                Diagnostic::error(
+                    "PTH3022",
+                    "fmt template must be a string literal",
+                    Some(args[0].span),
+                )
+                .help(
+                    "Rust format macros require a literal; construct dynamic text in another way",
+                ),
+            );
+            return TypedExpr::error(expression.span);
+        };
+        let mut typed_args = Vec::new();
+        for argument in &args[1..] {
+            let mut typed = self.check_expr(argument, env, None);
+            default_inference(&mut typed);
+            typed_args.push(typed);
+        }
+        if let Err(message) = validate_format_template(template, typed_args.len()) {
+            self.diagnostics
+                .push(Diagnostic::error("PTH3023", message, Some(args[0].span)));
+        }
+        TypedExpr {
+            kind: TypedExprKind::Format {
+                template: template.clone(),
+                args: typed_args,
+            },
+            ty: Type::String,
+            span: expression.span,
+        }
+    }
+
+    fn check_print(
+        &mut self,
+        expression: &Expr,
+        args: &[Expr],
+        env: &mut Env,
+        newline: bool,
+    ) -> TypedExpr {
+        let form = if newline { "println" } else { "print" };
+        if args.len() != 1 {
+            return self.arity_error(expression, form, 1, args.len());
+        }
+        let mut value = self.check_expr(&args[0], env, None);
+        default_inference(&mut value);
+        TypedExpr {
+            kind: TypedExprKind::Print {
+                newline,
+                expr: Box::new(value),
+            },
+            ty: Type::Unit,
+            span: expression.span,
+        }
+    }
+
+    fn check_assert(&mut self, expression: &Expr, args: &[Expr], env: &mut Env) -> TypedExpr {
+        if args.len() != 1 {
+            return self.arity_error(expression, "assert", 1, args.len());
+        }
+        let mut condition = self.check_expr(&args[0], env, Some(&Type::Bool));
+        self.require_bool(&mut condition);
+        TypedExpr {
+            kind: TypedExprKind::Assert(Box::new(condition)),
+            ty: Type::Unit,
+            span: expression.span,
+        }
+    }
+
+    fn check_panic(&mut self, expression: &Expr, args: &[Expr], env: &mut Env) -> TypedExpr {
+        if args.len() != 1 {
+            return self.arity_error(expression, "panic", 1, args.len());
+        }
+        let mut value = self.check_expr(&args[0], env, None);
+        default_inference(&mut value);
+        TypedExpr {
+            kind: TypedExprKind::Panic(Box::new(value)),
+            ty: Type::Never,
+            span: expression.span,
+        }
+    }
+
+    fn check_sqrt(
+        &mut self,
+        expression: &Expr,
+        args: &[Expr],
+        env: &mut Env,
+        expected: Option<&Type>,
+    ) -> TypedExpr {
+        if args.len() != 1 {
+            return self.arity_error(expression, "sqrt", 1, args.len());
+        }
+        let expected_float = expected.filter(|ty| ty.is_float()).cloned();
+        let input_expected = expected_float.as_ref().or(Some(&Type::F64));
+        let mut value = self.check_expr(&args[0], env, input_expected);
+        if !value.ty.is_float() {
+            if matches!(value.ty, Type::InferFloat) {
+                force_type(&mut value, &expected_float.unwrap_or(Type::F64));
+            } else {
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        "PTH3004",
+                        "sqrt requires a floating-point number",
+                        Some(args[0].span),
+                    )
+                    .actual(value.ty.to_string()),
+                );
+            }
+        }
+        let ty = value.ty.clone();
+        TypedExpr {
+            kind: TypedExprKind::Sqrt(Box::new(value)),
+            ty,
+            span: expression.span,
+        }
+    }
+
+    fn check_string(&mut self, expression: &Expr, args: &[Expr], env: &mut Env) -> TypedExpr {
+        if args.len() != 1 {
+            return self.arity_error(expression, "string", 1, args.len());
+        }
+        let mut value = self.check_expr(&args[0], env, None);
+        default_inference(&mut value);
+        if !value.ty.is_display() {
+            self.diagnostics.push(
+                Diagnostic::error(
+                    "PTH3004",
+                    format!("type {} cannot be converted with string", value.ty),
+                    Some(args[0].span),
+                )
+                .help(
+                    "use fmt with a debug placeholder {:?} or implement display conversion later",
+                ),
+            );
+        }
+        TypedExpr {
+            kind: TypedExprKind::ToString(Box::new(value)),
+            ty: Type::String,
+            span: expression.span,
+        }
+    }
+
+    fn check_not(&mut self, expression: &Expr, args: &[Expr], env: &mut Env) -> TypedExpr {
+        if args.len() != 1 {
+            return self.arity_error(expression, "not", 1, args.len());
+        }
+        let mut value = self.check_expr(&args[0], env, Some(&Type::Bool));
+        self.require_bool(&mut value);
+        TypedExpr {
+            kind: TypedExprKind::Not(Box::new(value)),
+            ty: Type::Bool,
+            span: expression.span,
+        }
+    }
+
+    fn check_logical(
+        &mut self,
+        expression: &Expr,
+        args: &[Expr],
+        env: &mut Env,
+        head: &str,
+    ) -> TypedExpr {
+        if args.is_empty() {
+            self.diagnostics.push(Diagnostic::error(
+                "PTH3003",
+                format!("{} requires at least one operand", head),
+                Some(expression.span),
+            ));
+            return TypedExpr::error(expression.span);
+        }
+        let op = if head == "and" {
+            BinaryOp::And
+        } else {
+            BinaryOp::Or
+        };
+        let mut typed_args = Vec::new();
+        for argument in args {
+            let mut typed = self.check_expr(argument, env, Some(&Type::Bool));
+            self.require_bool(&mut typed);
+            typed_args.push(typed);
+        }
+        let mut result = typed_args.remove(0);
+        for argument in typed_args {
+            result = TypedExpr {
+                kind: TypedExprKind::Binary {
+                    op,
+                    left: Box::new(result),
+                    right: Box::new(argument),
+                },
+                ty: Type::Bool,
+                span: expression.span,
+            };
+        }
+        result
+    }
+
+    fn check_arithmetic(
+        &mut self,
+        expression: &Expr,
+        args: &[Expr],
+        env: &mut Env,
+        head: &str,
+        expected: Option<&Type>,
+    ) -> TypedExpr {
+        if args.is_empty() {
+            self.diagnostics.push(Diagnostic::error(
+                "PTH3003",
+                format!("{} requires at least one operand", head),
+                Some(expression.span),
+            ));
+            return TypedExpr::error(expression.span);
+        }
+        if head == "%" && args.len() != 2 {
+            return self.arity_error(expression, "%", 2, args.len());
+        }
+        let mut typed_args: Vec<TypedExpr> = args
+            .iter()
+            .map(|arg| self.check_expr(arg, env, None))
+            .collect();
+        let mut operand_type = typed_args[0].ty.clone();
+        for argument in &typed_args[1..] {
+            operand_type = match numeric_unify(&operand_type, &argument.ty) {
+                Some(ty) => ty,
+                None => {
+                    self.diagnostics.push(
+                        Diagnostic::error(
+                            "PTH3004",
+                            format!("operator {} received incompatible numeric types", head),
+                            Some(argument.span),
+                        )
+                        .expected(operand_type.to_string())
+                        .actual(argument.ty.to_string())
+                        .help("Parenthium has no implicit numeric conversions; use as explicitly"),
+                    );
+                    Type::Error
+                }
+            };
+        }
+        if !operand_type.is_numeric()
+            && !operand_type.is_infer_numeric()
+            && operand_type != Type::Error
+        {
+            self.diagnostics.push(
+                Diagnostic::error(
+                    "PTH3004",
+                    format!("operator {} requires numeric operands", head),
+                    Some(expression.span),
+                )
+                .actual(operand_type.to_string()),
+            );
+            operand_type = Type::Error;
+        }
+        if operand_type.is_infer_numeric()
+            && let Some(expected) = expected
+            && expected.is_numeric()
+            && numeric_unify(&operand_type, expected).is_some()
+        {
+            operand_type = expected.clone();
+        }
+        if operand_type.is_numeric() {
+            for argument in &mut typed_args {
+                force_type(argument, &operand_type);
+                default_inference(argument);
+            }
+        }
+        let first = typed_args.remove(0);
+        if args.len() == 1 {
+            if head == "-" {
+                return TypedExpr {
+                    kind: TypedExprKind::UnaryMinus(Box::new(first)),
+                    ty: operand_type,
+                    span: expression.span,
+                };
+            }
+            return first;
+        }
+        let op = match head {
+            "+" => BinaryOp::Add,
+            "-" => BinaryOp::Sub,
+            "*" => BinaryOp::Mul,
+            "/" => BinaryOp::Div,
+            "%" => BinaryOp::Rem,
+            _ => unreachable!(),
+        };
+        let mut result = first;
+        for argument in typed_args {
+            result = TypedExpr {
+                kind: TypedExprKind::Binary {
+                    op,
+                    left: Box::new(result),
+                    right: Box::new(argument),
+                },
+                ty: operand_type.clone(),
+                span: expression.span,
+            };
+        }
+        result
+    }
+
+    fn check_comparison(
+        &mut self,
+        expression: &Expr,
+        args: &[Expr],
+        env: &mut Env,
+        head: &str,
+    ) -> TypedExpr {
+        if args.len() != 2 {
+            self.diagnostics.push(
+                Diagnostic::error("PTH3003", format!("{} requires exactly two operands in v0", head), Some(expression.span))
+                    .help("variadic chained comparisons are planned once temporaries preserve ownership semantics"),
+            );
+            return TypedExpr::error(expression.span);
+        }
+        let mut left = self.check_expr(&args[0], env, None);
+        let mut right = self.check_expr(&args[1], env, None);
+        let unified = match unify(&left.ty, &right.ty) {
+            Some(ty) => ty,
+            None => {
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        "PTH3004",
+                        format!("comparison {} received incompatible types", head),
+                        Some(expression.span),
+                    )
+                    .expected(left.ty.to_string())
+                    .actual(right.ty.to_string()),
+                );
+                Type::Error
+            }
+        };
+        let ordering = matches!(head, "<" | "<=" | ">" | ">=");
+        if ordering
+            && !unified.is_numeric()
+            && !matches!(
+                unified,
+                Type::Str | Type::String | Type::InferInt | Type::InferFloat | Type::Error
+            )
+        {
+            self.diagnostics.push(Diagnostic::error(
+                "PTH3004",
+                format!(
+                    "ordering comparison requires numbers or strings, got {}",
+                    unified
+                ),
+                Some(expression.span),
+            ));
+        }
+        if unified.is_numeric() || unified.is_infer_numeric() {
+            force_type(&mut left, &unified);
+            force_type(&mut right, &unified);
+        }
+        default_inference(&mut left);
+        default_inference(&mut right);
+        let op = match head {
+            "=" => BinaryOp::Eq,
+            "!=" => BinaryOp::Ne,
+            "<" => BinaryOp::Lt,
+            "<=" => BinaryOp::Le,
+            ">" => BinaryOp::Gt,
+            ">=" => BinaryOp::Ge,
+            _ => unreachable!(),
+        };
+        TypedExpr {
+            kind: TypedExprKind::Binary {
+                op,
+                left: Box::new(left),
+                right: Box::new(right),
+            },
+            ty: Type::Bool,
+            span: expression.span,
+        }
+    }
+
+    fn check_call(
+        &mut self,
+        expression: &Expr,
+        args: &[Expr],
+        env: &mut Env,
+        name: &str,
+    ) -> TypedExpr {
+        let Some(signature) = self.functions.get(name).cloned() else {
+            self.diagnostics.push(
+                Diagnostic::error("PTH3002", format!("unknown function or builtin '{}'", name), Some(expression.span))
+                    .help("functions must be defined with defn before use in the same single-file program"),
+            );
+            return TypedExpr::error(expression.span);
+        };
+        if args.len() != signature.params.len() {
+            self.diagnostics.push(
+                Diagnostic::error(
+                    "PTH3003",
+                    format!(
+                        "function '{}' expects {} arguments but received {}",
+                        name,
+                        signature.params.len(),
+                        args.len()
+                    ),
+                    Some(expression.span),
+                )
+                .expected(signature.params.len().to_string())
+                .actual(args.len().to_string()),
+            );
+        }
+        let mut typed_args = Vec::new();
+        for (index, argument) in args.iter().enumerate() {
+            if let Some(param) = signature.params.get(index) {
+                let mut typed = self.check_expr(argument, env, Some(&param.ty));
+                unify_or_report(
+                    &mut self.diagnostics,
+                    &typed.ty,
+                    &param.ty,
+                    argument.span,
+                    "function argument",
+                );
+                force_type(&mut typed, &param.ty);
+                default_inference(&mut typed);
+                typed_args.push(typed);
+            } else {
+                let mut typed = self.check_expr(argument, env, None);
+                default_inference(&mut typed);
+                typed_args.push(typed);
+            }
+        }
+        TypedExpr {
+            kind: TypedExprKind::Call {
+                function: name.to_owned(),
+                args: typed_args,
+            },
+            ty: signature.return_type,
+            span: expression.span,
+        }
+    }
+
+    fn require_bool(&mut self, expression: &mut TypedExpr) {
+        unify_or_report(
+            &mut self.diagnostics,
+            &expression.ty,
+            &Type::Bool,
+            expression.span,
+            "condition",
+        );
+        force_type(expression, &Type::Bool);
+    }
+
+    fn arity_error(
+        &mut self,
+        expression: &Expr,
+        form: &str,
+        expected: usize,
+        actual: usize,
+    ) -> TypedExpr {
+        self.diagnostics.push(
+            Diagnostic::error(
+                "PTH3003",
+                format!(
+                    "{} expects {} argument(s) but received {}",
+                    form, expected, actual
+                ),
+                Some(expression.span),
+            )
+            .expected(expected.to_string())
+            .actual(actual.to_string()),
+        );
+        TypedExpr::error(expression.span)
+    }
+}
+
+fn numeric_unify(left: &Type, right: &Type) -> Option<Type> {
+    let unified = unify(left, right)?;
+    if unified.is_numeric() || unified.is_infer_numeric() || unified == Type::Error {
+        Some(unified)
+    } else {
+        None
+    }
+}
+
+fn unify_or_report(
+    diagnostics: &mut Vec<Diagnostic>,
+    actual: &Type,
+    expected: &Type,
+    span: Span,
+    context: &str,
+) -> bool {
+    if unify(actual, expected).is_some() {
+        true
+    } else {
+        diagnostics.push(
+            Diagnostic::error(
+                "PTH3004",
+                format!("type mismatch in {}", context),
+                Some(span),
+            )
+            .expected(expected.to_string())
+            .actual(actual.to_string()),
+        );
+        false
+    }
+}
+
+fn vector_element_type(ty: &Type) -> Option<Type> {
+    match ty {
+        Type::Vec(inner) => Some((**inner).clone()),
+        Type::Ref { inner, .. } => vector_element_type(inner),
+        _ => None,
+    }
+}
+
+fn is_sequence_like(ty: &Type) -> bool {
+    match ty {
+        Type::Vec(_) | Type::Str | Type::String => true,
+        Type::Ref { inner, .. } => is_sequence_like(inner),
+        _ => false,
+    }
+}
+
+fn peel_references(ty: &Type) -> Type {
+    match ty {
+        Type::Ref { inner, .. } => peel_references(inner),
+        other => other.clone(),
+    }
+}
+
+fn referenced_structs(ty: &Type) -> Vec<String> {
+    match ty {
+        Type::Vec(inner) => referenced_structs(inner),
+        Type::Ref { inner, .. } => referenced_structs(inner),
+        Type::Struct(name) => vec![name.clone()],
+        _ => Vec::new(),
+    }
+}
+
+fn force_type(expression: &mut TypedExpr, target: &Type) {
+    if matches!(expression.ty, Type::InferInt) && target.is_integer()
+        || matches!(expression.ty, Type::InferFloat) && target.is_float()
+    {
+        expression.ty = target.clone();
+    }
+    match &mut expression.kind {
+        TypedExprKind::Binary { op, left, right } => {
+            if matches!(
+                op,
+                BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Rem
+            ) && target.is_numeric()
+            {
+                force_type(left, target);
+                force_type(right, target);
+            }
+        }
+        TypedExprKind::UnaryMinus(inner) | TypedExprKind::Sqrt(inner) => {
+            if target.is_numeric() {
+                force_type(inner, target);
+            }
+        }
+        TypedExprKind::If {
+            then_branch,
+            else_branch,
+            ..
+        } => {
+            force_type(then_branch, target);
+            force_type(else_branch, target);
+        }
+        TypedExprKind::Do(items) => {
+            if let Some(last) = items.last_mut() {
+                force_type(last, target);
+            }
+        }
+        TypedExprKind::Let { body, .. } => force_type(body, target),
+        TypedExprKind::Match { arms, .. } => {
+            for arm in arms {
+                force_type(&mut arm.body, target);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn default_inference(expression: &mut TypedExpr) {
+    if matches!(expression.ty, Type::InferInt) {
+        expression.ty = Type::I64;
+    } else if matches!(expression.ty, Type::InferFloat) {
+        expression.ty = Type::F64;
+    }
+    match &mut expression.kind {
+        TypedExprKind::Integer(_)
+        | TypedExprKind::Float(_)
+        | TypedExprKind::Bool(_)
+        | TypedExprKind::String(_)
+        | TypedExprKind::Pass
+        | TypedExprKind::Variable(_)
+        | TypedExprKind::Break
+        | TypedExprKind::Continue => {}
+        TypedExprKind::Do(items) => {
+            for item in items {
+                default_inference(item);
+            }
+        }
+        TypedExprKind::Let { bindings, body } => {
+            for binding in bindings {
+                default_inference(&mut binding.value);
+            }
+            default_inference(body);
+        }
+        TypedExprKind::Assign { target, value } => {
+            default_inference(target);
+            default_inference(value);
+        }
+        TypedExprKind::If {
+            condition,
+            then_branch,
+            else_branch,
+        } => {
+            default_inference(condition);
+            default_inference(then_branch);
+            default_inference(else_branch);
+        }
+        TypedExprKind::While { condition, body } => {
+            default_inference(condition);
+            default_inference(body);
+        }
+        TypedExprKind::Return(value) => {
+            if let Some(value) = value {
+                default_inference(value);
+            }
+        }
+        TypedExprKind::Call { args, .. } => {
+            for argument in args {
+                default_inference(argument);
+            }
+        }
+        TypedExprKind::Binary { left, right, .. } => {
+            default_inference(left);
+            default_inference(right);
+        }
+        TypedExprKind::UnaryMinus(inner)
+        | TypedExprKind::Not(inner)
+        | TypedExprKind::Len(inner)
+        | TypedExprKind::Deref(inner)
+        | TypedExprKind::Clone(inner)
+        | TypedExprKind::ToString(inner)
+        | TypedExprKind::Assert(inner)
+        | TypedExprKind::Panic(inner)
+        | TypedExprKind::Sqrt(inner) => default_inference(inner),
+        TypedExprKind::Vector { elements, .. } => {
+            for element in elements {
+                default_inference(element);
+            }
+        }
+        TypedExprKind::Index { vector, index } | TypedExprKind::IndexRef { vector, index } => {
+            default_inference(vector);
+            default_inference(index);
+        }
+        TypedExprKind::Push { value, .. } => default_inference(value),
+        TypedExprKind::Make { fields, .. } => {
+            for (_, value) in fields {
+                default_inference(value);
+            }
+        }
+        TypedExprKind::MakeEnum { args, .. } => {
+            for value in args {
+                default_inference(value);
+            }
+        }
+        TypedExprKind::Match { scrutinee, arms } => {
+            default_inference(scrutinee);
+            for arm in arms {
+                default_inference(&mut arm.body);
+            }
+        }
+        TypedExprKind::Field { base, .. } => default_inference(base),
+        TypedExprKind::Ref { base, .. } => default_inference(base),
+        TypedExprKind::Cast { base, .. } => default_inference(base),
+        TypedExprKind::Format { args, .. } => {
+            for argument in args {
+                default_inference(argument);
+            }
+        }
+        TypedExprKind::Print { expr, .. } => default_inference(expr),
+    }
+}
+
+fn validate_format_template(template: &str, argument_count: usize) -> Result<(), String> {
+    let mut implicit = 0usize;
+    let mut chars = template.chars().peekable();
+    while let Some(character) = chars.next() {
+        if character != '{' {
+            continue;
+        }
+        match chars.peek() {
+            Some('{') => {
+                chars.next();
+            }
+            Some('}') => {
+                chars.next();
+                implicit += 1;
+            }
+            Some(':') => {
+                chars.next();
+                implicit += 1;
+            }
+            Some(digit) if digit.is_ascii_digit() => {
+                while chars
+                    .peek()
+                    .is_some_and(|character| character.is_ascii_digit() || *character == ':')
+                {
+                    chars.next();
+                }
+            }
+            _ => {}
+        }
+    }
+    if implicit != argument_count {
+        return Err(format!(
+            "format template expects approximately {} positional arguments but {} were supplied",
+            implicit, argument_count
+        ));
+    }
+    Ok(())
+}
+
+pub fn rust_value_ident(name: &str) -> String {
+    crate::ident::rust_value_ident(name)
+}
+
+pub fn rust_type_ident(name: &str) -> String {
+    crate::ident::rust_type_ident(name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::parser::parse_source;
+    use crate::source::SourceFile;
+
+    fn check(source: &str) -> CheckOutput {
+        let source = SourceFile::new("test.pth", source);
+        let parsed = parse_source(&source);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        check_program(&parsed.expressions)
+    }
+
+    #[test]
+    fn checks_typed_function() {
+        let output = check("(defn add ((x i64) (y i64)) i64 (+ x y))");
+        assert!(output.diagnostics.is_empty(), "{:?}", output.diagnostics);
+        assert_eq!(output.program.functions.len(), 1);
+    }
+
+    #[test]
+    fn reports_type_mismatch() {
+        let output = check("(defn bad () i64 true)");
+        assert!(
+            output
+                .diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.code == "PTH3004")
+        );
+    }
+
+    #[test]
+    fn reports_immutable_assignment() {
+        let output = check("(defn main () unit (let ((x i64 1)) (set! x 2)))");
+        assert!(
+            output
+                .diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.code == "PTH3005")
+        );
+    }
+
+    #[test]
+    fn checks_struct_and_field() {
+        let output = check(
+            "(defstruct Point (x f64) (y f64))
+             (defn x-of ((p (ref Point))) f64 (field p x))",
+        );
+        assert!(output.diagnostics.is_empty(), "{:?}", output.diagnostics);
+    }
+    #[test]
+    fn checks_enum_construction_and_match() {
+        let output = check(
+            "(defenum Maybe (None) (Some i64))
+             (defn unwrap-or ((value Maybe) (default i64)) i64
+               (match value ((Some x) x) ((None) default)))",
+        );
+        assert!(output.diagnostics.is_empty(), "{:?}", output.diagnostics);
+    }
+}

@@ -1,0 +1,247 @@
+use serde_json::Value;
+use std::fs;
+use std::path::Path;
+use std::process::{Command, Output};
+
+fn run_pth(args: &[&str], cwd: &Path) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_parenthium"))
+        .args(args)
+        .current_dir(cwd)
+        .output()
+        .expect("pth executable runs")
+}
+
+fn write(path: &Path, text: &str) {
+    fs::write(path, text).expect("test source writes");
+}
+
+fn json_stdout(output: &Output) -> Value {
+    assert!(
+        !output.stdout.is_empty(),
+        "missing JSON stdout: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice(&output.stdout).expect("stdout is JSON")
+}
+
+#[test]
+fn builds_and_runs_hello() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("hello.pth");
+    write(&source, "(defn main () unit\n  (println \"hello\"))\n");
+    let output = run_pth(&["run", source.to_str().unwrap(), "--json"], temp.path());
+    let json = json_stdout(&output);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(json["ok"], true);
+    assert_eq!(json["stdout"], "hello\n");
+}
+
+#[test]
+fn prelude_macros_expand_and_execute() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("macros.pth");
+    write(
+        &source,
+        "(defn main () unit\n  (when true (println \"when\"))\n  (unless false (println \"unless\")))\n",
+    );
+    let output = run_pth(&["run", source.to_str().unwrap(), "--json"], temp.path());
+    let json = json_stdout(&output);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(json["stdout"], "when\nunless\n");
+}
+
+#[test]
+fn ownership_error_is_structured_and_remapped() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("bad.pth");
+    write(
+        &source,
+        "(defn consume ((xs (vec i64))) unit\n  pass)\n\n(defn main () unit\n  (let ((values (vec i64) (vector i64 1 2 3)))\n    (consume values)\n    (consume values)))\n",
+    );
+    let output = run_pth(&["check", source.to_str().unwrap(), "--json"], temp.path());
+    assert!(!output.status.success());
+    let json = json_stdout(&output);
+    assert_eq!(json["ok"], false);
+    let diagnostics = json["diagnostics"].as_array().unwrap();
+    let ownership = diagnostics
+        .iter()
+        .find(|diagnostic| diagnostic["backendCode"] == "E0382")
+        .expect("E0382 diagnostic");
+    assert_eq!(ownership["span"]["path"], source.display().to_string());
+    assert_eq!(ownership["span"]["line"], 7);
+    assert!(ownership["fixes"].as_array().unwrap().iter().any(|fix| {
+        fix["edits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|edit| edit["replacement"] == "(clone ")
+    }));
+}
+
+#[test]
+fn inspect_reports_resolved_call_graph_facts() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("fib.pth");
+    write(
+        &source,
+        "(defn fib ((n i64)) i64\n  (if (< n 2)\n    n\n    (+ (fib (- n 1)) (fib (- n 2)))))\n\n(defn main () unit\n  (println (fib 4)))\n",
+    );
+    let output = run_pth(
+        &["inspect", source.to_str().unwrap(), "--json"],
+        temp.path(),
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let json = json_stdout(&output);
+    assert!(
+        json["definitions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|definition| definition["id"] == "function/fib")
+    );
+    assert!(
+        json["references"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|reference| {
+                reference["kind"] == "call" && reference["target"] == "function/fib"
+            })
+    );
+}
+
+#[test]
+fn mechanical_parser_fix_merges_nested_missing_delimiters() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("broken.pth");
+    write(&source, "(defn main () unit\n  (println \"x\"\n");
+    let output = run_pth(
+        &["fix", source.to_str().unwrap(), "--dry-run", "--json"],
+        temp.path(),
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    let json = json_stdout(&output);
+    assert_eq!(
+        json["repairedSource"],
+        "(defn main () unit\n  (println \"x\"\n))"
+    );
+}
+
+#[test]
+fn reviewed_backend_fixes_are_translated_to_surface_syntax_and_verified() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("ownership.pth");
+    write(
+        &source,
+        "(defn consume ((xs (vec i64))) unit\n  pass)\n\n(defn main () unit\n  (let ((values (vec i64) (vector i64 1 2 3)))\n    (consume values)\n    (consume values)))\n",
+    );
+    let output = run_pth(
+        &[
+            "fix",
+            source.to_str().unwrap(),
+            "--apply-reviewed",
+            "--json",
+        ],
+        temp.path(),
+    );
+    let json = json_stdout(&output);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert_eq!(json["verificationOk"], true);
+    let repaired = fs::read_to_string(&source).unwrap();
+    assert!(repaired.contains("((_xs (vec i64)))"), "{repaired}");
+    assert!(repaired.contains("(consume (clone values))"), "{repaired}");
+
+    let verify = run_pth(&["check", source.to_str().unwrap(), "--json"], temp.path());
+    let verify_json = json_stdout(&verify);
+    assert_eq!(verify_json["ok"], true);
+}
+
+#[test]
+fn enums_construct_match_and_run() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("enums.pth");
+    write(
+        &source,
+        "(defenum Maybe\n  (None)\n  (Some i64))\n\n(defn unwrap-or ((value Maybe) (default i64)) i64\n  (match value\n    ((Some x) x)\n    ((None) default)))\n\n(defn main () unit\n  (println (unwrap-or (make Maybe (Some 41)) 0))\n  (println (unwrap-or (make Maybe (None)) 7)))\n",
+    );
+    let output = run_pth(&["run", source.to_str().unwrap(), "--json"], temp.path());
+    let json = json_stdout(&output);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert_eq!(json["stdout"], "41\n7\n");
+}
+
+#[test]
+fn non_exhaustive_match_is_a_frontend_diagnostic() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("bad-match.pth");
+    write(
+        &source,
+        "(defenum Maybe\n  (None)\n  (Some i64))\n\n(defn f ((value Maybe)) i64\n  (match value\n    ((Some x) x)))\n\n(defn main () unit pass)\n",
+    );
+    let output = run_pth(&["check", source.to_str().unwrap(), "--json"], temp.path());
+    assert!(!output.status.success());
+    let json = json_stdout(&output);
+    assert!(
+        json["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|diagnostic| {
+                diagnostic["code"] == "PTH3029"
+                    && diagnostic["message"].as_str().unwrap().contains("None")
+            })
+    );
+}
+
+#[test]
+fn formatter_preserves_supported_comments_and_rewrites_canonical_layout() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("comments.pth");
+    write(
+        &source,
+        "; module docs\n(defn main () unit (println \"hi\")) ; trailing\n\n; footer\n",
+    );
+    let output = run_pth(
+        &["fmt", source.to_str().unwrap(), "--write", "--json"],
+        temp.path(),
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert_eq!(
+        fs::read_to_string(&source).unwrap(),
+        "; module docs\n(defn main () unit\n  (println \"hi\"))  ; trailing\n\n; footer\n"
+    );
+    let check = run_pth(&["fmt", source.to_str().unwrap(), "--json"], temp.path());
+    assert!(
+        check.status.success(),
+        "{}",
+        String::from_utf8_lossy(&check.stdout)
+    );
+}

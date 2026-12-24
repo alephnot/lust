@@ -1,0 +1,3 @@
+; The smallest runnable Parenthium program.
+(defn main () unit
+  (println "hello, parenthium"))

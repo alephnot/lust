@@ -1,0 +1,221 @@
+use crate::source::{SourceFile, Span};
+use serde::Serialize;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Severity {
+    Error,
+    Warning,
+    Note,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum FixSafety {
+    Mechanical,
+    BehaviorPreserving,
+    ManualReview,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct TextEdit {
+    #[serde(rename = "startByte")]
+    pub start: usize,
+    #[serde(rename = "endByte")]
+    pub end: usize,
+    pub replacement: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Fix {
+    pub id: String,
+    pub summary: String,
+    pub safety: FixSafety,
+    pub edits: Vec<TextEdit>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Diagnostic {
+    pub severity: Severity,
+    pub code: String,
+    pub message: String,
+    pub span: Option<Span>,
+    pub expected: Option<String>,
+    pub actual: Option<String>,
+    pub help: Option<String>,
+    pub backend_code: Option<String>,
+    pub fixes: Vec<Fix>,
+}
+
+impl Diagnostic {
+    pub fn error(code: impl Into<String>, message: impl Into<String>, span: Option<Span>) -> Self {
+        Self {
+            severity: Severity::Error,
+            code: code.into(),
+            message: message.into(),
+            span,
+            expected: None,
+            actual: None,
+            help: None,
+            backend_code: None,
+            fixes: Vec::new(),
+        }
+    }
+
+    pub fn warning(
+        code: impl Into<String>,
+        message: impl Into<String>,
+        span: Option<Span>,
+    ) -> Self {
+        Self {
+            severity: Severity::Warning,
+            code: code.into(),
+            message: message.into(),
+            span,
+            expected: None,
+            actual: None,
+            help: None,
+            backend_code: None,
+            fixes: Vec::new(),
+        }
+    }
+
+    pub fn expected(mut self, expected: impl Into<String>) -> Self {
+        self.expected = Some(expected.into());
+        self
+    }
+
+    pub fn actual(mut self, actual: impl Into<String>) -> Self {
+        self.actual = Some(actual.into());
+        self
+    }
+
+    pub fn help(mut self, help: impl Into<String>) -> Self {
+        self.help = Some(help.into());
+        self
+    }
+
+    pub fn backend_code(mut self, code: impl Into<String>) -> Self {
+        self.backend_code = Some(code.into());
+        self
+    }
+
+    pub fn fix(mut self, fix: Fix) -> Self {
+        self.fixes.push(fix);
+        self
+    }
+}
+
+#[derive(Serialize)]
+pub struct DiagnosticJson {
+    pub severity: Severity,
+    pub code: String,
+    pub message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub span: Option<SpanJson>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expected: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub actual: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub help: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none", rename = "backendCode")]
+    pub backend_code: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub fixes: Vec<Fix>,
+}
+
+#[derive(Serialize)]
+pub struct SpanJson {
+    pub path: String,
+    #[serde(rename = "startByte")]
+    pub start_byte: usize,
+    #[serde(rename = "endByte")]
+    pub end_byte: usize,
+    pub line: usize,
+    pub column: usize,
+    #[serde(rename = "endLine")]
+    pub end_line: usize,
+    #[serde(rename = "endColumn")]
+    pub end_column: usize,
+}
+
+pub fn diagnostic_json(source: &SourceFile, diagnostic: &Diagnostic) -> DiagnosticJson {
+    let span = diagnostic.span.map(|span| {
+        let (line, column) = source.line_col(span.start);
+        let (end_line, end_column) = source.line_col(span.end);
+        SpanJson {
+            path: source.path.clone(),
+            start_byte: span.start,
+            end_byte: span.end,
+            line,
+            column,
+            end_line,
+            end_column,
+        }
+    });
+    DiagnosticJson {
+        severity: diagnostic.severity,
+        code: diagnostic.code.clone(),
+        message: diagnostic.message.clone(),
+        span,
+        expected: diagnostic.expected.clone(),
+        actual: diagnostic.actual.clone(),
+        help: diagnostic.help.clone(),
+        backend_code: diagnostic.backend_code.clone(),
+        fixes: diagnostic.fixes.clone(),
+    }
+}
+
+pub fn render_human(source: &SourceFile, diagnostic: &Diagnostic) -> String {
+    let mut output = String::new();
+    let severity = match diagnostic.severity {
+        Severity::Error => "error",
+        Severity::Warning => "warning",
+        Severity::Note => "note",
+    };
+    if let Some(span) = diagnostic.span {
+        let (line, column) = source.line_col(span.start);
+        output.push_str(&format!(
+            "{}[{}]: {}\n  --> {}:{}:{}\n",
+            severity, diagnostic.code, diagnostic.message, source.path, line, column
+        ));
+        if let Some(text) = source.line_text(line) {
+            output.push_str(&format!("   |\n{:3}| {}\n   | ", line, text));
+            let width = span
+                .len()
+                .max(1)
+                .min(text.chars().count().saturating_sub(column - 1).max(1));
+            output.push_str(&" ".repeat(column.saturating_sub(1)));
+            output.push_str(&"^".repeat(width));
+            output.push('\n');
+        }
+    } else {
+        output.push_str(&format!(
+            "{}[{}]: {}\n",
+            severity, diagnostic.code, diagnostic.message
+        ));
+    }
+    if let Some(expected) = &diagnostic.expected {
+        output.push_str(&format!("   = expected: {}\n", expected));
+    }
+    if let Some(actual) = &diagnostic.actual {
+        output.push_str(&format!("   = actual: {}\n", actual));
+    }
+    if let Some(backend) = &diagnostic.backend_code {
+        output.push_str(&format!("   = rust diagnostic: {}\n", backend));
+    }
+    if let Some(help) = &diagnostic.help {
+        output.push_str(&format!("   = help: {}\n", help));
+    }
+    output
+}
+
+pub fn fix(id: &str, summary: &str, safety: FixSafety, edits: Vec<TextEdit>) -> Fix {
+    Fix {
+        id: id.to_owned(),
+        summary: summary.to_owned(),
+        safety,
+        edits,
+    }
+}

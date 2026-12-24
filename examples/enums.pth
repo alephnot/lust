@@ -1,0 +1,12 @@
+(defenum Maybe
+  (None)
+  (Some i64))
+
+(defn unwrap-or ((value Maybe) (default i64)) i64
+  (match value
+    ((Some x) x)
+    ((None) default)))
+
+(defn main () unit
+  (println (unwrap-or (make Maybe (Some 41)) 0))
+  (println (unwrap-or (make Maybe (None)) 7)))

@@ -1,0 +1,471 @@
+use crate::ast::{Expr, ExprKind};
+use crate::diagnostic::Diagnostic;
+use crate::source::Span;
+use std::collections::HashMap;
+
+pub struct ExpandOutput {
+    pub expressions: Vec<Expr>,
+    pub diagnostics: Vec<Diagnostic>,
+}
+
+pub fn expand_program(expressions: &[Expr]) -> ExpandOutput {
+    Expander::new().expand_program(expressions)
+}
+
+#[derive(Clone)]
+struct MacroDef {
+    fixed_params: Vec<String>,
+    rest_param: Option<String>,
+    template: Expr,
+}
+
+#[derive(Clone)]
+enum MacroValue {
+    One(Expr),
+    Many(Vec<Expr>),
+}
+
+struct Expander {
+    macros: HashMap<String, MacroDef>,
+    diagnostics: Vec<Diagnostic>,
+}
+
+impl Expander {
+    fn new() -> Self {
+        let mut expander = Self {
+            macros: HashMap::new(),
+            diagnostics: Vec::new(),
+        };
+        let prelude = r#"
+(defmacro when (condition body ...)
+  (quasiquote
+    (if (unquote condition)
+      (do (unquote-splicing body))
+      pass)))
+
+(defmacro unless (condition body ...)
+  (quasiquote
+    (if (unquote condition)
+      pass
+      (do (unquote-splicing body)))))
+"#;
+        let source = crate::source::SourceFile::new("<prelude>", prelude);
+        let parsed = crate::parser::parse_source(&source);
+        debug_assert!(
+            parsed.diagnostics.is_empty(),
+            "prelude must parse: {:?}",
+            parsed.diagnostics
+        );
+        for expression in &parsed.expressions {
+            let before = expander.diagnostics.len();
+            if let Some((name, macro_def)) = expander.parse_macro(expression) {
+                expander.macros.insert(name, macro_def);
+            }
+            debug_assert_eq!(
+                before,
+                expander.diagnostics.len(),
+                "prelude macro must be valid"
+            );
+        }
+        expander
+    }
+
+    fn expand_program(mut self, expressions: &[Expr]) -> ExpandOutput {
+        let mut output = Vec::new();
+        for expression in expressions {
+            if expression.head_symbol() == Some("defmacro") {
+                if let Some(macro_def) = self.parse_macro(expression) {
+                    self.macros.insert(macro_def.0, macro_def.1);
+                }
+            } else {
+                output.push(self.expand_expr(expression, 0));
+            }
+        }
+        ExpandOutput {
+            expressions: output,
+            diagnostics: self.diagnostics,
+        }
+    }
+
+    fn parse_macro(&mut self, expression: &Expr) -> Option<(String, MacroDef)> {
+        let items = expression.as_list()?;
+        if items.len() != 4 {
+            self.diagnostics.push(
+                Diagnostic::error("PTH4001", "malformed defmacro", Some(expression.span))
+                    .expected("(defmacro name (param ...) (quasiquote template))"),
+            );
+            return None;
+        }
+        let Some(name) = items[1].as_symbol().map(str::to_owned) else {
+            self.diagnostics.push(Diagnostic::error(
+                "PTH4001",
+                "macro name must be a symbol",
+                Some(items[1].span),
+            ));
+            return None;
+        };
+        if is_reserved_form(&name) {
+            self.diagnostics.push(
+                Diagnostic::error(
+                    "PTH4006",
+                    format!("macro '{}' attempts to shadow a core form", name),
+                    Some(items[1].span),
+                )
+                .help("core forms are stable extension points and cannot be shadowed in v0"),
+            );
+            return None;
+        }
+        if self.macros.contains_key(&name) {
+            self.diagnostics.push(Diagnostic::error(
+                "PTH4002",
+                format!("duplicate macro '{}'", name),
+                Some(items[1].span),
+            ));
+            return None;
+        }
+        let Some(param_exprs) = items[2].as_list() else {
+            self.diagnostics.push(Diagnostic::error(
+                "PTH4001",
+                "macro parameters must form a list",
+                Some(items[2].span),
+            ));
+            return None;
+        };
+        let mut fixed_params = Vec::new();
+        let mut rest_param = None;
+        for (index, parameter) in param_exprs.iter().enumerate() {
+            let Some(parameter_name) = parameter.as_symbol() else {
+                self.diagnostics.push(Diagnostic::error(
+                    "PTH4001",
+                    "macro parameter must be a symbol",
+                    Some(parameter.span),
+                ));
+                continue;
+            };
+            if parameter_name == "..." {
+                if index != param_exprs.len() - 1 || index == 0 || rest_param.is_some() {
+                    self.diagnostics.push(Diagnostic::error(
+                        "PTH4001",
+                        "macro rest marker ... must appear once after the final parameter",
+                        Some(parameter.span),
+                    ));
+                    continue;
+                }
+                rest_param = fixed_params.pop();
+            } else {
+                if fixed_params
+                    .iter()
+                    .any(|existing| existing == parameter_name)
+                {
+                    self.diagnostics.push(Diagnostic::error(
+                        "PTH4001",
+                        format!("duplicate macro parameter '{}'", parameter_name),
+                        Some(parameter.span),
+                    ));
+                }
+                fixed_params.push(parameter_name.to_owned());
+            }
+        }
+        let template = match parse_quasiquote_template(&items[3]) {
+            Ok(template) => template,
+            Err(diagnostic) => {
+                self.diagnostics.push(diagnostic);
+                return None;
+            }
+        };
+        Some((
+            name,
+            MacroDef {
+                fixed_params,
+                rest_param,
+                template,
+            },
+        ))
+    }
+
+    fn expand_expr(&mut self, expression: &Expr, depth: usize) -> Expr {
+        if depth > 64 {
+            self.diagnostics.push(Diagnostic::error(
+                "PTH4004",
+                "macro expansion exceeded 64 levels; this is probably recursive",
+                Some(expression.span),
+            ));
+            return expression.clone();
+        }
+        let ExprKind::List(items) = &expression.kind else {
+            return expression.clone();
+        };
+        if let Some(head) = items.first().and_then(Expr::as_symbol)
+            && let Some(macro_def) = self.macros.get(head).cloned()
+        {
+            let args = &items[1..];
+            let Some(bindings) = self.bind_macro_args(&macro_def, args, expression.span) else {
+                return expression.clone();
+            };
+            let mut expanded = instantiate_template(
+                &macro_def.template,
+                &bindings,
+                expression.span,
+                &mut self.diagnostics,
+            );
+            expanded.retarget_spans(expression.span);
+            return self.expand_expr(&expanded, depth + 1);
+        }
+        let expanded_items = items
+            .iter()
+            .map(|item| self.expand_expr(item, depth))
+            .collect::<Vec<_>>();
+        Expr::new(ExprKind::List(expanded_items), expression.span)
+    }
+
+    fn bind_macro_args(
+        &mut self,
+        macro_def: &MacroDef,
+        args: &[Expr],
+        span: Span,
+    ) -> Option<HashMap<String, MacroValue>> {
+        let fixed_len = macro_def.fixed_params.len();
+        let valid = if macro_def.rest_param.is_some() {
+            args.len() >= fixed_len
+        } else {
+            args.len() == fixed_len
+        };
+        if !valid {
+            let expectation = if macro_def.rest_param.is_some() {
+                format!("at least {}", fixed_len)
+            } else {
+                fixed_len.to_string()
+            };
+            self.diagnostics.push(
+                Diagnostic::error(
+                    "PTH4003",
+                    format!(
+                        "macro arity mismatch: expected {}, received {}",
+                        expectation,
+                        args.len()
+                    ),
+                    Some(span),
+                )
+                .expected(expectation)
+                .actual(args.len().to_string()),
+            );
+            return None;
+        }
+        let mut bindings = HashMap::new();
+        for (name, value) in macro_def.fixed_params.iter().zip(args.iter()) {
+            bindings.insert(name.clone(), MacroValue::One(value.clone()));
+        }
+        if let Some(rest_name) = &macro_def.rest_param {
+            bindings.insert(
+                rest_name.clone(),
+                MacroValue::Many(args[fixed_len..].to_vec()),
+            );
+        }
+        Some(bindings)
+    }
+}
+
+fn parse_quasiquote_template(expression: &Expr) -> Result<Expr, Diagnostic> {
+    let Some(items) = expression.as_list() else {
+        return Err(Diagnostic::error(
+            "PTH4001",
+            "macro body must be (quasiquote template)",
+            Some(expression.span),
+        ));
+    };
+    if items.len() != 2 || !items[0].is_symbol("quasiquote") {
+        return Err(Diagnostic::error(
+            "PTH4001",
+            "macro body must be exactly (quasiquote template)",
+            Some(expression.span),
+        )
+        .help("v0 macros are template macros; procedural compile-time evaluation is deliberately not yet available"));
+    }
+    Ok(items[1].clone())
+}
+
+fn instantiate_template(
+    template: &Expr,
+    bindings: &HashMap<String, MacroValue>,
+    invocation_span: Span,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> Expr {
+    match &template.kind {
+        ExprKind::List(items) => {
+            if items.first().is_some_and(|head| head.is_symbol("unquote")) {
+                if items.len() != 2 {
+                    diagnostics.push(Diagnostic::error(
+                        "PTH4005",
+                        "unquote requires exactly one parameter name",
+                        Some(template.span),
+                    ));
+                    return template.clone();
+                }
+                let Some(name) = items[1].as_symbol() else {
+                    diagnostics.push(Diagnostic::error(
+                        "PTH4005",
+                        "unquote currently accepts only a macro parameter name",
+                        Some(items[1].span),
+                    ));
+                    return template.clone();
+                };
+                return match bindings.get(name) {
+                    Some(MacroValue::One(value)) => value.clone(),
+                    Some(MacroValue::Many(_)) => {
+                        diagnostics.push(Diagnostic::error(
+                            "PTH4005",
+                            format!(
+                                "rest parameter '{}' must be used with unquote-splicing",
+                                name
+                            ),
+                            Some(items[1].span),
+                        ));
+                        template.clone()
+                    }
+                    None => {
+                        diagnostics.push(Diagnostic::error(
+                            "PTH4005",
+                            format!("unbound macro parameter '{}'", name),
+                            Some(items[1].span),
+                        ));
+                        template.clone()
+                    }
+                };
+            }
+            let mut output = Vec::new();
+            for item in items {
+                if item.head_symbol() == Some("unquote-splicing") {
+                    let Some(list) = item.as_list() else {
+                        unreachable!()
+                    };
+                    if list.len() != 2 {
+                        diagnostics.push(Diagnostic::error(
+                            "PTH4005",
+                            "unquote-splicing requires exactly one rest parameter",
+                            Some(item.span),
+                        ));
+                        continue;
+                    }
+                    let Some(name) = list[1].as_symbol() else {
+                        diagnostics.push(Diagnostic::error(
+                            "PTH4005",
+                            "unquote-splicing currently accepts only a macro parameter name",
+                            Some(list[1].span),
+                        ));
+                        continue;
+                    };
+                    match bindings.get(name) {
+                        Some(MacroValue::Many(values)) => output.extend(values.iter().cloned()),
+                        Some(MacroValue::One(_)) => diagnostics.push(Diagnostic::error(
+                            "PTH4005",
+                            format!("fixed parameter '{}' cannot be spliced", name),
+                            Some(list[1].span),
+                        )),
+                        None => diagnostics.push(Diagnostic::error(
+                            "PTH4005",
+                            format!("unbound macro rest parameter '{}'", name),
+                            Some(list[1].span),
+                        )),
+                    }
+                } else {
+                    output.push(instantiate_template(
+                        item,
+                        bindings,
+                        invocation_span,
+                        diagnostics,
+                    ));
+                }
+            }
+            Expr::new(ExprKind::List(output), invocation_span)
+        }
+        _ => template.clone(),
+    }
+}
+
+fn is_reserved_form(name: &str) -> bool {
+    matches!(
+        name,
+        "defn"
+            | "defstruct"
+            | "defenum"
+            | "defmacro"
+            | "do"
+            | "let"
+            | "set!"
+            | "if"
+            | "while"
+            | "break"
+            | "continue"
+            | "return"
+            | "vector"
+            | "at"
+            | "at-ref"
+            | "len"
+            | "push!"
+            | "make"
+            | "match"
+            | "field"
+            | "ref"
+            | "mutref"
+            | "deref"
+            | "clone"
+            | "as"
+            | "fmt"
+            | "print"
+            | "println"
+            | "assert"
+            | "panic"
+            | "sqrt"
+            | "string"
+            | "not"
+            | "and"
+            | "or"
+            | "quasiquote"
+            | "unquote"
+            | "unquote-splicing"
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::parser::parse_source;
+    use crate::source::SourceFile;
+
+    fn expand(source: &str) -> ExpandOutput {
+        let source = SourceFile::new("test.pth", source);
+        let parsed = parse_source(&source);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        expand_program(&parsed.expressions)
+    }
+
+    #[test]
+    fn expands_template_macro_with_rest_args() {
+        let output = expand(
+            "(defmacro whenever (condition body ...)
+               (quasiquote (if (unquote condition) (do (unquote-splicing body)) pass)))
+             (defn main () unit (whenever true (println \"yes\")))",
+        );
+        assert!(output.diagnostics.is_empty(), "{:?}", output.diagnostics);
+        assert_eq!(output.expressions.len(), 1);
+        assert!(
+            output.expressions[0].flat().contains("(if true"),
+            "{}",
+            output.expressions[0].flat()
+        );
+    }
+
+    #[test]
+    fn reports_macro_arity() {
+        let output = expand(
+            "(defmacro one (x) (quasiquote (unquote x)))
+             (defn main () unit (one 1 2))",
+        );
+        assert!(
+            output
+                .diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.code == "PTH4003")
+        );
+    }
+}

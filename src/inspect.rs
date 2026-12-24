@@ -1,0 +1,408 @@
+use crate::source::{SourceFile, Span};
+use crate::typed::{CheckedProgram, TypedBinding, TypedExpr, TypedExprKind, TypedPattern};
+use serde_json::{Value, json};
+use std::collections::HashMap;
+
+#[derive(Clone, Debug)]
+pub struct DefinitionInfo {
+    pub id: String,
+    pub kind: &'static str,
+    pub name: String,
+    pub owner: Option<String>,
+    pub signature: Option<String>,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub struct ReferenceInfo {
+    pub kind: &'static str,
+    pub name: String,
+    pub target: Option<String>,
+    pub owner: String,
+    pub ty: String,
+    pub span: Span,
+}
+
+pub struct Inspection {
+    pub definitions: Vec<DefinitionInfo>,
+    pub references: Vec<ReferenceInfo>,
+}
+
+pub fn inspect_program(program: &CheckedProgram) -> Inspection {
+    let mut inspection = Inspection {
+        definitions: Vec::new(),
+        references: Vec::new(),
+    };
+    for struct_def in &program.structs {
+        let struct_id = format!("struct/{}", struct_def.name);
+        inspection.definitions.push(DefinitionInfo {
+            id: struct_id.clone(),
+            kind: "struct",
+            name: struct_def.name.clone(),
+            owner: None,
+            signature: Some(format!(
+                "({})",
+                struct_def
+                    .fields
+                    .iter()
+                    .map(|field| format!("{} {})", field.name, field.ty))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            )),
+            span: struct_def.span,
+        });
+        for field in &struct_def.fields {
+            inspection.definitions.push(DefinitionInfo {
+                id: format!("{}/field/{}", struct_id, field.name),
+                kind: "field",
+                name: field.name.clone(),
+                owner: Some(struct_id.clone()),
+                signature: Some(field.ty.to_string()),
+                span: field.span,
+            });
+        }
+    }
+    for enum_def in &program.enums {
+        let enum_id = format!("enum/{}", enum_def.name);
+        inspection.definitions.push(DefinitionInfo {
+            id: enum_id.clone(),
+            kind: "enum",
+            name: enum_def.name.clone(),
+            owner: None,
+            signature: Some(
+                enum_def
+                    .variants
+                    .iter()
+                    .map(|variant| variant.name.clone())
+                    .collect::<Vec<_>>()
+                    .join(" | "),
+            ),
+            span: enum_def.span,
+        });
+        for variant in &enum_def.variants {
+            inspection.definitions.push(DefinitionInfo {
+                id: format!("{}/variant/{}", enum_id, variant.name),
+                kind: "enum-variant",
+                name: variant.name.clone(),
+                owner: Some(enum_id.clone()),
+                signature: Some(
+                    variant
+                        .fields
+                        .iter()
+                        .map(|field| field.ty.to_string())
+                        .collect::<Vec<_>>()
+                        .join(" "),
+                ),
+                span: variant.span,
+            });
+        }
+    }
+    for function in &program.functions {
+        let function_id = format!("function/{}", function.name);
+        let joined_params = function
+            .params
+            .iter()
+            .map(|param| format!("({} {})", param.name, param.ty))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let params_text = if joined_params.is_empty() {
+            "()".to_owned()
+        } else {
+            format!("({})", joined_params)
+        };
+        let signature = format!("{} {}", params_text, function.return_type);
+        inspection.definitions.push(DefinitionInfo {
+            id: function_id.clone(),
+            kind: "function",
+            name: function.name.clone(),
+            owner: None,
+            signature: Some(signature),
+            span: function.span,
+        });
+        let mut scopes = ScopeStack::default();
+        scopes.push();
+        for param in &function.params {
+            let id = format!("{}/param/{}", function_id, param.name);
+            inspection.definitions.push(DefinitionInfo {
+                id: id.clone(),
+                kind: "parameter",
+                name: param.name.clone(),
+                owner: Some(function_id.clone()),
+                signature: Some(param.ty.to_string()),
+                span: param.span,
+            });
+            scopes.insert(param.name.clone(), id);
+        }
+        inspect_expr(&function.body, &function_id, &mut scopes, &mut inspection);
+        scopes.pop();
+    }
+    inspection
+}
+
+#[derive(Default)]
+struct ScopeStack {
+    scopes: Vec<HashMap<String, String>>,
+}
+
+impl ScopeStack {
+    fn push(&mut self) {
+        self.scopes.push(HashMap::new());
+    }
+
+    fn pop(&mut self) {
+        self.scopes.pop();
+    }
+
+    fn insert(&mut self, name: String, id: String) {
+        if self.scopes.is_empty() {
+            self.push();
+        }
+        self.scopes
+            .last_mut()
+            .expect("scope exists")
+            .insert(name, id);
+    }
+
+    fn resolve(&self, name: &str) -> Option<String> {
+        self.scopes
+            .iter()
+            .rev()
+            .find_map(|scope| scope.get(name).cloned())
+    }
+}
+
+fn inspect_expr(
+    expression: &TypedExpr,
+    owner: &str,
+    scopes: &mut ScopeStack,
+    inspection: &mut Inspection,
+) {
+    match &expression.kind {
+        TypedExprKind::Variable(name) => inspection.references.push(ReferenceInfo {
+            kind: "read",
+            name: name.clone(),
+            target: scopes.resolve(name),
+            owner: owner.to_owned(),
+            ty: expression.ty.to_string(),
+            span: expression.span,
+        }),
+        TypedExprKind::Do(items) => {
+            for item in items {
+                inspect_expr(item, owner, scopes, inspection);
+            }
+        }
+        TypedExprKind::Let { bindings, body } => {
+            scopes.push();
+            for binding in bindings {
+                inspect_binding(binding, owner, scopes, inspection);
+            }
+            inspect_expr(body, owner, scopes, inspection);
+            scopes.pop();
+        }
+        TypedExprKind::Assign { target, value } => {
+            inspect_assignment_target(target, owner, scopes, inspection);
+            inspect_expr(value, owner, scopes, inspection);
+        }
+        TypedExprKind::If {
+            condition,
+            then_branch,
+            else_branch,
+        } => {
+            inspect_expr(condition, owner, scopes, inspection);
+            inspect_expr(then_branch, owner, scopes, inspection);
+            inspect_expr(else_branch, owner, scopes, inspection);
+        }
+        TypedExprKind::While { condition, body } => {
+            inspect_expr(condition, owner, scopes, inspection);
+            scopes.push();
+            inspect_expr(body, owner, scopes, inspection);
+            scopes.pop();
+        }
+        TypedExprKind::Return(value) => {
+            if let Some(value) = value {
+                inspect_expr(value, owner, scopes, inspection);
+            }
+        }
+        TypedExprKind::Call { function, args } => {
+            inspection.references.push(ReferenceInfo {
+                kind: "call",
+                name: function.clone(),
+                target: Some(format!("function/{}", function)),
+                owner: owner.to_owned(),
+                ty: expression.ty.to_string(),
+                span: expression.span,
+            });
+            for argument in args {
+                inspect_expr(argument, owner, scopes, inspection);
+            }
+        }
+        TypedExprKind::Binary { left, right, .. } => {
+            inspect_expr(left, owner, scopes, inspection);
+            inspect_expr(right, owner, scopes, inspection);
+        }
+        TypedExprKind::UnaryMinus(inner)
+        | TypedExprKind::Not(inner)
+        | TypedExprKind::Len(inner)
+        | TypedExprKind::Deref(inner)
+        | TypedExprKind::Clone(inner)
+        | TypedExprKind::ToString(inner)
+        | TypedExprKind::Assert(inner)
+        | TypedExprKind::Panic(inner)
+        | TypedExprKind::Sqrt(inner) => inspect_expr(inner, owner, scopes, inspection),
+        TypedExprKind::Vector { elements, .. } => {
+            for element in elements {
+                inspect_expr(element, owner, scopes, inspection);
+            }
+        }
+        TypedExprKind::Index { vector, index } | TypedExprKind::IndexRef { vector, index } => {
+            inspect_expr(vector, owner, scopes, inspection);
+            inspect_expr(index, owner, scopes, inspection);
+        }
+        TypedExprKind::Push { vector, value } => {
+            inspection.references.push(ReferenceInfo {
+                kind: "write",
+                name: vector.clone(),
+                target: scopes.resolve(vector),
+                owner: owner.to_owned(),
+                ty: expression.ty.to_string(),
+                span: expression.span,
+            });
+            inspect_expr(value, owner, scopes, inspection);
+        }
+        TypedExprKind::Make { fields, .. } => {
+            for (_, value) in fields {
+                inspect_expr(value, owner, scopes, inspection);
+            }
+        }
+        TypedExprKind::MakeEnum { args, .. } => {
+            for argument in args {
+                inspect_expr(argument, owner, scopes, inspection);
+            }
+        }
+        TypedExprKind::Match { scrutinee, arms } => {
+            inspect_expr(scrutinee, owner, scopes, inspection);
+            for arm in arms {
+                scopes.push();
+                if let TypedPattern::Variant { bindings, .. } = &arm.pattern {
+                    for binding in bindings {
+                        if binding.name != "_" {
+                            let id = format!(
+                                "{}/match-local/{}@{}",
+                                owner, binding.name, binding.span.start
+                            );
+                            inspection.definitions.push(DefinitionInfo {
+                                id: id.clone(),
+                                kind: "match-binding",
+                                name: binding.name.clone(),
+                                owner: Some(owner.to_owned()),
+                                signature: Some(binding.ty.to_string()),
+                                span: binding.span,
+                            });
+                            scopes.insert(binding.name.clone(), id);
+                        }
+                    }
+                }
+                inspect_expr(&arm.body, owner, scopes, inspection);
+                scopes.pop();
+            }
+        }
+        TypedExprKind::Field { base, .. } => inspect_expr(base, owner, scopes, inspection),
+        TypedExprKind::Ref { base, .. } => inspect_expr(base, owner, scopes, inspection),
+        TypedExprKind::Cast { base, .. } => inspect_expr(base, owner, scopes, inspection),
+        TypedExprKind::Format { args, .. } => {
+            for argument in args {
+                inspect_expr(argument, owner, scopes, inspection);
+            }
+        }
+        TypedExprKind::Print { expr, .. } => inspect_expr(expr, owner, scopes, inspection),
+        TypedExprKind::Integer(_)
+        | TypedExprKind::Float(_)
+        | TypedExprKind::Bool(_)
+        | TypedExprKind::String(_)
+        | TypedExprKind::Pass
+        | TypedExprKind::Break
+        | TypedExprKind::Continue => {}
+    }
+}
+
+fn inspect_binding(
+    binding: &TypedBinding,
+    owner: &str,
+    scopes: &mut ScopeStack,
+    inspection: &mut Inspection,
+) {
+    inspect_expr(&binding.value, owner, scopes, inspection);
+    let id = format!("{}/local/{}@{}", owner, binding.name, binding.span.start);
+    inspection.definitions.push(DefinitionInfo {
+        id: id.clone(),
+        kind: if binding.mutable {
+            "mutable-local"
+        } else {
+            "local"
+        },
+        name: binding.name.clone(),
+        owner: Some(owner.to_owned()),
+        signature: Some(binding.ty.to_string()),
+        span: binding.span,
+    });
+    scopes.insert(binding.name.clone(), id);
+}
+
+fn inspect_assignment_target(
+    target: &TypedExpr,
+    owner: &str,
+    scopes: &mut ScopeStack,
+    inspection: &mut Inspection,
+) {
+    match &target.kind {
+        TypedExprKind::Variable(name) => inspection.references.push(ReferenceInfo {
+            kind: "write",
+            name: name.clone(),
+            target: scopes.resolve(name),
+            owner: owner.to_owned(),
+            ty: target.ty.to_string(),
+            span: target.span,
+        }),
+        TypedExprKind::Deref(inner) => inspect_expr(inner, owner, scopes, inspection),
+        _ => inspect_expr(target, owner, scopes, inspection),
+    }
+}
+
+pub fn inspection_json(source: &SourceFile, inspection: &Inspection) -> Value {
+    json!({
+        "definitions": inspection.definitions.iter().map(|definition| {
+            json!({
+                "id": definition.id,
+                "kind": definition.kind,
+                "name": definition.name,
+                "owner": definition.owner,
+                "signature": definition.signature,
+                "span": span_json(source, definition.span),
+            })
+        }).collect::<Vec<_>>(),
+        "references": inspection.references.iter().map(|reference| {
+            json!({
+                "kind": reference.kind,
+                "name": reference.name,
+                "target": reference.target,
+                "owner": reference.owner,
+                "type": reference.ty,
+                "span": span_json(source, reference.span),
+            })
+        }).collect::<Vec<_>>(),
+    })
+}
+
+fn span_json(source: &SourceFile, span: Span) -> Value {
+    let (line, column) = source.line_col(span.start);
+    let (end_line, end_column) = source.line_col(span.end);
+    json!({
+        "path": source.path,
+        "startByte": span.start,
+        "endByte": span.end,
+        "line": line,
+        "column": column,
+        "endLine": end_line,
+        "endColumn": end_column,
+    })
+}

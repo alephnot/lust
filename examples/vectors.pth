@@ -1,0 +1,11 @@
+(defn sum ((xs (ref (vec i64)))) i64
+  (let ((mut total i64 0) (mut index usize 0))
+    (while (< index (len xs))
+      (set! total (+ total (at xs index)))
+      (set! index (+ index 1)))
+    total))
+
+(defn main () unit
+  (let ((mut values (vec i64) (vector i64 1 2 3)))
+    (push! values 4)
+    (println (fmt "sum = {}" (sum (ref values))))))

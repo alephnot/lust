@@ -1,0 +1,261 @@
+use crate::codegen::RustOutput;
+use crate::diagnostic::{Diagnostic, FixSafety, Severity, TextEdit, fix};
+use crate::ident::rust_value_ident;
+use serde::Deserialize;
+use std::path::Path;
+use std::process::{Command, Output};
+
+#[derive(Debug)]
+pub struct RustcResult {
+    pub success: bool,
+    pub diagnostics: Vec<Diagnostic>,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+pub fn rustc_check_or_build(
+    generated_path: &Path,
+    rust: &RustOutput,
+    output_binary: Option<&Path>,
+    out_dir: &Path,
+    release: bool,
+) -> std::io::Result<RustcResult> {
+    let mut command = Command::new("rustc");
+    command
+        .arg("--edition=2024")
+        .arg("--error-format=json")
+        .arg("--crate-name")
+        .arg("parenthium_program");
+    if let Some(output_binary) = output_binary {
+        if release {
+            command.arg("-O");
+        } else {
+            command.arg("-C").arg("opt-level=0");
+        }
+        command.arg("-o").arg(output_binary);
+    } else {
+        command.arg("--emit=metadata").arg("--out-dir").arg(out_dir);
+    }
+    command.arg(generated_path);
+    let output = command.output()?;
+    Ok(rustc_result_from_output(output, rust, generated_path))
+}
+
+fn rustc_result_from_output(
+    output: Output,
+    rust: &RustOutput,
+    generated_path: &Path,
+) -> RustcResult {
+    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+    let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+    let mut diagnostics = Vec::new();
+    for line in stdout.lines().chain(stderr.lines()) {
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        if value.get("message").is_none() || value.get("spans").is_none() {
+            continue;
+        }
+        if let Ok(rustc_diagnostic) = serde_json::from_value::<RustcDiagnostic>(value) {
+            // rustc emits spanless summary/explanation records after the real
+            // diagnostic. They are useful to humans in a terminal but duplicate
+            // the root cause in a machine protocol, so they are filtered here.
+            if !(rustc_diagnostic.spans.is_empty() && rustc_diagnostic.code.is_none()) {
+                diagnostics.push(convert_diagnostic(&rustc_diagnostic, rust, generated_path));
+            }
+        }
+    }
+    for (diagnostic_index, diagnostic) in diagnostics.iter_mut().enumerate() {
+        for fix in &mut diagnostic.fixes {
+            fix.id = format!("{}-d{}", fix.id, diagnostic_index);
+        }
+    }
+    if !output.status.success() && diagnostics.is_empty() {
+        diagnostics.push(
+            Diagnostic::error(
+                "PTH5001",
+                format!(
+                    "rustc failed with status {} and no machine-readable diagnostic",
+                    output.status
+                ),
+                None,
+            )
+            .help("inspect the raw stderr field in the JSON command result"),
+        );
+    }
+    RustcResult {
+        success: output.status.success(),
+        diagnostics,
+        stdout,
+        stderr,
+    }
+}
+
+fn convert_diagnostic(
+    rustc: &RustcDiagnostic,
+    rust: &RustOutput,
+    generated_path: &Path,
+) -> Diagnostic {
+    let severity = match rustc.level.as_str() {
+        "error" | "failure-note" => Severity::Error,
+        "warning" => Severity::Warning,
+        _ => Severity::Note,
+    };
+    let primary = rustc
+        .spans
+        .iter()
+        .find(|span| span.is_primary)
+        .or_else(|| rustc.spans.first());
+    let source_span = primary.and_then(|span| rust.map_byte(span.byte_start));
+    let code = match severity {
+        Severity::Error => "PTH5001",
+        Severity::Warning => "PTH5501",
+        Severity::Note => "PTH5801",
+    };
+    let mut diagnostic = if severity == Severity::Warning {
+        Diagnostic::warning(code, rustc.message.clone(), source_span)
+    } else {
+        Diagnostic::error(code, rustc.message.clone(), source_span)
+    };
+    if let Some(backend_code) = &rustc.code {
+        diagnostic = diagnostic.backend_code(backend_code.code.clone());
+    }
+    if source_span.is_none() {
+        if let Some(primary) = primary {
+            diagnostic = diagnostic.help(format!(
+                "diagnostic could not be remapped; generated Rust location is {}:{}:{}",
+                generated_path.display(),
+                primary.line_start,
+                primary.column_start
+            ));
+        } else {
+            diagnostic = diagnostic.help("rustc produced no primary span");
+        }
+    }
+    for (index, child) in rustc.children.iter().enumerate() {
+        let edits = child
+            .spans
+            .iter()
+            .filter(|span| span.is_primary)
+            .filter(|span| span.suggestion_applicability.as_deref() == Some("MachineApplicable"))
+            .flat_map(|span| {
+                let Some(replacement) = span.suggested_replacement.clone() else {
+                    return Vec::new();
+                };
+                // Rust suggests `.clone()` as a postfix insertion, but that is
+                // not valid Parenthium surface syntax. Translate it into the
+                // explicit surface form `(clone expr)` using the source-map
+                // segment that contains the insertion point.
+                if replacement == ".clone()" && span.byte_start == span.byte_end {
+                    if let Some(expression_span) = rust.map_byte(span.byte_start) {
+                        return vec![
+                            TextEdit {
+                                start: expression_span.start,
+                                end: expression_span.start,
+                                replacement: "(clone ".to_owned(),
+                            },
+                            TextEdit {
+                                start: expression_span.end,
+                                end: expression_span.end,
+                                replacement: ")".to_owned(),
+                            },
+                        ];
+                    }
+                    return Vec::new();
+                }
+                if let Some((start, end)) = rust.map_edit_range(span.byte_start, span.byte_end) {
+                    vec![TextEdit {
+                        start,
+                        end,
+                        replacement: translate_identifier_replacement(
+                            rust,
+                            start,
+                            end,
+                            replacement,
+                        ),
+                    }]
+                } else {
+                    Vec::new()
+                }
+            })
+            .collect::<Vec<_>>();
+        if !edits.is_empty() {
+            // Backend suggestions are syntactically exact after remapping, but
+            // ownership-related repairs such as `.clone()` can have real cost
+            // and semantic implications. They are therefore review-gated even
+            // when rustc labels them MachineApplicable.
+            diagnostic.fixes.push(fix(
+                &format!("rustc-suggestion-{}", index),
+                &child.message,
+                FixSafety::ManualReview,
+                edits,
+            ));
+        }
+    }
+    if !rustc.children.is_empty() {
+        let child_messages = rustc
+            .children
+            .iter()
+            .map(|child| child.message.clone())
+            .collect::<Vec<_>>()
+            .join("; ");
+        if !child_messages.is_empty() && diagnostic.help.is_none() {
+            diagnostic = diagnostic.help(child_messages);
+        }
+    }
+    diagnostic
+}
+
+fn translate_identifier_replacement(
+    rust: &RustOutput,
+    start: usize,
+    end: usize,
+    replacement: String,
+) -> String {
+    let Some(original) = rust.source_text.get(start..end) else {
+        return replacement;
+    };
+    let rust_original = rust_value_ident(original);
+    if replacement == format!("_{}", rust_original) {
+        return format!("_{}", original);
+    }
+    replacement
+}
+
+#[derive(Debug, Deserialize)]
+struct RustcDiagnostic {
+    message: String,
+    code: Option<RustcCode>,
+    level: String,
+    spans: Vec<RustcSpan>,
+    #[serde(default)]
+    children: Vec<RustcChild>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RustcCode {
+    code: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct RustcSpan {
+    #[allow(dead_code)]
+    file_name: String,
+    byte_start: usize,
+    byte_end: usize,
+    line_start: usize,
+    column_start: usize,
+    #[serde(default)]
+    is_primary: bool,
+    #[serde(default)]
+    suggested_replacement: Option<String>,
+    #[serde(default)]
+    suggestion_applicability: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RustcChild {
+    message: String,
+    #[serde(default)]
+    spans: Vec<RustcSpan>,
+}

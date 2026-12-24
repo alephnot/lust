@@ -1,0 +1,18 @@
+#![allow(clippy::result_large_err)]
+
+pub mod ast;
+pub mod backend;
+pub mod check;
+pub mod codegen;
+pub mod diagnostic;
+pub mod expand;
+pub mod format;
+pub mod guide;
+pub mod ident;
+pub mod inspect;
+pub mod lexer;
+pub mod parser;
+pub mod pipeline;
+pub mod source;
+pub mod typed;
+pub mod types;

@@ -1,0 +1,186 @@
+# Parenthium
+
+Parenthium is an experimental **Rust-native, agent-first Lisp**. Source files use `.pth` and the compiler binary is `pth`.
+
+It is not a Scheme implementation and it is not merely parentheses around Rust syntax. The core bet is:
+
+1. a small homoiconic language can be generated, inspected, and repaired reliably by coding agents;
+2. Rust should own the hard parts of systems semantics — type checking, ownership, borrowing, drops, optimization, and native code generation;
+3. the compiler should expose a machine protocol rather than only human terminal text.
+
+Status: **working v0 vertical slice**. It is useful for experiments and design iteration, not production software.
+
+## What works today
+
+The examples in `examples/` compile and run. Implemented language features include:
+
+- explicitly typed functions, structs, and enums
+- sequential `let` bindings, mutable locals, `set!`, `if`, `while`, `return`, `break`, and `continue`
+- integer, float, boolean, string, vector, reference, and mutable-reference types
+- explicit `ref`, `mutref`, `deref`, and `clone`
+- vector construction/indexing/pushing, struct construction and field access
+- concrete tuple variants plus exhaustive expression-oriented `match`
+- no implicit numeric conversion; explicit numeric `as` casts
+- template macros with `quasiquote`, `unquote`, and `unquote-splicing`
+- built-in `when` and `unless` prelude macros
+- canonical formatting
+- native binaries through `rustc`
+
+Example:
+
+```lisp
+(defn fib ((n i64)) i64
+  (if (< n 2)
+    n
+    (+ (fib (- n 1)) (fib (- n 2)))))
+
+(defn main () unit
+  (println (fmt "fib(20) = {}" (fib 20))))
+```
+
+## Why this is different
+
+Closest prior art:
+
+| Project | Relationship |
+| --- | --- |
+| Carp | Closest philosophical ancestor: statically typed Lisp with ownership/linear types and no GC, but it implements its own memory system and compiles to C rather than delegating those semantics to Rust. |
+| Knave | Closest direct competitor: Lisp compiled to readable Rust with inferred types/ownership. Parenthium differs by emphasizing explicit cost/type boundaries and an agent/compiler protocol. |
+| rust-but-lisp / rlisp | Demonstrates the thin s-expression-to-Rust translation strategy, but is primarily a syntax experiment. |
+| Oxur | Explores Rust semantics and bidirectional Rust interop through an s-expression surface. |
+| Loon | Explores ownership inference, effects, macros, tooling, and AI integration, but is not principally a Rust-codegen native compiler. |
+| crab-scheme, scheme-rs, CapyScheme | Sophisticated Scheme implementations in Rust, but they implement Scheme semantics rather than Rust ownership semantics. |
+| Zerolang, Lom, fastC, ANCP, Anvil | Important agent-native language/tooling prior art; generally not the combination of static Rust-native ownership semantics and homoiconic macros. |
+
+Parenthium's intended whitespace is the intersection: **Rust-native systems semantics + Lisp homoiconicity + machine-first compiler repair and inspection interfaces**.
+
+## Agent-first compiler surface
+
+Every major command can emit a versioned JSON envelope:
+
+```json
+{
+  "schemaVersion": 1,
+  "tool": { "name": "parenthium", "version": "0.1.0" },
+  "command": "check",
+  "input": "examples/fib.pth",
+  "ok": true,
+  "diagnostics": []
+}
+```
+
+Diagnostics have stable `PTH....` codes, source spans in both byte and line/column coordinates, expected/actual fields where applicable, backend rustc codes, and structured byte-exact fixes.
+
+The agent loop is deliberately explicit:
+
+1. `pth check file.pth --json` obtains normalized frontend and rustc diagnostics.
+2. `pth inspect file.pth --json` obtains resolved definitions and references.
+3. `pth expand file.pth` inspects macro expansion without guessing what a macro did.
+4. `pth fix file.pth --dry-run --json` previews mechanical repairs.
+5. A manual-review rustc repair can be selected with `--fix-id`, or all first-choice reviewed repairs can be applied with `--apply-reviewed`.
+6. `fix` re-verifies the repaired virtual source and reports `verificationOk`.
+
+A key detail: backend suggestions are translated back to Parenthium rather than copied blindly. Rust's postfix `.clone()` suggestion becomes surface syntax `(clone value)` before it is applied.
+
+## Commands
+
+| Command | Purpose |
+| --- | --- |
+| `pth check FILE [--json] [--frontend-only]` | parse, expand, type-check, and rustc-check |
+| `pth expand FILE [--json]` | print macro-expanded Parenthium |
+| `pth emit FILE [-o OUT] [--json]` | print or write generated Rust |
+| `pth build FILE [-o BIN] [--release] [--json]` | build native binary |
+| `pth run FILE [--release] [--json]` | build and execute |
+| `pth fmt FILE [--check] [--write] [--json]` | canonical formatting |
+| `pth fix FILE [--dry-run] [--fix-id ID] [--apply-reviewed] [--json]` | structured repair and verification |
+| `pth inspect FILE [--json]` | resolved symbol/reference graph |
+| `pth guide [--json]` | embedded versioned language guide |
+
+`pth guide --json` is the most compact way for an agent to discover the implemented grammar without reading the compiler.
+
+## Performance model and smoke benchmark
+
+Parenthium does not implement a garbage collector or a bespoke optimizer. It emits Rust and lets `rustc`/LLVM optimize. Runtime performance should therefore be close to equivalent Rust for the current expression-oriented subset, aside from any explicit copies or clones written in the source.
+
+A local non-rigorous smoke benchmark (`examples/bench_fib.pth`, recursive `fib(32)`, release mode, process runtime included) measured approximately:
+
+- Parenthium-generated Rust: **7.34 ms** best of five
+- handwritten equivalent Rust: **7.11 ms** best of five
+
+Treat this as evidence that the pipeline is not adding a runtime interpreter or GC overhead, not as a benchmark suite. A real suite remains roadmap work.
+
+Compilation speed inherits Rust compile times. The frontend itself is small, but `rustc` invocation dominates end-to-end latency.
+
+## Advantages
+
+- native optimized binaries through the mature Rust/LLVM backend
+- memory safety, ownership, moves, borrowing, and drops without designing a new borrow checker
+- no garbage collector and no large language runtime
+- homoiconic syntax is easy for agents to parse, generate, diff, and macro-expand
+- explicit annotations and explicit cloning make costs visible to both humans and agents
+- generated Rust is inspectable and auditable
+- structured diagnostics/fixes make compiler-guided repair programmable
+- small implementation surface: the project can focus on language design rather than reimplementing LLVM and ownership checking
+
+## Disadvantages and design risks
+
+- requires a Rust toolchain and inherits rustc compile times
+- not compatible with Scheme; no Scheme numeric tower, continuations, tail-call guarantee, or standard Scheme runtime
+- Rust ownership errors are inherently difficult to map back through macros and generated Rust perfectly
+- explicit annotations are safer for agents but more verbose than inference-first Lisp designs
+- template macros are currently unhygienic and cannot run arbitrary compile-time code
+- single-file programs only; no modules or package manager yet
+- no generic types, traits, closures, nested patterns, or user-visible lifetime syntax yet
+- vector indexing currently requires copyable element types for `at`
+- formatter preserves top-level and trailing comments, but not comments inside forms yet
+- generated-code source mapping is good enough for the examples and tests, but exact macro provenance remains unfinished
+- “ultra fast” is a credible performance model, not yet a validated benchmark claim
+
+## Repository layout
+
+- `src/lexer.rs`, `src/parser.rs` — tokenization and homoiconic AST parsing
+- `src/expand.rs` — template macro expansion
+- `src/check.rs`, `src/types.rs`, `src/typed.rs` — semantic checking and typed AST
+- `src/codegen.rs` — Rust emission plus generated-byte-to-source span mapping
+- `src/backend.rs` — rustc JSON ingestion, diagnostic normalization, fix translation
+- `src/inspect.rs` — resolved symbol/reference graph
+- `src/format.rs` — canonical formatter
+- `src/guide.rs` — embedded machine-readable language guide
+- `src/main.rs` — `pth` CLI and command envelopes
+- `tests/end_to_end.rs` — end-to-end compiler/repair tests
+- `examples/` — runnable language examples
+
+## Verification
+
+Fast validation tiers (or run `./verify` for the full local gate):
+
+```sh
+cargo check
+cargo test --lib
+cargo test --test end_to_end
+cargo clippy --all-targets -- -D warnings
+```
+
+Full local validation:
+
+```sh
+cargo test
+for f in examples/*.pth; do cargo run --quiet -- check "$f" >/dev/null || exit 1; done
+```
+
+## Roadmap
+
+Highest-value next steps:
+
+1. macro expansion provenance (invocation/template span pairs)
+2. exact AST/graph patch API and MCP server
+3. inside-form comment preservation in the formatter
+4. modules and separate compilation
+5. generic sum types, nested patterns, and matching through references
+6. generics, traits, closures, and explicit lifetimes
+7. generalized place assignment through references and fields
+8. benchmark suite and compile-time latency measurements
+9. ownership inference layered above the explicit/rustc safety floor
+10. effects/capabilities for agent-safe automation
+
+See `SPEC.md` for the v0 language and protocol contract.

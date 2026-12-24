@@ -1,0 +1,7 @@
+(defn fib ((n i64)) i64
+  (if (< n 2)
+    n
+    (+ (fib (- n 1)) (fib (- n 2)))))
+
+(defn main () unit
+  (println (fmt "fib(20) = {}" (fib 20))))

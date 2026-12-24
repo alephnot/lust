@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")"
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
+cargo test
+for f in examples/*.pth; do
+  cargo run --quiet -- check "$f" --json >/tmp/pth-verify-check.json
+  python3 -c 'import json,sys; d=json.load(open("/tmp/pth-verify-check.json")); sys.exit(0 if d["ok"] and not d["diagnostics"] else 1)'
+  cargo run --quiet -- fmt "$f" >/dev/null
+done
+echo "parenthium verification ok"
