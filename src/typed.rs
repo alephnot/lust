@@ -155,6 +155,14 @@ pub enum TypedExprKind {
         condition: Box<TypedExpr>,
         body: Box<TypedExpr>,
     },
+    For {
+        binding: String,
+        mutable: bool,
+        binding_type: Type,
+        binding_span: Span,
+        iterable: Box<TypedExpr>,
+        body: Box<TypedExpr>,
+    },
     Break,
     Continue,
     Return(Option<Box<TypedExpr>>),
@@ -183,7 +191,7 @@ pub enum TypedExprKind {
     },
     Len(Box<TypedExpr>),
     Push {
-        vector: String,
+        vector: Box<TypedExpr>,
         value: Box<TypedExpr>,
     },
     Make {

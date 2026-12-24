@@ -229,6 +229,20 @@ fn format_special(items: &[Expr], indent: usize) -> Option<String> {
             }
             None
         }
+        "for" if items.len() >= 3 => {
+            let spec = format_expr(&items[1], indent + 1);
+            if !spec.contains('\n') {
+                let mut output = format!("(for {}", spec);
+                for body in &items[2..] {
+                    output.push('\n');
+                    output.push_str(&"  ".repeat(indent + 1));
+                    output.push_str(&format_expr(body, indent + 1));
+                }
+                output.push(')');
+                return Some(output);
+            }
+            None
+        }
         "do" if items.len() > 2 => {
             let mut output = "(do".to_owned();
             for body in &items[1..] {

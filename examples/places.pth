@@ -1,0 +1,21 @@
+; Nested mutable places and ownership-aware vector iteration.
+(defstruct Counter
+  (count i64)
+  (values (vec i64)))
+
+(defn bump ((counter (mutref Counter))) unit
+  (set! (field counter count) (+ (field counter count) 1)))
+
+(defn main () unit
+  (let ((mut counter Counter (make Counter (count 0) (values (vector i64 1 2 3)))))
+    (bump (mutref counter))
+    (set! (at (field counter values) 0) 9)
+    (push! (field counter values) 4)
+    (println (field counter count))
+    (println (at (field counter values) 0))
+    (for ((value (mutref i64)) (mutref (field counter values)))
+      (set! (deref value) (+ (deref value) 10)))
+    (let ((mut total i64 0))
+      (for ((value (ref i64)) (ref (field counter values)))
+        (set! total (+ total (deref value))))
+      (println total))))

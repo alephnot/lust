@@ -60,16 +60,17 @@ pub fn guide_json() -> Value {
         "forms": {
             "do": "(do expr ...) evaluates in order and returns the final expression",
             "let": "(let ((name Type init) (mut name Type init) ...) body ...); bindings are sequential",
-            "set!": "(set! mutable-name expr) or (set! (deref mutable-reference) expr)",
+            "set!": "(set! place expr); place may be a mutable variable, (field place name), (at place index), or (deref mutable-reference)",
             "if": "(if condition then-expr else-expr); both branches required",
             "while": "(while condition body ...)",
+            "for": "(for ((name Type) iterable) body ...); owned vectors yield T, (ref vec) yields (ref T), and (mutref vec) yields (mutref T); use (mut name Type) for an assignable loop variable",
             "return": "(return expr) or (return)",
             "vector": "(vector Type element ...)",
-            "at": "(at vector usize-index); v0 requires copy element types",
+            "at": "(at vector usize-index); reading requires copy element types, but at is a valid mutable assignment place for any element type",
             "at-ref": "(at-ref vector usize-index) returns (ref T)",
-            "push!": "(push! mutable-vector value)",
+            "push!": "(push! mutable-vector-place value)",
             "make": "(make Type (field value) ...) for structs; (make Enum (Variant value...)) for enums",
-            "match": "(match enum-value ((Variant binding...) body...) ... (_ body...))",
+            "match": "(match enum-value-or-ref ((Variant binding...) body...) ... (_ body...)); one shared/mutable reference layer is supported and bindings become references",
             "field": "(field struct-or-ref field-name)",
             "ref": "(ref expr)",
             "mutref": "(mutref expr)",
@@ -99,7 +100,7 @@ pub fn guide_json() -> Value {
         "ownership": {
             "model": "Rust ownership, moves, borrowing, lifetimes, and drops are enforced by rustc on generated Rust",
             "visibleCosts": "clone is explicit; vector at requires copy data; use (clone (at-ref xs i)) for intentional copies",
-            "currentLimitation": "Parenthium does not yet implement its own ownership inference or lifetime annotations"
+            "currentLimitation": "Parenthium does not yet implement ownership inference or lifetime annotations; named structs/enums cannot store references in v0"
         },
         "examples": {
             "hello": "(defn main () unit\n  (println \"hello\"))",
@@ -120,7 +121,7 @@ pub fn guide_json() -> Value {
 pub fn guide_human() -> String {
     "Parenthium v0.1 — Rust-native agentic Lisp\n\
      \n\
-     Core forms: defn, defstruct, defenum, match, defmacro, let, if, while, vector, make, field, ref, clone, fmt.\n\
+     Core forms: defn, defstruct, defenum, match, defmacro, let, if, while, for, vector, make, field, ref, clone, fmt.\n\
      Agent contract: stable JSON diagnostics, canonical formatting, explicit types, inspectable macro expansion.\n\
      Run `pth guide --json` for the complete versioned machine-readable grammar.\n".to_owned()
 }

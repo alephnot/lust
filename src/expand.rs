@@ -394,6 +394,7 @@ fn is_reserved_form(name: &str) -> bool {
             | "set!"
             | "if"
             | "while"
+            | "for"
             | "break"
             | "continue"
             | "return"

@@ -313,11 +313,23 @@ impl Checker {
                 ));
             }
             match parse_type(&field_items[1]) {
-                Ok(ty) => fields.push(CheckedField {
-                    name: field_name,
-                    ty,
-                    span: field_expr.span,
-                }),
+                Ok(ty) => {
+                    if contains_reference(&ty) {
+                        self.diagnostics.push(
+                            Diagnostic::error(
+                                "PTH2017",
+                                "struct fields cannot yet store references",
+                                Some(field_items[1].span),
+                            )
+                            .help("user-defined lifetimes are planned; store owned values or static str in v0"),
+                        );
+                    }
+                    fields.push(CheckedField {
+                        name: field_name,
+                        ty,
+                        span: field_expr.span,
+                    });
+                }
                 Err(diagnostic) => self.diagnostics.push(diagnostic),
             }
         }
@@ -410,10 +422,22 @@ impl Checker {
             let mut fields = Vec::new();
             for field_type in &variant_items[1..] {
                 match parse_type(field_type) {
-                    Ok(ty) => fields.push(CheckedVariantField {
-                        ty,
-                        span: field_type.span,
-                    }),
+                    Ok(ty) => {
+                        if contains_reference(&ty) {
+                            self.diagnostics.push(
+                                Diagnostic::error(
+                                    "PTH2017",
+                                    "enum variant fields cannot yet store references",
+                                    Some(field_type.span),
+                                )
+                                .help("user-defined lifetimes are planned; store owned values or static str in v0"),
+                            );
+                        }
+                        fields.push(CheckedVariantField {
+                            ty,
+                            span: field_type.span,
+                        });
+                    }
                     Err(diagnostic) => self.diagnostics.push(diagnostic),
                 }
             }
@@ -792,6 +816,7 @@ impl Checker {
             "set!" => self.check_assign(expression, args, env),
             "if" => self.check_if(expression, args, env, expected),
             "while" => self.check_while(expression, args, env),
+            "for" => self.check_for(expression, args, env),
             "break" => self.check_loop_control(expression, args, true),
             "continue" => self.check_loop_control(expression, args, false),
             "return" => self.check_return(expression, args, env),
@@ -985,6 +1010,15 @@ impl Checker {
         expression: &Expr,
         env: &mut Env,
     ) -> Option<(TypedExpr, Type)> {
+        let target = self.check_place(expression, env)?;
+        if !self.validate_mutable_place(&target, env) {
+            return None;
+        }
+        let target_type = target.ty.clone();
+        Some((target, target_type))
+    }
+
+    fn check_place(&mut self, expression: &Expr, env: &mut Env) -> Option<TypedExpr> {
         if let Some(name) = expression.as_symbol() {
             let Some(info) = env.lookup(name) else {
                 self.diagnostics.push(Diagnostic::error(
@@ -994,77 +1028,251 @@ impl Checker {
                 ));
                 return None;
             };
-            if !info.mutable {
-                self.diagnostics.push(
-                    Diagnostic::error(
-                        "PTH3005",
-                        format!("cannot assign to immutable binding '{}'", name),
-                        Some(expression.span),
-                    )
-                    .help("declare it as (mut name Type init) if mutation is intentional"),
-                );
-                return None;
-            }
-            let target = TypedExpr {
+            return Some(TypedExpr {
                 kind: TypedExprKind::Variable(name.to_owned()),
-                ty: info.ty.clone(),
+                ty: info.ty,
                 span: expression.span,
-            };
-            return Some((target, info.ty));
+            });
         }
 
-        if expression.head_symbol() == Some("deref") {
-            let items = expression.as_list()?;
-            if items.len() != 2 {
-                self.diagnostics.push(Diagnostic::error(
-                    "PTH3003",
-                    "deref assignment target requires exactly one reference",
-                    Some(expression.span),
-                ));
-                return None;
-            }
-            let reference = self.check_expr(&items[1], env, None);
-            let Type::Ref { mutable, inner } = reference.ty.clone() else {
-                self.diagnostics.push(
-                    Diagnostic::error(
-                        "PTH3004",
-                        "deref assignment requires a mutable reference",
-                        Some(items[1].span),
-                    )
-                    .actual(reference.ty.to_string()),
-                );
-                return None;
-            };
-            if !mutable {
-                self.diagnostics.push(
-                    Diagnostic::error(
-                        "PTH3005",
-                        "cannot assign through a shared reference",
+        let Some(items) = expression.as_list() else {
+            self.unsupported_assign_target(expression);
+            return None;
+        };
+        let Some(head) = items.first().and_then(Expr::as_symbol) else {
+            self.unsupported_assign_target(expression);
+            return None;
+        };
+        match head {
+            "deref" => {
+                if items.len() != 2 {
+                    self.diagnostics.push(Diagnostic::error(
+                        "PTH3003",
+                        "deref assignment target requires exactly one reference",
                         Some(expression.span),
-                    )
-                    .help("use mutref at the original call site when mutation is intentional"),
-                );
-                return None;
+                    ));
+                    return None;
+                }
+                let reference = self.check_expr(&items[1], env, None);
+                let Type::Ref { inner, .. } = reference.ty.clone() else {
+                    self.diagnostics.push(
+                        Diagnostic::error(
+                            "PTH3004",
+                            "deref assignment requires a reference",
+                            Some(items[1].span),
+                        )
+                        .actual(reference.ty.to_string()),
+                    );
+                    return None;
+                };
+                let target_type = (*inner).clone();
+                Some(TypedExpr {
+                    kind: TypedExprKind::Deref(Box::new(reference)),
+                    ty: target_type,
+                    span: expression.span,
+                })
             }
-            let target_type = (*inner).clone();
-            let target = TypedExpr {
-                kind: TypedExprKind::Deref(Box::new(reference)),
-                ty: target_type.clone(),
-                span: expression.span,
-            };
-            return Some((target, target_type));
+            "field" => {
+                if items.len() != 3 {
+                    self.diagnostics.push(
+                        Diagnostic::error(
+                            "PTH3003",
+                            "field assignment target requires a base and field name",
+                            Some(expression.span),
+                        )
+                        .expected("(field base name)"),
+                    );
+                    return None;
+                }
+                let base = self.check_place_base(&items[1], env)?;
+                let Some(field_name) = items[2].as_symbol().map(str::to_owned) else {
+                    self.diagnostics.push(Diagnostic::error(
+                        "PTH3003",
+                        "field name must be a symbol",
+                        Some(items[2].span),
+                    ));
+                    return None;
+                };
+                let base_type = peel_references(&base.ty);
+                let Type::Struct(struct_name) = base_type else {
+                    self.diagnostics.push(
+                        Diagnostic::error(
+                            "PTH3004",
+                            "field assignment requires a struct place or reference",
+                            Some(items[1].span),
+                        )
+                        .actual(base.ty.to_string()),
+                    );
+                    return None;
+                };
+                let Some(struct_def) = self.structs.get(&struct_name) else {
+                    self.diagnostics.push(Diagnostic::error(
+                        "PTH3006",
+                        format!("unknown struct '{}'", struct_name),
+                        Some(items[1].span),
+                    ));
+                    return None;
+                };
+                let Some(field) = struct_def
+                    .fields
+                    .iter()
+                    .find(|field| field.name == field_name)
+                else {
+                    self.diagnostics.push(Diagnostic::error(
+                        "PTH3006",
+                        format!("struct '{}' has no field '{}'", struct_name, field_name),
+                        Some(items[2].span),
+                    ));
+                    return None;
+                };
+                Some(TypedExpr {
+                    kind: TypedExprKind::Field {
+                        base: Box::new(base),
+                        field: field_name,
+                    },
+                    ty: field.ty.clone(),
+                    span: expression.span,
+                })
+            }
+            "at" => {
+                if items.len() != 3 {
+                    self.diagnostics.push(
+                        Diagnostic::error(
+                            "PTH3003",
+                            "vector assignment target requires a vector and index",
+                            Some(expression.span),
+                        )
+                        .expected("(at vector index)"),
+                    );
+                    return None;
+                }
+                let vector = self.check_place_base(&items[1], env)?;
+                let element_type = match vector_element_type(&vector.ty) {
+                    Some(ty) => ty,
+                    None => {
+                        self.diagnostics.push(
+                            Diagnostic::error(
+                                "PTH3004",
+                                "vector assignment requires a vector place or reference",
+                                Some(items[1].span),
+                            )
+                            .actual(vector.ty.to_string()),
+                        );
+                        return None;
+                    }
+                };
+                let mut index = self.check_expr(&items[2], env, Some(&Type::Usize));
+                unify_or_report(
+                    &mut self.diagnostics,
+                    &index.ty,
+                    &Type::Usize,
+                    items[2].span,
+                    "vector index",
+                );
+                force_type(&mut index, &Type::Usize);
+                default_inference(&mut index);
+                Some(TypedExpr {
+                    kind: TypedExprKind::Index {
+                        vector: Box::new(vector),
+                        index: Box::new(index),
+                    },
+                    ty: element_type,
+                    span: expression.span,
+                })
+            }
+            _ => {
+                self.unsupported_assign_target(expression);
+                None
+            }
         }
+    }
 
+    fn check_place_base(&mut self, expression: &Expr, env: &mut Env) -> Option<TypedExpr> {
+        if expression.as_symbol().is_some()
+            || matches!(expression.head_symbol(), Some("deref" | "field" | "at"))
+        {
+            self.check_place(expression, env)
+        } else {
+            Some(self.check_expr(expression, env, None))
+        }
+    }
+
+    fn validate_mutable_place(&mut self, target: &TypedExpr, env: &Env) -> bool {
+        match &target.kind {
+            TypedExprKind::Variable(name) => {
+                let Some(info) = env.lookup(name) else {
+                    return false;
+                };
+                if info.mutable {
+                    true
+                } else {
+                    self.diagnostics.push(
+                        Diagnostic::error(
+                            "PTH3005",
+                            format!("cannot assign to immutable binding '{}'", name),
+                            Some(target.span),
+                        )
+                        .help("declare it as (mut name Type init) if mutation is intentional"),
+                    );
+                    false
+                }
+            }
+            TypedExprKind::Deref(reference) => match &reference.ty {
+                Type::Ref { mutable: true, .. } => true,
+                Type::Ref { mutable: false, .. } => {
+                    self.diagnostics.push(
+                        Diagnostic::error(
+                            "PTH3005",
+                            "cannot assign through a shared reference",
+                            Some(target.span),
+                        )
+                        .help("use mutref at the original call site when mutation is intentional"),
+                    );
+                    false
+                }
+                _ => false,
+            },
+            TypedExprKind::Field { base, .. } | TypedExprKind::Index { vector: base, .. } => {
+                if let Type::Ref { mutable, .. } = &base.ty {
+                    if *mutable {
+                        return true;
+                    }
+                    self.diagnostics.push(
+                        Diagnostic::error(
+                            "PTH3005",
+                            "cannot mutate through a shared reference",
+                            Some(base.span),
+                        )
+                        .help("use mutref at the original call site when mutation is intentional"),
+                    );
+                    return false;
+                }
+                self.validate_mutable_place(base, env)
+            }
+            _ => {
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        "PTH3024",
+                        "unsupported assignment target",
+                        Some(target.span),
+                    )
+                    .expected("a mutable variable, field/index place, or mutable dereference")
+                    .help("assign through a mutable local or a mutable reference"),
+                );
+                false
+            }
+        }
+    }
+
+    fn unsupported_assign_target(&mut self, expression: &Expr) {
         self.diagnostics.push(
             Diagnostic::error(
                 "PTH3024",
                 "unsupported assignment target",
                 Some(expression.span),
             )
-            .expected("a mutable variable or (deref mutable-reference)")
-            .help("field assignment and arbitrary place expressions are planned"),
+            .expected("a mutable variable, (field place name), (at place index), or (deref mutable-reference)"),
         );
-        None
     }
 
     fn check_if(
@@ -1153,6 +1361,136 @@ impl Checker {
         }
     }
 
+    fn check_for(&mut self, expression: &Expr, args: &[Expr], env: &mut Env) -> TypedExpr {
+        if args.len() < 2 {
+            self.diagnostics.push(
+                Diagnostic::error(
+                    "PTH3003",
+                    "for requires an iteration spec and at least one body expression",
+                    Some(expression.span),
+                )
+                .expected("(for ((name Type) iterable) body ...)"),
+            );
+            return TypedExpr::error(expression.span);
+        }
+        let Some(spec) = args[0].as_list() else {
+            self.diagnostics.push(
+                Diagnostic::error(
+                    "PTH3003",
+                    "for iteration spec must be a list",
+                    Some(args[0].span),
+                )
+                .expected("((name Type) iterable) or ((mut name Type) iterable)"),
+            );
+            return TypedExpr::error(expression.span);
+        };
+        if spec.len() != 2 {
+            self.diagnostics.push(
+                Diagnostic::error(
+                    "PTH3003",
+                    "for iteration spec must contain a binding and iterable",
+                    Some(args[0].span),
+                )
+                .expected("((name Type) iterable)"),
+            );
+            return TypedExpr::error(expression.span);
+        }
+        let Some(binding) = spec[0].as_list() else {
+            self.diagnostics.push(
+                Diagnostic::error(
+                    "PTH3003",
+                    "for binding must be (name Type)",
+                    Some(spec[0].span),
+                )
+                .expected("(name Type) or (mut name Type)"),
+            );
+            return TypedExpr::error(expression.span);
+        };
+        let (mutable, offset) = if binding.first().is_some_and(|part| part.is_symbol("mut")) {
+            (true, 1)
+        } else {
+            (false, 0)
+        };
+        if binding.len() != offset + 2 {
+            self.diagnostics.push(
+                Diagnostic::error("PTH3003", "malformed for binding", Some(spec[0].span)).expected(
+                    if mutable {
+                        "(mut name Type)"
+                    } else {
+                        "(name Type)"
+                    },
+                ),
+            );
+            return TypedExpr::error(expression.span);
+        }
+        let Some(name) = binding[offset].as_symbol().map(str::to_owned) else {
+            self.diagnostics.push(Diagnostic::error(
+                "PTH3003",
+                "for binding name must be a symbol",
+                Some(binding[offset].span),
+            ));
+            return TypedExpr::error(expression.span);
+        };
+        if !is_value_ident(&name) {
+            self.diagnostics.push(Diagnostic::error(
+                "PTH2008",
+                format!("invalid binding identifier '{}'", name),
+                Some(binding[offset].span),
+            ));
+        }
+        let declared = match parse_type(&binding[offset + 1]) {
+            Ok(ty) => ty,
+            Err(diagnostic) => {
+                self.diagnostics.push(diagnostic);
+                Type::Error
+            }
+        };
+        let iterable = self.check_expr(&spec[1], env, None);
+        let Some(item_type) = iteration_item_type(&iterable.ty) else {
+            self.diagnostics.push(
+                Diagnostic::error(
+                    "PTH3030",
+                    "for requires an owned vector or a reference to a vector",
+                    Some(spec[1].span),
+                )
+                .expected("(vec T), (ref (vec T)), or (mutref (vec T))")
+                .actual(iterable.ty.to_string()),
+            );
+            return TypedExpr::error(expression.span);
+        };
+        unify_or_report(
+            &mut self.diagnostics,
+            &item_type,
+            &declared,
+            binding[offset + 1].span,
+            "for binding",
+        );
+        env.push_scope();
+        env.insert(
+            name.clone(),
+            VarInfo {
+                ty: declared.clone(),
+                mutable,
+            },
+        );
+        self.loop_depth += 1;
+        let body = self.check_sequence(&args[1..], env, Some(&Type::Unit), expression.span);
+        self.loop_depth -= 1;
+        env.pop_scope();
+        TypedExpr {
+            kind: TypedExprKind::For {
+                binding: name,
+                mutable,
+                binding_type: declared,
+                binding_span: binding[offset].span,
+                iterable: Box::new(iterable),
+                body: Box::new(body),
+            },
+            ty: Type::Unit,
+            span: expression.span,
+        }
+    }
+
     fn check_loop_control(
         &mut self,
         expression: &Expr,
@@ -1166,7 +1504,7 @@ impl Checker {
         if self.loop_depth == 0 {
             self.diagnostics.push(Diagnostic::error(
                 "PTH3018",
-                format!("{} used outside a while loop", name),
+                format!("{} used outside a loop", name),
                 Some(expression.span),
             ));
         }
@@ -1364,42 +1702,38 @@ impl Checker {
         if args.len() != 2 {
             return self.arity_error(expression, "push!", 2, args.len());
         }
-        let Some(name) = args[0].as_symbol().map(str::to_owned) else {
-            self.diagnostics.push(
-                Diagnostic::error("PTH3020", "push! requires a mutable vector variable as its first argument", Some(args[0].span))
-                    .help("v0 intentionally keeps mutation places explicit; nested place mutation is planned"),
-            );
+        let Some(vector) = self.check_place(&args[0], env) else {
             return TypedExpr::error(expression.span);
         };
-        let Some(info) = env.lookup(&name) else {
-            self.diagnostics.push(Diagnostic::error(
-                "PTH3001",
-                format!("unknown variable '{}'", name),
-                Some(args[0].span),
-            ));
-            return TypedExpr::error(expression.span);
-        };
-        if !info.mutable {
-            self.diagnostics.push(
-                Diagnostic::error(
-                    "PTH3005",
-                    format!("cannot mutate immutable binding '{}'", name),
-                    Some(args[0].span),
-                )
-                .help("declare it as (mut xs (vec T) ...)"),
-            );
-        }
-        let Type::Vec(element_type) = info.ty.clone() else {
+        let Some(element_type) = vector_element_type(&vector.ty) else {
             self.diagnostics.push(
                 Diagnostic::error(
                     "PTH3004",
-                    "push! requires a vector variable",
+                    "push! requires a vector place or reference",
                     Some(args[0].span),
                 )
-                .actual(info.ty.to_string()),
+                .actual(vector.ty.to_string()),
             );
             return TypedExpr::error(expression.span);
         };
+        let mutable_access = match &vector.ty {
+            Type::Ref { mutable: true, .. } => true,
+            Type::Ref { mutable: false, .. } => {
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        "PTH3005",
+                        "cannot push through a shared vector reference",
+                        Some(args[0].span),
+                    )
+                    .help("use mutref at the original call site when mutation is intentional"),
+                );
+                false
+            }
+            _ => self.validate_mutable_place(&vector, env),
+        };
+        if !mutable_access {
+            return TypedExpr::error(expression.span);
+        }
         let mut value = self.check_expr(&args[1], env, Some(&element_type));
         unify_or_report(
             &mut self.diagnostics,
@@ -1412,7 +1746,7 @@ impl Checker {
         default_inference(&mut value);
         TypedExpr {
             kind: TypedExprKind::Push {
-                vector: name,
+                vector: Box::new(vector),
                 value: Box::new(value),
             },
             ty: Type::Unit,
@@ -1439,17 +1773,35 @@ impl Checker {
             return TypedExpr::error(expression.span);
         }
         let scrutinee = self.check_expr(&args[0], env, None);
-        let Type::Struct(enum_name) = scrutinee.ty.clone() else {
-            self.diagnostics.push(
-                Diagnostic::error(
-                    "PTH3025",
-                    "match currently requires a direct enum value",
-                    Some(args[0].span),
-                )
-                .actual(scrutinee.ty.to_string())
-                .help("matching through references and nested patterns are planned"),
-            );
-            return TypedExpr::error(expression.span);
+        let (enum_name, match_reference_mutability) = match scrutinee.ty.clone() {
+            Type::Struct(name) => (name, None),
+            Type::Ref { mutable, inner } => match *inner {
+                Type::Struct(name) => (name, Some(mutable)),
+                _ => {
+                    self.diagnostics.push(
+                        Diagnostic::error(
+                            "PTH3025",
+                            "match supports at most one reference layer in v0",
+                            Some(args[0].span),
+                        )
+                        .actual(scrutinee.ty.to_string())
+                        .help("match an enum value, (ref enum-value), or (mutref enum-value)"),
+                    );
+                    return TypedExpr::error(expression.span);
+                }
+            },
+            other => {
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        "PTH3025",
+                        "match requires an enum value or reference",
+                        Some(args[0].span),
+                    )
+                    .actual(other.to_string())
+                    .help("nested patterns are planned; v0 matches one enum variant at a time"),
+                );
+                return TypedExpr::error(expression.span);
+            }
         };
         let Some(enum_def) = self.enums.get(&enum_name).cloned() else {
             self.diagnostics.push(
@@ -1598,7 +1950,13 @@ impl Checker {
                                     let ty = variant
                                         .fields
                                         .get(field_index)
-                                        .map(|field| field.ty.clone())
+                                        .map(|field| match match_reference_mutability {
+                                            Some(mutable) => Type::Ref {
+                                                mutable,
+                                                inner: Box::new(field.ty.clone()),
+                                            },
+                                            None => field.ty.clone(),
+                                        })
                                         .unwrap_or(Type::Error);
                                     if binding_name != "_" {
                                         env.insert(
@@ -2619,6 +2977,20 @@ fn vector_element_type(ty: &Type) -> Option<Type> {
     }
 }
 
+fn iteration_item_type(ty: &Type) -> Option<Type> {
+    match ty {
+        Type::Vec(inner) => Some((**inner).clone()),
+        Type::Ref { mutable, inner } => match &**inner {
+            Type::Vec(element) => Some(Type::Ref {
+                mutable: *mutable,
+                inner: Box::new((**element).clone()),
+            }),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 fn is_sequence_like(ty: &Type) -> bool {
     match ty {
         Type::Vec(_) | Type::Str | Type::String => true,
@@ -2631,6 +3003,14 @@ fn peel_references(ty: &Type) -> Type {
     match ty {
         Type::Ref { inner, .. } => peel_references(inner),
         other => other.clone(),
+    }
+}
+
+fn contains_reference(ty: &Type) -> bool {
+    match ty {
+        Type::Vec(inner) => contains_reference(inner),
+        Type::Ref { .. } => true,
+        _ => false,
     }
 }
 
@@ -2731,6 +3111,10 @@ fn default_inference(expression: &mut TypedExpr) {
             default_inference(condition);
             default_inference(body);
         }
+        TypedExprKind::For { iterable, body, .. } => {
+            default_inference(iterable);
+            default_inference(body);
+        }
         TypedExprKind::Return(value) => {
             if let Some(value) = value {
                 default_inference(value);
@@ -2763,7 +3147,10 @@ fn default_inference(expression: &mut TypedExpr) {
             default_inference(vector);
             default_inference(index);
         }
-        TypedExprKind::Push { value, .. } => default_inference(value),
+        TypedExprKind::Push { vector, value } => {
+            default_inference(vector);
+            default_inference(value);
+        }
         TypedExprKind::Make { fields, .. } => {
             for (_, value) in fields {
                 default_inference(value);
@@ -2897,5 +3284,112 @@ mod tests {
                (match value ((Some x) x) ((None) default)))",
         );
         assert!(output.diagnostics.is_empty(), "{:?}", output.diagnostics);
+    }
+    #[test]
+    fn checks_nested_mutable_places() {
+        let output = check(
+            "(defstruct Counter (count i64) (values (vec i64)))
+             (defn main () unit
+               (let ((mut counter Counter (make Counter (count 0) (values (vector i64 1)))))
+                 (set! (field counter count) 1)
+                 (set! (at (field counter values) 0) 2)
+                 (push! (field counter values) 3)))",
+        );
+        assert!(output.diagnostics.is_empty(), "{:?}", output.diagnostics);
+    }
+
+    #[test]
+    fn rejects_immutable_nested_place_assignment() {
+        let output = check(
+            "(defstruct Counter (count i64))
+             (defn main () unit
+               (let ((counter Counter (make Counter (count 0))))
+                 (set! (field counter count) 1)))",
+        );
+        assert!(
+            output
+                .diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.code == "PTH3005"),
+            "{:?}",
+            output.diagnostics
+        );
+    }
+
+    #[test]
+    fn checks_owned_borrowed_and_mutable_vector_iteration() {
+        let output = check(
+            "(defn main () unit
+               (let ((mut xs (vec i64) (vector i64 1 2)))
+                 (for ((x (mutref i64)) (mutref xs))
+                   (set! (deref x) (+ (deref x) 1)))
+                 (for ((x (ref i64)) (ref xs))
+                   (println (deref x)))
+                 (for ((x i64) (vector i64 3 4))
+                   (println x))))",
+        );
+        assert!(output.diagnostics.is_empty(), "{:?}", output.diagnostics);
+    }
+
+    #[test]
+    fn rejects_wrong_for_binding_type() {
+        let output = check(
+            "(defn main () unit
+               (for ((x f64) (vector i64 1))
+                 (println x)))",
+        );
+        assert!(
+            output
+                .diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.code == "PTH3004"),
+            "{:?}",
+            output.diagnostics
+        );
+    }
+    #[test]
+    fn rejects_reference_storage_in_named_types() {
+        let output = check(
+            "(defstruct Holder (value (mutref i64)))
+             (defenum Wrap (Borrowed (ref i64)))
+             (defn main () unit pass)",
+        );
+        let count = output
+            .diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic.code == "PTH2017")
+            .count();
+        assert_eq!(count, 2, "{:?}", output.diagnostics);
+    }
+    #[test]
+    fn checks_match_through_shared_and_mutable_references() {
+        let output = check(
+            "(defenum Maybe (None) (Some i64))
+             (defn read-or ((value (ref Maybe))) i64
+               (match value ((Some x) (deref x)) ((None) 0)))
+             (defn increment ((value (mutref Maybe))) unit
+               (match value ((Some x) (set! (deref x) (+ (deref x) 1))) ((None) pass)))",
+        );
+        assert!(output.diagnostics.is_empty(), "{:?}", output.diagnostics);
+    }
+
+    #[test]
+    fn rejects_nested_reference_matching_in_v0() {
+        let output = check(
+            "(defenum Maybe (None) (Some i64))
+             (defn main () unit
+               (let ((value Maybe (make Maybe (Some 1))))
+                 (match (ref (ref value))
+                   ((Some x) (println x))
+                   ((None) pass))))",
+        );
+        assert!(
+            output.diagnostics.iter().any(|diagnostic| {
+                diagnostic.code == "PTH3025"
+                    && diagnostic.message.contains("at most one reference layer")
+            }),
+            "{:?}",
+            output.diagnostics
+        );
     }
 }

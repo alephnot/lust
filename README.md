@@ -15,11 +15,12 @@ Status: **working v0 vertical slice**. It is useful for experiments and design i
 The examples in `examples/` compile and run. Implemented language features include:
 
 - explicitly typed functions, structs, and enums
-- sequential `let` bindings, mutable locals, `set!`, `if`, `while`, `return`, `break`, and `continue`
+- sequential `let` bindings, mutable locals, generalized `set!` places, `if`, `while`, ownership-aware `for`, `return`, `break`, and `continue`
 - integer, float, boolean, string, vector, reference, and mutable-reference types
 - explicit `ref`, `mutref`, `deref`, and `clone`
-- vector construction/indexing/pushing, struct construction and field access
-- concrete tuple variants plus exhaustive expression-oriented `match`
+- vector construction/indexing/iteration/pushing, struct construction and field access
+- assignment through mutable variables, fields, vector indices, and mutable references
+- concrete tuple variants plus exhaustive expression-oriented `match`, including matching through shared/mutable references
 - no implicit numeric conversion; explicit numeric `as` casts
 - template macros with `quasiquote`, `unquote`, and `unquote-splicing`
 - built-in `when` and `unless` prelude macros
@@ -131,7 +132,7 @@ Compilation speed inherits Rust compile times. The frontend itself is small, but
 - template macros are currently unhygienic and cannot run arbitrary compile-time code
 - single-file programs only; no modules or package manager yet
 - no generic types, traits, closures, nested patterns, or user-visible lifetime syntax yet
-- vector indexing currently requires copyable element types for `at`
+- reading with `at` requires copyable element types; non-copy reads use `at-ref` plus explicit `clone`
 - formatter preserves top-level and trailing comments, but not comments inside forms yet
 - generated-code source mapping is good enough for the examples and tests, but exact macro provenance remains unfinished
 - “ultra fast” is a credible performance model, not yet a validated benchmark claim
@@ -176,11 +177,10 @@ Highest-value next steps:
 2. exact AST/graph patch API and MCP server
 3. inside-form comment preservation in the formatter
 4. modules and separate compilation
-5. generic sum types, nested patterns, and matching through references
+5. generic sum types and nested patterns
 6. generics, traits, closures, and explicit lifetimes
-7. generalized place assignment through references and fields
-8. benchmark suite and compile-time latency measurements
-9. ownership inference layered above the explicit/rustc safety floor
-10. effects/capabilities for agent-safe automation
+7. benchmark suite and compile-time latency measurements
+8. ownership inference layered above the explicit/rustc safety floor
+9. effects/capabilities for agent-safe automation
 
 See `SPEC.md` for the v0 language and protocol contract.

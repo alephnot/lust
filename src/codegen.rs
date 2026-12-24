@@ -249,6 +249,24 @@ impl Emitter {
                 self.write(" ");
                 self.emit_expression_block(body);
             }
+            TypedExprKind::For {
+                binding,
+                mutable,
+                binding_span,
+                iterable,
+                body,
+                ..
+            } => {
+                self.write("for ");
+                if *mutable {
+                    self.write("mut ");
+                }
+                self.write_spanned(&rust_value_ident(binding), *binding_span);
+                self.write(" in ");
+                self.emit_expr(iterable);
+                self.write(" ");
+                self.emit_expression_block(body);
+            }
             TypedExprKind::Break => self.write("break"),
             TypedExprKind::Continue => self.write("continue"),
             TypedExprKind::Return(value) => {
@@ -337,8 +355,9 @@ impl Emitter {
                 self.write(").len()");
             }
             TypedExprKind::Push { vector, value } => {
-                self.write(&rust_value_ident(vector));
-                self.write(".push(");
+                self.write("(");
+                self.emit_expr(vector);
+                self.write(").push(");
                 self.emit_expr(value);
                 self.write(")");
             }
@@ -382,6 +401,10 @@ impl Emitter {
             TypedExprKind::Match { scrutinee, arms } => {
                 let enum_name = match &scrutinee.ty {
                     Type::Struct(name) => name.clone(),
+                    Type::Ref { inner, .. } => match &**inner {
+                        Type::Struct(name) => name.clone(),
+                        _ => "UnknownEnum".to_owned(),
+                    },
                     _ => "UnknownEnum".to_owned(),
                 };
                 self.write("match ");

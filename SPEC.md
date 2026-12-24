@@ -69,16 +69,17 @@ A runnable program currently requires:
 
 - `(do expr ...)` — sequence; value of final expression
 - `(let ((name Type init) (mut name Type init) ...) body ...)` — sequential bindings
-- `(set! mutable-name expr)` or `(set! (deref mutable-reference) expr)`
+- `(set! place expr)` where place is a mutable variable, `(field place name)`, `(at place index)`, or `(deref mutable-reference)`
 - `(if condition then else)` — both branches required
 - `(while condition body ...)`
+- `(for ((name Type) iterable) body ...)` or `(for ((mut name Type) iterable) body ...)`
 - `(return expr)` / `(return)`
 - `break`, `continue`, `pass`
 - `(vector T element ...)`
 - `(len vector-or-string)`
-- `(at vector index)` — copy element types only in v0
+- `(at vector index)` — copy element types only when read as a value; usable as a mutable assignment place for any element type
 - `(at-ref vector index)` — shared reference to an element
-- `(push! mutable-vector value)`
+- `(push! mutable-vector-place value)`
 - `(make Type (field value) ...)` for structs
 - `(make Enum (Variant value ...))` for enum construction
 - `(match enum-value ((Variant binding ...) body ...) ... (_ body ...))`
@@ -94,6 +95,35 @@ A runnable program currently requires:
 - numeric `sqrt`
 
 `and`/`or` evaluate as Rust boolean operators; do not assume Scheme truthiness. Only `bool` is a condition.
+
+## Iteration
+
+`for` iterates vectors with Rust ownership semantics:
+
+```lisp
+(for ((x i64) xs)
+  (println x))
+
+(for ((x (ref i64)) (ref xs))
+  (println (deref x)))
+
+(for ((x (mutref i64)) (mutref xs))
+  (set! (deref x) (+ (deref x) 1)))
+```
+
+An owned `(vec T)` is consumed and yields `T`. A shared vector reference yields `(ref T)`; a mutable vector reference yields `(mutref T)`. The binding type is explicit so ownership/cost is visible at the binding boundary. `(mut name Type)` makes the loop variable itself assignable; mutation through a mutable reference does not require that marker.
+
+## Mutable places
+
+`set!` accepts nested place expressions, not just variables:
+
+```lisp
+(set! (field counter count) 3)
+(set! (at (field counter values) 0) 9)
+(set! (deref value) 10)
+```
+
+The frontend rejects obvious immutable/shared-reference mutation and rustc remains the authority for aliasing. `push!` accepts the same vector places, so `(push! (field counter values) x)` is valid when access is mutable.
 
 ## Enums and matching
 
@@ -112,7 +142,16 @@ A runnable program currently requires:
 
 Construction is explicit and type-scoped: `(make Maybe (Some 1))` or `(make Maybe (None))`.
 
-`match` is an expression. v0 patterns are one variant with flat positional bindings, or a final wildcard `_`. Every variant must be covered unless a wildcard exists. Duplicate and unreachable arms are frontend errors. Nested patterns, or-patterns, guards, and matching through references are roadmap items. Match bindings are immutable in v0.
+`match` is an expression. v0 patterns are one variant with flat positional bindings, or a final wildcard `_`. Every variant must be covered unless a wildcard exists. Duplicate and unreachable arms are frontend errors. The scrutinee may be an owned enum, `(ref enum-value)`, or `(mutref enum-value)`; bindings through references are `(ref field-type)` or `(mutref field-type)` respectively. Nested references, nested patterns, or-patterns, and guards are roadmap items. Match bindings are immutable in v0.
+
+Example reference match:
+
+```lisp
+(defn read-or ((value (ref Maybe)) (default i64)) i64
+  (match value
+    ((Some x) (deref x))
+    ((None) default)))
+```
 
 ## Macros
 
@@ -139,6 +178,8 @@ Parenthium does not implement a separate borrow checker. It emits typed Rust and
 - shared/mutable aliasing rules
 - lifetimes needed by generated code
 - drops and ownership of vectors/strings/structs
+
+Named struct/enum type definitions cannot store reference types in v0 because user-defined lifetime parameters do not exist yet. The frontend reports `PTH2017` for such fields instead of emitting Rust that cannot compile. References remain valid in local variables, function parameters, and iteration.
 
 Costs are explicit:
 
@@ -214,4 +255,4 @@ Ids are stable within one inspected file revision, but they are not yet content 
 
 ## Canonical formatting
 
-The formatter emits one canonical parentheses-only layout. It currently understands common special forms (`defn`, `defstruct`, `defenum`, `defmacro`, `let`, `if`, `while`, `do`, `match`). `fmt --write` preserves top-level and trailing comments but refuses comments inside forms rather than silently deleting or misplacing them in v0.
+The formatter emits one canonical parentheses-only layout. It currently understands common special forms (`defn`, `defstruct`, `defenum`, `defmacro`, `let`, `if`, `while`, `for`, `do`, `match`). `fmt --write` preserves top-level and trailing comments but refuses comments inside forms rather than silently deleting or misplacing them in v0.

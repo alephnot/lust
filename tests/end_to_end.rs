@@ -245,3 +245,79 @@ fn formatter_preserves_supported_comments_and_rewrites_canonical_layout() {
         String::from_utf8_lossy(&check.stdout)
     );
 }
+
+#[test]
+fn mutable_places_and_for_loops_run() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("places.pth");
+    write(
+        &source,
+        "(defstruct Counter\n  (count i64)\n  (values (vec i64)))\n\n(defn bump ((counter (mutref Counter))) unit\n  (set! (field counter count) (+ (field counter count) 1)))\n\n(defn main () unit\n  (let ((mut counter Counter (make Counter (count 0) (values (vector i64 1 2 3)))))\n    (bump (mutref counter))\n    (set! (at (field counter values) 0) 9)\n    (push! (field counter values) 4)\n    (println (field counter count))\n    (println (at (field counter values) 0))\n    (for ((value (mutref i64)) (mutref (field counter values)))\n      (set! (deref value) (+ (deref value) 10)))\n    (let ((mut total i64 0))\n      (for ((value (ref i64)) (ref (field counter values)))\n        (set! total (+ total (deref value))))\n      (println total))))\n",
+    );
+    let output = run_pth(&["run", source.to_str().unwrap(), "--json"], temp.path());
+    let json = json_stdout(&output);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert_eq!(json["stdout"], "1\n9\n58\n");
+}
+
+#[test]
+fn inspect_reports_for_bindings_and_nested_writes() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("inspect-places.pth");
+    write(
+        &source,
+        "(defn main () unit\n  (let ((mut xs (vec i64) (vector i64 1)))\n    (for ((x (ref i64)) (ref xs))\n      (println (deref x)))\n    (set! (at xs 0) 2)))\n",
+    );
+    let output = run_pth(
+        &["inspect", source.to_str().unwrap(), "--json"],
+        temp.path(),
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let json = json_stdout(&output);
+    assert!(
+        json["definitions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|definition| definition["kind"] == "for-binding" && definition["name"] == "x")
+    );
+    assert!(
+        json["references"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|reference| {
+                reference["kind"] == "write"
+                    && reference["name"] == "xs"
+                    && reference["target"].as_str().unwrap().contains("/local/xs@")
+            }),
+        "{}",
+        json["references"]
+    );
+}
+
+#[test]
+fn matches_through_references_without_moving() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("refmatch.pth");
+    write(
+        &source,
+        "(defenum Maybe\n  (None)\n  (Some i64))\n\n(defn read-or ((value (ref Maybe)) (default i64)) i64\n  (match value\n    ((Some x) (deref x))\n    ((None) default)))\n\n(defn increment ((value (mutref Maybe))) unit\n  (match value\n    ((Some x) (set! (deref x) (+ (deref x) 1)))\n    ((None) pass)))\n\n(defn main () unit\n  (let ((mut value Maybe (make Maybe (Some 41))))\n    (println (read-or (ref value) 0))\n    (increment (mutref value))\n    (println (read-or (ref value) 0))))\n",
+    );
+    let output = run_pth(&["run", source.to_str().unwrap(), "--json"], temp.path());
+    let json = json_stdout(&output);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert_eq!(json["stdout"], "41\n42\n");
+}

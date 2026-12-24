@@ -19,7 +19,7 @@ for f in examples/*.pth; do cargo run --quiet -- check "$f" >/dev/null || exit 1
 ## Invariants that matter
 
 - Do not weaken explicit type annotations, explicit `clone`, or the no-implicit-numeric-conversion rules without an explicit design decision.
-- rustc is the ownership/borrow authority. Do not implement ad hoc ownership guessing in the frontend.
+- rustc is the ownership/borrow authority. Do not implement ad hoc ownership guessing in the frontend; frontend mutability checks are only early place-shape validation.
 - Never expose raw generated-Rust text edits as Parenthium fixes without translating them into valid `.pth` surface syntax.
 - Source spans are part of the compiler contract. When adding typed AST nodes or codegen forms, preserve fine-grained spans for names, types, and expressions.
 - Backend fixes remain `manual-review` by default even when rustc says they are machine-applicable; ownership repairs can have real cost.
@@ -39,5 +39,6 @@ for f in examples/*.pth; do cargo run --quiet -- check "$f" >/dev/null || exit 1
 
 - macro provenance is coarse
 - formatter preserves only top-level/trailing comments, not inside-form comments
-- modules/generics/traits/closures are absent; enums exist but are concrete, flat-pattern-only, and not generic
+- modules/generics/traits/closures/explicit lifetimes are absent; enums support one-level reference matching but remain concrete, flat-pattern-only, and not generic
+- named struct/enum definitions intentionally reject stored references with `PTH2017` until lifetimes exist
 - `src/main.rs` contains most CLI orchestration and is due for modularization as the protocol grows

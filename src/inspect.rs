@@ -218,6 +218,33 @@ fn inspect_expr(
             inspect_expr(body, owner, scopes, inspection);
             scopes.pop();
         }
+        TypedExprKind::For {
+            binding,
+            mutable,
+            binding_type,
+            binding_span,
+            iterable,
+            body,
+        } => {
+            inspect_expr(iterable, owner, scopes, inspection);
+            scopes.push();
+            let id = format!("{}/for-local/{}@{}", owner, binding, binding_span.start);
+            inspection.definitions.push(DefinitionInfo {
+                id: id.clone(),
+                kind: if *mutable {
+                    "mutable-for-binding"
+                } else {
+                    "for-binding"
+                },
+                name: binding.clone(),
+                owner: Some(owner.to_owned()),
+                signature: Some(binding_type.to_string()),
+                span: *binding_span,
+            });
+            scopes.insert(binding.clone(), id);
+            inspect_expr(body, owner, scopes, inspection);
+            scopes.pop();
+        }
         TypedExprKind::Return(value) => {
             if let Some(value) = value {
                 inspect_expr(value, owner, scopes, inspection);
@@ -259,14 +286,7 @@ fn inspect_expr(
             inspect_expr(index, owner, scopes, inspection);
         }
         TypedExprKind::Push { vector, value } => {
-            inspection.references.push(ReferenceInfo {
-                kind: "write",
-                name: vector.clone(),
-                target: scopes.resolve(vector),
-                owner: owner.to_owned(),
-                ty: expression.ty.to_string(),
-                span: expression.span,
-            });
+            inspect_assignment_target(vector, owner, scopes, inspection);
             inspect_expr(value, owner, scopes, inspection);
         }
         TypedExprKind::Make { fields, .. } => {
@@ -364,6 +384,13 @@ fn inspect_assignment_target(
             span: target.span,
         }),
         TypedExprKind::Deref(inner) => inspect_expr(inner, owner, scopes, inspection),
+        TypedExprKind::Field { base, .. } => {
+            inspect_assignment_target(base, owner, scopes, inspection)
+        }
+        TypedExprKind::Index { vector, index } => {
+            inspect_assignment_target(vector, owner, scopes, inspection);
+            inspect_expr(index, owner, scopes, inspection);
+        }
         _ => inspect_expr(target, owner, scopes, inspection),
     }
 }
