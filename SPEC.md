@@ -11,7 +11,7 @@ Parenthium source is Unicode text tokenized as:
 - integer and floating-point literals
 - strings with conventional backslash escapes
 - booleans `true` and `false`
-- comments beginning with `;` in the lexer; comments parse; the formatter preserves top-level comments and trailing top-level comments, but rejects comments inside forms in v0
+- comments beginning with `;` in the lexer; comments parse; the formatter preserves comments in every position — top-level, trailing, and inside forms
 
 The canonical surface uses parentheses only.
 
@@ -529,4 +529,13 @@ Tools: `check`, `inspect`, `expand`, `run`, `patch`, `fmt`, `guide`. Every tool 
 
 ## Canonical formatting
 
-The formatter emits one canonical parentheses-only layout. It currently understands common special forms (`defn`, `defstruct`, `defenum`, `defmacro`, `let`, `if`, `while`, `for`, `do`, `match`). `fmt --write` preserves top-level and trailing comments but refuses comments inside forms rather than silently deleting or misplacing them in v0.
+The formatter emits one canonical parentheses-only layout. It currently understands common special forms (`defn`, `defstruct`, `defenum`, `defmacro`, `let`, `if`, `while`, `for`, `do`, `match`). `fmt --write` preserves comments in every position:
+
+- whole-line comments take their own line at the indentation of the position they precede
+- trailing comments append to the line they follow, and force the next item onto a fresh line
+- any list containing comments is multiline, because a flat line cannot hold them
+- comments in the final gap before a closing delimiter push the delimiter onto its own line, since nothing may follow a comment on its line
+- documented bindings keep the canonical `let` shape: `(let ((x i64 5)  ;; note` continues on following lines
+- comments between a special form's header items degrade that one form to generic layout; positions inside header items (parameter lists, conditions, bindings) keep the special shape
+
+Formatting is total: there is no position a comment can occupy that `fmt` rejects or drops.

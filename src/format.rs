@@ -54,19 +54,16 @@ pub fn format_program_with_comments(
     expressions: &[Expr],
     comments: &[Comment],
     source: &SourceFile,
-) -> Result<String, Span> {
-    for comment in comments {
-        if expressions.iter().any(|expression| {
-            comment.span.start >= expression.span.start && comment.span.start < expression.span.end
-        }) {
-            return Err(comment.span);
-        }
-    }
+) -> String {
     if comments.is_empty() {
-        return Ok(format_program(expressions));
+        return format_program(expressions);
     }
 
-    let mut consumed = vec![false; comments.len()];
+    let mut formatter = Formatter {
+        comments,
+        consumed: vec![false; comments.len()],
+    };
+
     let mut chunks = Vec::new();
     let mut previous_end = 0usize;
     let mut previous_end_line = 1usize;
@@ -79,7 +76,7 @@ pub fn format_program_with_comments(
         let mut chunk_lines = Vec::new();
 
         for (index, comment) in comments.iter().enumerate() {
-            if consumed[index]
+            if formatter.consumed[index]
                 || comment.span.start < previous_end
                 || comment.span.start >= expression.span.start
             {
@@ -90,13 +87,13 @@ pub fn format_program_with_comments(
                 continue;
             }
             chunk_lines.push(comment.text.trim_end().to_owned());
-            consumed[index] = true;
+            formatter.consumed[index] = true;
         }
 
-        let mut formatted_expression = format_expr(expression, 0);
+        let mut formatted_expression = formatter.format_expr(expression, 0);
         let expression_end_line = source.line_col(expression.span.end).0;
         for (index, comment) in comments.iter().enumerate() {
-            if consumed[index]
+            if formatter.consumed[index]
                 || comment.whole_line
                 || comment.span.start < expression.span.end
                 || comment.span.start >= next_start
@@ -106,7 +103,7 @@ pub fn format_program_with_comments(
             if source.line_col(comment.span.start).0 == expression_end_line {
                 formatted_expression.push_str("  ");
                 formatted_expression.push_str(comment.text.trim_end());
-                consumed[index] = true;
+                formatter.consumed[index] = true;
                 break;
             }
         }
@@ -119,7 +116,7 @@ pub fn format_program_with_comments(
     let remaining = comments
         .iter()
         .enumerate()
-        .filter(|(index, _)| !consumed[*index])
+        .filter(|(index, _)| !formatter.consumed[*index])
         .map(|(_, comment)| comment.text.trim_end().to_owned())
         .collect::<Vec<_>>();
     if !remaining.is_empty() {
@@ -130,7 +127,259 @@ pub fn format_program_with_comments(
     if !output.is_empty() {
         output.push('\n');
     }
-    Ok(output)
+    output
+}
+
+/// Comment-aware formatting state. Comments are consumed strictly in
+/// position order as the recursive layout reaches them: whole-line comments
+/// take their own line at the indentation of the position they precede,
+/// trailing comments append to the line they follow, and any list containing
+/// comments is forced multiline because a flat line cannot hold them.
+struct Formatter<'a> {
+    comments: &'a [Comment],
+    consumed: Vec<bool>,
+}
+
+impl Formatter<'_> {
+    /// Whether any unconsumed comment starts within `span`. Containment in a
+    /// node's span forces multiline layout all the way up, because the flat
+    /// rendering of an ancestor cannot represent the line breaks comments
+    /// require.
+    fn has_comments_in(&self, span: Span) -> bool {
+        self.comments.iter().enumerate().any(|(index, comment)| {
+            !self.consumed[index]
+                && comment.span.start >= span.start
+                && comment.span.start < span.end
+        })
+    }
+
+    /// Whether a comment falls strictly inside `list`'s own gaps rather than
+    /// inside one of its items. Only gap comments belong to this layout
+    /// level; item interiors are consumed by recursion.
+    fn gap_comments_before(&self, position: usize, span_start: usize) -> Vec<usize> {
+        self.comments
+            .iter()
+            .enumerate()
+            .filter(|(index, comment)| {
+                !self.consumed[*index]
+                    && comment.span.start >= span_start
+                    && comment.span.start < position
+            })
+            .map(|(index, _)| index)
+            .collect()
+    }
+
+    /// Emit the comments in one gap. Whole-line comments become their own
+    /// lines at `indent`; trailing comments append to the current last line.
+    /// Returns the text to splice before the next item, including leading
+    /// newline/indentation when the next item must start a fresh line.
+    fn render_gap(
+        &mut self,
+        output: &mut String,
+        gap: &[usize],
+        indent: usize,
+        force_break: &mut bool,
+    ) {
+        for &index in gap {
+            let comment = &self.comments[index];
+            self.consumed[index] = true;
+            if comment.whole_line {
+                output.push('\n');
+                output.push_str(&"  ".repeat(indent));
+                output.push_str(comment.text.trim_end());
+                *force_break = true;
+            } else {
+                output.push_str("  ");
+                output.push_str(comment.text.trim_end());
+                *force_break = true;
+            }
+        }
+    }
+
+    fn format_expr(&mut self, expression: &Expr, indent: usize) -> String {
+        if !self.has_comments_in(expression.span) {
+            return format_expr(expression, indent);
+        }
+        let ExprKind::List(items) = &expression.kind else {
+            return expression.flat();
+        };
+        if items.is_empty() {
+            // An empty list can still hold comments in its single interior
+            // gap; they force the delimiters apart like any other gap.
+            let mut force_break = false;
+            let gap = self.gap_comments_before(expression.span.end, expression.span.start + 1);
+            if gap.is_empty() {
+                return "()".to_owned();
+            }
+            let mut output = String::from("(");
+            self.render_gap(&mut output, &gap, indent + 1, &mut force_break);
+            output.push('\n');
+            output.push_str(&"  ".repeat(indent + 1));
+            output.push(')');
+            return output;
+        }
+        self.format_list(items, expression.span, indent)
+    }
+
+    /// Multiline layout with gap comments. Items are packed exactly as in
+    /// the comment-free generic layout, except that any comment forces the
+    /// following item onto a fresh line. Comments in the final gap before
+    /// the closing delimiter push the delimiter onto its own line, since
+    /// nothing may follow a comment on its line.
+    fn format_list(&mut self, items: &[Expr], span: Span, indent: usize) -> String {
+        // Special forms keep their canonical shape — a flat prefix with one
+        // body item per line — unless a comment lands inside the prefix
+        // region, in which case the generic layout handles it uniformly.
+        if let Some(body_start) = special_shape(items) {
+            // The prefix region ends where the last header item does; the
+            // gap between header and body belongs to the body layout, where
+            // a trailing comment correctly appends to the prefix line. Gap
+            // comments inside the prefix region itself have no layout
+            // positions in the flat join, so they alone force the generic
+            // fallback; comments inside prefix items are handled by
+            // recursion, letting documented bindings keep the special shape.
+            let prefix_region_end = items[body_start - 1].span.end;
+            let prefix_has_gap_comments = self
+                .gap_comments_before(prefix_region_end, span.start + 1)
+                .iter()
+                .any(|&index| {
+                    // Only true gaps count: comments inside prefix items are
+                    // handled when the items themselves are formatted.
+                    !items[..body_start].iter().any(|item| {
+                        self.comments[index].span.start >= item.span.start
+                            && self.comments[index].span.start < item.span.end
+                    })
+                });
+            if !prefix_has_gap_comments {
+                let prefix = items[..body_start]
+                    .iter()
+                    .map(|item| self.format_expr(item, indent + 1))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let first_line = prefix.split('\n').next().unwrap_or("");
+                if first_line.len() + indent * 2 < WIDTH {
+                    return self.format_special_layout(items, body_start, &prefix, span, indent);
+                }
+            }
+        }
+
+        let item_indent = indent + 1;
+        let mut output = String::new();
+        output.push('(');
+        let mut force_break = false;
+        let mut cursor = span.start + 1;
+
+        for (item_index, item) in items.iter().enumerate() {
+            let gap = self.gap_comments_before(item.span.start, cursor);
+            self.render_gap(&mut output, &gap, item_indent, &mut force_break);
+            let formatted = self.format_expr(item, item_indent);
+            if item_index == 0 && !force_break {
+                output.push_str(&formatted);
+                force_break = false;
+                cursor = item.span.end;
+                continue;
+            }
+            let last_line_len = output.rsplit('\n').next().unwrap_or("").len();
+            if !force_break
+                && !formatted.contains('\n')
+                && last_line_len + 1 + formatted.len() <= WIDTH
+            {
+                output.push(' ');
+                output.push_str(&formatted);
+            } else {
+                output.push('\n');
+                output.push_str(&"  ".repeat(item_indent));
+                output.push_str(&formatted);
+            }
+            force_break = false;
+            cursor = item.span.end;
+        }
+
+        let final_gap = self.gap_comments_before(span.end, cursor);
+        if final_gap.is_empty() {
+            output.push(')');
+        } else {
+            self.render_gap(&mut output, &final_gap, item_indent, &mut force_break);
+            output.push('\n');
+            output.push_str(&"  ".repeat(item_indent));
+            output.push(')');
+        }
+        output
+    }
+
+    /// Canonical special-form layout: the flat prefix on the first line,
+    /// then one body item per line, with gap comments preserving their
+    /// positions relative to the items they annotate.
+    fn format_special_layout(
+        &mut self,
+        items: &[Expr],
+        body_start: usize,
+        prefix: &str,
+        span: Span,
+        indent: usize,
+    ) -> String {
+        let item_indent = indent + 1;
+        let mut output = String::new();
+        output.push('(');
+        output.push_str(prefix);
+        let mut force_break = false;
+        let mut cursor = items[body_start - 1].span.end;
+
+        for item in &items[body_start..] {
+            let gap = self.gap_comments_before(item.span.start, cursor);
+            self.render_gap(&mut output, &gap, item_indent, &mut force_break);
+            let formatted = self.format_expr(item, item_indent);
+            output.push('\n');
+            output.push_str(&"  ".repeat(item_indent));
+            output.push_str(&formatted);
+            force_break = false;
+            cursor = item.span.end;
+        }
+
+        let final_gap = self.gap_comments_before(span.end, cursor);
+        if final_gap.is_empty() {
+            output.push(')');
+        } else {
+            self.render_gap(&mut output, &final_gap, item_indent, &mut force_break);
+            output.push('\n');
+            output.push_str(&"  ".repeat(item_indent));
+            output.push(')');
+        }
+        output
+    }
+}
+
+/// Where a special form's body items begin, mirroring the shapes the
+/// comment-free layout recognizes. The prefix is always the flat join of the
+/// items before the body.
+fn special_shape(items: &[Expr]) -> Option<usize> {
+    let head = items.first()?.as_symbol()?;
+    match head {
+        "defn" if items.len() >= 5 => {
+            let has_type_params = items
+                .get(2)
+                .and_then(Expr::as_list)
+                .is_some_and(|parameters| {
+                    !parameters.is_empty()
+                        && parameters
+                            .iter()
+                            .all(|parameter| parameter.as_symbol().is_some())
+                });
+            let param_index = if has_type_params { 3 } else { 2 };
+            let body_index = param_index + 2;
+            if items.len() > body_index {
+                Some(body_index)
+            } else {
+                None
+            }
+        }
+        "defstruct" | "defenum" if items.len() >= 2 => Some(2),
+        "defmacro" if items.len() == 4 => Some(3),
+        "if" if items.len() == 4 => Some(2),
+        "match" | "while" | "for" | "let" if items.len() >= 3 => Some(2),
+        "do" if items.len() > 2 => Some(1),
+        _ => None,
+    }
 }
 
 fn format_special(items: &[Expr], indent: usize) -> Option<String> {
@@ -312,6 +561,96 @@ mod tests {
             "(defn main () unit\n  (println \"hello\"))\n"
         );
     }
+    fn format_source(text: &str) -> String {
+        let source = SourceFile::new("x.pth", text);
+        let parsed = parse_source(&source);
+        format_program_with_comments(&parsed.expressions, &parsed.comments, &source)
+    }
+
+    #[test]
+    fn whole_line_comments_before_body_items_keep_special_shape() {
+        let formatted = format_source(
+            "(defn main () unit\n  ;; explain the step\n  (println \"one\")\n  (println \"two\"))\n",
+        );
+        assert_eq!(
+            formatted,
+            "(defn main () unit\n  ;; explain the step\n  (println \"one\")\n  (println \"two\"))\n"
+        );
+    }
+
+    #[test]
+    fn trailing_comments_attach_to_the_line_they_follow() {
+        let formatted = format_source(
+            "(defn main () unit\n  (println \"one\")  ;; first\n  (println \"two\"))\n",
+        );
+        assert_eq!(
+            formatted,
+            "(defn main () unit\n  (println \"one\")  ;; first\n  (println \"two\"))\n"
+        );
+    }
+
+    #[test]
+    fn final_gap_comments_push_the_closing_delimiter_down() {
+        let formatted = format_source("(defstruct Point\n  (x f64)  ;; x coordinate\n)\n");
+        assert_eq!(
+            formatted,
+            "(defstruct Point\n  (x f64)  ;; x coordinate\n  )\n"
+        );
+    }
+
+    #[test]
+    fn documented_bindings_keep_the_let_shape() {
+        let formatted = format_source(
+            "(defn main () unit\n  (let ((x i64 5)  ;; the binding\n        (y i64 10))\n    (println (+ x y))))\n",
+        );
+        assert_eq!(
+            formatted,
+            "(defn main () unit\n  (let ((x i64 5)  ;; the binding\n      (y i64 10))\n    (println (+ x y))))\n"
+        );
+    }
+
+    #[test]
+    fn comments_in_form_prefixes_degrade_to_generic_layout() {
+        let formatted = format_source("(defn ;; bizarre\n  main () unit\n  pass)\n");
+        assert!(formatted.contains(";; bizarre"), "{formatted}");
+        assert!(formatted.contains("main"), "{formatted}");
+    }
+
+    #[test]
+    fn comments_inside_nested_forms_force_multiline_outward() {
+        let formatted = format_source("(defn main () unit\n  (println (+ x ;; why\n    y)))\n");
+        assert!(formatted.contains(";; why"), "{formatted}");
+        assert!(formatted.contains('y'), "{formatted}");
+        // the println cannot stay flat because the interior comment breaks lines
+        assert!(formatted.contains('\n'), "{formatted}");
+    }
+
+    #[test]
+    fn formatting_with_comments_is_idempotent() {
+        let once = format_source(
+            "(defn main () unit\n  ;; entry\n  (let ((x i64 5)  ;; documented\n        (y i64 10))\n    (println (+ x y))  ;; trailing\n    ;; final\n    ))\n",
+        );
+        let twice = {
+            let source = SourceFile::new("x.pth", once.clone());
+            let parsed = parse_source(&source);
+            format_program_with_comments(&parsed.expressions, &parsed.comments, &source)
+        };
+        assert_eq!(once, twice);
+    }
+
+    #[test]
+    fn no_comment_is_lost_in_any_position() {
+        let input =
+            "(defn main () unit\n  ;; one\n  (println \"x\")  ;; two\n  ;; three\n  )\n;; footer\n";
+        let formatted = format_source(input);
+        for comment in [";; one", ";; two", ";; three", ";; footer"] {
+            assert!(
+                formatted.contains(comment),
+                "missing {comment} in {formatted}"
+            );
+        }
+    }
+
     #[test]
     fn preserves_top_level_and_trailing_comments() {
         let source = SourceFile::new(
@@ -320,20 +659,10 @@ mod tests {
         );
         let parsed = parse_source(&source);
         let formatted =
-            format_program_with_comments(&parsed.expressions, &parsed.comments, &source)
-                .expect("top-level comments format");
+            format_program_with_comments(&parsed.expressions, &parsed.comments, &source);
         assert_eq!(
             formatted,
             "; module docs\n(defn main () unit\n  (println \"hello\"))  ; trailing\n\n; footer\n"
-        );
-    }
-
-    #[test]
-    fn rejects_comments_inside_forms() {
-        let source = SourceFile::new("x.pth", "(defn main () unit\n  ; inside\n  pass)\n");
-        let parsed = parse_source(&source);
-        assert!(
-            format_program_with_comments(&parsed.expressions, &parsed.comments, &source).is_err()
         );
     }
 }

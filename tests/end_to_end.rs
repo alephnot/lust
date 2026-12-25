@@ -1794,3 +1794,49 @@ fn borrow_capture_into_storage_is_lifetime_checked() {
     );
     assert_eq!(json["stdout"], "15\n");
 }
+
+#[test]
+fn fmt_preserves_comments_inside_forms() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("commented.pth");
+    write(
+        &source,
+        "(defn main () unit\n  ;; explain the first step\n  (println \"one\")\n  (println \"two\")  ;; trailing note\n  )\n",
+    );
+    let output = run_pth(
+        &["fmt", source.to_str().unwrap(), "--write", "--json"],
+        temp.path(),
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let written = std::fs::read_to_string(&source).unwrap();
+    assert!(written.contains(";; explain the first step"), "{written}");
+    assert!(written.contains(";; trailing note"), "{written}");
+    // and the result is canonical and stable
+    let output = run_pth(&["fmt", source.to_str().unwrap(), "--json"], temp.path());
+    assert!(
+        output.status.success(),
+        "formatted output should be canonical: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    // the file still compiles and runs identically
+    let output = run_pth(&["run", source.to_str().unwrap(), "--json"], temp.path());
+    let json = json_stdout(&output);
+    assert_eq!(json["stdout"], "one\ntwo\n");
+}
+
+#[test]
+fn fmt_commented_closures_example_stays_canonical() {
+    let output = run_pth(
+        &["fmt", "examples/closures.pth", "--json"],
+        std::path::Path::new("."),
+    );
+    assert!(
+        output.status.success(),
+        "closures example with inside-form comments must be canonical: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}

@@ -58,11 +58,14 @@
   (println
     (fold (fn ((acc i64) (x i64)) (+ acc x)) 0
       (map (fn ((n i64)) (* n n)) (vector i64 1 2 3))))
+  ;; closure storage: a struct field callback prints 42
   (let ((h Handler (make Handler (name "double") (callback (fn ((x i64)) (* x 2))))))
     (println (describe (ref h)))
     (println ((field h callback) 21)))
+  ;; enum storage plus match extraction prints 105, then Noop identity
   (println (apply-action (make Action (Transform (fn ((n i64)) (+ n 100)))) 5))
   (println (apply-action (make Action (Noop)) 5))
+  ;; a heterogeneous vector of closures prints 2 then 10
   (let
     ((ops (vec (fn (i64) i64))
         (vector (fn (i64) i64) (fn ((x i64)) (+ x 1)) (fn ((x i64)) (* x 10)))))

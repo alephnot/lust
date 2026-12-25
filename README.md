@@ -156,7 +156,7 @@ Compilation speed inherits Rust compile times. The frontend itself is small, but
 - modules are single-directory, whole-program compilations; no nested module trees, separate compilation, or package manager yet
 - no user-defined traits or user-visible lifetime syntax yet; defn parameters of function type cannot escape into storage; generic inference is deliberately local
 - reading with `at` requires copyable element types; non-copy reads use `at-ref` plus explicit `clone`
-- formatter preserves top-level and trailing comments, but not comments inside forms yet
+- the formatter preserves comments in every position, with generic-layout degradation for comments between special-form header items
 - macro expansion is unhygienic and file-local (macros do not cross module boundaries); provenance is single-slot (one expansion context per node) rather than a full chain
 - “ultra fast” is a credible performance model, not yet a validated benchmark claim
 
@@ -196,8 +196,7 @@ for f in examples/*.pth; do cargo run --quiet -- check "$f" >/dev/null || exit 1
 
 Highest-value next steps:
 
-1. inside-form comment preservation in the formatter
-2. literal/or/guard patterns and explicit lifetimes
+1. literal/or/guard patterns and explicit lifetimes
 3. benchmark suite and compile-time latency measurements
 4. ownership inference layered above the explicit/rustc safety floor
 5. effects/capabilities for agent-safe automation

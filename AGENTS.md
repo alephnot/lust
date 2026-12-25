@@ -24,7 +24,7 @@ for f in examples/*.pth; do cargo run --quiet -- check "$f" >/dev/null || exit 1
 - Source spans are part of the compiler contract. When adding typed AST nodes or codegen forms, preserve fine-grained spans for names, types, and expressions.
 - Backend fixes remain `manual-review` by default even when rustc says they are machine-applicable; ownership repairs can have real cost.
 - `schemaVersion` changes require a compatibility decision. Consumers may rely on additive unknown-field tolerance.
-- `fmt --write` must not silently delete comments; inside-form comments are currently rejected rather than reordered.
+- `fmt --write` must not silently delete comments; inside-form comments are preserved positionally — whole-line comments take their own line, trailing comments append to the line they follow
 - Generated Rust in `target/pth` is an artifact; edit `.pth` sources or `src/codegen.rs`, never the generated output.
 
 ## Useful machine surfaces
@@ -38,7 +38,7 @@ for f in examples/*.pth; do cargo run --quiet -- check "$f" >/dev/null || exit 1
 ## Current implementation risks
 
 - macro provenance is single-slot and expansion is unhygienic; prelude template pieces are retargeted to invocation spans because synthetic `<prelude>` coordinates are meaningless in user files
-- formatter preserves only top-level/trailing comments, not inside-form comments
+- the formatter is total over comment positions; the one structural degradation is that comments between a special form's header items drop that form to generic layout
 - modules exist (single-directory, whole-program, circular imports tolerated) but macros are file-local and separate compilation is absent; user-defined traits and explicit lifetimes are absent; closures exist as annotated (fn ...) literals valid everywhere — defn boundaries emit impl Fn, storage positions box automatically (Box<dyn Fn>), and closure-taking closures/currying work; defn parameters of function type cannot enter storage; generics support type parameters on structs/enums/functions with local inference and trait bounds on function type parameters (Clone/Copy/PartialEq/Eq/PartialOrd/Ord/Display/Debug), but no user-defined traits or higher-kinded parameters
 - named struct/enum definitions intentionally reject direct reference-typed fields with `PTH2017` until lifetimes exist; references can instantiate generic type arguments when rustc can track them
 - direct nominal type recursion is rejected with `PTH2018`; recursion must cross vector indirection in v0

@@ -442,22 +442,9 @@ fn fmt_tool(arguments: &Map<String, Value>) -> Result<(Value, bool), String> {
         .iter()
         .any(|diagnostic| diagnostic.severity == Severity::Error)
     {
-        match format_program_with_comments(&parsed.expressions, &parsed.comments, &source) {
-            Ok(text) => formatted = text,
-            Err(span) => diagnostics.push(
-                parenthium::diagnostic::Diagnostic::error(
-                    "PTH6002",
-                    "comments inside forms cannot yet be preserved by canonical formatting",
-                    Some(span),
-                )
-                .help("move the comment outside the form or format the file manually"),
-            ),
-        }
+        formatted = format_program_with_comments(&parsed.expressions, &parsed.comments, &source);
         changed = formatted != source.text;
-        let format_supported = !diagnostics
-            .iter()
-            .any(|diagnostic| diagnostic.code == "PTH6002");
-        if format_supported && write {
+        if write {
             if let Err(error) = std::fs::write(file, &formatted) {
                 diagnostics.push(parenthium::diagnostic::Diagnostic::error(
                     "PTH0001",
@@ -465,7 +452,7 @@ fn fmt_tool(arguments: &Map<String, Value>) -> Result<(Value, bool), String> {
                     None,
                 ));
             }
-        } else if format_supported && changed {
+        } else if changed {
             diagnostics.push(
                 parenthium::diagnostic::Diagnostic::error(
                     "PTH6001",
