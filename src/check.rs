@@ -2408,6 +2408,11 @@ impl Checker {
                 ty: Type::Str,
                 span: expression.span,
             },
+            ExprKind::Char(value) => TypedExpr {
+                kind: TypedExprKind::Char(*value),
+                ty: Type::Char,
+                span: expression.span,
+            },
             ExprKind::Symbol(name) => {
                 if name == "pass" {
                     return TypedExpr {
@@ -2495,7 +2500,8 @@ impl Checker {
             "println" => self.check_print(expression, args, env, true),
             "lines" | "split" | "split-whitespace" | "join" | "trim" | "replace" | "contains"
             | "starts-with" | "ends-with" | "uppercase" | "lowercase" | "read-file"
-            | "write-file" | "file-exists?" | "args" | "exit" | "parse-int" | "int-parses?" => {
+            | "write-file" | "file-exists?" | "args" | "exit" | "parse-int" | "int-parses?"
+            | "chars" | "digit?" | "alphabetic?" | "whitespace?" => {
                 self.check_builtin(expression, head, args, env)
             }
             "assert" => self.check_assert(expression, args, env),
@@ -3841,16 +3847,29 @@ impl Checker {
         let Some(vector) = self.check_place(&args[0], env) else {
             return TypedExpr::error(expression.span);
         };
-        let Some(element_type) = vector_element_type(&vector.ty) else {
-            self.diagnostics.push(
-                Diagnostic::error(
-                    "LST3004",
-                    "push! requires a vector place or reference",
-                    Some(args[0].span),
-                )
-                .actual(vector.ty.to_string()),
-            );
-            return TypedExpr::error(expression.span);
+        // String places push chars, mirroring String::push exactly — the
+        // accumulation primitive for lexers, with no quadratic re-joining.
+        // str places are immutable static slices and can never push.
+        let stringy = match &vector.ty {
+            Type::String => true,
+            Type::Ref { inner, .. } => matches!(inner.as_ref(), Type::String),
+            _ => false,
+        };
+        let element_type = if stringy {
+            Type::Char
+        } else {
+            let Some(element_type) = vector_element_type(&vector.ty) else {
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        "LST3004",
+                        "push! requires a vector or string place",
+                        Some(args[0].span),
+                    )
+                    .actual(vector.ty.to_string()),
+                );
+                return TypedExpr::error(expression.span);
+            };
+            element_type
         };
         let mutable_access = match &vector.ty {
             Type::Ref { mutable: true, .. } => true,
@@ -3858,7 +3877,7 @@ impl Checker {
                 self.diagnostics.push(
                     Diagnostic::error(
                         "LST3005",
-                        "cannot push through a shared vector reference",
+                        "cannot push through a shared reference",
                         Some(args[0].span),
                     )
                     .help("use mutref at the original call site when mutation is intentional"),
@@ -3919,6 +3938,7 @@ impl Checker {
                 ty,
                 Type::Bool
                     | Type::Str
+                    | Type::Char
                     | Type::I8
                     | Type::I16
                     | Type::I32
@@ -4269,6 +4289,24 @@ impl Checker {
                 return Some(TypedPattern::Literal {
                     value: LiteralPatternValue::String(literal.clone()),
                     ty: Type::Str,
+                    span: pattern_expr.span,
+                });
+            }
+            crate::ast::ExprKind::Char(value) => {
+                if *expected_type != Type::Char && *expected_type != Type::Error {
+                    self.diagnostics.push(
+                        Diagnostic::error(
+                            "LST3004",
+                            "char literal pattern does not match the scrutinee type",
+                            Some(pattern_expr.span),
+                        )
+                        .expected(expected_type.to_string())
+                        .actual("char"),
+                    );
+                }
+                return Some(TypedPattern::Literal {
+                    value: LiteralPatternValue::Char(*value),
+                    ty: Type::Char,
                     span: pattern_expr.span,
                 });
             }
@@ -5012,6 +5050,10 @@ impl Checker {
             "write-file" => (WriteFile, 2),
             "file-exists?" => (FileExists, 1),
             "parse-int" => (ParseInt, 1),
+            "chars" => (Chars, 1),
+            "digit?" => (Digit, 1),
+            "alphabetic?" => (Alphabetic, 1),
+            "whitespace?" => (Whitespace, 1),
             "int-parses?" => (IntParses, 1),
             "args" => (Args, 0),
             "exit" => (Exit, 1),
@@ -5034,10 +5076,11 @@ impl Checker {
         for value in &mut checked {
             default_inference(value);
         }
-        // Every operand except join's vector and exit's code is string-ish.
+        // Every operand except join's vector and exit's code is string-ish;
+        // the classification predicates take chars instead.
         let string_positions: &[usize] = match op {
             Join => &[1],
-            Exit => &[],
+            Exit | Digit | Alphabetic | Whitespace => &[],
             _ => &(0..arity).collect::<Vec<_>>(),
         };
         for &position in string_positions {
@@ -5052,10 +5095,28 @@ impl Checker {
                 );
             }
         }
+        if matches!(op, Digit | Alphabetic | Whitespace) {
+            let operand = match &checked[0].ty {
+                Type::Ref { inner, .. } => inner.as_ref().clone(),
+                other => other.clone(),
+            };
+            if operand != Type::Char {
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        "LST3004",
+                        format!("{} requires a char operand", form),
+                        Some(args[0].span),
+                    )
+                    .actual(checked[0].ty.to_string()),
+                );
+            }
+        }
         let ty = match op {
             Lines | Split | SplitWhitespace => Type::Vec(Box::new(Type::String)),
+            Chars => Type::Vec(Box::new(Type::Char)),
             Join | Trim | Replace | Uppercase | Lowercase | ReadFile => Type::String,
-            Contains | StartsWith | EndsWith | FileExists | IntParses => Type::Bool,
+            Contains | StartsWith | EndsWith | FileExists | IntParses | Digit | Alphabetic
+            | Whitespace => Type::Bool,
             ParseInt => Type::I64,
             WriteFile | Exit => Type::Unit,
             Args => Type::Vec(Box::new(Type::String)),
@@ -5482,7 +5543,12 @@ impl Checker {
             && !unified.is_numeric()
             && !matches!(
                 unified,
-                Type::Str | Type::String | Type::InferInt | Type::InferFloat | Type::Error
+                Type::Str
+                    | Type::String
+                    | Type::Char
+                    | Type::InferInt
+                    | Type::InferFloat
+                    | Type::Error
             )
         {
             let (code, message, extra) = if contains_type_param(&unified) {
@@ -7008,6 +7074,7 @@ fn default_inference(expression: &mut TypedExpr) {
         TypedExprKind::Integer(_)
         | TypedExprKind::Float(_)
         | TypedExprKind::Bool(_)
+        | TypedExprKind::Char(_)
         | TypedExprKind::String(_)
         | TypedExprKind::Pass
         | TypedExprKind::Variable(_)

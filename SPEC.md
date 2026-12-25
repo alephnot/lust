@@ -273,6 +273,17 @@ String operations accept `str`, `string`, or a reference of either, and never co
 - `(lines s)` / `(split s sep)` — `(vec string)` of pieces
 - `(split-whitespace s)` — split on Unicode whitespace runs, skipping empty pieces — the tokenization primitive, mirroring `str::split_whitespace`
 - `(parse-int s)` — parse an integer, panicking with the input in the message on failure; `(int-parses? s)` is the validity pre-check for panic-free parsing decisions
+
+### Characters
+
+Strings are UTF-8 byte sequences, so character access is always explicit — never indexing, which Rust refuses because bytes are not characters:
+
+- `'a'` — char literals, including Unicode (`'é'`) and the escapes `'\\n'`, `'\\r'`, `'\\t'`, `'\\0'`, `'\\\\'`, `'\\''`; a char is a Unicode scalar value, mirroring Rust's `char`: copy, ordered, displayable
+- `(chars s)` — the character vector `(vec char)` of a string, collected eagerly; character positions are vector positions thereafter, with ordinary `at`/`len`/iteration
+- `(len s)` on a string remains the **byte** length — `len` of `(chars s)` is the character count; the distinction is deliberate and visible
+- `(digit? c)`, `(alphabetic? c)`, `(whitespace? c)` — classification, mirroring `char::is_ascii_digit` / `is_alphabetic` / `is_whitespace`
+- `(push! string-place c)` — append a char to an owned string place, mirroring `String::push`; the accumulation primitive for lexers, with the same mutability rules as vector `push!`
+- chars compare with `=` and ordering operators, print through `println`/`fmt`, and convert with `(string c)`; char literal patterns work in `match` — including or-patterns — and require a catch-all for exhaustiveness, as integer patterns do
 - `(join parts sep)` — concatenate a vector of strings with a separator
 - `(trim s)` — strip leading and trailing whitespace
 - `(replace s from to)` — replace all occurrences

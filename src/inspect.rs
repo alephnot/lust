@@ -676,6 +676,7 @@ fn inspect_expr(
         TypedExprKind::Integer(_)
         | TypedExprKind::Float(_)
         | TypedExprKind::Bool(_)
+        | TypedExprKind::Char(_)
         | TypedExprKind::String(_)
         | TypedExprKind::Pass
         | TypedExprKind::Break

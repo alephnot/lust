@@ -205,6 +205,7 @@ pub enum TypedPattern {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum LiteralPatternValue {
+    Char(char),
     Integer(String),
     String(String),
     Bool(bool),
@@ -303,6 +304,16 @@ pub enum BuiltinOp {
     Args,
     /// `(exit code)` — terminate the process.
     Exit,
+    /// `(chars s)` — the character vector of a string; explicit because
+    /// UTF-8 makes character access an operation, never an indexing.
+    /// Mirrors str::chars collected into an owned vector.
+    Chars,
+    /// `(digit? c)` — char classification, mirroring char::is_ascii_digit.
+    Digit,
+    /// `(alphabetic? c)` — mirroring char::is_alphabetic.
+    Alphabetic,
+    /// `(whitespace? c)` — mirroring char::is_whitespace.
+    Whitespace,
     /// `(parse-int s)` — parse an integer, panicking with the input in the
     /// message on failure, mirroring I/O panic semantics. Parsers that must
     /// tolerate non-numeric input guard with `int-parses?` first.
@@ -317,6 +328,8 @@ pub enum TypedExprKind {
     Integer(String),
     Float(String),
     Bool(bool),
+    /// A character literal.
+    Char(char),
     String(String),
     Pass,
     Variable(String),

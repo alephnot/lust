@@ -1,93 +1,181 @@
-;; sx — an s-expression parser and evaluator.
-;; reads a file of arithmetic s-expressions, evaluates each, prints results.
+;; sx — an s-expression parser and evaluator with string literals.
+;;
+;; A Lisp parsing Lisp: char-accurate lexing through (chars ...), typed
+;; tokens, a recursive parser over a cursor struct, and a typed evaluator.
+;; String literals require character-level scanning — whitespace splitting
+;; can never see that "hello world" is one token — which is exactly the
+;; pressure that shaped the char primitives.
+(defenum Tok
+  (Open)
+  (Close)
+  (Atom string)
+  (Str string))
+
+;; the AST
 (defenum Sx
   (Num i64)
   (Sym string)
+  (Str string)
   (List (vec Sx)))
 
+;; evaluation results
+(defenum Value
+  (Int i64)
+  (Text string))
+
 (defstruct Parser
-  (tokens (vec string))
+  (tokens (vec Tok))
   (pos i64))
 
-;; tokenize: space-pad the parens, split, drop empty pieces
-(defn tokenize ((text (ref string))) (vec string)
-  (split-whitespace (replace (replace text "(" " ( ") ")" " ) ")))
+;; char-accurate lexing: whitespace separates, parens are singleton tokens,
+;; double quotes enter string mode where everything accumulates literally
+(defn lex ((text (ref string))) (vec Tok)
+  (let
+    ((mut tokens (vec Tok) (vector Tok)) (mut current string (string ""))
+      (mut in-string bool false) (mut in-atom bool false) (mut escaped bool false))
+    (for ((c char) (chars text))
+      (if in-string
+        (if escaped
+          (do
+            (push! current (match c ('n' '\n') ('t' '\t') ('0' '\0') (_ c)))
+            (set! escaped false))
+          (if (= c '\\')
+            (set! escaped true)
+            (if (= c '"')
+              (do
+                (push! tokens (make Tok (Str current)))
+                (set! current (string ""))
+                (set! in-string false))
+              (push! current c))))
+        (if (= c '"')
+          (do
+            (when in-atom (push! tokens (make Tok (Atom current))) (set! current (string ""))
+              (set! in-atom false))
+            (set! in-string true))
+          (if (= c '(')
+            (do
+              (when in-atom (push! tokens (make Tok (Atom current))) (set! current (string ""))
+                (set! in-atom false))
+              (push! tokens (make Tok (Open))))
+            (if (= c ')')
+              (do
+                (when in-atom (push! tokens (make Tok (Atom current))) (set! current (string ""))
+                  (set! in-atom false))
+                (push! tokens (make Tok (Close))))
+              (if (whitespace? c)
+                (when in-atom (push! tokens (make Tok (Atom current))) (set! current (string ""))
+                  (set! in-atom false))
+                (do
+                  (push! current c)
+                  (set! in-atom true))))))))
+    (when in-string (panic "unclosed string literal"))
+    (when in-atom (push! tokens (make Tok (Atom current)))) tokens))
 
 ;; the current token, or a parse error at end of input
-(defn peek ((p (ref Parser))) (ref string)
+(defn peek ((p (ref Parser))) (ref Tok)
   (when (>= (field p pos) (as (len (field p tokens)) i64))
-    (panic "unexpected end of input — unclosed list?"))
+    (panic "unexpected end of input — unclosed list or string?"))
   (at-ref (field p tokens) (field p pos)))
 
 ;; parse one s-expression starting at the cursor
 (defn parse-sx ((p (mutref Parser))) Sx
-  (let ((tok string (clone (peek p))))
+  (let ((is-open bool (match (peek p) ((Open) true) (_ false))))
+    (if is-open
+      (do
+        (set! (field p pos) (+ (field p pos) 1))
+        (parse-list p))
+      (parse-atom p))))
+
+;; parse one atomic token
+(defn parse-atom ((p (mutref Parser))) Sx
+  (let ((tok Tok (clone (peek p))))
     (set! (field p pos) (+ (field p pos) 1))
-    (if (= tok "(")
-      (parse-list p)
-      (if (int-parses? tok)
-        (make Sx (Num (parse-int tok)))
-        (make Sx (Sym tok))))))
+    (match tok
+      ((Atom text)
+        (if (int-parses? text)
+          (make Sx (Num (parse-int text)))
+          (make Sx (Sym text))))
+      ((Str text) (make Sx (Str text)))
+      ((Open) (panic "unreachable: open handled by caller"))
+      ((Close) (panic "unexpected closing paren")))))
 
 ;; accumulate list children until the closing paren
 (defn parse-list ((p (mutref Parser))) Sx
   (let ((mut children (vec Sx) (vector Sx)))
-    (while (not (= (peek p) ")"))
+    (while (not (match (peek p) ((Close) true) (_ false)))
       (push! children (parse-sx p)))
     (set! (field p pos) (+ (field p pos) 1))
     (make Sx (List children))))
 
-;; evaluate: numbers are literal, lists apply the operator to arguments
-(defn eval-sx ((e (ref Sx))) i64
+;; evaluate: numbers and strings are literal, lists apply the operator
+(defn eval-sx ((e (ref Sx))) Value
   (match e
-    ((Num n) (deref n))
+    ((Num n) (make Value (Int (deref n))))
+    ((Str s) (make Value (Text (clone s))))
     ((Sym s) (panic (fmt "bare symbol in eval: {}" s)))
     ((List children)
       (match (at-ref children 0)
         ((Sym op) (eval-apply op children))
         (_ (panic "list head is not an operator"))))))
 
-;; arithmetic operators fold over the argument children
-(defn eval-apply ((op (ref string)) (children (ref (vec Sx)))) i64
+;; arithmetic folds over the argument children
+(defn eval-apply ((op (ref string)) (children (ref (vec Sx)))) Value
   (if (= op "+")
-    (fold-values children 0 (fn ((a i64) (b i64)) (+ a b)))
+    (make Value (Int (fold-values children 0 (fn ((a i64) (b i64)) (+ a b)))))
     (if (= op "*")
-      (fold-values children 1 (fn ((a i64) (b i64)) (* a b)))
+      (make Value (Int (fold-values children 1 (fn ((a i64) (b i64)) (* a b)))))
       (if (= op "-")
-        (eval-left-assoc children (fn ((a i64) (b i64)) (- a b)))
+        (make Value (Int (eval-left-assoc children (fn ((a i64) (b i64)) (- a b)))))
         (if (= op "/")
-          (eval-left-assoc children (fn ((a i64) (b i64)) (/ a b)))
-          (panic (fmt "unknown operator {}" op)))))))
+          (make Value (Int (eval-left-assoc children (fn ((a i64) (b i64)) (/ a b)))))
+          (if (= op "print")
+            (eval-print children)
+            (panic (fmt "unknown operator {}" op))))))))
 
-;; fold over children[1..] with the operator closure
+;; arithmetic requires integer values
+(defn expect-int ((v Value)) i64
+  (match v
+    ((Int n) n)
+    ((Text s) (panic (fmt "arithmetic on a string: {}" s)))))
+
 (defn fold-values ((children (ref (vec Sx))) (init i64) (f (fn (i64 i64) i64))) i64
   (let ((mut acc i64 init))
     (for ((i usize) (range 1 (len children)))
-      (set! acc (f acc (eval-sx (at-ref children i)))))
+      (set! acc (f acc (expect-int (eval-sx (at-ref children i))))))
     acc))
 
-;; subtraction and division fold left: (- 10 3 2) is 5, (/ 20 5 2) is 2
 (defn eval-left-assoc ((children (ref (vec Sx))) (f (fn (i64 i64) i64))) i64
-  (let ((mut acc i64 (eval-sx (at-ref children 1))))
+  (let ((mut acc i64 (expect-int (eval-sx (at-ref children 1)))))
     (for ((i usize) (range 2 (len children)))
-      (set! acc (f acc (eval-sx (at-ref children i)))))
+      (set! acc (f acc (expect-int (eval-sx (at-ref children i))))))
     acc))
 
-;; parse and evaluate every expression in the file as one token stream —
-;; expressions may span lines or share them
-(defn eval-file ((path (ref string))) unit
-  (let
-    ((text string (read-file path))
-      (mut parser Parser (make Parser (tokens (tokenize (ref text))) (pos 0))))
+;; print evaluates each argument, prints it, and returns the last one
+(defn eval-print ((children (ref (vec Sx)))) Value
+  (let ((mut result Value (make Value (Int 0))))
+    (for ((i usize) (range 1 (len children)))
+      (set! result (eval-sx (at-ref children i)))
+      (print-value (ref result)))
+    result))
+
+(defn print-value ((v (ref Value))) unit
+  (match v
+    ((Int n) (println n))
+    ((Text s) (println s))))
+
+;; parse and evaluate every expression in the file as one token stream
+(defn eval-text ((text (ref string))) unit
+  (let ((mut parser Parser (make Parser (tokens (lex text)) (pos 0))))
     (while (< (field parser pos) (as (len (field parser tokens)) i64))
-      (println (eval-sx (ref (parse-sx (mutref parser))))))))
+      (let ((_ Value (eval-sx (ref (parse-sx (mutref parser))))))
+        pass))))
 
 (defn main () unit
   (let ((argv (vec string) (args)))
     (if (< (len argv) 2)
-      ;; self-contained demo: embedded expressions through the same pipeline
-      (let ((demo string "(+ 1 2)\n(* 3 4)\n(+ 1 (* 2 3))\n(- 10 3 2)\n(/ 20 5 2)"))
-        (let ((mut parser Parser (make Parser (tokens (tokenize (ref demo))) (pos 0))))
-          (while (< (field parser pos) (as (len (field parser tokens)) i64))
-            (println (eval-sx (ref (parse-sx (mutref parser))))))))
-      (eval-file (at-ref argv 1)))))
+      (let
+        ((demo string
+            "(print (+ 1 2))\n(print (* 3 4))\n(print \"hello world\")\n(print \"nested:\" (+ 1\n  (* 2 3)))\n(print (- 10 3 2))\n(print (/ 20 5 2))\n(print \"escapes: \\t tabbed\\\"quoted\\\"\")"))
+        (eval-text (ref demo)))
+      (let ((text string (read-file (at-ref argv 1))))
+        (eval-text (ref text))))))

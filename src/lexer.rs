@@ -13,6 +13,9 @@ pub enum TokenKind {
     Close(char),
     Atom(String),
     String(String),
+    /// A character literal `'a'` — apostrophes are lexically available
+    /// because reader quote is not part of the syntax.
+    Char(char),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -67,7 +70,77 @@ pub fn lex(source: &str) -> (Vec<Token>, Vec<Diagnostic>, Vec<Comment>) {
                 });
                 index += 1;
             }
-            b'{' | b'}' | b'\'' | b'`' | b',' => {
+            b'\'' => {
+                // Char literals: exactly one character or escape sequence
+                // between apostrophes, mirroring Rust's char syntax. Scan
+                // ahead for the closing apostrophe; anything malformed falls
+                // out as a diagnostic and the opening byte is consumed alone.
+                let start = index;
+                index += 1;
+                let mut interior_end = None;
+                let mut scan = index;
+                while scan < bytes.len() {
+                    match bytes[scan] {
+                        b'\\' => {
+                            scan += 2;
+                        }
+                        b'\'' => {
+                            interior_end = Some(scan);
+                            break;
+                        }
+                        b'\n' => break,
+                        _ => scan += 1,
+                    }
+                }
+                if let Some(end) = interior_end {
+                    let interior = &source[index..end];
+                    let parsed = if let Some(escape) = interior.strip_prefix('\\') {
+                        match escape {
+                            "n" => Some('\n'),
+                            "r" => Some('\r'),
+                            "t" => Some('\t'),
+                            "0" => Some('\0'),
+                            "\\" => Some('\\'),
+                            "\'" => Some('\''),
+                            _ => None,
+                        }
+                    } else {
+                        let mut chars = interior.chars();
+                        match (chars.next(), chars.next()) {
+                            (Some(c), None) => Some(c),
+                            _ => None,
+                        }
+                    };
+                    match parsed {
+                        Some(c) => {
+                            tokens.push(Token {
+                                kind: TokenKind::Char(c),
+                                span: Span::new(start, end + 1),
+                            });
+                            index = end + 1;
+                        }
+                        None => {
+                            diagnostics.push(Diagnostic::error(
+                                "LST1009",
+                                format!("invalid character literal '{interior}'"),
+                                Some(Span::new(start, end + 1)),
+                            ).help("a char literal is exactly one character or one of the escapes \\n \\r \\t \\0 \\\\ \\' between apostrophes"));
+                            index = end + 1;
+                        }
+                    }
+                } else {
+                    diagnostics.push(
+                        Diagnostic::error(
+                            "LST1006",
+                            "unsupported reader character '\''",
+                            Some(Span::new(start, start + 1)),
+                        )
+                        .help("Lust uses explicit forms such as quasiquote/unquote; reader quote is not part of v0 syntax, and char literals need a closing apostrophe"),
+                    );
+                    index += 1;
+                }
+            }
+            b'{' | b'}' | b'`' | b',' => {
                 let span = Span::new(index, index + 1);
                 diagnostics.push(
                     Diagnostic::error(

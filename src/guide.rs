@@ -130,7 +130,7 @@ pub fn guide_json() -> Value {
             "boolean": ["and", "or", "not"],
             "numeric": ["sqrt"],
             "strings": {
-                "ops": ["(lines s)", "(split s sep)", "(split-whitespace s)", "(join parts sep)", "(trim s)", "(replace s from to)", "(contains s sub)", "(starts-with s prefix)", "(ends-with s suffix)", "(uppercase s)", "(lowercase s)", "(parse-int s)", "(int-parses? s)"],
+                "ops": ["(lines s)", "(split s sep)", "(split-whitespace s)", "(join parts sep)", "(trim s)", "(replace s from to)", "(contains s sub)", "(starts-with s prefix)", "(ends-with s suffix)", "(uppercase s)", "(lowercase s)", "(parse-int s)", "(int-parses? s)", "(chars s)", "(digit? c)", "(alphabetic? c)", "(whitespace? c)", "char literals: 'a' with escapes \\n \\t \\r \\0 \\\\ \\'", "(push! string-place c) appends a char, mirroring String::push"],
                 "contract": "operands accept str, string, or references of either and are never consumed; results are always owned because the language has no lifetimes to express borrowing"
             },
             "io": {

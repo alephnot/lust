@@ -19,6 +19,10 @@ pub struct TypeNameRef {
 pub enum Type {
     Unit,
     Bool,
+    /// A Unicode scalar value, mirroring Rust's char: copy, ordered,
+    /// displayable. Strings are UTF-8 byte sequences, so character access
+    /// is always explicit — never indexing, which Rust refuses.
+    Char,
     I8,
     I16,
     I32,
@@ -102,7 +106,7 @@ impl Type {
 
     pub fn is_copy(&self) -> bool {
         match self {
-            Type::Unit | Type::Bool | Type::Str => true,
+            Type::Unit | Type::Bool | Type::Char | Type::Str => true,
             Type::I8
             | Type::I16
             | Type::I32
@@ -151,6 +155,7 @@ impl Type {
         match self {
             Type::Unit => "()".to_owned(),
             Type::Bool => "bool".to_owned(),
+            Type::Char => "char".to_owned(),
             Type::I8 => "i8".to_owned(),
             Type::I16 => "i16".to_owned(),
             Type::I32 => "i32".to_owned(),
@@ -229,6 +234,7 @@ impl Type {
         match self {
             Type::Unit => "unit".to_owned(),
             Type::Bool => "bool".to_owned(),
+            Type::Char => "char".to_owned(),
             Type::I8 => "i8".to_owned(),
             Type::I16 => "i16".to_owned(),
             Type::I32 => "i32".to_owned(),
@@ -357,6 +363,7 @@ pub fn parse_type_with_refs(expr: &Expr, refs: &mut Vec<TypeNameRef>) -> Result<
         ExprKind::Symbol(name) => match name.as_str() {
             "unit" => Ok(Type::Unit),
             "bool" => Ok(Type::Bool),
+            "char" => Ok(Type::Char),
             "i8" => Ok(Type::I8),
             "i16" => Ok(Type::I16),
             "i32" => Ok(Type::I32),

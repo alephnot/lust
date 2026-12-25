@@ -606,6 +606,21 @@ impl Emitter {
                 self.emit_expr(&args[0]);
                 self.write("; __lust_input.trim().parse::<i64>().unwrap_or_else(|_| panic!(\"parse-int: invalid integer '{}'\", __lust_input)) }");
             }
+            Chars => {
+                self.write("(");
+                self.emit_expr(&args[0]);
+                self.write(").chars().collect::<Vec<char>>()");
+            }
+            Digit | Alphabetic | Whitespace => {
+                self.write("(");
+                self.emit_expr(&args[0]);
+                self.write(").");
+                self.write(match op {
+                    Digit => "is_ascii_digit()",
+                    Alphabetic => "is_alphabetic()",
+                    _ => "is_whitespace()",
+                });
+            }
             IntParses => {
                 self.write("(");
                 self.emit_expr(&args[0]);
@@ -636,6 +651,9 @@ impl Emitter {
                 self.write(")");
             }
             TypedExprKind::Bool(value) => self.write(if *value { "true" } else { "false" }),
+            TypedExprKind::Char(value) => {
+                self.write(&crate::codegen::emit_char_literal(*value));
+            }
             TypedExprKind::String(value) => self.write(&escape_string(value)),
             TypedExprKind::Pass => self.write("()"),
             TypedExprKind::Variable(name) => self.write(&rust_value_ident(name)),
@@ -1089,6 +1107,9 @@ impl Emitter {
                     self.write(&crate::ast::escape_string(literal))
                 }
                 crate::typed::LiteralPatternValue::Bool(value) => self.write(&value.to_string()),
+                crate::typed::LiteralPatternValue::Char(value) => {
+                    self.write(&crate::codegen::emit_char_literal(*value))
+                }
             },
             TypedPattern::Or { patterns, .. } => {
                 for (index, alternative) in patterns.iter().enumerate() {
@@ -1160,6 +1181,20 @@ impl Emitter {
         self.indent -= 1;
         self.write_indent();
         self.write("}");
+    }
+}
+
+/// Render a Rust char literal with correct escaping, mirroring the lexer's
+/// accepted escape set.
+pub fn emit_char_literal(value: char) -> String {
+    match value {
+        '\n' => "'\\n'".to_owned(),
+        '\r' => "'\\r'".to_owned(),
+        '\t' => "'\\t'".to_owned(),
+        '\0' => "'\\0'".to_owned(),
+        '\\' => "'\\\\'".to_owned(),
+        '\'' => "'\\''".to_owned(),
+        other => format!("'{other}'"),
     }
 }
 

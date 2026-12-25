@@ -22,6 +22,7 @@ pub enum ExprKind {
     Integer(String),
     Float(String),
     String(String),
+    Char(char),
     Bool(bool),
     Symbol(String),
     List(Vec<Expr>),
@@ -80,6 +81,7 @@ impl Expr {
         match &self.kind {
             ExprKind::Integer(value) | ExprKind::Float(value) => value.clone(),
             ExprKind::String(value) => escape_string(value),
+            ExprKind::Char(value) => escape_char(*value),
             ExprKind::Bool(value) => value.to_string(),
             ExprKind::Symbol(value) => value.clone(),
             ExprKind::List(items) => {
@@ -93,6 +95,19 @@ impl Expr {
 impl fmt::Display for Expr {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(&self.flat())
+    }
+}
+
+/// Render a char literal in canonical source form.
+pub fn escape_char(value: char) -> String {
+    match value {
+        '\n' => "'\\n'".to_owned(),
+        '\r' => "'\\r'".to_owned(),
+        '\t' => "'\\t'".to_owned(),
+        '\0' => "'\\0'".to_owned(),
+        '\\' => "'\\\\'".to_owned(),
+        '\'' => "'\\''".to_owned(),
+        other => format!("'{other}'"),
     }
 }
 

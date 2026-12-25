@@ -158,6 +158,10 @@ impl Parser<'_> {
                 self.index += 1;
                 Some(Expr::new(ExprKind::String(value), token.span))
             }
+            TokenKind::Char(value) => {
+                self.index += 1;
+                Some(Expr::new(ExprKind::Char(value), token.span))
+            }
         }
     }
 }

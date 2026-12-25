@@ -2711,7 +2711,8 @@ fn shared_ref_never_widens_to_mutable() {
 
 #[test]
 fn sx_evaluator_demo_and_file_mode() {
-    // the example parses and evaluates arithmetic s-expressions
+    // the example lexes char-accurately — string literals with internal
+    // spaces and escapes — then parses and evaluates the token stream
     let temp = tempfile::tempdir().unwrap();
     let example = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/sx.lust");
     let output = run_lust(&["run", example.to_str().unwrap(), "--json"], temp.path());
@@ -2721,13 +2722,16 @@ fn sx_evaluator_demo_and_file_mode() {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    assert_eq!(json["stdout"], "3\n12\n7\n5\n2\n");
-    // file mode: multiline expressions evaluate through the same pipeline
+    assert_eq!(
+        json["stdout"],
+        "3\n12\nhello world\nnested:\n7\n5\n2\nescapes: \t tabbed\"quoted\"\n"
+    );
+    // file mode: multiline expressions and string literals share one stream
     let fixture = temp.path().join("exprs.txt");
     write(
         &fixture,
-        "(+ 5 5) (* 2
-  (+ 1 2))
+        "(print (+ 5 5)) (print (* 2
+  (+ 1 2))) (print \"two words\")
 ",
     );
     let output = run_lust(
@@ -2741,5 +2745,165 @@ fn sx_evaluator_demo_and_file_mode() {
         temp.path(),
     );
     let json = json_stdout(&output);
-    assert_eq!(json["stdout"], "10\n6\n");
+    assert_eq!(json["stdout"], "10\n6\ntwo words\n");
+}
+
+#[test]
+fn char_literals_and_classification() {
+    let temp = tempfile::tempdir().unwrap();
+    let fixture = temp.path().join("chars.lust");
+    write(
+        &fixture,
+        "(defn main () unit
+  (println 'a')
+  (println '\u{00e9}')
+  (println (digit? '5'))
+  (println (digit? 'x'))
+  (println (alphabetic? '\u{00e9}'))
+  (println (whitespace? '\\t'))
+  (println (< 'a' 'z'))
+  (println (= 'q' 'q')))
+",
+    );
+    let output = run_lust(&["run", fixture.to_str().unwrap(), "--json"], temp.path());
+    let json = json_stdout(&output);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        json["stdout"],
+        "a\n\u{00e9}\ntrue\nfalse\ntrue\ntrue\ntrue\ntrue\n"
+    );
+}
+
+#[test]
+fn chars_len_counts_characters_while_string_len_counts_bytes() {
+    // the byte/char distinction is honest and deliberate: len on a string
+    // is the UTF-8 byte length, mirroring Rust; character counting goes
+    // through chars explicitly
+    let temp = tempfile::tempdir().unwrap();
+    let fixture = temp.path().join("width.lust");
+    write(
+        &fixture,
+        "(defn main () unit
+  (println (len \"\u{00e9}\"))
+  (println (len (chars \"\u{00e9}\"))))
+",
+    );
+    let output = run_lust(&["run", fixture.to_str().unwrap(), "--json"], temp.path());
+    let json = json_stdout(&output);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(json["stdout"], "2\n1\n");
+}
+
+#[test]
+fn push_into_strings_builds_text() {
+    let temp = tempfile::tempdir().unwrap();
+    let fixture = temp.path().join("build.lust");
+    write(
+        &fixture,
+        "(defn main () unit
+  (let ((mut s string (string \"\")))
+    (push! s 'h')
+    (push! s 'i')
+    (println s)
+    (println (len s))))
+",
+    );
+    let output = run_lust(&["run", fixture.to_str().unwrap(), "--json"], temp.path());
+    let json = json_stdout(&output);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(json["stdout"], "hi\n2\n");
+}
+
+#[test]
+fn char_literal_patterns_match_and_require_catch_all() {
+    let temp = tempfile::tempdir().unwrap();
+    let fixture = temp.path().join("classify.lust");
+    write(
+        &fixture,
+        "(defn classify ((c char)) string
+  (match c
+    ('0' \"zero\")
+    ((or 'a' 'e' 'i' 'o' 'u') \"vowel\")
+    (_ \"other\")))
+
+(defn main () unit
+  (println (classify '0'))
+  (println (classify 'e'))
+  (println (classify 'x')))
+",
+    );
+    let output = run_lust(&["run", fixture.to_str().unwrap(), "--json"], temp.path());
+    let json = json_stdout(&output);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(json["stdout"], "zero\nvowel\nother\n");
+    // char matches without a catch-all are non-exhaustive, as with integers
+    let bad = temp.path().join("partial.lust");
+    write(
+        &bad,
+        "(defn classify ((c char)) string
+  (match c
+    ('0' \"zero\")))
+
+(defn main () unit
+  (println (classify '0')))
+",
+    );
+    let output = run_lust(&["check", bad.to_str().unwrap(), "--json"], temp.path());
+    let json = json_stdout(&output);
+    assert!(!output.status.success());
+    assert!(json["diagnostics"].to_string().contains("LST3029"));
+}
+
+#[test]
+fn char_operand_type_errors_are_frontend() {
+    // classification is char-only, arithmetic refuses chars, malformed
+    // literals are lexer errors — none leak to rustc
+    let temp = tempfile::tempdir().unwrap();
+    let bad = temp.path().join("bad.lust");
+    write(
+        &bad,
+        "(defn main () unit
+  (println (digit? \"a\")))
+",
+    );
+    let output = run_lust(&["check", bad.to_str().unwrap(), "--json"], temp.path());
+    let json = json_stdout(&output);
+    assert!(!output.status.success());
+    assert!(json["diagnostics"].to_string().contains("LST3004"));
+    write(
+        &bad,
+        "(defn main () unit
+  (println (+ 'a' 1)))
+",
+    );
+    let output = run_lust(&["check", bad.to_str().unwrap(), "--json"], temp.path());
+    let json = json_stdout(&output);
+    assert!(!output.status.success());
+    assert!(json["diagnostics"].to_string().contains("LST3004"));
+    write(
+        &bad,
+        "(defn main () unit
+  (println 'ab'))
+",
+    );
+    let output = run_lust(&["check", bad.to_str().unwrap(), "--json"], temp.path());
+    let json = json_stdout(&output);
+    assert!(!output.status.success());
+    assert!(json["diagnostics"].to_string().contains("LST1009"));
 }
