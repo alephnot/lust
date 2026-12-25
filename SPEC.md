@@ -248,6 +248,7 @@ Current module limitations:
 - `(at-ref vector index)` — shared reference to an element
 - `(push! mutable-vector-place value)`
 - `(pop! mutable-vector-place)` — remove and return the last element; panics on empty, mirroring `at` out-of-bounds semantics
+- `(swap! mutable-vector-place index index)` — exchange two elements in place; the only way to reorder non-copy elements, mirroring `Vec::swap`
 - `(make Type (field value) ...)` for structs
 - `(make Enum (Variant value ...))` for enum construction
 - `(match enum-value-or-ref ((Variant pattern ...) body ...) ... (_ body ...))`
@@ -263,6 +264,29 @@ Current module limitations:
 - numeric `sqrt`
 - `(fn ((name Type) ...) body ...)` — a closure literal; `(fn move ((name Type) ...) body ...)` captures by move
 - `(f arg ...)` where `f` is any expression of `(fn ...)` type — a variable, field access, or closure literal
+
+### Strings
+
+String operations accept `str`, `string`, or a reference of either, and never consume their operands — emission is method-call style, which auto-borrows in Rust. Results are always owned because the language has no lifetimes to express borrowing results; the allocation cost is the deliberate price of the ownership model.
+
+- `(lines s)` / `(split s sep)` — `(vec string)` of pieces
+- `(join parts sep)` — concatenate a vector of strings with a separator
+- `(trim s)` — strip leading and trailing whitespace
+- `(replace s from to)` — replace all occurrences
+- `(contains s sub)`, `(starts-with s prefix)`, `(ends-with s suffix)` — bool tests
+- `(uppercase s)`, `(lowercase s)` — Unicode-aware case conversion
+
+### File and process I/O
+
+I/O failures panic with the path and the OS error, mirroring the panic semantics of indexing and `pop!`. A `Result`-returning design awaits a prelude type the language does not yet have; `(file-exists? path)` is the escape hatch for checking before reading.
+
+- `(read-file path)` — file contents as an owned string
+- `(write-file path contents)` — write (creating or truncating) the file
+- `(file-exists? path)` — bool
+- `(args)` — command-line arguments as `(vec string)`, program name at index 0, mirroring Rust's `env::args`. `pth run file.pth -- arg ...` forwards trailing arguments to the program
+- `(exit code)` — terminate the process with an integer status
+
+Comparisons inspect and never consume — Rust's operators borrow both operands — so reference/owned distinctions do not matter: one reference layer per side is peeled before the operand types unify, mirroring the reference transparency of field access. `(< (at-ref words i) pivot)` comparing a `(ref string)` against an owned `string` is the canonical use.
 
 `and`/`or` evaluate as Rust boolean operators; do not assume Scheme truthiness. Only `bool` is a condition.
 

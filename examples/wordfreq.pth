@@ -1,0 +1,65 @@
+;; wordfreq — count word frequencies in a text file.
+;; usage: wordfreq <path> — prints the 10 most frequent words.
+(defstruct Count
+  (word string)
+  (n i64))
+
+;; quicksort over a mutable string vector, inclusive range [lo, hi]
+(defn sort-words ((words (mutref (vec string))) (lo i64) (hi i64)) unit
+  (when (< lo hi)
+    (let ((pivot string (clone (at-ref words hi))) (mut store i64 lo) (mut i i64 lo))
+      (while (< i hi)
+        (when (< (at-ref words i) pivot) (swap! words i store) (set! store (+ store 1)))
+        (set! i (+ i 1)))
+      (swap! words store hi)
+      (sort-words words lo (- store 1))
+      (sort-words words (+ store 1) hi))))
+
+;; quicksort over Count structs by frequency, descending
+(defn sort-counts ((counts (mutref (vec Count))) (lo i64) (hi i64)) unit
+  (if (< lo hi)
+    (do
+      (let ((pivot i64 (field (at-ref counts hi) n)) (mut store i64 lo) (mut i i64 lo))
+        (while (< i hi)
+          (when (> (field (at-ref counts i) n) pivot) (swap! counts i store)
+            (set! store (+ store 1)))
+          (set! i (+ i 1)))
+        (swap! counts store hi)
+        (sort-counts counts lo (- store 1))
+        (sort-counts counts (+ store 1) hi)))
+    pass))
+
+;; split a line into whitespace-separated words, appended to out
+(defn collect-words ((line string) (out (mutref (vec string)))) unit
+  (for ((piece string) (split line " "))
+    (let ((word string (lowercase (trim piece))))
+      (when (> (len word) 0) (push! out word)))))
+
+(defn main () unit
+  (let ((argv (vec string) (args)))
+    (when (< (len argv) 2) (panic "usage: wordfreq <path>"))
+    (let ((path string (clone (at-ref argv 1))))
+      (if (not (file-exists? path))
+        (panic (fmt "no such file: {}" path))
+        pass)
+      (let ((text string (read-file path)) (mut words (vec string) (vector string)))
+        (for ((line string) (lines text))
+          (collect-words line (mutref words)))
+        (let ((word-count i64 (as (len words) i64)))
+          (sort-words (mutref words) 0 (- word-count 1)))
+        (let ((mut counts (vec Count) (vector Count)) (mut i i64 0))
+          (while (< i (as (len words) i64))
+            (let ((word string (clone (at-ref words i))) (mut n i64 1))
+              (set! i (+ i 1))
+              (while (and (< i (as (len words) i64)) (= (at-ref words i) word))
+                (set! n (+ n 1))
+                (set! i (+ i 1)))
+              (push! counts (make Count (word word) (n n)))))
+          (let ((entry-count i64 (as (len counts) i64)))
+            (sort-counts (mutref counts) 0 (- entry-count 1)))
+          (let ((mut shown i64 0) (mut j i64 0))
+            (while (and (< j (as (len counts) i64)) (< shown 10))
+              (let ((entry (ref Count) (at-ref counts j)))
+                (println (fmt "{} {}" (field entry n) (field entry word)))
+                (set! j (+ j 1))
+                (set! shown (+ shown 1))))))))))

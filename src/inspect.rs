@@ -596,6 +596,20 @@ fn inspect_expr(
             inspect_expr(left, owner, file, scopes, inspection);
             inspect_expr(right, owner, file, scopes, inspection);
         }
+        TypedExprKind::Builtin { args, .. } => {
+            for argument in args {
+                inspect_expr(argument, owner, file, scopes, inspection);
+            }
+        }
+        TypedExprKind::Swap {
+            vector,
+            first,
+            second,
+        } => {
+            inspect_expr(vector, owner, file, scopes, inspection);
+            inspect_expr(first, owner, file, scopes, inspection);
+            inspect_expr(second, owner, file, scopes, inspection);
+        }
         TypedExprKind::UnaryMinus(inner)
         | TypedExprKind::Not(inner)
         | TypedExprKind::Len(inner)

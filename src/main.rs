@@ -65,6 +65,9 @@ enum Commands {
         release: bool,
         #[arg(long)]
         json: bool,
+        /// Arguments passed to the program, given after --
+        #[arg(last = true)]
+        program_args: Vec<String>,
     },
     /// Check or apply canonical formatting
     Fmt {
@@ -143,7 +146,8 @@ fn main() -> ExitCode {
             file,
             release,
             json,
-        } => run_command(&file, release, json),
+            program_args,
+        } => run_command(&file, release, json, &program_args),
         Commands::Fmt {
             file,
             check,
@@ -345,7 +349,7 @@ fn build_command(file: &Path, output: Option<&Path>, release: bool, json_output:
     finish("build", file, &result, json_output, extra)
 }
 
-fn run_command(file: &Path, release: bool, json_output: bool) -> ExitCode {
+fn run_command(file: &Path, release: bool, json_output: bool, program_args: &[String]) -> ExitCode {
     let (result, binary, generated) = build_internal(file, None, release);
     let mut extra = Map::new();
     extra.insert("binary".to_owned(), json!(binary.display().to_string()));
@@ -357,7 +361,7 @@ fn run_command(file: &Path, release: bool, json_output: bool) -> ExitCode {
         return finish("run", file, &result, json_output, extra);
     }
     if json_output {
-        match Command::new(&binary).output() {
+        match Command::new(&binary).args(program_args).output() {
             Ok(output) => {
                 extra.insert("exitCode".to_owned(), json!(output.status.code()));
                 extra.insert(
@@ -379,7 +383,7 @@ fn run_command(file: &Path, release: bool, json_output: bool) -> ExitCode {
             }
         }
     } else {
-        match Command::new(&binary).status() {
+        match Command::new(&binary).args(program_args).status() {
             Ok(status) => ExitCode::from(status.code().unwrap_or(1) as u8),
             Err(error) => {
                 eprintln!("failed to execute {}: {}", binary.display(), error);

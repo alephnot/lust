@@ -2161,3 +2161,269 @@ fn vm_interpreter_computes_recursive_fibonacci() {
     assert_eq!(lines[lines.len() - 2], "55", "fib(10) result");
     assert_eq!(lines[lines.len() - 1], "1832", "step count");
 }
+
+#[test]
+fn string_operations_roundtrip() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("strings.pth");
+    write(
+        &source,
+        r#"(defn main () unit
+  (println (uppercase "hello"))
+  (println (lowercase "SHOUT"))
+  (println (trim "  pad  "))
+  (println (split "a,b,c" ","))
+  (println (join (vector string "x" "y") "-"))
+  (println (replace "aaa" "a" "b"))
+  (println (contains "hello world" "world"))
+  (println (starts-with "pre-x" "pre"))
+  (println (ends-with "x-post" "post"))
+  ;; owned receivers are never consumed: reuse after each operation
+  (let ((text string (string "reuse")))
+    (println (uppercase text))
+    (println (contains text "use"))
+    (println text)))
+"#,
+    );
+    let output = run_pth(&["run", source.to_str().unwrap(), "--json"], temp.path());
+    let json = json_stdout(&output);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        json["stdout"],
+        "HELLO\nshout\npad\n[\"a\", \"b\", \"c\"]\nx-y\nbbb\ntrue\ntrue\ntrue\nREUSE\ntrue\nreuse\n"
+    );
+}
+
+#[test]
+fn file_io_roundtrip_and_predicates() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("io.pth");
+    let target = temp.path().join("out.txt");
+    let program = r#"(defn main () unit
+  (write-file "TARGET" "file contents")
+  (println (read-file "TARGET"))
+  (println (file-exists? "TARGET"))
+  (println (file-exists? "missing-no-such-file.txt")))"#
+        .replace("TARGET", &target.display().to_string());
+    write(&source, &program);
+    let output = run_pth(&["run", source.to_str().unwrap(), "--json"], temp.path());
+    let json = json_stdout(&output);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(json["stdout"], "file contents\ntrue\nfalse\n");
+}
+
+#[test]
+fn missing_file_panics_with_path_and_os_error() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("missing.pth");
+    write(
+        &source,
+        "(defn main () unit
+  (println (read-file \"definitely-missing.txt\")))
+",
+    );
+    let output = run_pth(&["run", source.to_str().unwrap(), "--json"], temp.path());
+    let json = json_stdout(&output);
+    let stderr = json["stderr"].as_str().unwrap();
+    assert!(
+        stderr.contains("read-file 'definitely-missing.txt'"),
+        "panic names the path: {}",
+        stderr
+    );
+    assert!(
+        stderr.contains("No such file or directory"),
+        "panic carries the os error: {}",
+        stderr
+    );
+}
+
+#[test]
+fn program_args_forward_after_double_dash() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("args.pth");
+    write(
+        &source,
+        "(defn main () unit
+  (println (len (args)))
+  (println (at-ref (args) 1)))
+",
+    );
+    let output = run_pth(
+        &[
+            "run",
+            source.to_str().unwrap(),
+            "--json",
+            "--",
+            "first",
+            "second",
+        ],
+        temp.path(),
+    );
+    let json = json_stdout(&output);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(json["stdout"], "3\nfirst\n");
+}
+
+#[test]
+fn exit_code_propagates_and_halts() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("exit.pth");
+    write(
+        &source,
+        "(defn main () unit
+  (println \"before\")
+  (exit 3)
+  (println \"after\"))
+",
+    );
+    let output = run_pth(&["run", source.to_str().unwrap()], temp.path());
+    assert_eq!(output.status.code(), Some(3));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("before"));
+    assert!(!stdout.contains("after"));
+}
+
+#[test]
+fn swap_reorders_noncopy_elements() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("swap.pth");
+    write(
+        &source,
+        r#"(defn main () unit
+  (let ((mut words (vec string) (vector string "one" "two" "three")))
+    (swap! words 0 2)
+    (println words)))"#,
+    );
+    let output = run_pth(&["run", source.to_str().unwrap(), "--json"], temp.path());
+    let json = json_stdout(&output);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(json["stdout"], "[\"three\", \"two\", \"one\"]\n");
+}
+
+#[test]
+fn swap_through_shared_reference_refused() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("badswap.pth");
+    write(
+        &source,
+        r#"(defn inspect ((v (ref (vec i64)))) unit
+  (swap! v 0 1))
+
+(defn main () unit
+  (println "x"))"#,
+    );
+    let output = run_pth(&["check", source.to_str().unwrap(), "--json"], temp.path());
+    let json = json_stdout(&output);
+    let diagnostics = json["diagnostics"].as_array().unwrap();
+    assert!(
+        diagnostics.iter().any(|d| d["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("shared vector reference")),
+        "shared-ref swap refused: {}",
+        serde_json::to_string_pretty(&json).unwrap()
+    );
+}
+
+#[test]
+fn comparisons_peel_references() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("cmp.pth");
+    write(
+        &source,
+        r#"(defn contains-value ((T PartialEq)) ((items (vec T)) (target T)) bool
+  (let ((mut found bool false) (mut i i64 0))
+    (while (< i (as (len items) i64))
+      (when (= (at-ref items i) target)
+        (set! found true))
+      (set! i (+ i 1)))
+    found))
+
+(defn main () unit
+  (println (contains-value (vector i64 3 1 4) 1))
+  (println (contains-value (vector string "x" "y") (string "y")))
+  (let ((v (vec string) (vector string "a" "b")))
+    (println (= (at-ref v 0) (at-ref v 1)))
+    (println (< (at-ref v 0) (at-ref v 1))))
+  (let ((n i64 5))
+    (println (= (ref n) 5))))"#,
+    );
+    let output = run_pth(&["run", source.to_str().unwrap(), "--json"], temp.path());
+    let json = json_stdout(&output);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(json["stdout"], "true\ntrue\nfalse\ntrue\ntrue\n");
+}
+
+#[test]
+fn wordfreq_counts_a_fixture_correctly() {
+    let temp = tempfile::tempdir().unwrap();
+    let fixture = temp.path().join("input.txt");
+    write(&fixture, "the quick brown fox\nthe fox\nthe end\n");
+    let example = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/wordfreq.pth");
+    let output = run_pth(
+        &[
+            "run",
+            example.to_str().unwrap(),
+            "--json",
+            "--",
+            fixture.to_str().unwrap(),
+        ],
+        temp.path(),
+    );
+    let json = json_stdout(&output);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = json["stdout"].as_str().unwrap();
+    assert!(
+        stdout.contains("3 the"),
+        "the x3 leads the output: {}",
+        stdout
+    );
+    assert!(stdout.contains("2 fox"), "fox x2 present: {}", stdout);
+}
+
+#[test]
+fn string_op_type_errors_are_precise() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("badop.pth");
+    write(
+        &source,
+        "(defn main () unit
+  (println (trim 5)))
+",
+    );
+    let output = run_pth(&["check", source.to_str().unwrap(), "--json"], temp.path());
+    let json = json_stdout(&output);
+    let diagnostics = json["diagnostics"].as_array().unwrap();
+    assert!(
+        diagnostics.iter().any(|d| d["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("requires string operands")),
+        "type error precise: {}",
+        serde_json::to_string_pretty(&json).unwrap()
+    );
+}

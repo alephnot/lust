@@ -484,6 +484,122 @@ impl Emitter {
         }
     }
 
+    /// Emit a non-receiver string operand. Owned strings need an explicit
+    /// borrow at Pattern/AsRef/&str positions; str and reference operands
+    /// are already borrowed, and std's forwarding impls accept `&&str`
+    /// uniformly, so no other case needs adjustment.
+    fn emit_string_operand(&mut self, arg: &TypedExpr) {
+        if matches!(arg.ty, crate::types::Type::String) {
+            self.write("(&");
+            self.emit_expr(arg);
+            self.write(")");
+        } else {
+            self.emit_expr(arg);
+        }
+    }
+
+    /// Emit a standard-library builtin. String receivers emit as method
+    /// calls, which auto-borrow in Rust — operands are never consumed.
+    /// Results are always owned; the language has no lifetimes to express
+    /// borrowing results. I/O operations bind the path into a temporary so
+    /// it evaluates once and can appear in the panic message, mirroring
+    /// the panic semantics of indexing and `pop!`.
+    fn emit_builtin(&mut self, op: crate::typed::BuiltinOp, args: &[TypedExpr]) {
+        use crate::typed::BuiltinOp::*;
+        match op {
+            Lines | Split => {
+                self.write("(");
+                self.emit_expr(&args[0]);
+                self.write(").");
+                if op == Split {
+                    self.write("split(");
+                    self.emit_string_operand(&args[1]);
+                    self.write(")");
+                } else {
+                    self.write("lines()");
+                }
+                self.write(".map(|piece| piece.to_string()).collect::<Vec<String>>()");
+            }
+            Join => {
+                self.write("(");
+                self.emit_expr(&args[0]);
+                self.write(").join(");
+                self.emit_string_operand(&args[1]);
+                self.write(")");
+            }
+            Trim => {
+                self.write("(");
+                self.emit_expr(&args[0]);
+                self.write(").trim().to_string()");
+            }
+            Replace => {
+                self.write("(");
+                self.emit_expr(&args[0]);
+                self.write(").replace(");
+                self.emit_string_operand(&args[1]);
+                self.write(", ");
+                self.emit_string_operand(&args[2]);
+                self.write(")");
+            }
+            Contains | StartsWith | EndsWith => {
+                self.write("(");
+                self.emit_expr(&args[0]);
+                self.write(").");
+                self.write(match op {
+                    Contains => "contains(",
+                    StartsWith => "starts_with(",
+                    _ => "ends_with(",
+                });
+                self.emit_string_operand(&args[1]);
+                self.write(")");
+            }
+            Uppercase => {
+                self.write("(");
+                self.emit_expr(&args[0]);
+                self.write(").to_uppercase()");
+            }
+            Lowercase => {
+                self.write("(");
+                self.emit_expr(&args[0]);
+                self.write(").to_lowercase()");
+            }
+            ReadFile | WriteFile => {
+                let form = if op == ReadFile {
+                    "read-file"
+                } else {
+                    "write-file"
+                };
+                self.write("{ let __pth_path = ");
+                self.emit_expr(&args[0]);
+                self.write("; ");
+                if op == ReadFile {
+                    self.write("std::fs::read_to_string(&__pth_path)");
+                } else {
+                    self.write("std::fs::write(&__pth_path, ");
+                    self.emit_string_operand(&args[1]);
+                    self.write(")");
+                }
+                self.write(&format!(
+                    ".unwrap_or_else(|__pth_err| panic!(\"{} '{{}}': {{}}\", __pth_path, __pth_err)) }}",
+                    form
+                ));
+            }
+            FileExists => {
+                self.write("std::path::Path::new(");
+                self.emit_string_operand(&args[0]);
+                self.write(").exists()");
+            }
+            Args => {
+                self.write("std::env::args().collect::<Vec<String>>()");
+            }
+            Exit => {
+                self.write("std::process::exit((");
+                self.emit_expr(&args[0]);
+                self.write(") as i32)");
+            }
+        }
+    }
+
     fn emit_expr(&mut self, expression: &TypedExpr) {
         let start = self.position();
         match &expression.kind {
@@ -640,8 +756,31 @@ impl Emitter {
                 self.write(")");
             }
             TypedExprKind::Binary { op, left, right } => {
+                // Comparison operands that are references emit dereferenced:
+                // the checker peels reference layers when unifying comparison
+                // types because operators borrow rather than consume, and
+                // `(*r)` turns the reference back into the corresponding
+                // place so both sides are homogeneous for rustc.
+                let comparison = matches!(
+                    op,
+                    BinaryOp::Eq
+                        | BinaryOp::Ne
+                        | BinaryOp::Lt
+                        | BinaryOp::Le
+                        | BinaryOp::Gt
+                        | BinaryOp::Ge
+                );
+                let emit_operand = |emitter: &mut Self, operand: &TypedExpr| {
+                    if comparison && matches!(operand.ty, crate::types::Type::Ref { .. }) {
+                        emitter.write("(*");
+                        emitter.emit_expr(operand);
+                        emitter.write(")");
+                    } else {
+                        emitter.emit_expr(operand);
+                    }
+                };
                 self.write("(");
-                self.emit_expr(left);
+                emit_operand(self, left);
                 self.write(match op {
                     BinaryOp::Add => " + ",
                     BinaryOp::Sub => " - ",
@@ -657,7 +796,7 @@ impl Emitter {
                     BinaryOp::And => " && ",
                     BinaryOp::Or => " || ",
                 });
-                self.emit_expr(right);
+                emit_operand(self, right);
                 self.write(")");
             }
             TypedExprKind::UnaryMinus(inner) => {
@@ -727,6 +866,20 @@ impl Emitter {
                 self.write("(");
                 self.emit_expr(vector);
                 self.write(").pop().expect(\"pop! on empty vector\")");
+            }
+            TypedExprKind::Builtin { op, args } => self.emit_builtin(*op, args),
+            TypedExprKind::Swap {
+                vector,
+                first,
+                second,
+            } => {
+                self.write("(");
+                self.emit_expr(vector);
+                self.write(").swap(");
+                self.emit_expr(first);
+                self.write(", ");
+                self.emit_expr(second);
+                self.write(")");
             }
             TypedExprKind::Make {
                 struct_name,

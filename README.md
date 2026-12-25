@@ -28,6 +28,7 @@ The examples in `examples/` compile and run. Implemented language features inclu
 - trait bounds on function type parameters: `(defn same ((T PartialEq)) ...)`, with structural capability propagation and instantiation-site validation
 - user-defined traits with static dispatch: `(deftrait Measurable (area ((value (ref Self))) f64))`, per-type impls, generic functions bounded by user traits, and transactional cross-file method rename
 - ergonomic coercions at mechanical boundaries: any integer type indexes vectors (widening to usize), and `str` coerces into `string` positions — both validated by dogfooding a stack-machine VM written in the language (`examples/vm.pth`)
+- standard-library surface for real programs: string manipulation (`lines`, `split`, `join`, `trim`, `replace`, `contains`, `starts-with`, `ends-with`, `uppercase`, `lowercase`) that never consumes its operands, file and process I/O (`read-file`, `write-file`, `file-exists?`, `args`, `exit`) with panic-on-failure semantics, and `swap!` for reordering non-copy vector elements — validated by `examples/wordfreq.pth`, a word-frequency counter with hand-written quicksort
 - closures: `(fn ((x i64)) (+ x 1))` literals with lexical captures, `(fn (T ...) R)` types in parameter/return position, optional `(fn move ...)` capture, and user-definable higher-order generics like `map` and `fold`
 - canonical formatting
 - native binaries through `rustc`

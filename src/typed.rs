@@ -261,6 +261,46 @@ pub enum BinaryOp {
     Or,
 }
 
+/// Standard-library operations surfaced as builtin forms. String
+/// operations never consume their receiver (emission is method-call style,
+/// which auto-borrows in Rust) and always return owned data, because the
+/// language has no lifetimes to express borrowing results.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BuiltinOp {
+    /// `(lines s)` — split into lines, owned results.
+    Lines,
+    /// `(split s sep)` — split on a separator, owned results.
+    Split,
+    /// `(join parts sep)` — concatenate with a separator.
+    Join,
+    /// `(trim s)` — strip leading and trailing whitespace.
+    Trim,
+    /// `(replace s from to)` — replace all occurrences.
+    Replace,
+    /// `(contains s sub)` — substring test.
+    Contains,
+    /// `(starts-with s prefix)`.
+    StartsWith,
+    /// `(ends-with s suffix)`.
+    EndsWith,
+    /// `(uppercase s)`.
+    Uppercase,
+    /// `(lowercase s)`.
+    Lowercase,
+    /// `(read-file path)` — file contents; panics on failure, mirroring
+    /// indexing panic semantics.
+    ReadFile,
+    /// `(write-file path contents)` — panics on failure.
+    WriteFile,
+    /// `(file-exists? path)` — the escape hatch for checking before reading.
+    FileExists,
+    /// `(args)` — command-line arguments including the program name at
+    /// index 0, mirroring Rust's env::args.
+    Args,
+    /// `(exit code)` — terminate the process.
+    Exit,
+}
+
 #[derive(Clone, Debug)]
 pub enum TypedExprKind {
     Integer(String),
@@ -334,6 +374,24 @@ pub enum TypedExprKind {
     /// empty, mirroring `at` out-of-bounds semantics.
     Pop {
         vector: Box<TypedExpr>,
+    },
+    /// A standard-library operation with no user-level equivalent: string
+    /// manipulation or file/process I/O. These operations cannot be
+    /// user-defined functions because they are polymorphic over str,
+    /// string, and references of either; checking validates arity and
+    /// operand types per operation.
+    Builtin {
+        op: BuiltinOp,
+        args: Vec<TypedExpr>,
+    },
+    /// Exchange two elements of a vector place in place. This is the only
+    /// way to reorder non-copy elements — reading them out is refused
+    /// because they cannot move out of the vector — and it mirrors
+    /// Vec::swap exactly, including the index-coercion boundary.
+    Swap {
+        vector: Box<TypedExpr>,
+        first: Box<TypedExpr>,
+        second: Box<TypedExpr>,
     },
     /// Widen an integer expression to usize at an index boundary. Vector
     /// indexing is usize in Rust while the language's numeric default is

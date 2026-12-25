@@ -2480,6 +2480,7 @@ impl Checker {
             "len" => self.check_len(expression, args, env),
             "push!" => self.check_push(expression, args, env),
             "pop!" => self.check_pop(expression, args, env),
+            "swap!" => self.check_swap(expression, args, env),
             "make" => self.check_make(expression, args, env),
             "match" => self.check_match(expression, args, env, expected),
             "field" => self.check_field(expression, args, env),
@@ -2491,6 +2492,9 @@ impl Checker {
             "fmt" => self.check_format(expression, args, env),
             "print" => self.check_print(expression, args, env, false),
             "println" => self.check_print(expression, args, env, true),
+            "lines" | "split" | "join" | "trim" | "replace" | "contains" | "starts-with"
+            | "ends-with" | "uppercase" | "lowercase" | "read-file" | "write-file"
+            | "file-exists?" | "args" | "exit" => self.check_builtin(expression, head, args, env),
             "assert" => self.check_assert(expression, args, env),
             "panic" => self.check_panic(expression, args, env),
             "sqrt" => self.check_sqrt(expression, args, env, expected),
@@ -3633,6 +3637,95 @@ impl Checker {
         TypedExpr {
             kind: TypedExprKind::Len(Box::new(value)),
             ty: Type::Usize,
+            span: expression.span,
+        }
+    }
+
+    /// Check an integer operand at an index position: any concrete integer
+    /// type widens mechanically to usize, mirroring vector indexing.
+    fn check_index_operand(&mut self, arg: &Expr, env: &mut Env) -> TypedExpr {
+        let mut index = self.check_expr(arg, env, Some(&Type::Usize));
+        default_inference(&mut index);
+        let integer_index = matches!(
+            index.ty,
+            Type::I8
+                | Type::I16
+                | Type::I32
+                | Type::I64
+                | Type::I128
+                | Type::Isize
+                | Type::U8
+                | Type::U16
+                | Type::U32
+                | Type::U64
+                | Type::U128
+        );
+        if integer_index {
+            return TypedExpr {
+                kind: TypedExprKind::IndexCoerce {
+                    expr: Box::new(index),
+                },
+                ty: Type::Usize,
+                span: arg.span,
+            };
+        }
+        unify_or_report(
+            &mut self.diagnostics,
+            &index.ty,
+            &Type::Usize,
+            arg.span,
+            "vector index",
+        );
+        force_type(&mut index, &Type::Usize);
+        default_inference(&mut index);
+        index
+    }
+
+    fn check_swap(&mut self, expression: &Expr, args: &[Expr], env: &mut Env) -> TypedExpr {
+        if args.len() != 3 {
+            return self.arity_error(expression, "swap!", 3, args.len());
+        }
+        let Some(vector) = self.check_place(&args[0], env) else {
+            return TypedExpr::error(expression.span);
+        };
+        if vector_element_type(&vector.ty).is_none() {
+            self.diagnostics.push(
+                Diagnostic::error(
+                    "PTH3004",
+                    "swap! requires a vector place or reference",
+                    Some(args[0].span),
+                )
+                .actual(vector.ty.to_string()),
+            );
+            return TypedExpr::error(expression.span);
+        }
+        let mutable_access = match &vector.ty {
+            Type::Ref { mutable: true, .. } => true,
+            Type::Ref { mutable: false, .. } => {
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        "PTH3005",
+                        "cannot swap through a shared vector reference",
+                        Some(args[0].span),
+                    )
+                    .help("use mutref at the original call site when mutation is intentional"),
+                );
+                false
+            }
+            _ => self.validate_mutable_place(&vector, env),
+        };
+        if !mutable_access {
+            return TypedExpr::error(expression.span);
+        }
+        let first = self.check_index_operand(&args[1], env);
+        let second = self.check_index_operand(&args[2], env);
+        TypedExpr {
+            kind: TypedExprKind::Swap {
+                vector: Box::new(vector),
+                first: Box::new(first),
+                second: Box::new(second),
+            },
+            ty: Type::Unit,
             span: expression.span,
         }
     }
@@ -4831,6 +4924,137 @@ impl Checker {
         }
     }
 
+    /// Check a standard-library builtin form. All string operations accept
+    /// str, string, or a reference of either — emission is method-call
+    /// style, which auto-borrows in Rust, so receivers are never consumed.
+    /// Results are always owned because the language has no lifetimes to
+    /// express borrowing results.
+    fn check_builtin(
+        &mut self,
+        expression: &Expr,
+        form: &str,
+        args: &[Expr],
+        env: &mut Env,
+    ) -> TypedExpr {
+        use crate::typed::BuiltinOp::*;
+        let (op, arity): (crate::typed::BuiltinOp, usize) = match form {
+            "lines" => (Lines, 1),
+            "split" => (Split, 2),
+            "join" => (Join, 2),
+            "trim" => (Trim, 1),
+            "replace" => (Replace, 3),
+            "contains" => (Contains, 2),
+            "starts-with" => (StartsWith, 2),
+            "ends-with" => (EndsWith, 2),
+            "uppercase" => (Uppercase, 1),
+            "lowercase" => (Lowercase, 1),
+            "read-file" => (ReadFile, 1),
+            "write-file" => (WriteFile, 2),
+            "file-exists?" => (FileExists, 1),
+            "args" => (Args, 0),
+            "exit" => (Exit, 1),
+            _ => unreachable!("dispatch guarantees a builtin form"),
+        };
+        if args.len() != arity {
+            return self.arity_error(expression, form, arity, args.len());
+        }
+        let stringish = |ty: &Type| {
+            let base = match ty {
+                Type::Ref { inner, .. } => inner.as_ref(),
+                other => other,
+            };
+            matches!(base, Type::Str | Type::String)
+        };
+        let mut checked: Vec<TypedExpr> = Vec::new();
+        for arg in args {
+            checked.push(self.check_expr(arg, env, None));
+        }
+        for value in &mut checked {
+            default_inference(value);
+        }
+        // Every operand except join's vector and exit's code is string-ish.
+        let string_positions: &[usize] = match op {
+            Join => &[1],
+            Exit => &[],
+            _ => &(0..arity).collect::<Vec<_>>(),
+        };
+        for &position in string_positions {
+            if !stringish(&checked[position].ty) {
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        "PTH3004",
+                        format!("{} requires string operands", form),
+                        Some(args[position].span),
+                    )
+                    .actual(checked[position].ty.to_string()),
+                );
+            }
+        }
+        let ty = match op {
+            Lines | Split => Type::Vec(Box::new(Type::String)),
+            Join | Trim | Replace | Uppercase | Lowercase | ReadFile => Type::String,
+            Contains | StartsWith | EndsWith | FileExists => Type::Bool,
+            WriteFile | Exit => Type::Unit,
+            Args => Type::Vec(Box::new(Type::String)),
+        };
+        if op == Join {
+            let parts = &checked[0];
+            let valid = match &parts.ty {
+                Type::Vec(element) => {
+                    matches!(element.as_ref(), Type::Str | Type::String)
+                }
+                Type::Ref { inner, .. } => match inner.as_ref() {
+                    Type::Vec(element) => {
+                        matches!(element.as_ref(), Type::Str | Type::String)
+                    }
+                    _ => false,
+                },
+                _ => false,
+            };
+            if !valid {
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        "PTH3004",
+                        "join requires a vector of strings",
+                        Some(args[0].span),
+                    )
+                    .actual(parts.ty.to_string()),
+                );
+            }
+        }
+        if op == Exit
+            && !matches!(
+                checked[0].ty,
+                Type::I64
+                    | Type::I32
+                    | Type::I8
+                    | Type::I16
+                    | Type::I128
+                    | Type::Isize
+                    | Type::U8
+                    | Type::U16
+                    | Type::U32
+                    | Type::U64
+                    | Type::U128
+                    | Type::Usize
+            )
+        {
+            self.diagnostics.push(
+                Diagnostic::error(
+                    "PTH3004",
+                    "exit requires an integer status code",
+                    Some(args[0].span),
+                )
+                .actual(checked[0].ty.to_string()),
+            );
+        }
+        TypedExpr {
+            kind: TypedExprKind::Builtin { op, args: checked },
+            ty,
+            span: expression.span,
+        }
+    }
+
     fn check_print(
         &mut self,
         expression: &Expr,
@@ -5151,7 +5375,16 @@ impl Checker {
         }
         let mut left = self.check_expr(&args[0], env, None);
         let mut right = self.check_expr(&args[1], env, None);
-        let unified = match unify(&left.ty, &right.ty) {
+        // Comparisons inspect and never consume — Rust's operators borrow
+        // both operands — so reference/owned distinctions do not matter
+        // semantically here. Peel one reference layer per side before
+        // unifying, mirroring the reference transparency of field access;
+        // emission dereferences reference operands back to places.
+        let comparison_type = |ty: &Type| match ty {
+            Type::Ref { inner, .. } => inner.as_ref().clone(),
+            other => other.clone(),
+        };
+        let unified = match unify(&comparison_type(&left.ty), &comparison_type(&right.ty)) {
             Some(ty) => ty,
             None => {
                 self.diagnostics.push(
@@ -6773,6 +7006,20 @@ fn default_inference(expression: &mut TypedExpr) {
         }
         TypedExprKind::Pop { vector } => {
             default_inference(vector);
+        }
+        TypedExprKind::Builtin { args, .. } => {
+            for argument in args {
+                default_inference(argument);
+            }
+        }
+        TypedExprKind::Swap {
+            vector,
+            first,
+            second,
+        } => {
+            default_inference(vector);
+            default_inference(first);
+            default_inference(second);
         }
         TypedExprKind::IndexCoerce { expr } => {
             default_inference(expr);

@@ -27,6 +27,8 @@ for f in examples/*.pth; do cargo run --quiet -- check "$f" >/dev/null || exit 1
 - `schemaVersion` changes require a compatibility decision. Consumers may rely on additive unknown-field tolerance.
 - `fmt --write` must not silently delete comments; inside-form comments are preserved positionally — whole-line comments take their own line, trailing comments append to the line they follow
 - Generated Rust in `target/pth` is an artifact; edit `.pth` sources or `src/codegen.rs`, never the generated output.
+- String builtin operands must never be consumed: emission is method-call style precisely because Rust auto-borrows receivers, and non-receiver operands emit borrowed when owned. Results are always owned — no lifetimes exist to express borrowing.
+- Comparison operators peel one reference layer per side because they inspect rather than consume; emission dereferences reference operands back to homogeneous places.
 
 ## Useful machine surfaces
 

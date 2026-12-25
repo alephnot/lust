@@ -108,6 +108,7 @@ pub fn guide_json() -> Value {
             "at-ref": "(at-ref vector index) returns (ref T)",
             "push!": "(push! mutable-vector-place value)",
             "pop!": "(pop! mutable-vector-place) removes and returns the last element; panics on empty",
+            "swap!": "(swap! mutable-vector-place index index) exchanges two elements in place; the only way to reorder non-copy elements",
             "make": "(make Type (field value) ...) for structs; (make Enum (Variant value...)) for enums",
             "match": "(match value-or-ref ((pattern) body...) ...); patterns are recursive: bindings, _, integer/string/bool literals, (or pattern ...), (Variant nested...). Arms may guard: (pattern when bool-expr body...). bool pairs are exhaustive; integer/str matches need a catch-all; guards never count toward coverage",
             "field": "(field struct-or-ref field-name)",
@@ -126,8 +127,18 @@ pub fn guide_json() -> Value {
             "arithmetic": ["+", "-", "*", "/", "%"],
             "comparison": ["=", "!=", "<", "<=", ">", ">="],
             "boolean": ["and", "or", "not"],
-            "numeric": ["sqrt"]
+            "numeric": ["sqrt"],
+            "strings": {
+                "ops": ["(lines s)", "(split s sep)", "(join parts sep)", "(trim s)", "(replace s from to)", "(contains s sub)", "(starts-with s prefix)", "(ends-with s suffix)", "(uppercase s)", "(lowercase s)"],
+                "contract": "operands accept str, string, or references of either and are never consumed; results are always owned because the language has no lifetimes to express borrowing"
+            },
+            "io": {
+                "ops": ["(read-file path) -> string", "(write-file path contents)", "(file-exists? path) -> bool", "(args) -> (vec string), program name at index 0", "(exit integer-code)"],
+                "contract": "I/O failure panics with the path and OS error, mirroring indexing panic semantics; check file-exists? before reading when absence is expected",
+                "forwarding": "pth run file.pth -- arg ... forwards trailing arguments to the program"
+            }
         },
+        "comparisonTransparency": "comparisons peel one reference layer per side before unifying because operators borrow rather than consume — (ref T) values compare directly against T values, as in (< (at-ref xs i) pivot)",
         "macros": {
             "kind": "template macros over homoiconic s-expressions",
             "prelude": ["when", "unless"],
