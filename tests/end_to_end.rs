@@ -2907,3 +2907,168 @@ fn char_operand_type_errors_are_frontend() {
     assert!(!output.status.success());
     assert!(json["diagnostics"].to_string().contains("LST1009"));
 }
+#[test]
+fn prelude_cond_dispatches_and_panics_on_fallthrough() {
+    let temp = tempfile::tempdir().unwrap();
+    let fixture = temp.path().join("cond.lust");
+    write(
+        &fixture,
+        "(defn sign ((x i64)) string
+  (cond
+    ((> x 0) \"positive\")
+    ((< x 0) \"negative\")
+    (true \"zero\")))
+
+(defn main () unit
+  (println (sign 5))
+  (println (sign -3))
+  (println (sign 0)))
+",
+    );
+    let output = run_lust(&["run", fixture.to_str().unwrap(), "--json"], temp.path());
+    let json = json_stdout(&output);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(json["stdout"], "positive\nnegative\nzero\n");
+    // exhaustive input with no matching clause panics honestly
+    let fallthrough = temp.path().join("fall.lust");
+    write(
+        &fallthrough,
+        "(defn main () unit
+  (println (cond ((= 1 2) \"impossible\"))))
+",
+    );
+    let output = run_lust(
+        &["run", fallthrough.to_str().unwrap(), "--json"],
+        temp.path(),
+    );
+    // json mode reports the program's failure in the payload: exitCode is
+    // the compiled binary's status, stderr its panic output
+    let json = json_stdout(&output);
+    assert_eq!(json["exitCode"].as_i64(), Some(101));
+    assert!(
+        json["stderr"]
+            .as_str()
+            .unwrap_or("")
+            .contains("cond: no clause matched"),
+        "unexpected: {}",
+        json["stderr"]
+    );
+}
+
+#[test]
+fn multi_clause_macros_discriminate_by_arity() {
+    // arity-shaped clauses are tried in order; the first match wins —
+    // the mechanism that lets recursive variadic macros terminate
+    let temp = tempfile::tempdir().unwrap();
+    let fixture = temp.path().join("multi.lust");
+    write(
+        &fixture,
+        "(defmacro describe-args
+  ((x)
+   (quasiquote (println \"one\")))
+  ((x y)
+   (quasiquote (println \"two\")))
+  ((x y rest ...)
+   (quasiquote (println \"many\"))))
+
+(defn main () unit
+  (describe-args 1)
+  (describe-args 1 2)
+  (describe-args 1 2 3 4))
+",
+    );
+    let output = run_lust(&["run", fixture.to_str().unwrap(), "--json"], temp.path());
+    let json = json_stdout(&output);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(json["stdout"], "one\ntwo\nmany\n");
+}
+
+#[test]
+fn recursive_user_macros_terminate_through_base_clauses() {
+    // the experiment this feature answers: variadic recursion needs both
+    // fixed-param list splicing and arity-discriminated base cases; the
+    // panic base case types as Never and unifies with any branch type
+    let temp = tempfile::tempdir().unwrap();
+    let fixture = temp.path().join("mycond.lust");
+    write(
+        &fixture,
+        "(defmacro my-cond
+  ((clause rest ...)
+   (quasiquote
+     (if (unquote-splicing clause)
+       (my-cond (unquote-splicing rest)))))
+  (()
+   (quasiquote (panic \"my-cond: no clause matched\"))))
+
+(defn sign ((x i64)) string
+  (my-cond
+    ((> x 0) \"positive\")
+    (true \"other\")))
+
+(defn main () unit
+  (println (sign 5))
+  (println (sign 0)))
+",
+    );
+    let output = run_lust(&["run", fixture.to_str().unwrap(), "--json"], temp.path());
+    let json = json_stdout(&output);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(json["stdout"], "positive\nother\n");
+}
+
+#[test]
+fn splicing_non_list_fixed_params_is_a_frontend_error() {
+    let temp = tempfile::tempdir().unwrap();
+    let fixture = temp.path().join("bad.lust");
+    write(
+        &fixture,
+        "(defmacro bad (x)
+  (quasiquote (println (unquote-splicing x))))
+
+(defn main () unit
+  (bad 5))
+",
+    );
+    let output = run_lust(&["check", fixture.to_str().unwrap(), "--json"], temp.path());
+    let json = json_stdout(&output);
+    assert!(!output.status.success());
+    let diags = json["diagnostics"].to_string();
+    assert!(diags.contains("LST4005"), "unexpected: {diags}");
+    assert!(diags.contains("not a list"), "unexpected: {diags}");
+}
+
+#[test]
+fn arity_mismatch_lists_every_clause_shape() {
+    let temp = tempfile::tempdir().unwrap();
+    let fixture = temp.path().join("arity.lust");
+    write(
+        &fixture,
+        "(defmacro shaped
+  ((x)
+   (quasiquote (unquote x)))
+  ((x y)
+   (quasiquote (unquote y))))
+
+(defn main () unit
+  (shaped 1 2 3))
+",
+    );
+    let output = run_lust(&["check", fixture.to_str().unwrap(), "--json"], temp.path());
+    let json = json_stdout(&output);
+    assert!(!output.status.success());
+    let diags = json["diagnostics"].to_string();
+    assert!(diags.contains("LST4003"), "unexpected: {diags}");
+    assert!(diags.contains(" or "), "expected alternatives: {diags}");
+}

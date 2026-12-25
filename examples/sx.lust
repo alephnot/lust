@@ -35,39 +35,35 @@
       (mut in-string bool false) (mut in-atom bool false) (mut escaped bool false))
     (for ((c char) (chars text))
       (if in-string
-        (if escaped
-          (do
-            (push! current (match c ('n' '\n') ('t' '\t') ('0' '\0') (_ c)))
-            (set! escaped false))
-          (if (= c '\\')
-            (set! escaped true)
-            (if (= c '"')
-              (do
-                (push! tokens (make Tok (Str current)))
-                (set! current (string ""))
-                (set! in-string false))
-              (push! current c))))
-        (if (= c '"')
-          (do
-            (when in-atom (push! tokens (make Tok (Atom current))) (set! current (string ""))
-              (set! in-atom false))
-            (set! in-string true))
-          (if (= c '(')
+        (cond
+          (escaped
+            (do
+              (push! current (match c ('n' '\n') ('t' '\t') ('0' '\0') (_ c)))
+              (set! escaped false))) ((= c '\\') (set! escaped true))
+          ((= c '"')
+            (do
+              (push! tokens (make Tok (Str current)))
+              (set! current (string ""))
+              (set! in-string false))) (true (push! current c)))
+        (cond
+          ((= c '"')
             (do
               (when in-atom (push! tokens (make Tok (Atom current))) (set! current (string ""))
                 (set! in-atom false))
-              (push! tokens (make Tok (Open))))
-            (if (= c ')')
-              (do
-                (when in-atom (push! tokens (make Tok (Atom current))) (set! current (string ""))
-                  (set! in-atom false))
-                (push! tokens (make Tok (Close))))
-              (if (whitespace? c)
-                (when in-atom (push! tokens (make Tok (Atom current))) (set! current (string ""))
-                  (set! in-atom false))
-                (do
-                  (push! current c)
-                  (set! in-atom true))))))))
+              (set! in-string true)))
+          ((= c '(')
+            (do
+              (when in-atom (push! tokens (make Tok (Atom current))) (set! current (string ""))
+                (set! in-atom false))
+              (push! tokens (make Tok (Open)))))
+          ((= c ')')
+            (do
+              (when in-atom (push! tokens (make Tok (Atom current))) (set! current (string ""))
+                (set! in-atom false))
+              (push! tokens (make Tok (Close)))))
+          ((whitespace? c)
+            (when in-atom (push! tokens (make Tok (Atom current))) (set! current (string ""))
+              (set! in-atom false))) (true (do (push! current c) (set! in-atom true))))))
     (when in-string (panic "unclosed string literal"))
     (when in-atom (push! tokens (make Tok (Atom current)))) tokens))
 

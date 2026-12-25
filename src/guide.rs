@@ -41,7 +41,7 @@ pub fn guide_json() -> Value {
             "defstruct": "(defstruct TypeName (field Type) ...) or (defstruct (TypeName T ...) (field Type) ...)",
             "defenum": "(defenum TypeName (Variant Type...) ...) or (defenum (TypeName T ...) (Variant Type...) ...)",
             "defn": "(defn name ((param Type) ...) ReturnType body ...) or (defn name (T ...) ((param Type) ...) ReturnType body ...)",
-            "defmacro": "(defmacro name (param rest-param ...) (quasiquote template))",
+            "defmacro": "(defmacro name (param rest-param ...) (quasiquote template)) or multi-clause (defmacro name ((param ...) template) ((param rest ...) template) ...) — clauses discriminate by arity, first match wins, enabling recursive variadic macros with base cases",
             "mod": "(mod name) — loads name.lust beside this file; reference its pub definitions as name/item, including in type positions",
             "expression": "literal | variable | (operator operand ...)",
             "pattern": "binding | _ | (Variant pattern ...)"
@@ -143,7 +143,7 @@ pub fn guide_json() -> Value {
         "mutrefCoercion": "a mutable reference unifies into shared-reference expectations — passing a mutref where (ref T) is expected is free and the source stays usable; the reverse is refused",
         "macros": {
             "kind": "template macros over homoiconic s-expressions",
-            "prelude": ["when", "unless"],
+            "prelude": ["when", "unless", "cond (multi-clause: arity-discriminated recursive expansion; non-exhaustive input panics)"],
             "example": "(defmacro whenever (condition body ...) (quasiquote (if (unquote condition) (do (unquote-splicing body)) pass)))",
             "limitations": [
                 "templates are data substitution, not arbitrary compile-time programs",

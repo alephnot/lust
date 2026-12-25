@@ -453,9 +453,23 @@ Macros are template macros over s-expression data. `...` marks a repeated/rest p
 
 - `quasiquote` begins template construction
 - `unquote` substitutes one expression
-- `unquote-splicing` splices a list of expressions
+- `unquote-splicing` splices a list of expressions — either a rest parameter's tail, or the elements of a list value bound to a fixed parameter, which is the destructuring mechanism for structured arguments such as cond's `(test body)` clauses. Splicing a non-list fixed parameter is an error, since atoms have no elements
 
-The prelude defines `when` and `unless` using this mechanism.
+A defmacro may declare **multiple clauses** discriminated by arity, tried in definition order with the first match winning:
+
+```lisp
+(defmacro cond
+  ((clause rest ...)
+   (quasiquote
+     (if (unquote-splicing clause)
+       (cond (unquote-splicing rest)))))
+  (()
+   (quasiquote (panic "cond: no clause matched"))))
+```
+
+Arity discrimination is what makes recursive variadic macros terminate: the recursion expands one clause at a time until the invocation is empty enough to match the base clause. Macros may recurse through themselves and through each other; expansion depth is capped at 128 levels, mirroring rustc, so recursive expansions deeper than that hit the guard. The base clause above ends in `panic` — typed `Never`, unifying with any branch type — so a non-exhaustive cond fails loudly at runtime rather than joining as unit.
+
+The single-clause form `(defmacro name (params) template)` is exactly the one-clause case of the same machinery. The prelude defines `when`, `unless`, and `cond` using it.
 
 Expansion keeps **natural spans**: substituted argument copies point at the actual argument text in the invocation, and template skeleton nodes point at the defmacro body. Every expanded node carries provenance recording which macro produced it and where that macro was invoked. Diagnostics surface this as `expansion` in JSON (`macro` plus `invocation` span) and as an `in expansion of macro 'name' invoked at ...` note in human output. Consequences:
 

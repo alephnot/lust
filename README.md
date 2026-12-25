@@ -22,8 +22,8 @@ The examples in `examples/` compile and run. Implemented language features inclu
 - assignment through mutable variables, fields, vector indices, and mutable references
 - parameterized tuple variants plus exhaustive expression-oriented `match` with nested type-directed patterns and reference matching
 - no implicit numeric conversion; explicit numeric `as` casts
-- template macros with `quasiquote`, `unquote`, and `unquote-splicing`, plus natural-span expansion provenance surfaced in diagnostics
-- built-in `when` and `unless` prelude macros
+- template macros with `quasiquote`, `unquote`, and `unquote-splicing`, plus natural-span expansion provenance surfaced in diagnostics; multi-clause macros discriminate by arity, making recursive variadic control flow (base-case termination) expressible in user code
+- built-in `when`, `unless`, and `cond` prelude macros
 - multi-file modules: `(mod geometry)` imports sibling files, `pub` controls visibility, qualified references like `geometry/distance-from-origin`, circular imports tolerated, per-file diagnostic attribution
 - trait bounds on function type parameters: `(defn same ((T PartialEq)) ...)`, with structural capability propagation and instantiation-site validation
 - user-defined traits with static dispatch: `(deftrait Measurable (area ((value (ref Self))) f64))`, per-type impls, generic functions bounded by user traits, and transactional cross-file method rename

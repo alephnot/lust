@@ -12,11 +12,21 @@ pub fn expand_program(expressions: &[Expr]) -> ExpandOutput {
     Expander::new().expand_program(expressions)
 }
 
+/// One arity-shape of a multi-clause macro: positional fixed parameters,
+/// an optional trailing rest parameter, and the template expanded when the
+/// invocation matches this clause. Clauses are tried in definition order
+/// and the first arity match wins — discrimination by arity is what makes
+/// recursive variadic macros terminate.
 #[derive(Clone)]
-struct MacroDef {
+struct MacroClause {
     fixed_params: Vec<String>,
     rest_param: Option<String>,
     template: Expr,
+}
+
+#[derive(Clone)]
+struct MacroDef {
+    clauses: Vec<MacroClause>,
     /// Prelude macros are defined in synthetic source, so their template
     /// spans are meaningless in user-file coordinates. Template-derived
     /// nodes of internal macros are retargeted to the invocation span —
@@ -54,6 +64,14 @@ impl Expander {
     (if (unquote condition)
       pass
       (do (unquote-splicing body)))))
+
+(defmacro cond
+  ((clause rest ...)
+   (quasiquote
+     (if (unquote-splicing clause)
+       (cond (unquote-splicing rest)))))
+  (()
+   (quasiquote (panic "cond: no clause matched"))))
 "#;
         let source = crate::source::SourceFile::new("<prelude>", prelude);
         let parsed = crate::parser::parse_source(&source);
@@ -95,10 +113,10 @@ impl Expander {
 
     fn parse_macro(&mut self, expression: &Expr, internal: bool) -> Option<(String, MacroDef)> {
         let items = expression.as_list()?;
-        if items.len() != 4 {
+        if items.len() < 4 {
             self.diagnostics.push(
                 Diagnostic::error("LST4001", "malformed defmacro", Some(expression.span))
-                    .expected("(defmacro name (param ...) (quasiquote template))"),
+                    .expected("(defmacro name ((param ...) (quasiquote template)) ...)"),
             );
             return None;
         }
@@ -129,72 +147,136 @@ impl Expander {
             ));
             return None;
         }
-        let Some(param_exprs) = items[2].as_list() else {
-            self.diagnostics.push(Diagnostic::error(
-                "LST4001",
-                "macro parameters must form a list",
-                Some(items[2].span),
-            ));
-            return None;
+        // Two shapes: the legacy single clause
+        //   (defmacro name (param ...) template)
+        // and the multi-clause form
+        //   (defmacro name ((param ...) template) ((param ...) template) ...)
+        // discriminated by whether the third item is a bare parameter list
+        // (symbols only) or a clause whose first element is itself a list.
+        let clause_exprs: Vec<(Vec<Expr>, &Expr)> = {
+            let bare_params = items.len() == 4
+                && items[2]
+                    .as_list()
+                    .is_some_and(|ps| ps.iter().all(|p| p.as_symbol().is_some()));
+            if bare_params {
+                vec![(items[2].as_list().unwrap().to_vec(), &items[3])]
+            } else {
+                let mut clauses = Vec::new();
+                let mut valid = true;
+                for clause in &items[2..] {
+                    let Some(pair) = clause.as_list() else {
+                        self.diagnostics.push(Diagnostic::error(
+                            "LST4001",
+                            "macro clause must be a (parameters template) pair",
+                            Some(clause.span),
+                        ));
+                        valid = false;
+                        continue;
+                    };
+                    if pair.len() != 2 {
+                        self.diagnostics.push(Diagnostic::error(
+                            "LST4001",
+                            "macro clause must be a (parameters template) pair",
+                            Some(clause.span),
+                        ));
+                        valid = false;
+                        continue;
+                    }
+                    let Some(params) = pair[0].as_list() else {
+                        self.diagnostics.push(Diagnostic::error(
+                            "LST4001",
+                            "macro parameters must form a list",
+                            Some(pair[0].span),
+                        ));
+                        valid = false;
+                        continue;
+                    };
+                    clauses.push((params.to_vec(), &pair[1]));
+                }
+                if clauses.is_empty() || !valid {
+                    // malformed shapes fall through with zero clauses, which
+                    // the empty-clause guard below reports once
+                    Vec::new()
+                } else {
+                    clauses
+                }
+            }
         };
-        let mut fixed_params = Vec::new();
-        let mut rest_param = None;
-        for (index, parameter) in param_exprs.iter().enumerate() {
-            let Some(parameter_name) = parameter.as_symbol() else {
-                self.diagnostics.push(Diagnostic::error(
-                    "LST4001",
-                    "macro parameter must be a symbol",
-                    Some(parameter.span),
-                ));
-                continue;
-            };
-            if parameter_name == "..." {
-                if index != param_exprs.len() - 1 || index == 0 || rest_param.is_some() {
+        if clause_exprs.is_empty() && items.len() < 4 {
+            // already reported by the len!=4 guard only when truly short;
+            // multi-clause defmacros have no fixed length, so re-check here
+        }
+        let mut clauses = Vec::new();
+        for (param_exprs, template_expr) in &clause_exprs {
+            let mut fixed_params = Vec::new();
+            let mut rest_param = None;
+            for (index, parameter) in param_exprs.iter().enumerate() {
+                let Some(parameter_name) = parameter.as_symbol() else {
                     self.diagnostics.push(Diagnostic::error(
                         "LST4001",
-                        "macro rest marker ... must appear once after the final parameter",
+                        "macro parameter must be a symbol",
                         Some(parameter.span),
                     ));
                     continue;
+                };
+                if parameter_name == "..." {
+                    if index != param_exprs.len() - 1 || index == 0 || rest_param.is_some() {
+                        self.diagnostics.push(Diagnostic::error(
+                            "LST4001",
+                            "macro rest marker ... must appear once after the final parameter",
+                            Some(parameter.span),
+                        ));
+                        continue;
+                    }
+                    rest_param = fixed_params.pop();
+                } else {
+                    if fixed_params
+                        .iter()
+                        .any(|existing| existing == parameter_name)
+                    {
+                        self.diagnostics.push(Diagnostic::error(
+                            "LST4001",
+                            format!("duplicate macro parameter '{}'", parameter_name),
+                            Some(parameter.span),
+                        ));
+                    }
+                    fixed_params.push(parameter_name.to_owned());
                 }
-                rest_param = fixed_params.pop();
-            } else {
-                if fixed_params
-                    .iter()
-                    .any(|existing| existing == parameter_name)
-                {
-                    self.diagnostics.push(Diagnostic::error(
-                        "LST4001",
-                        format!("duplicate macro parameter '{}'", parameter_name),
-                        Some(parameter.span),
-                    ));
+            }
+            match parse_quasiquote_template(template_expr) {
+                Ok(template) => clauses.push(MacroClause {
+                    fixed_params,
+                    rest_param,
+                    template,
+                }),
+                Err(diagnostic) => {
+                    self.diagnostics.push(diagnostic);
                 }
-                fixed_params.push(parameter_name.to_owned());
             }
         }
-        let template = match parse_quasiquote_template(&items[3]) {
-            Ok(template) => template,
-            Err(diagnostic) => {
-                self.diagnostics.push(diagnostic);
-                return None;
-            }
-        };
-        Some((
-            name,
-            MacroDef {
-                fixed_params,
-                rest_param,
-                template,
-                internal,
-            },
-        ))
+        if clauses.is_empty() {
+            self.diagnostics.push(
+                Diagnostic::error(
+                    "LST4001",
+                    "defmacro declares no valid clauses",
+                    Some(expression.span),
+                )
+                .expected("at least one ((param ...) (quasiquote template)) clause"),
+            );
+            return None;
+        }
+        Some((name, MacroDef { clauses, internal }))
     }
 
     fn expand_expr(&mut self, expression: &Expr, depth: usize) -> Expr {
-        if depth > 64 {
+        // The depth cap mirrors rustc's macro recursion limit of 128. It
+        // exists to terminate runaway expansion, but legitimate recursive
+        // macros (multi-clause variadics like cond) consume one level per
+        // iteration, so the message names both possibilities.
+        if depth > 128 {
             self.diagnostics.push(Diagnostic::error(
                 "LST4004",
-                "macro expansion exceeded 64 levels; this is probably recursive",
+                "macro expansion exceeded 128 levels; the recursion is either infinite or deeper than the input should require",
                 Some(expression.span),
             ));
             return expression.clone();
@@ -206,11 +288,12 @@ impl Expander {
             && let Some(macro_def) = self.macros.get(head).cloned()
         {
             let args = &items[1..];
-            let Some(bindings) = self.bind_macro_args(&macro_def, args, expression.span) else {
+            let Some((clause, bindings)) = self.bind_macro_args(&macro_def, args, expression.span)
+            else {
                 return expression.clone();
             };
             let mut expanded = instantiate_template(
-                &macro_def.template,
+                &clause.template,
                 &bindings,
                 if macro_def.internal {
                     Some(expression.span)
@@ -238,50 +321,63 @@ impl Expander {
         rebuilt
     }
 
+    /// Bind invocation arguments against the first clause whose arity shape
+    /// accepts them. Clause order is significant: more specific shapes must
+    /// precede looser variadic ones, exactly as in multi-method dispatch.
     fn bind_macro_args(
         &mut self,
         macro_def: &MacroDef,
         args: &[Expr],
         span: Span,
-    ) -> Option<HashMap<String, MacroValue>> {
-        let fixed_len = macro_def.fixed_params.len();
-        let valid = if macro_def.rest_param.is_some() {
-            args.len() >= fixed_len
-        } else {
-            args.len() == fixed_len
-        };
-        if !valid {
-            let expectation = if macro_def.rest_param.is_some() {
-                format!("at least {}", fixed_len)
+    ) -> Option<(MacroClause, HashMap<String, MacroValue>)> {
+        for clause in &macro_def.clauses {
+            let fixed_len = clause.fixed_params.len();
+            let valid = if clause.rest_param.is_some() {
+                args.len() >= fixed_len
             } else {
-                fixed_len.to_string()
+                args.len() == fixed_len
             };
-            self.diagnostics.push(
-                Diagnostic::error(
-                    "LST4003",
-                    format!(
-                        "macro arity mismatch: expected {}, received {}",
-                        expectation,
-                        args.len()
-                    ),
-                    Some(span),
-                )
-                .expected(expectation)
-                .actual(args.len().to_string()),
-            );
-            return None;
+            if !valid {
+                continue;
+            }
+            let mut bindings = HashMap::new();
+            for (name, value) in clause.fixed_params.iter().zip(args.iter()) {
+                bindings.insert(name.clone(), MacroValue::One(value.clone()));
+            }
+            if let Some(rest_name) = &clause.rest_param {
+                bindings.insert(
+                    rest_name.clone(),
+                    MacroValue::Many(args[fixed_len..].to_vec()),
+                );
+            }
+            return Some((clause.clone(), bindings));
         }
-        let mut bindings = HashMap::new();
-        for (name, value) in macro_def.fixed_params.iter().zip(args.iter()) {
-            bindings.insert(name.clone(), MacroValue::One(value.clone()));
-        }
-        if let Some(rest_name) = &macro_def.rest_param {
-            bindings.insert(
-                rest_name.clone(),
-                MacroValue::Many(args[fixed_len..].to_vec()),
-            );
-        }
-        Some(bindings)
+        let expectations = macro_def
+            .clauses
+            .iter()
+            .map(|clause| {
+                if clause.rest_param.is_some() {
+                    format!("at least {}", clause.fixed_params.len())
+                } else {
+                    clause.fixed_params.len().to_string()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" or ");
+        self.diagnostics.push(
+            Diagnostic::error(
+                "LST4003",
+                format!(
+                    "macro arity mismatch: expected {}, received {}",
+                    expectations,
+                    args.len()
+                ),
+                Some(span),
+            )
+            .expected(expectations)
+            .actual(args.len().to_string()),
+        );
+        None
     }
 }
 
@@ -385,11 +481,21 @@ fn instantiate_template(
                     };
                     match bindings.get(name) {
                         Some(MacroValue::Many(values)) => output.extend(values.iter().cloned()),
-                        Some(MacroValue::One(_)) => diagnostics.push(Diagnostic::error(
-                            "LST4005",
-                            format!("fixed parameter '{}' cannot be spliced", name),
-                            Some(list[1].span),
-                        )),
+                        // A fixed parameter bound to a list value splices the
+                        // list's elements — the destructuring mechanism for
+                        // structured arguments such as cond's (test body)
+                        // clauses. Atoms have no elements and stay errors.
+                        Some(MacroValue::One(value)) => match &value.kind {
+                            ExprKind::List(elements) => output.extend(elements.iter().cloned()),
+                            _ => diagnostics.push(Diagnostic::error(
+                                "LST4005",
+                                format!(
+                                    "fixed parameter '{}' is not a list and cannot be spliced",
+                                    name
+                                ),
+                                Some(list[1].span),
+                            )),
+                        },
                         None => diagnostics.push(Diagnostic::error(
                             "LST4005",
                             format!("unbound macro rest parameter '{}'", name),
