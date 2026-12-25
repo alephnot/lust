@@ -254,11 +254,35 @@ Function-typed values are callable wherever they appear in callee position — t
     out))
 ```
 
-v0 limits, all enforced as frontend `PTH2030`/`PTH3012` diagnostics mirroring what Rust's `impl Trait` rules permit:
+### Closure storage and representation
 
-- closure types are valid only at the exact top level of a defn parameter or return type, or as let-binding annotations; they cannot be nested inside other type constructors (`vec`/`ref`/generics) or inside other closure types
-- closures cannot have closure-typed parameters or return closure values, because Rust rejects `impl Trait` in closure parameters and returns
-- vectors, structs, and enum variants cannot store closures (boxed trait objects are planned)
+Closure types may nest freely: in struct fields, enum variants, vector elements, closure parameters, and closure return types. The representation is positional, mirroring what Rust accepts:
+
+- defn parameter and return positions emit `impl Fn`, keeping borrow-capturing closures zero-cost at call boundaries
+- every other position — storage, closure parameters and returns, vector elements — is boxed `Box<dyn Fn>`, and the compiler inserts `Box::new` coercions with type ascriptions where unboxed values flow into boxed positions
+
+The boxing is mostly invisible: constructing with a closure literal just writes the literal, values move out of storage through field access and match bindings, and shared references to stored closures are callable directly. Because boxed closures are trait objects, they are neither `Clone` nor `Debug` nor `PartialEq`; structs and enums storing closures derive nothing.
+
+```lisp
+(defstruct Handler
+  (callback (fn (i64) i64)))
+
+(defenum Action
+  (Noop)
+  (Transform (fn (i64) i64)))
+
+(defn apply-action ((a Action) (x i64)) i64
+  (match a
+    ((Noop) x)
+    ((Transform f) (f x))))
+```
+
+Branching joins unify representation automatically: `if`/`match` arms of function type box every unboxed branch, since distinct closure literals never share a Rust type. Currying works through boxed returns: `(fn ((x i64)) (fn move ((y i64)) (+ x y)))` is a closure returning a closure.
+
+v0 limits, enforced as frontend `PTH2031`/`PTH3012` diagnostics or rustc remapping:
+
+- defn *parameters* of function type cannot enter storage (`PTH2031`): a parameter's concrete type is generic at the callee, so Rust cannot prove it `'static`. Return-position and literal closures store freely because their types are concrete
+- stored closures must satisfy the boxed `'static` object lifetime: captures must move or be owned. rustc reports escapes with a suggestion to write `(fn move ...)`
 - `return` is not supported inside closure bodies; the final expression is the value
 - a function-typed local variable shadows a same-named function in callee position; non-function variables do not
 

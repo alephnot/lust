@@ -59,7 +59,7 @@ pub fn guide_json() -> Value {
                 "(Name T ...)": "instantiated generic struct or enum type"
             },
             "inference": "integer literals default to i64 and float literals to f64 only when no surrounding type constrains them; generic call type arguments are inferred locally from arguments and expected result context",
-            "functions": "(fn (T ...) R) is a closure type, valid at the top level of defn parameter/return types and let annotations; closures cannot be nested inside other type constructors, stored in vectors/structs/enums, taken as closure parameters, or returned from closures"
+            "functions": "(fn (T ...) R) is a closure type, valid in every position. defn parameters/returns emit impl Fn (borrow-friendly); storage positions (struct/enum fields, vector elements) and closure parameters/returns are boxed Box<dyn Fn> with automatic coercion. Stored closures must have 'static captures — write (fn move ...). defn parameters of function type cannot enter storage because they are not 'static"
         },
         "generics": {
             "typeDefinition": "(defstruct (Pair2 A B) (first A) (second B)); enum syntax is analogous",
@@ -182,11 +182,12 @@ pub fn guide_json() -> Value {
             "enumMatch": "(defenum Maybe\n  (None)\n  (Some i64))\n\n(defn unwrap-or ((value Maybe) (default i64)) i64\n  (match value\n    ((Some x) x)\n    ((None) default)))",
             "generics": "(defenum (Maybe T)\n  (None)\n  (Some T))\n\n(defn unwrap-or (T) ((value (Maybe T)) (default T)) T\n  (match value\n    ((Some x) x)\n    ((None) default)))",
             "traitBounds": "(defn first-or ((T Copy)) ((xs (vec T)) (fallback T)) T\n  (if (> (len xs) 0)\n    (at xs 0)\n    fallback))",
-            "closures": "(defn map (T U) ((f (fn (T) U)) (xs (vec T))) (vec U)\n  (let ((mut out (vec U) (vector U)))\n    (for ((x T) xs)\n      (push! out (f x)))\n    out))"
+            "closures": "(defn map (T U) ((f (fn (T) U)) (xs (vec T))) (vec U)\n  (let ((mut out (vec U) (vector U)))\n    (for ((x T) xs)\n      (push! out (f x)))\n    out))",
+            "closureStorage": "(defstruct Handler\n  (callback (fn (i64) i64)))\n\n(defn main () unit\n  (println ((field (make Handler (callback (fn ((x i64)) (* x 2)))) callback) 21)))"
         },
         "roadmap": [
             "full expansion-chain provenance instead of single-slot",
-            "boxed closure storage (dyn Fn), richer generic inference, and explicit lifetimes",
+            "richer generic inference and explicit lifetimes",
             "incremental compilation database and content-addressed definitions",
             "ownership inference above the rustc safety floor",
             "effect/capability annotations for agent-safe automation"

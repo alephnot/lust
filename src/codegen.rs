@@ -102,6 +102,46 @@ pub fn emit_rust(program: &CheckedProgram, source_text: &str) -> RustOutput {
             .unwrap_or_default()
     };
 
+    // Derives must be dropped for any type transitively storing closures:
+    // Box<dyn Fn> implements neither Debug, Clone, nor PartialEq, and a
+    // struct holding such a struct cannot derive them either. Compute the
+    // reachability closure to a fixpoint; cycles among type definitions
+    // terminate because the set is finite.
+    let mut fn_types: std::collections::HashSet<String> = std::collections::HashSet::new();
+    loop {
+        let mut changed = false;
+        for struct_def in &program.structs {
+            if fn_types.contains(&struct_def.name) {
+                continue;
+            }
+            if struct_def
+                .fields
+                .iter()
+                .any(|field| type_reaches_fn(&field.ty, &fn_types))
+            {
+                fn_types.insert(struct_def.name.clone());
+                changed = true;
+            }
+        }
+        for enum_def in &program.enums {
+            if fn_types.contains(&enum_def.name) {
+                continue;
+            }
+            if enum_def
+                .variants
+                .iter()
+                .flat_map(|variant| variant.fields.iter())
+                .any(|field| type_reaches_fn(&field.ty, &fn_types))
+            {
+                fn_types.insert(enum_def.name.clone());
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
     for module_name in &module_order {
         let is_root = module_name == &program.root_module;
         emitter.current_file = module_path(module_name);
@@ -117,14 +157,14 @@ pub fn emit_rust(program: &CheckedProgram, source_text: &str) -> RustOutput {
             .iter()
             .filter(|definition| &definition.module == module_name)
         {
-            emit_struct(&mut emitter, struct_def);
+            emit_struct(&mut emitter, struct_def, &fn_types);
         }
         for enum_def in program
             .enums
             .iter()
             .filter(|definition| &definition.module == module_name)
         {
-            emit_enum(&mut emitter, enum_def);
+            emit_enum(&mut emitter, enum_def, &fn_types);
         }
         for function in program
             .functions
@@ -146,8 +186,28 @@ pub fn emit_rust(program: &CheckedProgram, source_text: &str) -> RustOutput {
     }
 }
 
-fn emit_struct(emitter: &mut Emitter, struct_def: &crate::typed::CheckedStruct) {
-    emitter.writeln("#[derive(Debug, Clone, PartialEq)]");
+fn type_reaches_fn(ty: &crate::types::Type, fn_types: &std::collections::HashSet<String>) -> bool {
+    use crate::types::Type;
+    match ty {
+        Type::Fn { .. } => true,
+        Type::Vec(inner) => type_reaches_fn(inner, fn_types),
+        Type::Ref { inner, .. } => type_reaches_fn(inner, fn_types),
+        Type::Struct(name) => fn_types.contains(name),
+        Type::Generic { name, args } => {
+            fn_types.contains(name) || args.iter().any(|arg| type_reaches_fn(arg, fn_types))
+        }
+        _ => false,
+    }
+}
+
+fn emit_struct(
+    emitter: &mut Emitter,
+    struct_def: &crate::typed::CheckedStruct,
+    fn_types: &std::collections::HashSet<String>,
+) {
+    if !fn_types.contains(&struct_def.name) {
+        emitter.writeln("#[derive(Debug, Clone, PartialEq)]");
+    }
     emitter.writeln(&format!(
         "pub(crate) struct {}{} {{",
         rust_type_ident(&struct_def.name),
@@ -167,8 +227,14 @@ fn emit_struct(emitter: &mut Emitter, struct_def: &crate::typed::CheckedStruct) 
     emitter.writeln("");
 }
 
-fn emit_enum(emitter: &mut Emitter, enum_def: &crate::typed::CheckedEnum) {
-    emitter.writeln("#[derive(Debug, Clone, PartialEq)]");
+fn emit_enum(
+    emitter: &mut Emitter,
+    enum_def: &crate::typed::CheckedEnum,
+    fn_types: &std::collections::HashSet<String>,
+) {
+    if !fn_types.contains(&enum_def.name) {
+        emitter.writeln("#[derive(Debug, Clone, PartialEq)]");
+    }
     emitter.writeln(&format!(
         "pub(crate) enum {}{} {{",
         rust_type_ident(&enum_def.name),
@@ -209,10 +275,10 @@ fn emit_function(emitter: &mut Emitter, function: &crate::typed::CheckedFunction
         }
         emitter.write_spanned(&rust_value_ident(&param.name), param.name_span);
         emitter.write(": ");
-        emitter.write_spanned(&param.ty.rust_name(), param.type_span);
+        emitter.write_spanned(&param.ty.rust_impl_fn_name(), param.type_span);
     }
     emitter.write(") -> ");
-    emitter.write_spanned(&function.return_type.rust_name(), function.span);
+    emitter.write_spanned(&function.return_type.rust_impl_fn_name(), function.span);
     emitter.writeln(" {");
     emitter.indent += 1;
     emitter.emit_function_body(&function.body);
@@ -450,6 +516,16 @@ impl Emitter {
                 self.indent -= 1;
                 self.write_indent();
                 self.write("}");
+            }
+            TypedExprKind::BoxClosure(inner) => {
+                // Box::new alone yields Box<concrete closure type>; the
+                // unsizing to Box<dyn Fn> happens only at ascription sites,
+                // so the coercion carries its target type explicitly.
+                self.write("(Box::new(");
+                self.emit_expr(inner);
+                self.write(") as ");
+                self.write(&expression.ty.rust_name());
+                self.write(")");
             }
             TypedExprKind::ClosureCall { callee, args } => {
                 self.write("(");

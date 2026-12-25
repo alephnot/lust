@@ -178,11 +178,12 @@ impl Type {
                     .join(", ")
             ),
             Type::Param(name) => crate::ident::rust_type_ident(name),
-            // Valid only where Rust accepts `impl Fn` — the checker restricts
-            // function types to exactly those positions (parameter and
-            // return types; let annotations are not emitted).
+            // Storage representation: boxed trait object. Function parameter
+            // and return positions on defns emit `impl Fn` instead — those
+            // are the only positions where Rust accepts it, and they keep
+            // borrow-capturing closures zero-cost at call boundaries.
             Type::Fn { params, ret } => format!(
-                "impl Fn({}) -> {}",
+                "Box<dyn Fn({}) -> {}>",
                 params
                     .iter()
                     .map(Type::rust_name)
@@ -194,6 +195,24 @@ impl Type {
             Type::InferInt => "i64".to_owned(),
             Type::InferFloat => "f64".to_owned(),
             Type::Error => "()".to_owned(),
+        }
+    }
+
+    /// The `impl Fn` rendering valid in defn parameter and return position.
+    /// Unlike the boxed form it needs no allocation and places no 'static
+    /// requirement on captures, so borrow-capturing closures pass freely.
+    pub fn rust_impl_fn_name(&self) -> String {
+        match self {
+            Type::Fn { params, ret } => format!(
+                "impl Fn({}) -> {}",
+                params
+                    .iter()
+                    .map(Type::rust_name)
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                ret.rust_name()
+            ),
+            _ => self.rust_name(),
         }
     }
 
@@ -271,6 +290,25 @@ pub fn unify(left: &Type, right: &Type) -> Option<Type> {
         (other, Type::InferFloat) if other.is_float() => Some(other.clone()),
         (Type::InferInt, Type::InferInt) => Some(Type::InferInt),
         (Type::InferFloat, Type::InferFloat) => Some(Type::InferFloat),
+        (
+            Type::Fn {
+                params: left_params,
+                ret: left_ret,
+            },
+            Type::Fn {
+                params: right_params,
+                ret: right_ret,
+            },
+        ) if left_params.len() == right_params.len() => {
+            let mut params = Vec::new();
+            for (left_param, right_param) in left_params.iter().zip(right_params) {
+                params.push(unify(left_param, right_param)?);
+            }
+            Some(Type::Fn {
+                params,
+                ret: Box::new(unify(left_ret, right_ret)?),
+            })
+        }
         _ => None,
     }
 }

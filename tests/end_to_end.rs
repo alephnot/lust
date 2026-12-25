@@ -1622,12 +1622,12 @@ fn closure_capture_lifetime_escape_suggests_move() {
 }
 
 #[test]
-fn closure_position_validation_is_frontend() {
+fn closure_parameter_storage_refusal_is_frontend() {
     let temp = tempfile::tempdir().unwrap();
     let source = temp.path().join("positions.pth");
     write(
         &source,
-        "(defstruct Handler\n  (callback (fn (i64) i64)))\n\n(defn main () unit pass)\n",
+        "(defstruct Handler\n  (callback (fn (i64) i64)))\n\n(defn wrap ((f (fn (i64) i64))) Handler\n  (make Handler (callback f)))\n\n(defn main () unit pass)\n",
     );
     let output = run_pth(&["check", source.to_str().unwrap(), "--json"], temp.path());
     assert!(!output.status.success());
@@ -1635,8 +1635,8 @@ fn closure_position_validation_is_frontend() {
     let diagnostics = json["diagnostics"].as_array().unwrap();
     let refusal = diagnostics
         .iter()
-        .find(|diagnostic| diagnostic["code"] == "PTH2030")
-        .expect("PTH2030 diagnostic");
+        .find(|diagnostic| diagnostic["code"] == "PTH2031")
+        .expect("PTH2031 diagnostic");
     assert!(refusal["span"]["line"].as_u64().unwrap() >= 1);
 }
 
@@ -1706,4 +1706,91 @@ fn higher_order_functions_work_across_modules() {
         String::from_utf8_lossy(&output.stderr)
     );
     assert_eq!(json["stdout"], "16\n");
+}
+
+#[test]
+fn closures_store_in_structs_enums_and_vectors() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("storage.pth");
+    write(
+        &source,
+        "(defstruct Handler\n  (name str)\n  (callback (fn (i64) i64)))\n\n(defenum Action\n  (Noop)\n  (Transform (fn (i64) i64)))\n\n(defn apply-action ((a Action) (x i64)) i64\n  (match a\n    ((Noop) x)\n    ((Transform f) (f x))))\n\n(defn main () unit\n  (let ((h Handler (make Handler (name \"double\") (callback (fn ((x i64)) (* x 2))))))\n    (println ((field h callback) 21)))\n  (println (apply-action (make Action (Transform (fn ((n i64)) (+ n 100)))) 5))\n  (let ((ops (vec (fn (i64) i64)) (vector (fn (i64) i64)\n             (fn ((x i64)) (+ x 1))\n             (fn ((x i64)) (* x 10)))))\n    (println ((at-ref ops 0) 1))\n    (println ((at-ref ops 1) 1))))\n",
+    );
+    let output = run_pth(&["run", source.to_str().unwrap(), "--json"], temp.path());
+    let json = json_stdout(&output);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(json["stdout"], "42\n105\n2\n10\n");
+}
+
+#[test]
+fn currying_and_closure_taking_closures_run() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("higher.pth");
+    write(
+        &source,
+        "(defn adder () (fn (i64) (fn (i64) i64))\n  (fn ((x i64)) (fn move ((y i64)) (+ x y))))\n\n(defn main () unit\n  (println (((adder) 1) 2))\n  (println ((fn ((f (fn (i64) i64)) (x i64)) (f (f x)))\n    (fn ((n i64)) (+ n 1))\n    5)))\n",
+    );
+    let output = run_pth(&["run", source.to_str().unwrap(), "--json"], temp.path());
+    let json = json_stdout(&output);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(json["stdout"], "3\n7\n");
+}
+
+#[test]
+fn reboxed_values_move_without_double_boxing() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("rebox.pth");
+    write(
+        &source,
+        "(defstruct Handler\n  (callback (fn (i64) i64)))\n\n(defn main () unit\n  (let ((h1 Handler (make Handler (callback (fn ((x i64)) (* x 2))))))\n    (let ((h2 Handler (make Handler (callback (field h1 callback)))))\n      (println ((field h2 callback) 21)))))\n",
+    );
+    let output = run_pth(&["run", source.to_str().unwrap(), "--json"], temp.path());
+    let json = json_stdout(&output);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(json["stdout"], "42\n");
+}
+
+#[test]
+fn borrow_capture_into_storage_is_lifetime_checked() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("escape.pth");
+    write(
+        &source,
+        "(defstruct Handler\n  (callback (fn (i64) i64)))\n\n(defn main () unit\n  (let ((offset i64 10))\n    (let ((h Handler (make Handler (callback (fn ((x i64)) (+ x offset))))))\n      pass)))\n",
+    );
+    let output = run_pth(&["check", source.to_str().unwrap(), "--json"], temp.path());
+    assert!(!output.status.success());
+    let json = json_stdout(&output);
+    let diagnostics = json["diagnostics"].as_array().unwrap();
+    assert!(
+        diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic["backendCode"].is_string()),
+        "{diagnostics:?}"
+    );
+    // and the move form compiles and runs correctly
+    write(
+        &source,
+        "(defstruct Handler\n  (callback (fn (i64) i64)))\n\n(defn main () unit\n  (let ((offset i64 10))\n    (let ((h Handler (make Handler (callback (fn move ((x i64)) (+ x offset))))))\n      (println ((field h callback) 5)))))\n",
+    );
+    let output = run_pth(&["run", source.to_str().unwrap(), "--json"], temp.path());
+    let json = json_stdout(&output);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(json["stdout"], "15\n");
 }

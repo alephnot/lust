@@ -153,6 +153,14 @@ struct FunctionSig {
 struct VarInfo {
     ty: Type,
     mutable: bool,
+    /// Whether a function-typed value is already in boxed storage
+    /// representation. Determines where Box::new coercions must be inserted;
+    /// irrelevant for non-function types.
+    fn_boxed: bool,
+    /// Whether a function-typed value is an unboxed generic parameter. Such
+    /// values cannot be proven 'static, so Rust rejects boxing them; the
+    /// checker refuses the storage coercion with a frontend error instead.
+    fn_generic: bool,
 }
 
 #[derive(Default)]
@@ -507,20 +515,6 @@ impl Checker {
     }
 
     fn validate_type_use(&mut self, ty: &Type, span: Span) {
-        // Function types emit as `impl Fn`, valid only in parameter and
-        // return position. Nested inside a constructor they would not
-        // compile; inside a function type's own parameter list they remain
-        // valid higher-order positions.
-        if fn_type_improperly_nested(ty, false) {
-            self.diagnostics.push(
-                Diagnostic::error(
-                    "PTH2030",
-                    format!("type {} nests a closure type, which Rust cannot compile", ty),
-                    Some(span),
-                )
-                .help("closure types are valid as a parameter or return type of a defn or closure, but cannot be nested inside other types"),
-            );
-        }
         let local_type_params: HashSet<String> = self.current_type_params.iter().cloned().collect();
         let mut diagnostics = Vec::new();
         validate_named_type_usage_in(
@@ -859,16 +853,7 @@ impl Checker {
                             .help("user-defined lifetimes are planned; store owned values or static str in v0"),
                         );
                     }
-                    if contains_fn_type(&ty) {
-                        self.diagnostics.push(
-                            Diagnostic::error(
-                                "PTH2030",
-                                "struct fields cannot store closures in v0",
-                                Some(field_items[1].span),
-                            )
-                            .help("closures are passed as arguments or returned; storing them requires boxed trait objects, which are planned"),
-                        );
-                    }
+
                     fields.push(CheckedField {
                         name: field_name,
                         ty,
@@ -1031,16 +1016,7 @@ impl Checker {
                                 ),
                             );
                         }
-                        if contains_fn_type(&ty) {
-                            self.diagnostics.push(
-                                Diagnostic::error(
-                                    "PTH2030",
-                                    "enum variant fields cannot store closures in v0",
-                                    Some(field_type.span),
-                                )
-                                .help("closures are passed as arguments or returned; storing them requires boxed trait objects, which are planned"),
-                            );
-                        }
+
                         fields.push(CheckedVariantField {
                             ty,
                             span: field_type.span,
@@ -1445,23 +1421,7 @@ impl Checker {
                 .map(|param| param.name.clone())
                 .collect();
             let mut batch = Vec::new();
-            let fn_nesting_error = |ty: &Type, span: Span, batch: &mut Vec<Diagnostic>| {
-                if fn_type_improperly_nested(ty, false) {
-                    batch.push(
-                        Diagnostic::error(
-                            "PTH2030",
-                            format!(
-                                "type {} nests a closure type, which Rust cannot compile",
-                                ty
-                            ),
-                            Some(span),
-                        )
-                        .help("closure types are valid as a parameter or return type of a defn or closure, but cannot be nested inside other types"),
-                    );
-                }
-            };
             for param in &function.params {
-                fn_nesting_error(&param.ty, param.type_span, &mut batch);
                 validate_named_type_usage_in(
                     &param.ty,
                     param.type_span,
@@ -1474,7 +1434,6 @@ impl Checker {
                     &self.root_module.clone(),
                 );
             }
-            fn_nesting_error(&function.return_type, function.span, &mut batch);
             validate_named_type_usage_in(
                 &function.return_type,
                 function.span,
@@ -1501,6 +1460,10 @@ impl Checker {
                 VarInfo {
                     ty: param.ty.clone(),
                     mutable: false,
+                    // defn parameters emit as impl Fn: unboxed, and generic
+                    // in the 'static sense — they cannot enter storage.
+                    fn_boxed: false,
+                    fn_generic: matches!(param.ty, Type::Fn { .. }),
                 },
             );
         }
@@ -1775,10 +1738,11 @@ impl Checker {
                 TypedExpr::error(expression.span)
             }
             _ => {
-                // A function-typed local variable shadows the function
-                // namespace in callee position: lexical scoping wins.
+                // A callable local variable (a closure or a shared reference
+                // to one) shadows the function namespace in callee position:
+                // lexical scoping wins.
                 if let Some(info) = env.lookup(head)
-                    && matches!(info.ty, Type::Fn { .. })
+                    && callable_type(&info.ty).is_some()
                 {
                     let callee = TypedExpr {
                         kind: TypedExprKind::Variable(head.to_owned()),
@@ -1871,18 +1835,6 @@ impl Checker {
                 ));
             }
             let ty = self.parse_scoped_type(&parts[1]).unwrap_or(Type::Error);
-            // Rust rejects impl Trait in closure parameters, so closures
-            // cannot take closure-typed parameters in this emission model.
-            if contains_fn_type(&ty) {
-                self.diagnostics.push(
-                    Diagnostic::error(
-                        "PTH2030",
-                        "closure parameters cannot have closure type in v0",
-                        Some(parts[1].span),
-                    )
-                    .help("higher-order closures require Rust generic closures, which do not exist; pass closures to defn functions instead"),
-                );
-            }
             params.push(crate::typed::CheckedParam {
                 name,
                 ty,
@@ -1899,28 +1851,23 @@ impl Checker {
                 VarInfo {
                     ty: param.ty.clone(),
                     mutable: false,
+                    // closure parameters emit as Box<dyn Fn>: boxed storage
+                    // representation, which is what makes closure-typed
+                    // closure parameters valid Rust at all.
+                    fn_boxed: matches!(param.ty, Type::Fn { .. }),
+                    fn_generic: false,
                 },
             );
         }
         self.closure_depth += 1;
-        let body = self.check_sequence(&args[1..], env, None, expression.span);
+        let mut body = self.check_sequence(&args[1..], env, None, expression.span);
+        // closure return types emit as Box<dyn Fn>: a body producing a
+        // closure value must land in boxed representation.
+        box_coerce(&mut body, env, &mut self.diagnostics);
         self.closure_depth -= 1;
         env.pop_scope();
 
         let ret = body.ty.clone();
-        // Rust rejects impl Trait in closure return types: a closure value
-        // can be returned from a defn but never produced inside another
-        // closure.
-        if contains_fn_type(&ret) {
-            self.diagnostics.push(
-                Diagnostic::error(
-                    "PTH2030",
-                    "closures cannot return closure values in v0",
-                    Some(body.span),
-                )
-                .help("return the closure from a defn instead: defn return types support impl Fn"),
-            );
-        }
         let ty = Type::Fn {
             params: params.iter().map(|param| param.ty.clone()).collect(),
             ret: Box::new(ret),
@@ -1949,7 +1896,10 @@ impl Checker {
         // Default numeric inference before diagnosing so error messages
         // name concrete types rather than inference placeholders.
         default_inference(&mut callee);
-        let Type::Fn { params, ret } = callee.ty.clone() else {
+        // Shared references to closures are callable transparently:
+        // &Box<dyn Fn> implements Fn through Rust's blanket impls, which is
+        // the read path for closures stored in vectors and structs.
+        let Some((params, ret)) = callable_type(&callee.ty) else {
             if !matches!(callee.ty, Type::Error) {
                 self.diagnostics.push(
                     Diagnostic::error(
@@ -1990,6 +1940,7 @@ impl Checker {
                 );
                 force_type(&mut typed, param_ty);
                 default_inference(&mut typed);
+                box_coerce(&mut typed, env, &mut self.diagnostics);
                 typed_args.push(typed);
             } else {
                 let mut typed = self.check_expr(argument, env, None);
@@ -2095,11 +2046,16 @@ impl Checker {
             );
             force_type(&mut value, &declared);
             default_inference(&mut value);
+            let fn_boxed = fn_value_is_boxed(&value, env);
+            let fn_generic = matches!(declared, Type::Fn { .. })
+                && matches!(&value.kind, TypedExprKind::Variable(name) if env.lookup(name).is_some_and(|info| info.fn_generic));
             env.insert(
                 name.clone(),
                 VarInfo {
                     ty: declared.clone(),
                     mutable,
+                    fn_boxed,
+                    fn_generic,
                 },
             );
             bindings.push(TypedBinding {
@@ -2472,6 +2428,14 @@ impl Checker {
             force_type(&mut then_branch, &unified);
             force_type(&mut else_branch, &unified);
         }
+        // Rust closure types are identity-typed: two closure literals never
+        // share a type, and neither matches a boxed value. Branches of
+        // function type must therefore agree in representation, which means
+        // boxing every unboxed branch.
+        if matches!(unified, Type::Fn { .. }) {
+            box_coerce(&mut then_branch, env, &mut self.diagnostics);
+            box_coerce(&mut else_branch, env, &mut self.diagnostics);
+        }
         TypedExpr {
             kind: TypedExprKind::If {
                 condition: Box::new(condition),
@@ -2622,6 +2586,9 @@ impl Checker {
             VarInfo {
                 ty: declared.clone(),
                 mutable,
+                // iterating a vector of closures yields boxed storage values
+                fn_boxed: matches!(declared, Type::Fn { .. }),
+                fn_generic: false,
             },
         );
         self.loop_depth += 1;
@@ -2737,19 +2704,6 @@ impl Checker {
                 Type::Error
             }
         };
-        // The constructed type (vec (fn ...)) could never be written in an
-        // annotation, so vectors of closures cannot leave local scope; refuse
-        // them honestly instead of relying on rustc edges.
-        if contains_fn_type(&element_type) {
-            self.diagnostics.push(
-                Diagnostic::error(
-                    "PTH2030",
-                    "vectors cannot store closures in v0",
-                    Some(args[0].span),
-                )
-                .help("closures are passed as arguments or returned; storing them requires boxed trait objects, which are planned"),
-            );
-        }
         let mut elements = Vec::new();
         for element_expr in &args[1..] {
             let mut element = self.check_expr(element_expr, env, Some(&element_type));
@@ -2762,6 +2716,7 @@ impl Checker {
             );
             force_type(&mut element, &element_type);
             default_inference(&mut element);
+            box_coerce(&mut element, env, &mut self.diagnostics);
             elements.push(element);
         }
         TypedExpr {
@@ -3091,6 +3046,13 @@ impl Checker {
         for arm in &mut arms {
             force_type(&mut arm.body, &unified);
         }
+        // As with if branches, function-typed arms must share one runtime
+        // representation: box every unboxed arm body.
+        if matches!(unified, Type::Fn { .. }) {
+            for arm in &mut arms {
+                box_coerce(&mut arm.body, env, &mut self.diagnostics);
+            }
+        }
 
         let patterns = arms
             .iter()
@@ -3185,6 +3147,9 @@ impl Checker {
                 VarInfo {
                     ty: ty.clone(),
                     mutable: false,
+                    // variant fields live in storage representation
+                    fn_boxed: matches!(ty, Type::Fn { .. }),
+                    fn_generic: false,
                 },
             );
             return Some(TypedPattern::Binding(TypedPatternBinding {
@@ -3430,6 +3395,7 @@ impl Checker {
             );
             force_type(&mut value, &field_type);
             default_inference(&mut value);
+            box_coerce(&mut value, env, &mut self.diagnostics);
             fields.push((field_name, value));
         }
         for required in expected_fields.keys() {
@@ -3554,6 +3520,7 @@ impl Checker {
                 );
                 force_type(&mut value, &field_type);
                 default_inference(&mut value);
+                box_coerce(&mut value, env, &mut self.diagnostics);
                 values.push(value);
             } else {
                 let mut value = self.check_expr(value_expr, env, None);
@@ -4547,36 +4514,114 @@ fn contains_type_param(ty: &Type) -> bool {
     !names.is_empty()
 }
 
-/// Whether a function type occurs anywhere within `ty`.
-fn contains_fn_type(ty: &Type) -> bool {
-    match ty {
-        Type::Fn { .. } => true,
-        Type::Vec(inner) => contains_fn_type(inner),
-        Type::Ref { inner, .. } => contains_fn_type(inner),
-        Type::Generic { args, .. } => args.iter().any(contains_fn_type),
+/// The callable signature of a type: function types directly, and shared
+/// references to them through Rust's blanket Fn impls. This is the read
+/// path for closures held in vectors, structs, and enum variants.
+fn callable_type(ty: &Type) -> Option<(Vec<Type>, Box<Type>)> {
+    let function = match ty {
+        Type::Fn { .. } => ty.clone(),
+        Type::Ref {
+            mutable: false,
+            inner,
+        } if matches!(**inner, Type::Fn { .. }) => (**inner).clone(),
+        _ => return None,
+    };
+    let Type::Fn { params, ret } = function else {
+        return None;
+    };
+    Some((params, ret))
+}
+
+/// Whether a function-typed value is already in boxed storage
+/// representation. Representation rules: closure literals and defn
+/// parameter/return boundaries are unboxed (impl Fn); everything stored —
+/// fields, vector elements, enum variants, closure parameters — is boxed.
+/// Values produced by calling closures are boxed because closure return
+/// types emit as Box<dyn Fn>.
+fn fn_value_is_boxed(expression: &TypedExpr, env: &Env) -> bool {
+    if !matches!(expression.ty, Type::Fn { .. }) {
+        return false;
+    }
+    match &expression.kind {
+        TypedExprKind::Closure { .. } => false,
+        TypedExprKind::Variable(name) => env.lookup(name).is_some_and(|info| info.fn_boxed),
+        TypedExprKind::Field { .. } | TypedExprKind::Index { .. } => true,
+        TypedExprKind::ClosureCall { .. } => true,
+        TypedExprKind::Call { .. } => false,
+        TypedExprKind::If {
+            then_branch,
+            else_branch,
+            ..
+        } => fn_value_is_boxed(then_branch, env) && fn_value_is_boxed(else_branch, env),
+        TypedExprKind::Match { arms, .. } => {
+            !arms.is_empty() && arms.iter().all(|arm| fn_value_is_boxed(&arm.body, env))
+        }
+        TypedExprKind::Do(items) => items
+            .last()
+            .is_some_and(|last| fn_value_is_boxed(last, env)),
+        TypedExprKind::Let { body, .. } => fn_value_is_boxed(body, env),
         _ => false,
     }
 }
 
-/// Whether a function type occurs nested inside any type constructor,
-/// including another function type. Rust rejects nested `impl Trait` in
-/// both argument and return position of Fn bounds, so closure types are
-/// valid only at the exact top level of a parameter or return type.
-fn fn_type_improperly_nested(ty: &Type, inside: bool) -> bool {
-    match ty {
-        Type::Fn { params, ret } => {
-            inside
-                || params
-                    .iter()
-                    .any(|param| fn_type_improperly_nested(param, true))
-                || fn_type_improperly_nested(ret, true)
+/// Insert a Box::new coercion around a function-typed value when it is not
+/// already boxed, recursing into tail positions of branches and sequences so
+/// the conversion lands exactly on the producing expression. Values whose
+/// type is a generic parameter position (defn parameters of function type)
+/// cannot be proven 'static, so Rust rejects boxing them; refuse honestly.
+fn box_coerce(expression: &mut TypedExpr, env: &Env, diagnostics: &mut Vec<Diagnostic>) {
+    if !matches!(expression.ty, Type::Fn { .. }) {
+        return;
+    }
+    match &mut expression.kind {
+        TypedExprKind::If {
+            then_branch,
+            else_branch,
+            ..
+        } => {
+            box_coerce(then_branch, env, diagnostics);
+            box_coerce(else_branch, env, diagnostics);
         }
-        Type::Vec(inner) => fn_type_improperly_nested(inner, true),
-        Type::Ref { inner, .. } => fn_type_improperly_nested(inner, true),
-        Type::Generic { args, .. } => args
-            .iter()
-            .any(|argument| fn_type_improperly_nested(argument, true)),
-        _ => false,
+        TypedExprKind::Match { arms, .. } => {
+            for arm in arms {
+                box_coerce(&mut arm.body, env, diagnostics);
+            }
+        }
+        TypedExprKind::Do(items) => {
+            if let Some(last) = items.last_mut() {
+                box_coerce(last, env, diagnostics);
+            }
+        }
+        TypedExprKind::Let { body, .. } => box_coerce(body, env, diagnostics),
+        _ => {
+            if fn_value_is_boxed(expression, env) {
+                return;
+            }
+            if let TypedExprKind::Variable(name) = &expression.kind
+                && env.lookup(name).is_some_and(|info| info.fn_generic)
+            {
+                diagnostics.push(
+                    Diagnostic::error(
+                        "PTH2031",
+                        format!(
+                            "closure parameter '{}' cannot be stored in v0",
+                            name
+                        ),
+                        Some(expression.span),
+                    )
+                    .help("parameter types are not 'static in the caller's lifetime; store closures created or returned inside the function instead"),
+                );
+                return;
+            }
+            let inner = std::mem::replace(expression, TypedExpr::error(expression.span));
+            let ty = inner.ty.clone();
+            let span = inner.span;
+            *expression = TypedExpr {
+                kind: TypedExprKind::BoxClosure(Box::new(inner)),
+                ty,
+                span,
+            };
+        }
     }
 }
 
@@ -5326,6 +5371,7 @@ fn default_inference(expression: &mut TypedExpr) {
         }
         TypedExprKind::Print { expr, .. } => default_inference(expr),
         TypedExprKind::Closure { body, .. } => default_inference(body),
+        TypedExprKind::BoxClosure(inner) => default_inference(inner),
         TypedExprKind::ClosureCall { callee, args } => {
             default_inference(callee);
             for argument in args {
@@ -6010,84 +6056,47 @@ mod tests {
     }
 
     #[test]
-    fn closure_types_are_refused_in_storage_positions() {
-        for (source, needle) in [
-            (
-                "(defstruct Handler (callback (fn (i64) i64)))",
-                "struct fields cannot store closures",
-            ),
-            (
-                "(defenum Evt (Fire (fn (i64) i64)))",
-                "enum variant fields cannot store closures",
-            ),
-            (
-                "(defn bad ((f (vec (fn (i64) i64)))) unit pass)",
-                "nests a closure type",
-            ),
-            (
-                "(defn bad ((f (ref (fn (i64) i64)))) unit pass)",
-                "nests a closure type",
-            ),
-            (
-                "(defn curried () (fn (i64) (fn (i64) i64)) (fn ((x i64)) 1))",
-                "nests a closure type",
-            ),
-        ] {
-            let output = check(source);
-            assert!(
-                output
-                    .diagnostics
-                    .iter()
-                    .any(|diagnostic| diagnostic.code == "PTH2030"
-                        && diagnostic.message.contains(needle)),
-                "{}: {:?}",
-                source,
-                output.diagnostics
-            );
-        }
+    fn closure_types_are_accepted_in_storage_positions() {
+        let output = check(
+            "(defstruct Handler (callback (fn (i64) i64)))
+             (defenum Action (Noop) (Transform (fn (i64) i64)))
+             (defn main () unit
+               (let ((h Handler (make Handler (callback (fn ((x i64)) x)))))
+                 pass)
+               (let ((ops (vec (fn (i64) i64)) (vector (fn (i64) i64) (fn ((x i64)) x))))
+                 pass))",
+        );
+        assert!(output.diagnostics.is_empty(), "{:?}", output.diagnostics);
     }
 
     #[test]
-    fn closures_cannot_take_or_return_closures() {
-        let taking = check("(defn main () unit ((fn ((f (fn (i64) i64))) 1) (fn ((x i64)) x)))");
-        assert!(
-            taking
-                .diagnostics
-                .iter()
-                .any(|diagnostic| diagnostic.code == "PTH2030"
-                    && diagnostic
-                        .message
-                        .contains("closure parameters cannot have closure type")),
-            "{:?}",
-            taking.diagnostics
-        );
-        let returning = check("(defn main () unit ((fn ((x i64)) (fn ((y i64)) (+ x y))) 1))");
-        assert!(
-            returning
-                .diagnostics
-                .iter()
-                .any(|diagnostic| diagnostic.code == "PTH2030"
-                    && diagnostic
-                        .message
-                        .contains("closures cannot return closure values")),
-            "{:?}",
-            returning.diagnostics
-        );
-    }
-
-    #[test]
-    fn vectors_cannot_store_closures() {
+    fn closures_can_take_and_return_closures() {
         let output = check(
             "(defn main () unit
-               (let ((f (fn (i64) i64) (fn ((n i64)) n)))
-                 (println (vector (fn (i64) i64) f))))",
+               (println ((fn ((f (fn (i64) i64)) (x i64)) (f x))
+                 (fn ((n i64)) (+ n 1))
+                 5)))",
+        );
+        assert!(output.diagnostics.is_empty(), "{:?}", output.diagnostics);
+        let curried = check(
+            "(defn main () unit
+               (println (((fn ((x i64)) (fn move ((y i64)) (+ x y))) 1) 2)))",
+        );
+        assert!(curried.diagnostics.is_empty(), "{:?}", curried.diagnostics);
+    }
+
+    #[test]
+    fn closure_parameters_cannot_enter_storage() {
+        let output = check(
+            "(defstruct Handler (callback (fn (i64) i64)))
+             (defn wrap ((f (fn (i64) i64))) Handler
+               (make Handler (callback f)))",
         );
         assert!(
             output
                 .diagnostics
                 .iter()
-                .any(|diagnostic| diagnostic.code == "PTH2030"
-                    && diagnostic.message.contains("vectors cannot store closures")),
+                .any(|diagnostic| diagnostic.code == "PTH2031"),
             "{:?}",
             output.diagnostics
         );
@@ -6100,6 +6109,40 @@ mod tests {
                (fn move ((n i64)) (+ n k)))
              (defn main () unit
                (println ((make-adder 5) 10)))",
+        );
+        assert!(output.diagnostics.is_empty(), "{:?}", output.diagnostics);
+    }
+
+    #[test]
+    fn branch_representation_unifies_through_boxing() {
+        let output = check(
+            "(defstruct Handler (callback (fn (i64) i64)))\n             (defn main () unit\n               (let ((h Handler (make Handler (callback (fn move ((x i64)) x)))))\n                 (let ((chosen (fn (i64) i64) (if true (field h callback) (fn move ((x i64)) (* x 2))))) pass)))",
+        );
+        assert!(output.diagnostics.is_empty(), "{:?}", output.diagnostics);
+    }
+
+    #[test]
+    fn let_provenance_tracks_boxed_values_through_rebinding() {
+        let output = check(
+            "(defstruct Handler (callback (fn (i64) i64)))
+             (defn main () unit
+               (let ((h1 Handler (make Handler (callback (fn ((x i64)) x)))))
+                 (let ((cb (fn (i64) i64) (field h1 callback)))
+                   (let ((h2 Handler (make Handler (callback cb))))
+                     pass))))",
+        );
+        assert!(output.diagnostics.is_empty(), "{:?}", output.diagnostics);
+    }
+
+    #[test]
+    fn call_results_enter_storage_directly() {
+        let output = check(
+            "(defstruct Handler (callback (fn (i64) i64)))
+             (defn make-adder ((k i64)) (fn (i64) i64)
+               (fn move ((n i64)) (+ n k)))
+             (defn main () unit
+               (let ((h Handler (make Handler (callback (make-adder 5)))))
+                 pass))",
         );
         assert!(output.diagnostics.is_empty(), "{:?}", output.diagnostics);
     }

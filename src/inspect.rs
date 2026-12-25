@@ -450,6 +450,9 @@ fn inspect_expr(
             inspect_expr(body, owner, file, scopes, inspection);
             scopes.pop();
         }
+        TypedExprKind::BoxClosure(inner) => {
+            inspect_expr(inner, owner, file, scopes, inspection);
+        }
         TypedExprKind::ClosureCall { callee, args } => {
             inspect_expr(callee, owner, file, scopes, inspection);
             for argument in args {

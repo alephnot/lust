@@ -325,6 +325,10 @@ pub enum TypedExprKind {
         callee: Box<TypedExpr>,
         args: Vec<TypedExpr>,
     },
+    /// A Box::new coercion moving an unboxed closure value into storage
+    /// representation. Inserted by the checker where function-typed values
+    /// flow into boxed positions.
+    BoxClosure(Box<TypedExpr>),
 }
 
 impl TypedExpr {

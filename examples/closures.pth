@@ -24,9 +24,30 @@
       (set! acc (f acc x)))
     acc))
 
+;; Closures also store in data: struct fields, enum variants, and vectors
+;; hold them boxed. Construction with a closure literal just writes the
+;; literal; values move out again through field access and match bindings.
+(defstruct Handler
+  (name str)
+  (callback (fn (i64) i64)))
+
+(defenum Action
+  (Noop)
+  (Transform (fn (i64) i64)))
+
+(defn apply-action ((a Action) (x i64)) i64
+  (match a
+    ((Noop) x)
+    ((Transform f) (f x))))
+
+(defn describe ((h (ref Handler))) str
+  (field (deref h) name))
+
 ;; In main: captures reference their lexical scope (205), let-bound closures
 ;; call through the variable (42), returned closures capture by move (15),
-;; and the sum of squares runs through user-defined generics (14).
+;; the sum of squares runs through user-defined generics (14), a struct
+;; field callback prints 42, enum storage plus match extraction prints 105,
+;; and a heterogeneous vector of closures prints 2 then 10.
 (defn main () unit
   (let ((offset i64 100))
     (println (apply-twice (fn ((n i64)) (+ n offset)) 5)))
@@ -36,4 +57,13 @@
     (println (add5 10)))
   (println
     (fold (fn ((acc i64) (x i64)) (+ acc x)) 0
-      (map (fn ((n i64)) (* n n)) (vector i64 1 2 3)))))
+      (map (fn ((n i64)) (* n n)) (vector i64 1 2 3))))
+  (let ((h Handler (make Handler (name "double") (callback (fn ((x i64)) (* x 2))))))
+    (println (describe (ref h)))
+    (println ((field h callback) 21)))
+  (println (apply-action (make Action (Transform (fn ((n i64)) (+ n 100)))) 5))
+  (println (apply-action (make Action (Noop)) 5))
+  (let
+    ((ops (vec (fn (i64) i64))
+        (vector (fn (i64) i64) (fn ((x i64)) (+ x 1)) (fn ((x i64)) (* x 10)))))
+    (println ((at-ref ops 0) 1)) (println ((at-ref ops 1) 1))))
