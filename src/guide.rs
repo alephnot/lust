@@ -96,7 +96,7 @@ pub fn guide_json() -> Value {
             "at-ref": "(at-ref vector usize-index) returns (ref T)",
             "push!": "(push! mutable-vector-place value)",
             "make": "(make Type (field value) ...) for structs; (make Enum (Variant value...)) for enums",
-            "match": "(match enum-value-or-ref ((Variant nested-pattern...) body...) ... (_ body...)); patterns are recursive, coverage is exact, and one shared/mutable reference layer is supported",
+            "match": "(match value-or-ref ((pattern) body...) ...); patterns are recursive: bindings, _, integer/string/bool literals, (or pattern ...), (Variant nested...). Arms may guard: (pattern when bool-expr body...). bool pairs are exhaustive; integer/str matches need a catch-all; guards never count toward coverage",
             "field": "(field struct-or-ref field-name)",
             "fn": "(fn ((name Type) ...) body ...) creates a closure capturing lexically; use (fn move ...) when it outlives its creation scope; parameters require annotations and the return type is inferred from the final body expression",
             "closureCall": "(f arg ...) calls any expression of (fn ...) type in callee position — variables, parameters, or inline literals",

@@ -196,9 +196,8 @@ for f in examples/*.pth; do cargo run --quiet -- check "$f" >/dev/null || exit 1
 
 Highest-value next steps:
 
-1. literal/or/guard patterns and explicit lifetimes
-3. benchmark suite and compile-time latency measurements
-4. ownership inference layered above the explicit/rustc safety floor
-5. effects/capabilities for agent-safe automation
+1. benchmark suite and compile-time latency measurements
+2. ownership inference layered above the explicit/rustc safety floor
+3. effects/capabilities for agent-safe automation
 
 See `SPEC.md` for the v0 language and protocol contract.

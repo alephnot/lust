@@ -332,9 +332,18 @@ The frontend rejects obvious immutable/shared-reference mutation and rustc remai
 
 Construction is explicit and type-scoped: `(make Maybe (Some 1))` or `(make Maybe (None))`.
 
-`match` is an expression. Patterns are recursive and type-directed: a pattern may be a binding, `_`, or `(Variant pattern ...)`. Any value identifier other than `_` binds the whole value at that position; constructor patterns must belong to the enum type expected at that position. Literal, or-patterns, and guards are not yet supported.
+`match` is an expression. Patterns are recursive and type-directed. A pattern may be:
 
-Every value must be covered. The frontend uses a constructor-matrix exhaustiveness check, so complementary nested patterns such as `(Pair (Some x) (Some y))` followed by `(Pair _ _)` are understood precisely. Incomplete coverage reports a concrete witness such as `(Single (None))`. Duplicate bindings and unreachable arms after a catch-all are frontend errors. The scrutinee may be an owned enum, `(ref enum-value)`, or `(mutref enum-value)`; bindings through references are `(ref field-type)` or `(mutref field-type)` respectively. Nested references are a roadmap item. Match bindings are immutable in v0.
+- a binding or `_`, matching any value at that position
+- `(Variant pattern ...)` for constructor matching; constructor patterns must belong to the enum type expected at that position
+- an integer, string, or boolean literal, matching by value (`0`, `"world"`, `true`); float literals are refused because their equality semantics surprise in pattern position — use a guard with an explicit comparison instead
+- `(or pattern pattern ...)`, sharing one arm across alternatives; every alternative must bind the same names, so `(or (Some x) (Other x))` is valid but `(or 0 n)` is not
+
+An arm may carry a guard: `(pattern when guard-expression body ...)`. The guard must be boolean, may use the pattern's bindings, and makes the arm conditional — guards never count toward exhaustiveness, and a guarded catch-all does not end reachability.
+
+Scalar scrutinees (bool, str, integers, floats) match directly; enum scrutinees may be owned or behind one reference. Bool is a two-constructor type: `(true ...)` and `(false ...)` together are exhaustive without a catch-all. Infinite types like integers and strings always require a final catch-all arm.
+
+Every value must be covered. The frontend uses a constructor-matrix exhaustiveness check, so complementary nested patterns such as `(Pair (Some x) (Some y))` followed by `(Pair _ _)` are understood precisely, and or-patterns expand into the matrix at every level. Incomplete coverage reports a concrete witness such as `(Single (None))` or `false`. Duplicate bindings and unreachable arms after a catch-all are frontend errors. Redundant literal arms (a repeated literal already covered) are accepted in v0; the first matching arm wins. The scrutinee may be an owned enum, `(ref enum-value)`, or `(mutref enum-value)`; bindings through references are `(ref field-type)` or `(mutref field-type)` respectively. Nested references are a roadmap item. Match bindings are immutable in v0.
 
 Example reference match:
 

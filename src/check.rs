@@ -3,9 +3,9 @@ use crate::diagnostic::{Diagnostic, Severity};
 use crate::source::Span;
 use crate::typed::{
     BinaryOp, CheckedEnum, CheckedField, CheckedFunction, CheckedParam, CheckedProgram,
-    CheckedStruct, CheckedTypeParam, CheckedVariant, CheckedVariantField, MemberReference,
-    MemberReferenceKind, TypedBinding, TypedExpr, TypedExprKind, TypedMatchArm, TypedPattern,
-    TypedPatternBinding,
+    CheckedStruct, CheckedTypeParam, CheckedVariant, CheckedVariantField, LiteralPatternValue,
+    MemberReference, MemberReferenceKind, TypedBinding, TypedExpr, TypedExprKind, TypedMatchArm,
+    TypedPattern, TypedPatternBinding,
 };
 use crate::types::{
     Type, TypeNameRef, is_type_name, is_value_ident, parse_type_with_refs, qualify_type_params,
@@ -2909,8 +2909,33 @@ impl Checker {
             return TypedExpr::error(expression.span);
         }
         let scrutinee = self.check_expr(&args[0], env, None);
-        let (enum_type, match_reference_mutability) = match scrutinee.ty.clone() {
+        // Match operates on enum values (optionally behind one reference) or
+        // on scalar values directly: bool, str, and the integer types.
+        // Floats are matchable scrutinees because bindings, wildcards, and
+        // guards work over them; only float *literal* patterns are refused,
+        // at the pattern level.
+        fn is_scalar_matchable(ty: &Type) -> bool {
+            matches!(
+                ty,
+                Type::Bool
+                    | Type::Str
+                    | Type::I8
+                    | Type::I16
+                    | Type::I32
+                    | Type::I64
+                    | Type::U8
+                    | Type::U16
+                    | Type::U32
+                    | Type::U64
+                    | Type::InferInt
+                    | Type::F32
+                    | Type::F64
+                    | Type::InferFloat
+            )
+        }
+        let (scrutinee_pattern_type, match_reference_mutability) = match scrutinee.ty.clone() {
             ty if ty.named_parts().is_some() => (ty, None),
+            ty if is_scalar_matchable(&ty) => (ty, None),
             Type::Ref { mutable, inner } if inner.named_parts().is_some() => {
                 (*inner, Some(mutable))
             }
@@ -2918,11 +2943,11 @@ impl Checker {
                 self.diagnostics.push(
                     Diagnostic::error(
                         "PTH3025",
-                        "match supports at most one reference layer in v0",
+                        "match supports at most one reference layer, and references only over enums, in v0",
                         Some(args[0].span),
                     )
                     .actual(scrutinee.ty.to_string())
-                    .help("match an enum value, (ref enum-value), or (mutref enum-value)"),
+                    .help("match an enum value, (ref enum-value), or a scalar value directly"),
                 );
                 return TypedExpr::error(expression.span);
             }
@@ -2930,33 +2955,39 @@ impl Checker {
                 self.diagnostics.push(
                     Diagnostic::error(
                         "PTH3025",
-                        "match requires an enum value or reference",
+                        "match requires an enum value or a scalar value",
                         Some(args[0].span),
                     )
                     .actual(other.to_string())
-                    .help("patterns are type-directed; v0 matches enum variants, bindings, and wildcards"),
+                    .help("patterns match enum variants, integer/string/bool literals, bindings, and wildcards"),
                 );
                 return TypedExpr::error(expression.span);
             }
         };
-        let Some((enum_name, _)) = enum_type
+        // Enum scrutinees resolve their definition for constructor checking
+        // and variant-directed exhaustiveness reporting. Structs are not
+        // enums; scalars have no definition to resolve.
+        let mut enum_def = None;
+        if let Some((name, _)) = scrutinee_pattern_type
             .named_parts()
             .map(|(name, args)| (name.to_owned(), args.to_vec()))
-        else {
-            return TypedExpr::error(expression.span);
-        };
-        let Some(enum_def) = self.enums.get(&enum_name).cloned() else {
-            self.diagnostics.push(
-                Diagnostic::error(
-                    "PTH3025",
-                    format!("type '{}' is not an enum", enum_name),
-                    Some(args[0].span),
-                )
-                .help("use field access for structs or define the type with defenum"),
-            );
-            return TypedExpr::error(expression.span);
-        };
-        let scrutinee_pattern_type = enum_type.clone();
+        {
+            let enum_name = name;
+            match self.enums.get(&enum_name).cloned() {
+                Some(definition) => enum_def = Some(definition),
+                None => {
+                    self.diagnostics.push(
+                        Diagnostic::error(
+                            "PTH3025",
+                            format!("type '{}' is not an enum", enum_name),
+                            Some(args[0].span),
+                        )
+                        .help("use field access for structs or define the type with defenum"),
+                    );
+                    return TypedExpr::error(expression.span);
+                }
+            }
+        }
 
         let mut arms = Vec::new();
         let mut saw_catchall = false;
@@ -3000,14 +3031,39 @@ impl Checker {
                 &mut binding_names,
                 env,
             );
-            if pattern.as_ref().is_some_and(TypedPattern::is_catch_all) {
+            // A bare `when` symbol directly after the pattern introduces a
+            // guard. It can never be a valid body expression, because bare
+            // symbols in body position would be unknown variables, so the
+            // keyword interpretation is unambiguous.
+            let (guard, body_items) =
+                if arm_items.len() >= 3 && arm_items[1].as_symbol() == Some("when") {
+                    let mut guard = self.check_expr(&arm_items[2], env, Some(&Type::Bool));
+                    self.require_bool(&mut guard);
+                    (Some(guard), &arm_items[3..])
+                } else {
+                    (None, &arm_items[1..])
+                };
+            if guard.is_some() && body_items.is_empty() {
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        "PTH3003",
+                        "guarded match arm requires at least one body expression",
+                        Some(arm_expr.span),
+                    )
+                    .expected("(pattern when guard body ...)"),
+                );
+            }
+            // Only unguarded catch-alls end reachability: a guarded catch-all
+            // may not fire, so later arms remain reachable.
+            if guard.is_none() && pattern.as_ref().is_some_and(TypedPattern::is_catch_all) {
                 saw_catchall = true;
             }
-            let body = self.check_sequence(&arm_items[1..], env, expected, arm_expr.span);
+            let body = self.check_sequence(body_items, env, expected, arm_expr.span);
             env.pop_scope();
             if let Some(pattern) = pattern {
                 arms.push(TypedMatchArm {
                     pattern,
+                    guard,
                     body,
                     span: arm_expr.span,
                 });
@@ -3054,31 +3110,28 @@ impl Checker {
             }
         }
 
-        let patterns = arms
-            .iter()
-            .map(|arm| arm.pattern.clone())
-            .collect::<Vec<_>>();
         let no_errors_so_far = !self
             .diagnostics
             .iter()
             .any(|diagnostic| diagnostic.severity == Severity::Error);
-        if no_errors_so_far
-            && !patterns_are_exhaustive(&patterns, &scrutinee_pattern_type, &self.enums)
+        if no_errors_so_far && !patterns_are_exhaustive(&arms, &scrutinee_pattern_type, &self.enums)
         {
-            let represented = patterns
-                .iter()
-                .filter_map(|pattern| match pattern {
-                    TypedPattern::Variant { variant, .. } => Some(variant.clone()),
-                    _ => None,
-                })
-                .collect::<HashSet<_>>();
             let missing = enum_def
-                .variants
-                .iter()
-                .filter(|variant| !represented.contains(&variant.name))
-                .map(|variant| variant.name.clone())
-                .collect::<Vec<_>>();
-            let witness = missing_pattern_witness(&patterns, &scrutinee_pattern_type, &self.enums);
+                .as_ref()
+                .map(|definition| {
+                    let represented = arms
+                        .iter()
+                        .flat_map(|arm| represented_variants(&arm.pattern))
+                        .collect::<HashSet<_>>();
+                    definition
+                        .variants
+                        .iter()
+                        .filter(|variant| !represented.contains(&variant.name))
+                        .map(|variant| variant.name.clone())
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            let witness = missing_pattern_witness(&arms, &scrutinee_pattern_type, &self.enums);
             let mut message = if missing.is_empty() {
                 "non-exhaustive match; nested patterns do not cover every value".to_owned()
             } else {
@@ -3159,14 +3212,98 @@ impl Checker {
             }));
         }
 
+        // Literal patterns: integers, strings, and booleans match by value.
+        // Floats are refused honestly because their equality semantics
+        // surprise in pattern position.
+        match &pattern_expr.kind {
+            crate::ast::ExprKind::Integer(literal) => {
+                let valid = matches!(
+                    expected_type,
+                    Type::I8
+                        | Type::I16
+                        | Type::I32
+                        | Type::I64
+                        | Type::U8
+                        | Type::U16
+                        | Type::U32
+                        | Type::U64
+                        | Type::InferInt
+                );
+                if !valid && *expected_type != Type::Error {
+                    self.diagnostics.push(
+                        Diagnostic::error(
+                            "PTH3004",
+                            "integer literal pattern does not match the scrutinee type",
+                            Some(pattern_expr.span),
+                        )
+                        .expected(expected_type.to_string())
+                        .actual("integer"),
+                    );
+                }
+                return Some(TypedPattern::Literal {
+                    value: LiteralPatternValue::Integer(literal.clone()),
+                    ty: expected_type.clone(),
+                    span: pattern_expr.span,
+                });
+            }
+            crate::ast::ExprKind::String(literal) => {
+                if *expected_type != Type::Str && *expected_type != Type::Error {
+                    self.diagnostics.push(
+                        Diagnostic::error(
+                            "PTH3004",
+                            "string literal pattern does not match the scrutinee type",
+                            Some(pattern_expr.span),
+                        )
+                        .expected(expected_type.to_string())
+                        .actual("str"),
+                    );
+                }
+                return Some(TypedPattern::Literal {
+                    value: LiteralPatternValue::String(literal.clone()),
+                    ty: Type::Str,
+                    span: pattern_expr.span,
+                });
+            }
+            crate::ast::ExprKind::Bool(value) => {
+                if *expected_type != Type::Bool && *expected_type != Type::Error {
+                    self.diagnostics.push(
+                        Diagnostic::error(
+                            "PTH3004",
+                            "boolean literal pattern does not match the scrutinee type",
+                            Some(pattern_expr.span),
+                        )
+                        .expected(expected_type.to_string())
+                        .actual("bool"),
+                    );
+                }
+                return Some(TypedPattern::Literal {
+                    value: LiteralPatternValue::Bool(*value),
+                    ty: Type::Bool,
+                    span: pattern_expr.span,
+                });
+            }
+            crate::ast::ExprKind::Float(_) => {
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        "PTH3032",
+                        "float literal patterns are not supported",
+                        Some(pattern_expr.span),
+                    )
+                    .help("compare floats with explicit tolerance checks in a guard instead"),
+                );
+                return None;
+            }
+            _ => {}
+        }
+
         let Some(items) = pattern_expr.as_list() else {
             self.diagnostics.push(
                 Diagnostic::error(
                     "PTH3031",
-                    "literal patterns are not yet supported",
+                    "unsupported match pattern",
                     Some(pattern_expr.span),
                 )
-                .expected("a binding, _, or (Variant pattern...)"),
+                .expected("a binding, _, literal, (or pattern ...), or (Variant pattern...)"),
             );
             return None;
         };
@@ -3178,7 +3315,7 @@ impl Checker {
             ));
             return None;
         }
-        let Some(variant_name) = items[0].as_symbol().map(str::to_owned) else {
+        let Some(head_name) = items[0].as_symbol().map(str::to_owned) else {
             self.diagnostics.push(Diagnostic::error(
                 "PTH3003",
                 "match variant pattern must begin with a symbol",
@@ -3186,6 +3323,81 @@ impl Checker {
             ));
             return None;
         };
+
+        // Or-patterns: alternatives are checked independently, and every
+        // alternative must bind the same names so the arm body sees a
+        // consistent environment regardless of which matched.
+        if head_name == "or" {
+            if items.len() < 3 {
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        "PTH3003",
+                        "or-patterns require at least two alternatives",
+                        Some(pattern_expr.span),
+                    )
+                    .expected("(or pattern pattern ...)"),
+                );
+                return None;
+            }
+            let mut alternatives = Vec::new();
+            let mut expected_bindings: Option<Vec<String>> = None;
+            for alternative_expr in &items[1..] {
+                let mut alternative_names = HashSet::new();
+                let alternative = if expected_bindings.is_none() {
+                    // The first alternative binds directly into the shared
+                    // scope; later alternatives validate against it.
+                    self.check_pattern(
+                        alternative_expr,
+                        expected_type,
+                        reference_mutability,
+                        &mut alternative_names,
+                        env,
+                    )
+                } else {
+                    env.push_scope();
+                    let alternative = self.check_pattern(
+                        alternative_expr,
+                        expected_type,
+                        reference_mutability,
+                        &mut alternative_names,
+                        env,
+                    );
+                    env.pop_scope();
+                    alternative
+                };
+                let mut names = alternative_names.iter().cloned().collect::<Vec<_>>();
+                names.sort();
+                if let Some(expected) = &expected_bindings {
+                    if names != *expected {
+                        self.diagnostics.push(
+                            Diagnostic::error(
+                                "PTH3033",
+                                "or-pattern alternatives must bind the same names",
+                                Some(alternative_expr.span),
+                            )
+                            .expected(expected.join(", "))
+                            .actual(names.join(", ")),
+                        );
+                    }
+                } else {
+                    expected_bindings = Some(names);
+                }
+                binding_names.extend(alternative_names);
+                if let Some(alternative) = alternative {
+                    alternatives.push(alternative);
+                } else {
+                    alternatives.push(TypedPattern::Wildcard {
+                        span: alternative_expr.span,
+                    });
+                }
+            }
+            return Some(TypedPattern::Or {
+                patterns: alternatives,
+                span: pattern_expr.span,
+            });
+        }
+
+        let variant_name = head_name;
         let Some((pattern_enum_name, pattern_type_args)) = expected_type
             .named_parts()
             .map(|(name, args)| (name.to_owned(), args.to_vec()))
@@ -4962,29 +5174,85 @@ fn visit_type_node(
     states.insert(node.to_owned(), 2);
 }
 
+/// Rows for the exhaustiveness matrix. Guards make coverage conditional —
+/// a guarded arm may not fire — so guarded rows do not count toward
+/// exhaustiveness at all, matching Rust's treatment.
+fn unguarded_rows(arms: &[TypedMatchArm]) -> Vec<Vec<TypedPattern>> {
+    arms.iter()
+        .filter(|arm| arm.guard.is_none())
+        .map(|arm| vec![arm.pattern.clone()])
+        .collect()
+}
+
 fn patterns_are_exhaustive(
-    patterns: &[TypedPattern],
+    arms: &[TypedMatchArm],
     scrutinee_type: &Type,
     enums: &HashMap<String, CheckedEnum>,
 ) -> bool {
-    let matrix = patterns
-        .iter()
-        .map(|pattern| vec![pattern.clone()])
-        .collect::<Vec<_>>();
-    pattern_matrix_exhaustive(matrix, std::slice::from_ref(scrutinee_type), enums, 0)
+    pattern_matrix_exhaustive(
+        unguarded_rows(arms),
+        std::slice::from_ref(scrutinee_type),
+        enums,
+        0,
+    )
 }
 
 fn missing_pattern_witness(
-    patterns: &[TypedPattern],
+    arms: &[TypedMatchArm],
     scrutinee_type: &Type,
     enums: &HashMap<String, CheckedEnum>,
 ) -> Option<String> {
-    let matrix = patterns
-        .iter()
-        .map(|pattern| vec![pattern.clone()])
-        .collect::<Vec<_>>();
-    missing_matrix_witness(matrix, std::slice::from_ref(scrutinee_type), enums, 0)
-        .and_then(|columns| columns.first().cloned())
+    missing_matrix_witness(
+        unguarded_rows(arms),
+        std::slice::from_ref(scrutinee_type),
+        enums,
+        0,
+    )
+    .and_then(|columns| columns.first().cloned())
+}
+
+/// Expand rows whose first column is an or-pattern into one row per
+/// alternative. Or-patterns in deeper columns are exposed as specialization
+/// brings them to the front, so this applies at every recursion step.
+fn expand_or_rows(matrix: Vec<Vec<TypedPattern>>) -> Vec<Vec<TypedPattern>> {
+    let mut expanded = Vec::new();
+    for row in matrix {
+        match row.first() {
+            Some(TypedPattern::Or { patterns, .. }) => {
+                for alternative in patterns {
+                    let mut next = vec![alternative.clone()];
+                    next.extend(row[1..].iter().cloned());
+                    expanded.push(next);
+                }
+            }
+            _ => expanded.push(row),
+        }
+    }
+    expanded
+}
+
+/// Specialize matrix rows matching a boolean literal constructor. Catch-all
+/// rows contribute their remainder with no added columns, since the
+/// constructor is nullary.
+fn specialize_bool_matrix(matrix: &[Vec<TypedPattern>], value: bool) -> Vec<Vec<TypedPattern>> {
+    let mut specialized_matrix = Vec::new();
+    for row in matrix {
+        if row.is_empty() {
+            continue;
+        }
+        let matches = match &row[0] {
+            TypedPattern::Literal {
+                value: LiteralPatternValue::Bool(literal),
+                ..
+            } => *literal == value,
+            pattern if pattern.is_catch_all() => true,
+            _ => false,
+        };
+        if matches {
+            specialized_matrix.push(row[1..].to_vec());
+        }
+    }
+    specialized_matrix
 }
 
 fn pattern_matrix_exhaustive(
@@ -4999,6 +5267,9 @@ fn pattern_matrix_exhaustive(
     if types.is_empty() {
         return !matrix.is_empty();
     }
+    // Expansion precedes the catch-all shortcut: or-patterns of bindings
+    // are themselves catch-all coverage once flattened.
+    let matrix = expand_or_rows(matrix);
     if matrix
         .iter()
         .any(|row| row.len() == types.len() && row.iter().all(TypedPattern::is_catch_all))
@@ -5007,6 +5278,17 @@ fn pattern_matrix_exhaustive(
     }
     let first_type = &types[0];
     if matches!(first_type, Type::Error) {
+        return true;
+    }
+    if matches!(first_type, Type::Bool) {
+        // bool is a two-constructor type: both literal values must be
+        // covered for the match to be exhaustive without a catch-all.
+        for value in [true, false] {
+            let specialized_matrix = specialize_bool_matrix(&matrix, value);
+            if !pattern_matrix_exhaustive(specialized_matrix, &types[1..], enums, depth + 1) {
+                return false;
+            }
+        }
         return true;
     }
     let Some((enum_name, type_args)) = first_type.named_parts() else {
@@ -5048,6 +5330,7 @@ fn missing_matrix_witness(
             None
         };
     }
+    let matrix = expand_or_rows(matrix);
     if matrix
         .iter()
         .any(|row| row.len() == types.len() && row.iter().all(TypedPattern::is_catch_all))
@@ -5056,6 +5339,19 @@ fn missing_matrix_witness(
     }
     let first_type = &types[0];
     if matches!(first_type, Type::Error) {
+        return None;
+    }
+    if matches!(first_type, Type::Bool) {
+        for value in [true, false] {
+            let specialized_matrix = specialize_bool_matrix(&matrix, value);
+            if let Some(witness_columns) =
+                missing_matrix_witness(specialized_matrix, &types[1..], enums, depth + 1)
+            {
+                let mut columns = vec![value.to_string()];
+                columns.extend(witness_columns);
+                return Some(columns);
+            }
+        }
         return None;
     }
     let Some((enum_name, type_args)) = first_type.named_parts() else {
@@ -5092,6 +5388,26 @@ fn missing_matrix_witness(
         }
     }
     None
+}
+
+/// Variant constructors appearing anywhere in a pattern, including inside
+/// or-alternatives, for missing-variant reporting.
+fn represented_variants(pattern: &TypedPattern) -> Vec<String> {
+    match pattern {
+        TypedPattern::Variant {
+            variant, fields, ..
+        } => {
+            let mut names = vec![variant.clone()];
+            for field in fields {
+                names.extend(represented_variants(field));
+            }
+            names
+        }
+        TypedPattern::Or { patterns, .. } => {
+            patterns.iter().flat_map(represented_variants).collect()
+        }
+        _ => Vec::new(),
+    }
 }
 
 fn specialize_pattern_matrix(
@@ -6145,6 +6461,137 @@ mod tests {
                  pass))",
         );
         assert!(output.diagnostics.is_empty(), "{:?}", output.diagnostics);
+    }
+
+    #[test]
+    fn literal_patterns_type_check_against_scrutinee() {
+        let output = check(
+            "(defn f ((x i64)) str
+               (match x
+                 (0 \"zero\")
+                 ((or 1 2 3) \"small\")
+                 (_ \"other\")))",
+        );
+        assert!(output.diagnostics.is_empty(), "{:?}", output.diagnostics);
+        let mismatched = check(
+            "(defn f ((x i64)) str
+               (match x
+                 (\"zero\" \"z\")
+                 (_ \"other\")))",
+        );
+        assert!(
+            mismatched
+                .diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.code == "PTH3004"),
+            "{:?}",
+            mismatched.diagnostics
+        );
+    }
+
+    #[test]
+    fn bool_literals_are_exhaustive_as_a_pair() {
+        let output = check(
+            "(defn f ((flag bool)) str
+               (match flag
+                 (true \"yes\")
+                 (false \"no\")))",
+        );
+        assert!(output.diagnostics.is_empty(), "{:?}", output.diagnostics);
+        let incomplete = check(
+            "(defn f ((flag bool)) str
+               (match flag
+                 (true \"yes\")))",
+        );
+        assert!(
+            incomplete
+                .diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.code == "PTH3029"),
+            "{:?}",
+            incomplete.diagnostics
+        );
+    }
+
+    #[test]
+    fn or_patterns_require_consistent_bindings() {
+        let inconsistent = check(
+            "(defn f ((x i64)) str
+               (match x
+                 ((or 0 n) \"hit\")
+                 (_ \"miss\")))",
+        );
+        assert!(
+            inconsistent
+                .diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.code == "PTH3033"),
+            "{:?}",
+            inconsistent.diagnostics
+        );
+    }
+
+    #[test]
+    fn guards_do_not_count_toward_exhaustiveness() {
+        let output = check(
+            "(defn f ((x i64)) str
+               (match x
+                 (n when (< n 0) \"negative\")
+                 (_ \"other\")))",
+        );
+        assert!(output.diagnostics.is_empty(), "{:?}", output.diagnostics);
+        // but a match relying on a guarded catch-all alone is non-exhaustive
+        let incomplete = check(
+            "(defn f ((x i64)) str
+               (match x
+                 (0 \"zero\")
+                 (n when (< n 0) \"negative\")))",
+        );
+        assert!(
+            incomplete
+                .diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.code == "PTH3029"),
+            "{:?}",
+            incomplete.diagnostics
+        );
+    }
+
+    #[test]
+    fn guarded_catchalls_do_not_end_reachability() {
+        let output = check(
+            "(defn f ((x i64)) str
+               (match x
+                 (n when (< n 0) \"negative\")
+                 (0 \"zero\")
+                 (_ \"other\")))",
+        );
+        assert!(
+            !output
+                .diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.code == "PTH3028"),
+            "{:?}",
+            output.diagnostics
+        );
+    }
+
+    #[test]
+    fn float_literal_patterns_are_refused() {
+        let output = check(
+            "(defn f ((x f64)) str
+               (match x
+                 (0.5 \"half\")
+                 (_ \"other\")))",
+        );
+        assert!(
+            output
+                .diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.code == "PTH3032"),
+            "{:?}",
+            output.diagnostics
+        );
     }
 
     #[test]

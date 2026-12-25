@@ -1840,3 +1840,42 @@ fn fmt_commented_closures_example_stays_canonical() {
         String::from_utf8_lossy(&output.stderr)
     );
 }
+
+#[test]
+fn literal_or_and_guard_patterns_run() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("patterns.pth");
+    write(
+        &source,
+        "(defn classify ((x i64)) str\n  (match x\n    (n when (< n 0) \"negative\")\n    (0 \"zero\")\n    ((or 1 2 3) \"small\")\n    (42 \"answer\")\n    (_ \"other\")))\n\n(defn greet ((name str)) str\n  (match name\n    (\"world\" \"classic\")\n    (_ \"hello\")))\n\n(defn bool-check ((flag bool)) str\n  (match flag\n    (true \"yes\")\n    (false \"no\")))\n\n(defn main () unit\n  (println (classify -5))\n  (println (classify 0))\n  (println (classify 2))\n  (println (classify 42))\n  (println (classify 99))\n  (println (greet \"world\"))\n  (println (bool-check false)))\n",
+    );
+    let output = run_pth(&["run", source.to_str().unwrap(), "--json"], temp.path());
+    let json = json_stdout(&output);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        json["stdout"],
+        "negative\nzero\nsmall\nanswer\nother\nclassic\nno\n"
+    );
+}
+
+#[test]
+fn nested_or_patterns_in_variants_run() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("nested.pth");
+    write(
+        &source,
+        "(defenum Maybe\n  (None)\n  (Some i64)\n  (Other i64))\n\n(defn f ((m Maybe)) i64\n  (match m\n    ((or (Some x) (Other x)) x)\n    ((Some 0) 100)\n    ((None) 0)))\n\n(defn main () unit\n  (println (f (make Maybe (Some 5))))\n  (println (f (make Maybe (Other 7))))\n  (println (f (make Maybe (None)))))\n",
+    );
+    let output = run_pth(&["run", source.to_str().unwrap(), "--json"], temp.path());
+    let json = json_stdout(&output);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(json["stdout"], "5\n7\n0\n");
+}

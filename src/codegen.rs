@@ -674,6 +674,10 @@ impl Emitter {
                 for arm in arms {
                     self.write_indent();
                     self.emit_pattern(&arm.pattern);
+                    if let Some(guard) = &arm.guard {
+                        self.write(" if ");
+                        self.emit_expr(guard);
+                    }
                     self.write(" => ");
                     self.emit_expression_block(&arm.body);
                     self.write(
@@ -793,6 +797,21 @@ impl Emitter {
                 self.write_spanned(&rust_value_ident(&binding.name), binding.span)
             }
             TypedPattern::Wildcard { .. } => self.write("_"),
+            TypedPattern::Literal { value, .. } => match value {
+                crate::typed::LiteralPatternValue::Integer(literal) => self.write(literal),
+                crate::typed::LiteralPatternValue::String(literal) => {
+                    self.write(&crate::ast::escape_string(literal))
+                }
+                crate::typed::LiteralPatternValue::Bool(value) => self.write(&value.to_string()),
+            },
+            TypedPattern::Or { patterns, .. } => {
+                for (index, alternative) in patterns.iter().enumerate() {
+                    if index > 0 {
+                        self.write(" | ");
+                    }
+                    self.emit_pattern(alternative);
+                }
+            }
         }
     }
 

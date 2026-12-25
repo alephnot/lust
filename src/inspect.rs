@@ -559,6 +559,12 @@ fn inspect_pattern(
                 inspect_pattern(field, owner, file, scopes, inspection);
             }
         }
+        TypedPattern::Or { patterns, .. } => {
+            for alternative in patterns {
+                inspect_pattern(alternative, owner, file, scopes, inspection);
+            }
+        }
+        TypedPattern::Literal { .. } => {}
         TypedPattern::Binding(binding) => {
             let id = format!(
                 "{}/match-local/{}@{}",

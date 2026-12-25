@@ -23,7 +23,27 @@
     ((Pair _ _) pass)
     ((Empty) pass)))
 
+;; Scalar scrutinees match integer, string, and boolean literals directly.
+;; Or-patterns share one arm across alternatives, and `when` guards make
+;; coverage conditional — guards never count toward exhaustiveness.
+(defn classify ((x i64)) str
+  (match x
+    (n when (< n 0) "negative")
+    (0 "zero")
+    ((or 1 2 3) "small")
+    (42 "answer")
+    (_ "other")))
+
+(defn greet ((name str)) str
+  (match name
+    ("world" "classic")
+    (_ "hello")))
+
 (defn main () unit
+  (println (classify -5))
+  (println (classify 2))
+  (println (classify 42))
+  (println (greet "world"))
   (println (score (make Response (Empty))))
   (let ((mut response Response (make Response (Single (make Maybe (Some 4))))))
     (increment (mutref response))

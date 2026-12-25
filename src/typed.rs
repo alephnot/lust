@@ -155,12 +155,31 @@ pub enum TypedPattern {
     Wildcard {
         span: Span,
     },
+    Literal {
+        value: LiteralPatternValue,
+        ty: Type,
+        span: Span,
+    },
+    Or {
+        patterns: Vec<TypedPattern>,
+        span: Span,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum LiteralPatternValue {
+    Integer(String),
+    String(String),
+    Bool(bool),
 }
 
 impl TypedPattern {
     pub fn span(&self) -> Span {
         match self {
-            TypedPattern::Variant { span, .. } | TypedPattern::Wildcard { span } => *span,
+            TypedPattern::Variant { span, .. }
+            | TypedPattern::Wildcard { span }
+            | TypedPattern::Literal { span, .. }
+            | TypedPattern::Or { span, .. } => *span,
             TypedPattern::Binding(binding) => binding.span,
         }
     }
@@ -176,6 +195,7 @@ impl TypedPattern {
 #[derive(Clone, Debug)]
 pub struct TypedMatchArm {
     pub pattern: TypedPattern,
+    pub guard: Option<TypedExpr>,
     pub body: TypedExpr,
     pub span: Span,
 }
