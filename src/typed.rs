@@ -330,6 +330,23 @@ pub enum TypedExprKind {
         vector: Box<TypedExpr>,
         value: Box<TypedExpr>,
     },
+    /// Remove and return the last element of a vector place; panics on
+    /// empty, mirroring `at` out-of-bounds semantics.
+    Pop {
+        vector: Box<TypedExpr>,
+    },
+    /// Widen an integer expression to usize at an index boundary. Vector
+    /// indexing is usize in Rust while the language's numeric default is
+    /// i64; the conversion is mechanical, so indices of any integer type
+    /// are accepted and coerced here rather than requiring ceremony.
+    IndexCoerce {
+        expr: Box<TypedExpr>,
+    },
+    /// Allocate an owned string from a borrowed one at type-driven
+    /// boundaries: str joins into string positions with `.to_string()`.
+    StringCoerce {
+        expr: Box<TypedExpr>,
+    },
     Make {
         struct_name: String,
         type_args: Vec<Type>,

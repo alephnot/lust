@@ -2479,6 +2479,7 @@ impl Checker {
             "at-ref" => self.check_index(expression, args, env, true),
             "len" => self.check_len(expression, args, env),
             "push!" => self.check_push(expression, args, env),
+            "pop!" => self.check_pop(expression, args, env),
             "make" => self.check_make(expression, args, env),
             "match" => self.check_match(expression, args, env, expected),
             "field" => self.check_field(expression, args, env),
@@ -3531,15 +3532,43 @@ impl Checker {
             }
         };
         let mut index = self.check_expr(&args[1], env, Some(&Type::Usize));
-        unify_or_report(
-            &mut self.diagnostics,
-            &index.ty,
-            &Type::Usize,
-            args[1].span,
-            "vector index",
-        );
-        force_type(&mut index, &Type::Usize);
         default_inference(&mut index);
+        let integer_index = matches!(
+            index.ty,
+            Type::I8
+                | Type::I16
+                | Type::I32
+                | Type::I64
+                | Type::I128
+                | Type::Isize
+                | Type::U8
+                | Type::U16
+                | Type::U32
+                | Type::U64
+                | Type::U128
+        );
+        if integer_index {
+            // Any concrete integer type indexes: the usize conversion is a
+            // mechanical widening at the boundary, emitted as a cast rather
+            // than demanded of the user at every indexed loop.
+            index = TypedExpr {
+                kind: TypedExprKind::IndexCoerce {
+                    expr: Box::new(index),
+                },
+                ty: Type::Usize,
+                span: args[1].span,
+            };
+        } else {
+            unify_or_report(
+                &mut self.diagnostics,
+                &index.ty,
+                &Type::Usize,
+                args[1].span,
+                "vector index",
+            );
+            force_type(&mut index, &Type::Usize);
+            default_inference(&mut index);
+        }
         // A Copy bound makes implicit element copies valid, the same as a
         // concrete copy type; otherwise copying stays explicit.
         let copy_capable =
@@ -3604,6 +3633,51 @@ impl Checker {
         TypedExpr {
             kind: TypedExprKind::Len(Box::new(value)),
             ty: Type::Usize,
+            span: expression.span,
+        }
+    }
+
+    fn check_pop(&mut self, expression: &Expr, args: &[Expr], env: &mut Env) -> TypedExpr {
+        if args.len() != 1 {
+            return self.arity_error(expression, "pop!", 1, args.len());
+        }
+        let Some(vector) = self.check_place(&args[0], env) else {
+            return TypedExpr::error(expression.span);
+        };
+        let Some(element_type) = vector_element_type(&vector.ty) else {
+            self.diagnostics.push(
+                Diagnostic::error(
+                    "PTH3004",
+                    "pop! requires a vector place or reference",
+                    Some(args[0].span),
+                )
+                .actual(vector.ty.to_string()),
+            );
+            return TypedExpr::error(expression.span);
+        };
+        let mutable_access = match &vector.ty {
+            Type::Ref { mutable: true, .. } => true,
+            Type::Ref { mutable: false, .. } => {
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        "PTH3005",
+                        "cannot pop through a shared vector reference",
+                        Some(args[0].span),
+                    )
+                    .help("use mutref at the original call site when mutation is intentional"),
+                );
+                false
+            }
+            _ => self.validate_mutable_place(&vector, env),
+        };
+        if !mutable_access {
+            return TypedExpr::error(expression.span);
+        }
+        TypedExpr {
+            kind: TypedExprKind::Pop {
+                vector: Box::new(vector),
+            },
+            ty: element_type,
             span: expression.span,
         }
     }
@@ -6563,6 +6637,17 @@ fn force_type(expression: &mut TypedExpr, target: &Type) {
     {
         expression.ty = target.clone();
     }
+    // Borrowed strings coerce into owned positions at every type-driven
+    // boundary; force_type is the funnel those boundaries already use.
+    if matches!(expression.ty, Type::Str) && matches!(target, Type::String) {
+        let span = expression.span;
+        let inner = std::mem::replace(expression, TypedExpr::error(span));
+        expression.kind = TypedExprKind::StringCoerce {
+            expr: Box::new(inner),
+        };
+        expression.ty = Type::String;
+        return;
+    }
     match &mut expression.kind {
         TypedExprKind::Binary { op, left, right } => {
             if matches!(
@@ -6685,6 +6770,15 @@ fn default_inference(expression: &mut TypedExpr) {
         TypedExprKind::Index { vector, index } | TypedExprKind::IndexRef { vector, index } => {
             default_inference(vector);
             default_inference(index);
+        }
+        TypedExprKind::Pop { vector } => {
+            default_inference(vector);
+        }
+        TypedExprKind::IndexCoerce { expr } => {
+            default_inference(expr);
+        }
+        TypedExprKind::StringCoerce { expr } => {
+            default_inference(expr);
         }
         TypedExprKind::Push { vector, value } => {
             default_inference(vector);

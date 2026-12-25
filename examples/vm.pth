@@ -1,0 +1,142 @@
+;; A stack-based virtual machine: instructions as enum data, an execution
+;; loop over mutable machine state, trait-driven execution tracing, and a
+;; hand-assembled recursive fibonacci program exercising call/return.
+;; Written as a dogfooding stress test of the language itself.
+(defenum Instr
+  (Push i64)
+  (Add)
+  (Sub)
+  (Mul)
+  (Dup)
+  (Drop)
+  (Swap)
+  (Over)
+  (Jump i64)
+  (JumpZero i64)
+  (Call i64)
+  (Ret)
+  (Halt))
+
+(deftrait Describe (describe ((value (ref Self))) string))
+
+(impl Describe for Instr
+  (describe ((value (ref Instr))) string
+    (match (deref value)
+      ((Push n) (fmt "push {}" n))
+      ((Add) "add")
+      ((Sub) "sub")
+      ((Mul) "mul")
+      ((Dup) "dup")
+      ((Drop) "drop")
+      ((Swap) "swap")
+      ((Over) "over")
+      ((Jump t) (fmt "jump {}" t))
+      ((JumpZero t) (fmt "jump-zero {}" t))
+      ((Call t) (fmt "call {}" t))
+      ((Ret) "ret")
+      ((Halt) "halt"))))
+
+(defstruct Machine
+  (stack (vec i64))
+  (calls (vec i64))
+  (pc i64)
+  (steps i64))
+
+(defn binop ((m (mutref Machine)) (op (fn (i64 i64) i64))) unit
+  (let ((b i64 (pop! (field m stack))) (a i64 (pop! (field m stack))))
+    (push! (field m stack) (op a b))))
+
+(defn step ((m (mutref Machine)) (program (ref (vec Instr)))) bool
+  (let ((instr (ref Instr) (at-ref program (field m pc))))
+    (set! (field m pc) (+ (field m pc) 1))
+    (set! (field m steps) (+ (field m steps) 1))
+    (println (describe instr))
+    (match (deref instr)
+      ((Push n) (do (push! (field m stack) n) true))
+      ((Add) (do (binop m (fn ((a i64) (b i64)) (+ a b))) true))
+      ((Sub) (do (binop m (fn ((a i64) (b i64)) (- a b))) true))
+      ((Mul) (do (binop m (fn ((a i64) (b i64)) (* a b))) true))
+      ((Dup)
+        (let ((top i64 (at (field m stack) (- (len (field m stack)) 1))))
+          (push! (field m stack) top)
+          true))
+      ((Drop) (do (let ((_ i64 (pop! (field m stack)))) pass) true))
+      ((Swap)
+        (let ((b i64 (pop! (field m stack))) (a i64 (pop! (field m stack))))
+          (push! (field m stack) b)
+          (push! (field m stack) a)
+          true))
+      ((Over)
+        (let ((depth usize (len (field m stack))) (second i64 (at (field m stack) (- depth 2))))
+          (push! (field m stack) second)
+          true))
+      ((Jump target) (do (set! (field m pc) target) true))
+      ((JumpZero target)
+        (let ((value i64 (pop! (field m stack))))
+          (if (= value 0)
+            (set! (field m pc) target)
+            pass)
+          true))
+      ((Call target)
+        (do
+          (push! (field m calls) (field m pc))
+          (set! (field m pc) target)
+          true))
+      ((Ret)
+        (let ((return-pc i64 (pop! (field m calls))))
+          (set! (field m pc) return-pc)
+          true))
+      ((Halt) false))))
+
+(defn run ((m (mutref Machine)) (program (ref (vec Instr)))) unit
+  (while (step m program)
+    pass))
+
+(defn main () unit
+  ;; iterative factorial in VM assembly: fac(5) should be 120. State lives on
+  ;; the stack as [n, acc]; the loop multiplies acc by n and decrements,
+  ;; exercising Mul, unconditional Jump, and the Over duplication.
+  (let ((fac (vec Instr)
+        (vector Instr (make Instr (Push 5))  ;; 0: n
+          (make Instr (Push 1))  ;; 1: acc — state [n, acc]
+          (make Instr (Over))  ;; 2: copy n to test
+          (make Instr (JumpZero 11))  ;; 3: n==0 → halt
+          (make Instr (Over))  ;; 4: copy n for the multiply
+          (make Instr (Mul))  ;; 5: [n, acc*n]
+          (make Instr (Swap))  ;; 6: [acc*n, n]
+          (make Instr (Push 1))  ;; 7
+          (make Instr (Sub))  ;; 8: [acc*n, n-1]
+          (make Instr (Swap))  ;; 9: [n-1, acc*n]
+          (make Instr (Jump 2))  ;; 10: loop
+          (make Instr (Halt))))  ;; 11
+      (mut fm Machine
+        (make Machine (stack (vector i64)) (calls (vector i64)) (pc 0) (steps 0))))
+    (run (mutref fm) (ref fac))
+    (println (pop! (field fm stack))))
+  ;; recursive fibonacci in VM assembly: fib(10) should be 55.
+  ;; calling convention: argument on top of stack, result replaces it.
+  (let ((program (vec Instr)
+        (vector Instr (make Instr (Push 10))  ;; 0: n
+          (make Instr (Call 3))  ;; 1: fib(n)
+          (make Instr (Halt))  ;; 2
+          (make Instr (Dup))  ;; 3: fib entry — [n, n]
+          (make Instr (JumpZero 17))  ;; 4: n==0 → ret
+          (make Instr (Dup))  ;; 5: [n, n]
+          (make Instr (Push 1))  ;; 6
+          (make Instr (Sub))  ;; 7: [n, n-1]
+          (make Instr (Dup))  ;; 8: [n, n-1, n-1]
+          (make Instr (JumpZero 18))  ;; 9: n-1==0 → one-case
+          (make Instr (Call 3))  ;; 10: fib(n-1) — [n, fib(n-1)]
+          (make Instr (Swap))  ;; 11: [fib(n-1), n]
+          (make Instr (Push 2))  ;; 12
+          (make Instr (Sub))  ;; 13: [fib(n-1), n-2]
+          (make Instr (Call 3))  ;; 14: [fib(n-1), fib(n-2)]
+          (make Instr (Add))  ;; 15
+          (make Instr (Ret))  ;; 16
+          (make Instr (Ret))  ;; 17: n==0 — stack top is already 0
+          (make Instr (Drop))  ;; 18: n==1 — drop the zero, leaving [1]
+          (make Instr (Ret))))  ;; 19
+      (mut m Machine (make Machine (stack (vector i64)) (calls (vector i64)) (pc 0) (steps 0))))
+    (run (mutref m) (ref program))
+    (println (pop! (field m stack)))
+    (println (field m steps))))

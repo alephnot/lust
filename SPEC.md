@@ -37,7 +37,9 @@ Constructors:
 
 Function parameters, return types, struct fields, and let bindings are explicitly annotated in v0. Integer literals default to `i64` and float literals to `f64` when no expected type constrains them.
 
-There are no implicit numeric conversions. Use `(as expr type)` for numeric casts.
+There are no implicit numeric conversions, with one boundary exception: vector indices of any integer type widen to `usize` mechanically, so indexed loops over `i64` counters need no per-index ceremony. Use `(as expr type)` for numeric casts everywhere else.
+
+Borrowed strings coerce into owned positions: where a value of type `string` is expected, a `str` value converts with a mechanical `.to_string()` allocation. This applies at every type-driven boundary — function arguments, let annotations, vector elements, and the join of `if`/`match` branches — so string literals and `fmt` output mix freely. The coercion is one-way; owned strings never borrow implicitly because their lifetimes are not static.
 
 ## Generics
 
@@ -245,6 +247,7 @@ Current module limitations:
 - `(at vector index)` — copy element types only when read as a value; usable as a mutable assignment place for any element type
 - `(at-ref vector index)` — shared reference to an element
 - `(push! mutable-vector-place value)`
+- `(pop! mutable-vector-place)` — remove and return the last element; panics on empty, mirroring `at` out-of-bounds semantics
 - `(make Type (field value) ...)` for structs
 - `(make Enum (Variant value ...))` for enum construction
 - `(match enum-value-or-ref ((Variant pattern ...) body ...) ... (_ body ...))`

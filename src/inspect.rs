@@ -618,6 +618,15 @@ fn inspect_expr(
             inspect_assignment_target(vector, owner, file, scopes, inspection);
             inspect_expr(value, owner, file, scopes, inspection);
         }
+        TypedExprKind::Pop { vector } => {
+            inspect_assignment_target(vector, owner, file, scopes, inspection);
+        }
+        TypedExprKind::IndexCoerce { expr } => {
+            inspect_expr(expr, owner, file, scopes, inspection);
+        }
+        TypedExprKind::StringCoerce { expr } => {
+            inspect_expr(expr, owner, file, scopes, inspection);
+        }
         TypedExprKind::Make { fields, .. } => {
             for (_, value) in fields {
                 inspect_expr(value, owner, file, scopes, inspection);

@@ -713,6 +713,21 @@ impl Emitter {
                 self.emit_expr(value);
                 self.write(")");
             }
+            TypedExprKind::IndexCoerce { expr } => {
+                self.write("(");
+                self.emit_expr(expr);
+                self.write(") as usize");
+            }
+            TypedExprKind::StringCoerce { expr } => {
+                self.write("(");
+                self.emit_expr(expr);
+                self.write(").to_string()");
+            }
+            TypedExprKind::Pop { vector } => {
+                self.write("(");
+                self.emit_expr(vector);
+                self.write(").pop().expect(\"pop! on empty vector\")");
+            }
             TypedExprKind::Make {
                 struct_name,
                 type_args,

@@ -2046,3 +2046,118 @@ fn missing_impl_is_a_frontend_error() {
         json
     );
 }
+
+#[test]
+fn pop_removes_and_returns_last_elements() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("t.pth");
+    write(
+        &source,
+        "(defn main () unit
+  (let ((mut xs (vec i64) (vector i64 1 2 3)))
+    (println (pop! xs))
+    (println (len xs))
+    (push! xs 9)
+    (println (pop! xs))))
+",
+    );
+    let output = run_pth(&["run", source.to_str().unwrap()], temp.path());
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "3\n2\n9\n");
+}
+
+#[test]
+fn pop_through_shared_reference_is_rejected() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("t.pth");
+    write(
+        &source,
+        "(defn main () unit
+  (let ((mut xs (vec i64) (vector i64 1)))
+    (let ((r (ref (vec i64)) (ref xs)))
+      (println (pop! (deref r))))))
+",
+    );
+    let output = run_pth(&["check", source.to_str().unwrap(), "--json"], temp.path());
+    let json = json_stdout(&output);
+    assert!(
+        !json["ok"].as_bool().unwrap(),
+        "shared-reference pop should be rejected: {}",
+        json
+    );
+}
+
+#[test]
+fn integer_indices_coerce_to_usize() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("t.pth");
+    write(
+        &source,
+        "(defn main () unit
+  (let ((xs (vec i64) (vector i64 10 20 30))
+        (i i64 1))
+    (println (at xs i))
+    (println (at xs (+ i 1)))
+    (println (at xs 0))))
+",
+    );
+    let output = run_pth(&["run", source.to_str().unwrap()], temp.path());
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "20\n30\n10\n");
+}
+
+#[test]
+fn str_coerces_into_string_positions() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("t.pth");
+    write(
+        &source,
+        "(defn takes-string ((s string)) unit (println s))
+(defn main () unit
+  (takes-string \"coerced\")
+  (println (if true (fmt \"a{}b\" 1) \"plain\"))
+  (let ((owned string \"literal\"))
+    (println owned))
+  (println (= (fmt \"x{}\" 1) \"x1\")))
+",
+    );
+    let output = run_pth(&["run", source.to_str().unwrap()], temp.path());
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "coerced\na1b\nliteral\ntrue\n"
+    );
+}
+
+#[test]
+fn vm_interpreter_computes_recursive_fibonacci() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("vm.pth");
+    fs::copy(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/vm.pth"),
+        &source,
+    )
+    .unwrap();
+    let output = run_pth(&["run", source.to_str().unwrap()], temp.path());
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(lines[lines.len() - 2], "55", "fib(10) result");
+    assert_eq!(lines[lines.len() - 1], "1832", "step count");
+}

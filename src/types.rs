@@ -291,6 +291,10 @@ pub fn unify(left: &Type, right: &Type) -> Option<Type> {
         (other, Type::InferFloat) if other.is_float() => Some(other.clone()),
         (Type::InferInt, Type::InferInt) => Some(Type::InferInt),
         (Type::InferFloat, Type::InferFloat) => Some(Type::InferFloat),
+        // Owned string is the join of borrowed and owned strings: the
+        // borrowed side coerces with a mechanical allocation, mirroring how
+        // Rust's own String/&str boundary resolves at owned positions.
+        (Type::Str, Type::String) | (Type::String, Type::Str) => Some(Type::String),
         (
             Type::Fn {
                 params: left_params,

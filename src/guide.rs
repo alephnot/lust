@@ -50,7 +50,8 @@ pub fn guide_json() -> Value {
             "primitives": ["unit", "bool", "i8", "i16", "i32", "i64", "i128", "isize", "u8", "u16", "u32", "u64", "u128", "usize", "f32", "f64"],
             "stringTypes": {
                 "str": "borrowed static string slice in v0",
-                "string": "owned Rust String"
+                "string": "owned Rust String",
+                "coercion": "str coerces into string positions automatically (function arguments, let annotations, vector elements, if/match branch joins) with a mechanical allocation; one-way only — string never coerces to str"
             },
             "constructors": {
                 "(vec T)": "owned Vec<T>",
@@ -103,9 +104,10 @@ pub fn guide_json() -> Value {
             "for": "(for ((name Type) iterable) body ...); owned vectors yield T, (ref vec) yields (ref T), and (mutref vec) yields (mutref T); use (mut name Type) for an assignable loop variable",
             "return": "(return expr) or (return)",
             "vector": "(vector Type element ...)",
-            "at": "(at vector usize-index); reading requires copy element types, but at is a valid mutable assignment place for any element type",
-            "at-ref": "(at-ref vector usize-index) returns (ref T)",
+            "at": "(at vector index); any integer index type widens to usize mechanically; reading requires copy element types, but at is a valid mutable assignment place for any element type",
+            "at-ref": "(at-ref vector index) returns (ref T)",
             "push!": "(push! mutable-vector-place value)",
+            "pop!": "(pop! mutable-vector-place) removes and returns the last element; panics on empty",
             "make": "(make Type (field value) ...) for structs; (make Enum (Variant value...)) for enums",
             "match": "(match value-or-ref ((pattern) body...) ...); patterns are recursive: bindings, _, integer/string/bool literals, (or pattern ...), (Variant nested...). Arms may guard: (pattern when bool-expr body...). bool pairs are exhaustive; integer/str matches need a catch-all; guards never count toward coverage",
             "field": "(field struct-or-ref field-name)",
