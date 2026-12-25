@@ -9,7 +9,6 @@
 //! - a file may only reference modules it directly declares
 
 use crate::diagnostic::Diagnostic;
-use crate::expand::expand_program;
 use crate::parser::parse_source;
 use crate::source::SourceFile;
 use crate::types::is_value_ident;
@@ -69,9 +68,61 @@ pub fn load_project_with_overlays(path: &Path, overlays: HashMap<String, String>
         overlay: overlays,
     };
     loader.load(path, None);
-    Project {
+    let mut project = Project {
         root: 0,
         modules: loader.modules,
+    };
+    expand_project(&mut project);
+    project
+}
+
+/// Project-wide macro registration and expansion. Registration scans every
+/// module's defmacro forms surface-level — malformed ones simply export
+/// nothing and are diagnosed properly during their own module's expansion —
+/// then each file expands with the public macros of its direct imports
+/// seeded under module-qualified names. Because registration completes
+/// before any expansion, circular module graphs expand consistently.
+fn expand_project(project: &mut Project) {
+    // Registration: module name -> macro name -> definition.
+    let mut registry: HashMap<String, HashMap<String, crate::expand::MacroDef>> = HashMap::new();
+    for module in &project.modules {
+        let mut macros = HashMap::new();
+        for expression in &module.expressions {
+            if expression.head_symbol() != Some("defmacro") {
+                continue;
+            }
+            if let Some((name, def)) = crate::expand::parse_macro_definition(expression) {
+                macros.insert(name, def);
+            }
+        }
+        registry.insert(module.name.clone(), macros);
+    }
+    // Expansion: seeds are the public macros of direct imports, qualified.
+    for index in 0..project.modules.len() {
+        let module = &project.modules[index];
+        if module
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.severity == crate::diagnostic::Severity::Error)
+        {
+            continue;
+        }
+        let mut seed: HashMap<String, crate::expand::MacroDef> = HashMap::new();
+        for import in &module.imports {
+            if let Some(macros) = registry.get(import) {
+                for (name, def) in macros {
+                    if def.public {
+                        seed.insert(format!("{}/{}", import, name), def.clone());
+                    }
+                }
+            }
+        }
+        let home = module.name.clone();
+        let expansion =
+            crate::expand::expand_program_with_seed(&module.expressions, seed, Some(&home));
+        let module = &mut project.modules[index];
+        module.expressions = expansion.expressions;
+        module.diagnostics.extend(expansion.diagnostics);
     }
 }
 
@@ -210,15 +261,10 @@ impl Loader {
             let _ = child_index;
         }
 
-        // Expand this file independently: macros are file-local in v0.
-        if !diagnostics
-            .iter()
-            .any(|diagnostic| diagnostic.severity == crate::diagnostic::Severity::Error)
-        {
-            let expansion = expand_program(&parsed.expressions);
-            self.modules[index].expressions = expansion.expressions;
-            diagnostics.extend(expansion.diagnostics);
-        }
+        // Expansion is deferred to the project-wide pass: macro registration
+        // needs every file parsed before any file expands, so that circular
+        // imports cannot order-depend. Parsed forms are stashed for now.
+        self.modules[index].expressions = parsed.expressions;
         self.modules[index].imports = imports;
         self.modules[index].source = source;
         self.modules[index].diagnostics = diagnostics;

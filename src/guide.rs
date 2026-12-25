@@ -41,8 +41,8 @@ pub fn guide_json() -> Value {
             "defstruct": "(defstruct TypeName (field Type) ...) or (defstruct (TypeName T ...) (field Type) ...)",
             "defenum": "(defenum TypeName (Variant Type...) ...) or (defenum (TypeName T ...) (Variant Type...) ...)",
             "defn": "(defn name ((param Type) ...) ReturnType body ...) or (defn name (T ...) ((param Type) ...) ReturnType body ...)",
-            "defmacro": "(defmacro name (param rest-param ...) (quasiquote template)) or multi-clause (defmacro name ((param ...) template) ((param rest ...) template) ...) — clauses discriminate by arity, first match wins, enabling recursive variadic macros with base cases",
-            "mod": "(mod name) — loads name.lust beside this file; reference its pub definitions as name/item, including in type positions",
+            "defmacro": "(defmacro name (param rest-param ...) (quasiquote template)) or multi-clause (defmacro name ((param ...) template) ((param rest ...) template) ...) — clauses discriminate by arity, first match wins, enabling recursive variadic macros with base cases. (defmacro pub name ...) exports the macro for module-qualified invocation from importing files; templates are copied to the use site, so module-local references inside templates should be written self-qualified",
+            "mod": "(mod name) — loads name.lust beside this file; reference its pub definitions as name/item, including in type positions; pub macros are invocable as (name/macro args...) and expand at the use site",
             "expression": "literal | variable | (operator operand ...)",
             "pattern": "binding | _ | (Variant pattern ...)"
         },

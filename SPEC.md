@@ -229,7 +229,7 @@ Compilation is whole-program: all modules compile together into a single Rust cr
 
 Current module limitations:
 
-- Macros are file-local: a `defmacro` in one module cannot be invoked from another, because expansion happens per-file before module resolution.
+- Macros cross module boundaries when marked `pub`: after `(mod helper)`, invocations of `(helper/macro-name ...)` expand using helper's definition. Visibility mirrors functions exactly — private macros expand only within their defining file. Registration is project-wide and completes before any expansion, so circular imports cannot make macro visibility order-dependent. Two honesty notes: macro names themselves never contain `/` (the slash is the qualifier), and templates are copied to the use site — references to module-local functions or other macros travel correctly only when written self-qualified (`helper/helper-fn` inside helper's own templates), since the template resolves in the importing file's context.
 - `expand` shows the expansion of the entry file only.
 
 ## Expression forms

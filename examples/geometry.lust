@@ -24,3 +24,13 @@
   (match value
     ((Some x) x)
     ((None) default)))
+
+;; Macros cross module boundaries when marked pub: importers invoke this as
+;; geometry/unwrap-or-lazy. Unlike unwrap-or, the fallback is spliced into
+;; the match arm and evaluates only when the value is None — lazy defaults
+;; are exactly what functions cannot express.
+(defmacro pub unwrap-or-lazy (m fallback)
+  (quasiquote
+    (match (unquote m)
+      ((Some x) x)
+      ((None) (unquote fallback)))))

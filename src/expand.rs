@@ -12,6 +12,27 @@ pub fn expand_program(expressions: &[Expr]) -> ExpandOutput {
     Expander::new().expand_program(expressions)
 }
 
+/// Surface-parse one defmacro form for project-level registration. Silent
+/// by design: malformed macros export nothing here and are diagnosed during
+/// their own module's expansion, so errors appear exactly once.
+pub fn parse_macro_definition(expression: &Expr) -> Option<(String, MacroDef)> {
+    Expander::new().parse_macro(expression, false)
+}
+
+/// Expand with cross-module macros pre-seeded under qualified names
+/// (`module/macro`). The seeds are the public macros of the modules this
+/// file directly imports — nothing more, mirroring how functions resolve.
+pub fn expand_program_with_seed(
+    expressions: &[Expr],
+    seed: HashMap<String, MacroDef>,
+    home_module: Option<&str>,
+) -> ExpandOutput {
+    let mut expander = Expander::new();
+    expander.macros.extend(seed);
+    expander.home_module = home_module.map(str::to_owned);
+    expander.expand_program(expressions)
+}
+
 /// One arity-shape of a multi-clause macro: positional fixed parameters,
 /// an optional trailing rest parameter, and the template expanded when the
 /// invocation matches this clause. Clauses are tried in definition order
@@ -25,8 +46,11 @@ struct MacroClause {
 }
 
 #[derive(Clone)]
-struct MacroDef {
+pub struct MacroDef {
     clauses: Vec<MacroClause>,
+    /// Whether importers may invoke this macro qualified. Irrelevant within
+    /// the defining file, where every macro is visible regardless.
+    pub public: bool,
     /// Prelude macros are defined in synthetic source, so their template
     /// spans are meaningless in user-file coordinates. Template-derived
     /// nodes of internal macros are retargeted to the invocation span —
@@ -44,6 +68,9 @@ enum MacroValue {
 struct Expander {
     macros: HashMap<String, MacroDef>,
     diagnostics: Vec<Diagnostic>,
+    /// Simple name of the module being expanded; defmacro registration
+    /// publishes both the bare and the self-qualified form.
+    home_module: Option<String>,
 }
 
 impl Expander {
@@ -51,6 +78,7 @@ impl Expander {
         let mut expander = Self {
             macros: HashMap::new(),
             diagnostics: Vec::new(),
+            home_module: None,
         };
         let prelude = r#"
 (defmacro when (condition body ...)
@@ -99,6 +127,10 @@ impl Expander {
         for expression in expressions {
             if expression.head_symbol() == Some("defmacro") {
                 if let Some(macro_def) = self.parse_macro(expression, false) {
+                    if let Some(home) = &self.home_module {
+                        self.macros
+                            .insert(format!("{}/{}", home, macro_def.0), macro_def.1.clone());
+                    }
                     self.macros.insert(macro_def.0, macro_def.1);
                 }
             } else {
@@ -120,14 +152,36 @@ impl Expander {
             );
             return None;
         }
-        let Some(name) = items[1].as_symbol().map(str::to_owned) else {
+        // (defmacro pub name ...) marks the macro invocable from importing
+        // modules under the module-qualified name, mirroring pub on defn.
+        let public = items[1].is_symbol("pub");
+        let name_index = if public { 2 } else { 1 };
+        if public && items.len() < 5 {
+            self.diagnostics.push(
+                Diagnostic::error("LST4001", "malformed defmacro", Some(expression.span))
+                    .expected("(defmacro pub name ((param ...) (quasiquote template)) ...)"),
+            );
+            return None;
+        }
+        let Some(name) = items[name_index].as_symbol().map(str::to_owned) else {
             self.diagnostics.push(Diagnostic::error(
                 "LST4001",
                 "macro name must be a symbol",
-                Some(items[1].span),
+                Some(items[name_index].span),
             ));
             return None;
         };
+        if name.contains('/') {
+            self.diagnostics.push(
+                Diagnostic::error(
+                    "LST4001",
+                    format!("macro name '{}' must not contain '/'", name),
+                    Some(items[name_index].span),
+                )
+                .help("the slash is the module qualifier; macro names themselves are simple"),
+            );
+            return None;
+        }
         if is_reserved_form(&name) {
             self.diagnostics.push(
                 Diagnostic::error(
@@ -154,16 +208,17 @@ impl Expander {
         // discriminated by whether the third item is a bare parameter list
         // (symbols only) or a clause whose first element is itself a list.
         let clause_exprs: Vec<(Vec<Expr>, &Expr)> = {
-            let bare_params = items.len() == 4
-                && items[2]
+            let base = name_index + 1;
+            let bare_params = items.len() == base + 2
+                && items[base]
                     .as_list()
                     .is_some_and(|ps| ps.iter().all(|p| p.as_symbol().is_some()));
             if bare_params {
-                vec![(items[2].as_list().unwrap().to_vec(), &items[3])]
+                vec![(items[base].as_list().unwrap().to_vec(), &items[base + 1])]
             } else {
                 let mut clauses = Vec::new();
                 let mut valid = true;
-                for clause in &items[2..] {
+                for clause in &items[base..] {
                     let Some(pair) = clause.as_list() else {
                         self.diagnostics.push(Diagnostic::error(
                             "LST4001",
@@ -265,7 +320,14 @@ impl Expander {
             );
             return None;
         }
-        Some((name, MacroDef { clauses, internal }))
+        Some((
+            name,
+            MacroDef {
+                clauses,
+                public,
+                internal,
+            },
+        ))
     }
 
     fn expand_expr(&mut self, expression: &Expr, depth: usize) -> Expr {

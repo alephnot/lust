@@ -1070,6 +1070,315 @@ fn rename_of_unknown_id_is_refused_without_writes() {
 }
 
 #[test]
+fn cross_module_macros_expand_at_the_use_site() {
+    // the fundamental mechanism: public macros of direct imports are
+    // invocable module-qualified and expand in the importing file
+    let temp = tempfile::tempdir().unwrap();
+    write(
+        &temp.path().join("helper.lust"),
+        "(defmacro pub twice (x)
+  (quasiquote (* 2 (unquote x))))
+",
+    );
+    let main_path = temp.path().join("main.lust");
+    write(
+        &main_path,
+        "(mod helper)
+
+(defn main () unit
+  (println (helper/twice 21)))
+",
+    );
+    let output = run_lust(&["run", main_path.to_str().unwrap(), "--json"], temp.path());
+    let json = json_stdout(&output);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(json["stdout"], "21\n".replace("21", "42"));
+}
+
+#[test]
+fn cross_module_macro_templates_can_be_lazy() {
+    // the canonical macro-only capability: the fallback expression evaluates
+    // only in the arm that needs it, impossible through function abstraction
+    let temp = tempfile::tempdir().unwrap();
+    write(
+        &temp.path().join("helper.lust"),
+        "(defenum pub (Maybe T)
+  (None)
+  (Some T))
+
+(defmacro pub unwrap-or-lazy (m fallback)
+  (quasiquote
+    (match (unquote m)
+      ((Some x) x)
+      ((None) (unquote fallback)))))
+",
+    );
+    let main_path = temp.path().join("main.lust");
+    write(
+        &main_path,
+        "(mod helper)
+
+(defn main () unit
+  (println (helper/unwrap-or-lazy (make (helper/Maybe i64) (Some 9)) (panic \"eager\")))
+  (println (helper/unwrap-or-lazy (make (helper/Maybe i64) (None)) (+ 40 2))))
+",
+    );
+    let output = run_lust(&["run", main_path.to_str().unwrap(), "--json"], temp.path());
+    let json = json_stdout(&output);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(json["stdout"], "9\n42\n");
+}
+
+#[test]
+fn recursive_multi_clause_macros_work_across_modules() {
+    // the qualified self-call inside the template resolves in every context
+    let temp = tempfile::tempdir().unwrap();
+    write(
+        &temp.path().join("helper.lust"),
+        "(defmacro pub first-true
+  ((c v rest ...)
+   (quasiquote
+     (if (unquote c)
+       (unquote v)
+       (helper/first-true (unquote-splicing rest)))))
+  (()
+   (quasiquote (panic \"first-true: no clause matched\"))))
+",
+    );
+    let main_path = temp.path().join("main.lust");
+    write(
+        &main_path,
+        "(mod helper)
+
+(defn classify ((x i64)) string
+  (helper/first-true
+    (> x 10) \"big\"
+    (> x 3) \"medium\"
+    true \"small\"))
+
+(defn main () unit
+  (println (classify 20))
+  (println (classify 5))
+  (println (classify 1)))
+",
+    );
+    let output = run_lust(&["run", main_path.to_str().unwrap(), "--json"], temp.path());
+    let json = json_stdout(&output);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(json["stdout"], "big\nmedium\nsmall\n");
+}
+
+#[test]
+fn private_macros_are_not_visible_across_modules() {
+    // privacy mirrors functions: only pub macros seed importer expansion;
+    // a private qualified invocation passes through unexpanded and fails
+    // resolution as an unknown function
+    let temp = tempfile::tempdir().unwrap();
+    write(
+        &temp.path().join("helper.lust"),
+        "(defmacro secret (x)
+  (quasiquote (* 3 (unquote x))))
+",
+    );
+    let main_path = temp.path().join("main.lust");
+    write(
+        &main_path,
+        "(mod helper)
+
+(defn main () unit
+  (println (helper/secret 3)))
+",
+    );
+    let output = run_lust(
+        &["check", main_path.to_str().unwrap(), "--json"],
+        temp.path(),
+    );
+    let json = json_stdout(&output);
+    assert!(!output.status.success());
+    assert!(json["diagnostics"].to_string().contains("LST3002"));
+    // and inside its own module the same macro works fine
+    write(
+        &temp.path().join("helper.lust"),
+        "(defmacro secret (x)
+  (quasiquote (* 3 (unquote x))))
+
+(defn pub local-use ((x i64)) i64
+  (secret x))
+",
+    );
+    write(
+        &main_path,
+        "(mod helper)
+
+(defn main () unit
+  (println (helper/local-use 5)))
+",
+    );
+    let output = run_lust(&["run", main_path.to_str().unwrap(), "--json"], temp.path());
+    let json = json_stdout(&output);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(json["stdout"], "15\n");
+}
+
+#[test]
+fn circular_imports_expand_macros_consistently() {
+    // registration completes before any expansion, so import cycles cannot
+    // make macro visibility order-dependent
+    let temp = tempfile::tempdir().unwrap();
+    write(
+        &temp.path().join("alpha.lust"),
+        "(mod beta)
+
+(defmacro pub alpha-double (x)
+  (quasiquote (* 2 (unquote x))))
+
+(defn pub alpha-fn ((x i64)) i64
+  (+ x 100))
+
+(defn main () unit
+  (println (beta/beta-triple 5))
+  (println (alpha-double 10))
+  (println (beta/uses-alpha 1)))
+",
+    );
+    write(
+        &temp.path().join("beta.lust"),
+        "(mod alpha)
+
+(defmacro pub beta-triple (x)
+  (quasiquote (* 3 (unquote x))))
+
+(defn pub uses-alpha ((x i64)) i64
+  (alpha/alpha-fn x))
+",
+    );
+    let output = run_lust(
+        &[
+            "run",
+            temp.path().join("alpha.lust").to_str().unwrap(),
+            "--json",
+        ],
+        temp.path(),
+    );
+    let json = json_stdout(&output);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(json["stdout"], "15\n20\n101\n");
+}
+
+#[test]
+fn macro_templates_resolve_module_functions_through_self_qualified_names() {
+    // templates are copied to the use site: references to module-local
+    // functions travel correctly only when written self-qualified
+    let temp = tempfile::tempdir().unwrap();
+    write(
+        &temp.path().join("helper.lust"),
+        "(defn pub helper-fn ((x i64)) i64
+  (+ x 1))
+
+(defmacro pub incremented-double (x)
+  (quasiquote (* 2 (helper/helper-fn (unquote x)))))
+",
+    );
+    let main_path = temp.path().join("main.lust");
+    write(
+        &main_path,
+        "(mod helper)
+
+(defn main () unit
+  (println (helper/incremented-double 10)))
+",
+    );
+    let output = run_lust(&["run", main_path.to_str().unwrap(), "--json"], temp.path());
+    let json = json_stdout(&output);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(json["stdout"], "22\n");
+}
+
+#[test]
+fn cross_module_macro_errors_point_at_the_calling_arguments() {
+    // natural spans survive the module boundary: a type error inside the
+    // expansion points at the argument in the importing file
+    let temp = tempfile::tempdir().unwrap();
+    write(
+        &temp.path().join("helper.lust"),
+        "(defmacro pub twice (x)
+  (quasiquote (* 2 (unquote x))))
+",
+    );
+    let main_path = temp.path().join("main.lust");
+    write(
+        &main_path,
+        "(mod helper)
+
+(defn main () unit
+  (println (helper/twice \"wrong\")))
+",
+    );
+    let output = run_lust(
+        &["check", main_path.to_str().unwrap(), "--json"],
+        temp.path(),
+    );
+    let json = json_stdout(&output);
+    assert!(!output.status.success());
+    let diags = &json["diagnostics"];
+    assert!(diags.to_string().contains("LST3004"));
+    // the span points into the importing file (path is absolute in tests)
+    assert!(
+        diags[0]["span"]["path"]
+            .as_str()
+            .unwrap_or("")
+            .ends_with("main.lust"),
+        "unexpected path: {}",
+        diags[0]["span"]["path"]
+    );
+}
+
+#[test]
+fn macro_names_must_not_contain_slashes() {
+    // the slash is the module qualifier; user macro names stay simple so
+    // qualified references are unambiguous
+    let temp = tempfile::tempdir().unwrap();
+    let fixture = temp.path().join("slash.lust");
+    write(
+        &fixture,
+        "(defmacro weird/name (x)
+  (quasiquote (unquote x)))
+
+(defn main () unit
+  (println 1))
+",
+    );
+    let output = run_lust(&["check", fixture.to_str().unwrap(), "--json"], temp.path());
+    let json = json_stdout(&output);
+    assert!(!output.status.success());
+    assert!(json["diagnostics"].to_string().contains("LST4001"));
+}
+
+#[test]
 fn same_named_definitions_in_different_modules_stay_distinct() {
     let temp = tempfile::tempdir().unwrap();
     write(

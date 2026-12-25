@@ -278,14 +278,17 @@ fn expand_command(file: &Path, json_output: bool) -> ExitCode {
         .iter()
         .any(|diagnostic| diagnostic.severity == Severity::Error)
     {
-        let parsed = parse_source(&source);
-        let expansion = lust::expand::expand_program(&parsed.expressions);
-        diagnostics.extend(expansion.diagnostics);
+        // Expansion must match compilation exactly, so it goes through the
+        // project loader: cross-module macros expand here precisely as they
+        // do in check/run, not as a single-file approximation.
+        let project = lust::project::load_project(file);
+        let root = &project.modules[project.root];
+        diagnostics.extend(root.diagnostics.iter().cloned());
         if !diagnostics
             .iter()
             .any(|diagnostic| diagnostic.severity == Severity::Error)
         {
-            expanded_source = format_program(&expansion.expressions);
+            expanded_source = format_program(&root.expressions);
         }
     }
     let ok = !diagnostics
