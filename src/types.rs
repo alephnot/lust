@@ -52,6 +52,12 @@ pub enum Type {
     },
     /// A type parameter scoped to the current generic definition or function.
     Param(String),
+    /// A closure type. Emitted as `impl Fn` in the positions where it may
+    /// appear, so nested use is restricted by the checker.
+    Fn {
+        params: Vec<Type>,
+        ret: Box<Type>,
+    },
     Never,
     InferInt,
     InferFloat,
@@ -118,6 +124,7 @@ impl Type {
             | Type::Struct(_)
             | Type::Generic { .. }
             | Type::Param(_)
+            | Type::Fn { .. }
             | Type::Never
             | Type::Error => false,
             Type::Ref { inner, .. } => inner.is_display(),
@@ -171,6 +178,18 @@ impl Type {
                     .join(", ")
             ),
             Type::Param(name) => crate::ident::rust_type_ident(name),
+            // Valid only where Rust accepts `impl Fn` — the checker restricts
+            // function types to exactly those positions (parameter and
+            // return types; let annotations are not emitted).
+            Type::Fn { params, ret } => format!(
+                "impl Fn({}) -> {}",
+                params
+                    .iter()
+                    .map(Type::rust_name)
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                ret.rust_name()
+            ),
             Type::Never => "!".to_owned(),
             Type::InferInt => "i64".to_owned(),
             Type::InferFloat => "f64".to_owned(),
@@ -216,6 +235,15 @@ impl Type {
                     .join(" ")
             ),
             Type::Param(name) => name.clone(),
+            Type::Fn { params, ret } => format!(
+                "(fn ({}) {})",
+                params
+                    .iter()
+                    .map(Type::language_name)
+                    .collect::<Vec<_>>()
+                    .join(" "),
+                ret.language_name()
+            ),
             Type::Never => "never".to_owned(),
             Type::InferInt => "<infer-int>".to_owned(),
             Type::InferFloat => "<infer-float>".to_owned(),
@@ -297,6 +325,23 @@ pub fn parse_type_with_refs(expr: &Expr, refs: &mut Vec<TypeNameRef>) -> Result<
             let Some(head) = items.first().and_then(Expr::as_symbol) else {
                 return Err(invalid_type(expr));
             };
+            if head == "fn" {
+                if items.len() != 3 {
+                    return Err(invalid_type(expr));
+                }
+                let Some(param_items) = items[1].as_list() else {
+                    return Err(invalid_type(expr));
+                };
+                let mut params = Vec::new();
+                for param in param_items {
+                    params.push(parse_type_with_refs(param, refs)?);
+                }
+                let ret = parse_type_with_refs(&items[2], refs)?;
+                return Ok(Type::Fn {
+                    params,
+                    ret: Box::new(ret),
+                });
+            }
             if matches!(head, "vec" | "ref" | "mutref") {
                 if items.len() != 2 {
                     return Err(invalid_type(expr));
@@ -353,6 +398,13 @@ pub fn qualify_type_params(ty: &Type, type_params: &[String]) -> Type {
                 .map(|argument| qualify_type_params(argument, type_params))
                 .collect(),
         },
+        Type::Fn { params, ret } => Type::Fn {
+            params: params
+                .iter()
+                .map(|param| qualify_type_params(param, type_params))
+                .collect(),
+            ret: Box::new(qualify_type_params(ret, type_params)),
+        },
         _ => ty.clone(),
     }
 }
@@ -375,6 +427,13 @@ pub fn substitute_type(ty: &Type, substitutions: &HashMap<String, Type>) -> Type
                 .map(|argument| substitute_type(argument, substitutions))
                 .collect(),
         },
+        Type::Fn { params, ret } => Type::Fn {
+            params: params
+                .iter()
+                .map(|param| substitute_type(param, substitutions))
+                .collect(),
+            ret: Box::new(substitute_type(ret, substitutions)),
+        },
         _ => ty.clone(),
     }
 }
@@ -392,6 +451,12 @@ pub fn type_param_names(ty: &Type, output: &mut Vec<String>) {
             for argument in args {
                 type_param_names(argument, output);
             }
+        }
+        Type::Fn { params, ret } => {
+            for param in params {
+                type_param_names(param, output);
+            }
+            type_param_names(ret, output);
         }
         _ => {}
     }

@@ -1561,3 +1561,149 @@ fn bounded_generics_work_across_modules() {
     );
     assert_eq!(json["stdout"], "true\n");
 }
+
+#[test]
+fn closures_compile_and_run() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("closures.pth");
+    write(
+        &source,
+        "(defn apply-twice ((f (fn (i64) i64)) (x i64)) i64\n  (f (f x)))\n\n(defn make-adder ((k i64)) (fn (i64) i64)\n  (fn move ((n i64)) (+ n k)))\n\n(defn main () unit\n  (let ((offset i64 100))\n    (println (apply-twice (fn ((n i64)) (+ n offset)) 5)))\n  (let ((double (fn (i64) i64) (fn ((n i64)) (* n 2))))\n    (println (double 21)))\n  (let ((add5 (fn (i64) i64) (make-adder 5)))\n    (println (add5 10)))\n  (println ((fn ((x i64)) (* x x)) 9)))\n",
+    );
+    let output = run_pth(&["run", source.to_str().unwrap(), "--json"], temp.path());
+    let json = json_stdout(&output);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(json["stdout"], "205\n42\n15\n81\n");
+}
+
+#[test]
+fn user_defined_generic_map_and_fold() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("higher.pth");
+    write(
+        &source,
+        "(defn map (T U) ((f (fn (T) U)) (xs (vec T))) (vec U)\n  (let ((mut out (vec U) (vector U)))\n    (for ((x T) xs)\n      (push! out (f x)))\n    out))\n\n(defn fold (T U) ((f (fn (U T) U)) (init U) (xs (vec T))) U\n  (let ((mut acc U init))\n    (for ((x T) xs)\n      (set! acc (f acc x)))\n    acc))\n\n(defn main () unit\n  (println (fold (fn ((acc i64) (x i64)) (+ acc x)) 0 (map (fn ((n i64)) (* n n)) (vector i64 1 2 3)))))\n",
+    );
+    let output = run_pth(&["run", source.to_str().unwrap(), "--json"], temp.path());
+    let json = json_stdout(&output);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(json["stdout"], "14\n");
+}
+
+#[test]
+fn closure_capture_lifetime_escape_suggests_move() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("escape.pth");
+    write(
+        &source,
+        "(defn make-adder ((k i64)) (fn (i64) i64)\n  (fn ((n i64)) (+ n k)))\n\n(defn main () unit pass)\n",
+    );
+    let output = run_pth(&["check", source.to_str().unwrap(), "--json"], temp.path());
+    assert!(!output.status.success());
+    let json = json_stdout(&output);
+    let diagnostics = json["diagnostics"].as_array().unwrap();
+    let escape = diagnostics
+        .iter()
+        .find(|diagnostic| diagnostic["backendCode"] == "E0597")
+        .expect("E0597 diagnostic");
+    assert!(
+        escape["help"].as_str().unwrap().contains("(fn move ...)"),
+        "{}",
+        escape["help"]
+    );
+}
+
+#[test]
+fn closure_position_validation_is_frontend() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("positions.pth");
+    write(
+        &source,
+        "(defstruct Handler\n  (callback (fn (i64) i64)))\n\n(defn main () unit pass)\n",
+    );
+    let output = run_pth(&["check", source.to_str().unwrap(), "--json"], temp.path());
+    assert!(!output.status.success());
+    let json = json_stdout(&output);
+    let diagnostics = json["diagnostics"].as_array().unwrap();
+    let refusal = diagnostics
+        .iter()
+        .find(|diagnostic| diagnostic["code"] == "PTH2030")
+        .expect("PTH2030 diagnostic");
+    assert!(refusal["span"]["line"].as_u64().unwrap() >= 1);
+}
+
+#[test]
+fn closure_parameters_rename_through_the_graph() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("rename.pth");
+    write(
+        &source,
+        "(defn main () unit\n  (let ((double (fn (i64) i64) (fn ((n i64)) (* n 2))))\n    (println (double 21))))\n",
+    );
+    let inspect = run_pth(
+        &["inspect", source.to_str().unwrap(), "--json"],
+        temp.path(),
+    );
+    let graph = json_stdout(&inspect);
+    let param = graph["definitions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|definition| definition["kind"] == "parameter" && definition["name"] == "n")
+        .expect("closure parameter definition");
+    let patch = format!(
+        r#"{{"schemaVersion": 1, "operations": [{{"op": "rename", "id": "{}", "newName": "num"}}]}}"#,
+        param["id"].as_str().unwrap()
+    );
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_parenthium"))
+        .args(["patch", source.to_str().unwrap(), "--json"])
+        .current_dir(temp.path())
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    use std::io::Write as _;
+    child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(patch.as_bytes())
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    let json = json_stdout(&output);
+    assert_eq!(json["ok"], true, "{json}");
+    assert_eq!(json["verificationOk"], true, "{json}");
+    let rewritten = fs::read_to_string(&source).unwrap();
+    assert!(rewritten.contains("(* num 2)"), "{rewritten}");
+    assert!(rewritten.contains("((num i64))"), "{rewritten}");
+}
+
+#[test]
+fn higher_order_functions_work_across_modules() {
+    let temp = tempfile::tempdir().unwrap();
+    write(
+        &temp.path().join("ops.pth"),
+        "(defn pub apply-twice ((f (fn (i64) i64)) (x i64)) i64\n  (f (f x)))\n",
+    );
+    let main = temp.path().join("main.pth");
+    write(
+        &main,
+        "(mod ops)\n\n(defn main () unit\n  (println (ops/apply-twice (fn ((n i64)) (+ n 3)) 10)))\n",
+    );
+    let output = run_pth(&["run", main.to_str().unwrap(), "--json"], temp.path());
+    let json = json_stdout(&output);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(json["stdout"], "16\n");
+}

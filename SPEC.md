@@ -33,6 +33,7 @@ Constructors:
 - `(ref T)` — shared reference
 - `(mutref T)` — mutable reference
 - `(Name T ...)` — an instantiated generic struct or enum type
+- `(fn (T ...) R)` — a closure type with parameter types `T ...` and return type `R`
 
 Function parameters, return types, struct fields, and let bindings are explicitly annotated in v0. Integer literals default to `i64` and float literals to `f64` when no expected type constrains them.
 
@@ -224,8 +225,42 @@ Current module limitations:
 - comparison `= != < <= > >=`
 - boolean `and or not`
 - numeric `sqrt`
+- `(fn ((name Type) ...) body ...)` — a closure literal; `(fn move ((name Type) ...) body ...)` captures by move
+- `(f arg ...)` where `f` is any expression of `(fn ...)` type — a variable, field access, or closure literal
 
 `and`/`or` evaluate as Rust boolean operators; do not assume Scheme truthiness. Only `bool` is a condition.
+
+## Closures
+
+`(fn ((name Type) ...) body ...)` creates an anonymous function. Parameters are always annotated; the return type is inferred from the body, whose final expression is the value. Closures capture their lexical environment and follow ordinary Rust ownership: captures borrow by default, so a closure that outlives its creation scope must be written `(fn move ((name Type) ...) body ...)` to capture by move. When rustc reports a capture lifetime escape, the diagnostic suggests the `move` form.
+
+Closure types are written `(fn (T ...) R)` and appear as parameter and return types:
+
+```lisp
+(defn apply-twice ((f (fn (i64) i64)) (x i64)) i64
+  (f (f x)))
+
+(defn make-adder ((k i64)) (fn (i64) i64)
+  (fn move ((n i64)) (+ n k)))
+```
+
+Function-typed values are callable wherever they appear in callee position — through let-bound variables, parameters, or inline literals — and closure arguments unify structurally with parameter types. Type parameters flow through closure signatures, so the classic higher-order functions are definable in the language:
+
+```lisp
+(defn map (T U) ((f (fn (T) U)) (xs (vec T))) (vec U)
+  (let ((mut out (vec U) (vector U)))
+    (for ((x T) xs)
+      (push! out (f x)))
+    out))
+```
+
+v0 limits, all enforced as frontend `PTH2030`/`PTH3012` diagnostics mirroring what Rust's `impl Trait` rules permit:
+
+- closure types are valid only at the exact top level of a defn parameter or return type, or as let-binding annotations; they cannot be nested inside other type constructors (`vec`/`ref`/generics) or inside other closure types
+- closures cannot have closure-typed parameters or return closure values, because Rust rejects `impl Trait` in closure parameters and returns
+- vectors, structs, and enum variants cannot store closures (boxed trait objects are planned)
+- `return` is not supported inside closure bodies; the final expression is the value
+- a function-typed local variable shadows a same-named function in callee position; non-function variables do not
 
 ## Iteration
 

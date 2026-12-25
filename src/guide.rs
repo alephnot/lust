@@ -58,7 +58,8 @@ pub fn guide_json() -> Value {
                 "(mutref T)": "mutable reference &mut T",
                 "(Name T ...)": "instantiated generic struct or enum type"
             },
-            "inference": "integer literals default to i64 and float literals to f64 only when no surrounding type constrains them; generic call type arguments are inferred locally from arguments and expected result context"
+            "inference": "integer literals default to i64 and float literals to f64 only when no surrounding type constrains them; generic call type arguments are inferred locally from arguments and expected result context",
+            "functions": "(fn (T ...) R) is a closure type, valid at the top level of defn parameter/return types and let annotations; closures cannot be nested inside other type constructors, stored in vectors/structs/enums, taken as closure parameters, or returned from closures"
         },
         "generics": {
             "typeDefinition": "(defstruct (Pair2 A B) (first A) (second B)); enum syntax is analogous",
@@ -97,6 +98,8 @@ pub fn guide_json() -> Value {
             "make": "(make Type (field value) ...) for structs; (make Enum (Variant value...)) for enums",
             "match": "(match enum-value-or-ref ((Variant nested-pattern...) body...) ... (_ body...)); patterns are recursive, coverage is exact, and one shared/mutable reference layer is supported",
             "field": "(field struct-or-ref field-name)",
+            "fn": "(fn ((name Type) ...) body ...) creates a closure capturing lexically; use (fn move ...) when it outlives its creation scope; parameters require annotations and the return type is inferred from the final body expression",
+            "closureCall": "(f arg ...) calls any expression of (fn ...) type in callee position — variables, parameters, or inline literals",
             "ref": "(ref expr)",
             "mutref": "(mutref expr)",
             "deref": "(deref ref-expr)",
@@ -178,11 +181,12 @@ pub fn guide_json() -> Value {
             "fibonacci": "(defn fib ((n i64)) i64\n  (if (< n 2)\n    n\n    (+ (fib (- n 1)) (fib (- n 2)))))",
             "enumMatch": "(defenum Maybe\n  (None)\n  (Some i64))\n\n(defn unwrap-or ((value Maybe) (default i64)) i64\n  (match value\n    ((Some x) x)\n    ((None) default)))",
             "generics": "(defenum (Maybe T)\n  (None)\n  (Some T))\n\n(defn unwrap-or (T) ((value (Maybe T)) (default T)) T\n  (match value\n    ((Some x) x)\n    ((None) default)))",
-            "traitBounds": "(defn first-or ((T Copy)) ((xs (vec T)) (fallback T)) T\n  (if (> (len xs) 0)\n    (at xs 0)\n    fallback))"
+            "traitBounds": "(defn first-or ((T Copy)) ((xs (vec T)) (fallback T)) T\n  (if (> (len xs) 0)\n    (at xs 0)\n    fallback))",
+            "closures": "(defn map (T U) ((f (fn (T) U)) (xs (vec T))) (vec U)\n  (let ((mut out (vec U) (vector U)))\n    (for ((x T) xs)\n      (push! out (f x)))\n    out))"
         },
         "roadmap": [
             "full expansion-chain provenance instead of single-slot",
-            "richer generic inference, closures, and explicit lifetimes",
+            "boxed closure storage (dyn Fn), richer generic inference, and explicit lifetimes",
             "incremental compilation database and content-addressed definitions",
             "ownership inference above the rustc safety floor",
             "effect/capability annotations for agent-safe automation"

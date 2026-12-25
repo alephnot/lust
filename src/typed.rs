@@ -311,6 +311,20 @@ pub enum TypedExprKind {
     Assert(Box<TypedExpr>),
     Panic(Box<TypedExpr>),
     Sqrt(Box<TypedExpr>),
+    /// A closure literal. Parameters are always annotated; the return type
+    /// is inferred from the body. `move_capture` selects Rust's move capture
+    /// mode, needed when the closure outlives its creation scope.
+    Closure {
+        move_capture: bool,
+        params: Vec<CheckedParam>,
+        body: Box<TypedExpr>,
+    },
+    /// A call through a closure-typed expression rather than a named
+    /// function: a variable, a field access, or any other expression.
+    ClosureCall {
+        callee: Box<TypedExpr>,
+        args: Vec<TypedExpr>,
+    },
 }
 
 impl TypedExpr {

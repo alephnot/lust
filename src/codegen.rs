@@ -418,6 +418,51 @@ impl Emitter {
                     self.emit_expr(value);
                 }
             }
+            TypedExprKind::Closure {
+                move_capture,
+                params,
+                body,
+            } => {
+                if *move_capture {
+                    self.write("move ");
+                }
+                self.write("|");
+                for (index, param) in params.iter().enumerate() {
+                    if index > 0 {
+                        self.write(", ");
+                    }
+                    self.write_spanned(&rust_value_ident(&param.name), param.name_span);
+                    self.write(": ");
+                    self.write_spanned(&param.ty.rust_name(), param.type_span);
+                }
+                self.write("| -> ");
+                if let Type::Fn { ret, .. } = &expression.ty {
+                    self.write(&ret.rust_name());
+                } else {
+                    self.write("()");
+                }
+                self.write(
+                    " {
+",
+                );
+                self.indent += 1;
+                self.emit_function_body(body);
+                self.indent -= 1;
+                self.write_indent();
+                self.write("}");
+            }
+            TypedExprKind::ClosureCall { callee, args } => {
+                self.write("(");
+                self.emit_expr(callee);
+                self.write(")(");
+                for (index, argument) in args.iter().enumerate() {
+                    if index > 0 {
+                        self.write(", ");
+                    }
+                    self.emit_expr(argument);
+                }
+                self.write(")");
+            }
             TypedExprKind::Call { function, args, .. } => {
                 self.write(&rust_value_path(function));
                 self.write("(");
@@ -705,8 +750,14 @@ impl Emitter {
                 self.write("mut ");
             }
             self.write_spanned(&rust_value_ident(&binding.name), binding.name_span);
-            self.write(": ");
-            self.write_spanned(&binding.ty.rust_name(), binding.type_span);
+            // `impl Trait` is invalid in let bindings: closure-typed
+            // annotations are checking-only and rustc infers the concrete
+            // closure type, which is always self-sufficient because closure
+            // literals carry fully annotated parameters and return types.
+            if !matches!(binding.ty, Type::Fn { .. }) {
+                self.write(": ");
+                self.write_spanned(&binding.ty.rust_name(), binding.type_span);
+            }
             self.write(" = ");
             self.emit_expr(&binding.value);
             self.write(";\n");

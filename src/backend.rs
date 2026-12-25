@@ -233,6 +233,19 @@ fn convert_diagnostic(
             diagnostic = diagnostic.help(child_messages);
         }
     }
+    // rustc emits no structured suggestion for closure-capture lifetime
+    // escapes, but the repair is almost always move capture; surface it in
+    // the vocabulary of the source language.
+    if diagnostic.help.is_none()
+        && rustc
+            .code
+            .as_ref()
+            .is_some_and(|code| code.code == "E0597" || code.code == "E0373")
+    {
+        diagnostic = diagnostic.help(
+            "if a closure captures this value and outlives its creation scope, write it as (fn move ...) so captures move instead of borrowing",
+        );
+    }
     diagnostic
 }
 

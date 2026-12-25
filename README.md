@@ -25,6 +25,8 @@ The examples in `examples/` compile and run. Implemented language features inclu
 - template macros with `quasiquote`, `unquote`, and `unquote-splicing`, plus natural-span expansion provenance surfaced in diagnostics
 - built-in `when` and `unless` prelude macros
 - multi-file modules: `(mod geometry)` imports sibling files, `pub` controls visibility, qualified references like `geometry/distance-from-origin`, circular imports tolerated, per-file diagnostic attribution
+- trait bounds on function type parameters: `(defn same ((T PartialEq)) ...)`, with structural capability propagation and instantiation-site validation
+- closures: `(fn ((x i64)) (+ x 1))` literals with lexical captures, `(fn (T ...) R)` types in parameter/return position, optional `(fn move ...)` capture, and user-definable higher-order generics like `map` and `fold`
 - canonical formatting
 - native binaries through `rustc`
 
@@ -152,7 +154,7 @@ Compilation speed inherits Rust compile times. The frontend itself is small, but
 - explicit annotations are safer for agents but more verbose than inference-first Lisp designs
 - template macros are currently unhygienic and cannot run arbitrary compile-time code
 - modules are single-directory, whole-program compilations; no nested module trees, separate compilation, or package manager yet
-- no user-defined traits, closures, or user-visible lifetime syntax yet; generic inference is deliberately local
+- no user-defined traits or user-visible lifetime syntax yet; closures cannot be stored in data types (boxed trait objects planned); generic inference is deliberately local
 - reading with `at` requires copyable element types; non-copy reads use `at-ref` plus explicit `clone`
 - formatter preserves top-level and trailing comments, but not comments inside forms yet
 - macro expansion is unhygienic and file-local (macros do not cross module boundaries); provenance is single-slot (one expansion context per node) rather than a full chain
@@ -195,11 +197,10 @@ for f in examples/*.pth; do cargo run --quiet -- check "$f" >/dev/null || exit 1
 Highest-value next steps:
 
 1. inside-form comment preservation in the formatter
-2. inside-form comment preservation in the formatter
-3. trait bounds and richer generic inference
-4. literal/or/guard patterns, closures, and explicit lifetimes
-5. benchmark suite and compile-time latency measurements
-6. ownership inference layered above the explicit/rustc safety floor
-7. effects/capabilities for agent-safe automation
+2. boxed closure storage (`dyn Fn`) in structs/vectors, and closure-taking closures
+3. literal/or/guard patterns and explicit lifetimes
+4. benchmark suite and compile-time latency measurements
+5. ownership inference layered above the explicit/rustc safety floor
+6. effects/capabilities for agent-safe automation
 
 See `SPEC.md` for the v0 language and protocol contract.

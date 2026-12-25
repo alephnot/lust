@@ -1,0 +1,39 @@
+;; Closures: anonymous functions with lexical captures. Parameters are
+;; annotated; the return type is inferred from the body. Captures follow
+;; Rust ownership — write (fn move ...) when the closure outlives its
+;; creation scope.
+(defn apply-twice ((f (fn (i64) i64)) (x i64)) i64
+  (f (f x)))
+
+;; Closures are ordinary values: they bind in let, pass as arguments, and
+;; return from functions.
+(defn make-adder ((k i64)) (fn (i64) i64)
+  (fn move ((n i64)) (+ n k)))
+
+;; The classic higher-order functions are definable in the language itself,
+;; with type parameters flowing through the closure signature.
+(defn map (T U) ((f (fn (T) U)) (xs (vec T))) (vec U)
+  (let ((mut out (vec U) (vector U)))
+    (for ((x T) xs)
+      (push! out (f x)))
+    out))
+
+(defn fold (T U) ((f (fn (U T) U)) (init U) (xs (vec T))) U
+  (let ((mut acc U init))
+    (for ((x T) xs)
+      (set! acc (f acc x)))
+    acc))
+
+;; In main: captures reference their lexical scope (205), let-bound closures
+;; call through the variable (42), returned closures capture by move (15),
+;; and the sum of squares runs through user-defined generics (14).
+(defn main () unit
+  (let ((offset i64 100))
+    (println (apply-twice (fn ((n i64)) (+ n offset)) 5)))
+  (let ((double (fn (i64) i64) (fn ((n i64)) (* n 2))))
+    (println (double 21)))
+  (let ((add5 (fn (i64) i64) (make-adder 5)))
+    (println (add5 10)))
+  (println
+    (fold (fn ((acc i64) (x i64)) (+ acc x)) 0
+      (map (fn ((n i64)) (* n n)) (vector i64 1 2 3)))))

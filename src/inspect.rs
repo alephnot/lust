@@ -431,6 +431,31 @@ fn inspect_expr(
             inspect_expr(body, owner, file, scopes, inspection);
             scopes.pop();
         }
+        TypedExprKind::Closure { params, body, .. } => {
+            scopes.push();
+            for param in params {
+                let id = format!("{}/param/{}@{}", owner, param.name, param.name_span.start);
+                inspection.definitions.push(DefinitionInfo {
+                    id: id.clone(),
+                    kind: "parameter",
+                    name: param.name.clone(),
+                    owner: Some(owner.to_owned()),
+                    signature: Some(param.ty.to_string()),
+                    span: param.span,
+                    name_span: Some(param.name_span),
+                    file: file.to_owned(),
+                });
+                scopes.insert(param.name.clone(), id);
+            }
+            inspect_expr(body, owner, file, scopes, inspection);
+            scopes.pop();
+        }
+        TypedExprKind::ClosureCall { callee, args } => {
+            inspect_expr(callee, owner, file, scopes, inspection);
+            for argument in args {
+                inspect_expr(argument, owner, file, scopes, inspection);
+            }
+        }
         TypedExprKind::Return(value) => {
             if let Some(value) = value {
                 inspect_expr(value, owner, file, scopes, inspection);
