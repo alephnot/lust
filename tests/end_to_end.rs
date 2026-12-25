@@ -1879,3 +1879,170 @@ fn nested_or_patterns_in_variants_run() {
     );
     assert_eq!(json["stdout"], "5\n7\n0\n");
 }
+
+#[test]
+fn user_traits_dispatch_statically() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("t.pth");
+    write(
+        &source,
+        "(deftrait Show (show ((value (ref Self))) str))
+(defstruct Point (x i64))
+(defenum Shape (Circle i64) (Square i64))
+(impl Show for Point
+  (show ((value (ref Point))) str \"point\"))
+(impl Show for Shape
+  (show ((value (ref Shape))) str \"shape\"))
+(defn print-two ((T Show)) ((a T) (b T)) unit
+  (println (show (ref a)))
+  (println (show (ref b))))
+(defn main () unit
+  (print-two (make Point (x 1)) (make Point (x 2)))
+  (print-two (make Shape (Circle 1)) (make Shape (Square 2))))
+",
+    );
+    let output = run_pth(&["run", source.to_str().unwrap()], temp.path());
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(stdout, "point\npoint\nshape\nshape\n", "stdout: {}", stdout);
+}
+
+#[test]
+fn user_traits_mutable_receivers_mutate() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("t.pth");
+    write(
+        &source,
+        "(deftrait Counter
+  (increment ((value (mutref Self))) unit)
+  (current ((value (ref Self))) i64))
+(defstruct Tally (count i64))
+(impl Counter for Tally
+  (increment ((value (mutref Tally))) unit
+    (set! (field (deref value) count) (+ (field (deref value) count) 1)))
+  (current ((value (ref Tally))) i64
+    (field (deref value) count)))
+(defn main () unit
+  (let ((mut t Tally (make Tally (count 0))))
+    (increment (mutref t))
+    (increment (mutref t))
+    (println (current (ref t)))))
+",
+    );
+    let output = run_pth(&["run", source.to_str().unwrap()], temp.path());
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "2\n");
+}
+
+#[test]
+fn user_traits_cross_module_dispatch() {
+    let temp = tempfile::tempdir().unwrap();
+    write(
+        &temp.path().join("measure.pth"),
+        "(deftrait pub Measurable (measure ((value (ref Self))) i64))
+(defstruct pub Stick (len i64))
+(impl Measurable for Stick
+  (measure ((value (ref Stick))) i64 (field (deref value) len)))
+",
+    );
+    let main = temp.path().join("main.pth");
+    write(
+        &main,
+        "(mod measure)
+(defstruct Rope (length i64))
+(impl measure/Measurable for Rope
+  (measure ((value (ref Rope))) i64 (field (deref value) length)))
+(defn main () unit
+  (println (measure (ref (make measure/Stick (len 5)))))
+  (println (measure (ref (make Rope (length 7))))))
+",
+    );
+    let output = run_pth(&["run", main.to_str().unwrap()], temp.path());
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "5\n7\n");
+}
+
+#[test]
+fn trait_method_rename_rewrites_trait_impl_and_calls() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("t.pth");
+    write(
+        &source,
+        "(deftrait Show (show ((value (ref Self))) str))
+(defstruct Point (x i64))
+(impl Show for Point
+  (show ((value (ref Point))) str \"pt\"))
+(defn main () unit
+  (println (show (ref (make Point (x 1))))))
+",
+    );
+    let format = run_pth(&["fmt", source.to_str().unwrap(), "--write"], temp.path());
+    assert!(format.status.success());
+    let patch = run_pth(&["patch", source.to_str().unwrap(), "--json"], temp.path());
+    // patch reads the transaction on stdin — use a shell-free spawn with input
+    use std::io::Write as _;
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_parenthium"))
+        .args(["patch", source.to_str().unwrap(), "--json"])
+        .current_dir(temp.path())
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .expect("patch spawns");
+    child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(br#"{"schemaVersion": 1, "operations": [{"op": "rename", "id": "trait/Show/method/show", "newName": "render"}]}"#)
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    let json = json_stdout(&output);
+    assert!(json["ok"].as_bool().unwrap(), "json: {}", json);
+    let text = fs::read_to_string(&source).unwrap();
+    assert!(text.contains("(render ((value (ref Self)))"), "{}", text);
+    assert!(text.contains("(render ((value (ref Point)))"), "{}", text);
+    assert!(text.contains("(render (ref (make Point"), "{}", text);
+    assert!(!text.contains("show"), "{}", text);
+    drop(patch);
+    let run = run_pth(&["run", source.to_str().unwrap()], temp.path());
+    assert!(
+        run.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+}
+
+#[test]
+fn missing_impl_is_a_frontend_error() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("t.pth");
+    write(
+        &source,
+        "(deftrait Show (show ((value (ref Self))) str))
+(defstruct Point (x i64))
+(defn main () unit
+  (println (show (ref (make Point (x 1))))))
+",
+    );
+    let output = run_pth(&["check", source.to_str().unwrap(), "--json"], temp.path());
+    let json = json_stdout(&output);
+    let diagnostics = json["diagnostics"].as_array().unwrap();
+    assert!(
+        diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic["code"] == "PTH2042"),
+        "json: {}",
+        json
+    );
+}

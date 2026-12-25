@@ -75,13 +75,24 @@ pub fn guide_json() -> Value {
                     "at implicit element copy": "Copy", "println/print/panic": "Debug", "string conversion": "Display"
                 },
                 "propagation": "capabilities propagate through (vec T), references, and instantiated user types the way derived Rust implementations do; callers passing their own type parameters into bounded generics must declare at least the callee's bounds",
-                "dataTypes": "bounds belong on function type parameters only; generated structs/enums already derive every supported trait"
+                "dataTypes": "bounds belong on function type parameters only; generated structs/enums already derive every supported trait",
+                "userTraits": "user-defined traits (see the traits block) are valid bounds; they do not propagate structurally through vec or user types"
             },
             "limitations": [
-                "no user-defined traits, higher-ranked types, associated types, variance controls, or type constructor parameters",
+                "user traits are non-generic and impls target concrete named types only; no higher-ranked types, associated types, variance controls, or type constructor parameters",
                 "struct/enum type parameters must be used by a field/variant; function type parameters must occur in the signature",
                 "operations on type parameters require the declared bounds listed in traitBounds"
             ]
+        },
+        "traits": {
+            "define": "(deftrait Name (method ((receiver (ref Self)) (param Type) ...) ReturnType) ...); methods declare signatures only",
+            "implement": "(impl Name for Type (method ((receiver (ref Type)) ...) ReturnType body ...) ...); every method exactly once, signatures must match with Self substituted",
+            "receiver": "every method's first parameter must be exactly Self, (ref Self), or (mutref Self); dispatch is static on that receiver type",
+            "invocation": "ordinary function-call syntax with explicit receivers: (area (ref shape)), (increment (mutref tally))",
+            "bounds": "user trait names are valid type-parameter bounds, optionally module-qualified: ((T Measurable)) or ((T geometry/Measurable)); user trait bounds do not propagate structurally",
+            "visibility": "pub traits cross modules like functions; private traits are module-local; impls may live in any module that sees both trait and type",
+            "rename": "trait/Name/method/method-name renames rewrite the declaration, every impl, and every call site transactionally",
+            "limitations": "no generic traits, generic impls, supertraits, associated types, default methods, or trait objects; trait methods are not first-class values"
         },
         "forms": {
             "do": "(do expr ...) evaluates in order and returns the final expression",

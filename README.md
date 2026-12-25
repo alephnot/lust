@@ -26,6 +26,7 @@ The examples in `examples/` compile and run. Implemented language features inclu
 - built-in `when` and `unless` prelude macros
 - multi-file modules: `(mod geometry)` imports sibling files, `pub` controls visibility, qualified references like `geometry/distance-from-origin`, circular imports tolerated, per-file diagnostic attribution
 - trait bounds on function type parameters: `(defn same ((T PartialEq)) ...)`, with structural capability propagation and instantiation-site validation
+- user-defined traits with static dispatch: `(deftrait Measurable (area ((value (ref Self))) f64))`, per-type impls, generic functions bounded by user traits, and transactional cross-file method rename
 - closures: `(fn ((x i64)) (+ x 1))` literals with lexical captures, `(fn (T ...) R)` types in parameter/return position, optional `(fn move ...)` capture, and user-definable higher-order generics like `map` and `fold`
 - canonical formatting
 - native binaries through `rustc`
@@ -159,7 +160,7 @@ rustc dominates end-to-end latency as expected; the frontend adds single-digit-m
 - explicit annotations are safer for agents but more verbose than inference-first Lisp designs
 - template macros are currently unhygienic and cannot run arbitrary compile-time code
 - modules are single-directory, whole-program compilations; no nested module trees, separate compilation, or package manager yet
-- no user-defined traits or user-visible lifetime syntax yet; defn parameters of function type cannot escape into storage; generic inference is deliberately local
+- user traits are non-generic with concrete-type impls only (no supertraits, associated types, or trait objects); no user-visible lifetime syntax; defn parameters of function type cannot escape into storage; generic inference is deliberately local
 - reading with `at` requires copyable element types; non-copy reads use `at-ref` plus explicit `clone`
 - the formatter preserves comments in every position, with generic-layout degradation for comments between special-form header items
 - macro expansion is unhygienic and file-local (macros do not cross module boundaries); provenance is single-slot (one expansion context per node) rather than a full chain

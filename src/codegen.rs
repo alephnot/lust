@@ -166,12 +166,26 @@ pub fn emit_rust(program: &CheckedProgram, source_text: &str) -> RustOutput {
         {
             emit_enum(&mut emitter, enum_def, &fn_types);
         }
+        for trait_def in program
+            .traits
+            .iter()
+            .filter(|definition| &definition.module == module_name)
+        {
+            emit_trait(&mut emitter, trait_def);
+        }
         for function in program
             .functions
             .iter()
             .filter(|definition| &definition.module == module_name)
         {
             emit_function(&mut emitter, function);
+        }
+        for impl_def in program
+            .impls
+            .iter()
+            .filter(|definition| &definition.module == module_name)
+        {
+            emit_impl(&mut emitter, impl_def);
         }
         if !is_root {
             emitter.indent -= 1;
@@ -264,6 +278,67 @@ fn emit_enum(
     emitter.writeln("");
 }
 
+fn emit_trait(emitter: &mut Emitter, trait_def: &crate::typed::CheckedTrait) {
+    emitter.writeln(&format!(
+        "pub(crate) trait {} {{",
+        rust_type_ident(&trait_def.name)
+    ));
+    emitter.indent += 1;
+    for method in &trait_def.methods {
+        emitter.write_indent();
+        emitter.write(&format!("fn {}(", rust_value_ident(&method.name)));
+        for (index, param) in method.params.iter().enumerate() {
+            if index > 0 {
+                emitter.write(", ");
+            }
+            emitter.write(&format!(
+                "{}: {}",
+                rust_value_ident(&param.name),
+                param.ty.rust_impl_fn_name()
+            ));
+        }
+        emitter.write(&format!(
+            ") -> {};
+",
+            method.return_type.rust_impl_fn_name()
+        ));
+    }
+    emitter.indent -= 1;
+    emitter.writeln("}");
+    emitter.writeln("");
+}
+
+fn emit_impl(emitter: &mut Emitter, impl_def: &crate::typed::CheckedImpl) {
+    emitter.writeln(&format!(
+        "impl {} for {} {{",
+        rust_type_path(&impl_def.trait_name),
+        rust_type_path(&impl_def.type_name)
+    ));
+    emitter.indent += 1;
+    for method in &impl_def.methods {
+        emitter.write_indent();
+        emitter.write(&format!("fn {}(", rust_value_ident(&method.name)));
+        for (index, param) in method.params.iter().enumerate() {
+            if index > 0 {
+                emitter.write(", ");
+            }
+            emitter.write_spanned(&rust_value_ident(&param.name), param.name_span);
+            emitter.write(": ");
+            emitter.write(&param.ty.rust_impl_fn_name());
+        }
+        emitter.write(") -> ");
+        emitter.write(&method.return_type.rust_impl_fn_name());
+        emitter.writeln(" {");
+        emitter.indent += 1;
+        emitter.emit_function_body(&method.body);
+        emitter.indent -= 1;
+        emitter.writeln("}");
+    }
+    emitter.indent -= 1;
+    emitter.writeln("}");
+    emitter.writeln("");
+}
+
 fn emit_function(emitter: &mut Emitter, function: &crate::typed::CheckedFunction) {
     emitter.write("pub(crate) fn ");
     emitter.write_spanned(&rust_value_ident(&function.name), function.span);
@@ -293,7 +368,9 @@ fn rust_trait_path(name: &str) -> String {
     match name {
         "Display" => "std::fmt::Display".to_string(),
         "Debug" => "std::fmt::Debug".to_string(),
-        other => other.to_string(),
+        "Clone" | "Copy" | "PartialEq" | "Eq" | "PartialOrd" | "Ord" => name.to_string(),
+        // User-defined traits carry canonical module keys; emit as paths.
+        other => rust_type_path(other),
     }
 }
 
@@ -539,8 +616,20 @@ impl Emitter {
                 }
                 self.write(")");
             }
-            TypedExprKind::Call { function, args, .. } => {
-                self.write(&rust_value_path(function));
+            TypedExprKind::Call {
+                function,
+                args,
+                through_trait,
+                ..
+            } => {
+                if let Some(trait_key) = through_trait {
+                    self.write(&rust_type_path(trait_key));
+                    self.write("::");
+                    let simple = function.rsplit('/').next().unwrap_or(function);
+                    self.write(&rust_value_ident(simple));
+                } else {
+                    self.write(&rust_value_path(function));
+                }
                 self.write("(");
                 for (index, argument) in args.iter().enumerate() {
                     if index > 0 {

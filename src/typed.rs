@@ -15,6 +15,8 @@ pub struct CheckedProgram {
     pub structs: Vec<CheckedStruct>,
     pub enums: Vec<CheckedEnum>,
     pub functions: Vec<CheckedFunction>,
+    pub traits: Vec<CheckedTrait>,
+    pub impls: Vec<CheckedImpl>,
     /// Every user-type name occurrence in type syntax, in no particular
     /// order; macro-duplicated annotations may repeat a span.
     pub type_references: Vec<TypeNameRef>,
@@ -100,6 +102,41 @@ pub struct CheckedVariant {
 #[derive(Clone, Debug)]
 pub struct CheckedVariantField {
     pub ty: Type,
+    pub span: Span,
+}
+
+/// A user-defined trait: a named collection of method signatures whose
+/// first parameter is the `Self` receiver. Methods are invoked with ordinary
+/// function-call syntax and dispatch statically through the impl registry.
+#[derive(Clone, Debug)]
+pub struct CheckedTrait {
+    pub name: String,
+    pub name_span: Span,
+    /// Simple name of the defining module; the root module uses its file stem.
+    pub module: String,
+    pub public: bool,
+    pub methods: Vec<CheckedTraitMethod>,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub struct CheckedTraitMethod {
+    pub name: String,
+    pub params: Vec<CheckedParam>,
+    pub return_type: Type,
+    pub span: Span,
+    pub name_span: Span,
+}
+
+/// An implementation of a trait for one concrete type. Method bodies are
+/// checked as ordinary functions with `Self` substituted by the target type.
+#[derive(Clone, Debug)]
+pub struct CheckedImpl {
+    pub trait_name: String,
+    pub type_name: String,
+    /// Simple name of the module the impl form appears in.
+    pub module: String,
+    pub methods: Vec<CheckedFunction>,
     pub span: Span,
 }
 
@@ -265,6 +302,9 @@ pub enum TypedExprKind {
         function: String,
         name_span: Span,
         args: Vec<TypedExpr>,
+        /// Canonical key of the trait when this call dispatches through one;
+        /// emission writes `Trait::method(...)` instead of a bare path.
+        through_trait: Option<String>,
     },
     Binary {
         op: BinaryOp,

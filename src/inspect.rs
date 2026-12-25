@@ -194,6 +194,109 @@ pub fn inspect_program(program: &CheckedProgram) -> Inspection {
         scopes.pop();
     }
 
+    for trait_def in &program.traits {
+        let trait_id = format!(
+            "trait/{}",
+            qualified(root, &trait_def.module, &trait_def.name)
+        );
+        inspection.definitions.push(DefinitionInfo {
+            id: trait_id.clone(),
+            kind: "trait",
+            name: trait_def.name.clone(),
+            owner: None,
+            signature: Some(
+                trait_def
+                    .methods
+                    .iter()
+                    .map(|method| {
+                        format!(
+                            "({} ({}) {})",
+                            method.name,
+                            method
+                                .params
+                                .iter()
+                                .map(|param| format!("({} {})", param.name, param.ty))
+                                .collect::<Vec<_>>()
+                                .join(" "),
+                            method.return_type
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" "),
+            ),
+            span: trait_def.span,
+            name_span: Some(trait_def.name_span),
+            file: file_of(&trait_def.module),
+        });
+        for method in &trait_def.methods {
+            inspection.definitions.push(DefinitionInfo {
+                id: format!("{}/method/{}", trait_id, method.name),
+                kind: "trait-method",
+                name: method.name.clone(),
+                owner: Some(trait_id.clone()),
+                signature: Some(method.return_type.to_string()),
+                span: method.span,
+                name_span: Some(method.name_span),
+                file: file_of(&trait_def.module),
+            });
+        }
+    }
+
+    for impl_def in &program.impls {
+        let impl_id = format!("impl/{}/{}", impl_def.trait_name, impl_def.type_name);
+        for method in &impl_def.methods {
+            let method_id = format!("{}/{}", impl_id, method.name);
+            inspection.definitions.push(DefinitionInfo {
+                id: method_id.clone(),
+                kind: "impl-method",
+                name: method.name.clone(),
+                owner: None,
+                signature: Some(method.return_type.to_string()),
+                span: method.span,
+                name_span: Some(method.name_span),
+                file: file_of(&impl_def.module),
+            });
+            // An impl method is a reference to the trait method it
+            // implements: renaming the trait method must rewrite every impl.
+            inspection.references.push(ReferenceInfo {
+                kind: "impl-method",
+                name: method.name.clone(),
+                target: Some(format!(
+                    "trait/{}/method/{}",
+                    impl_def.trait_name, method.name
+                )),
+                owner: method_id.clone(),
+                ty: String::new(),
+                span: method.name_span,
+                file: file_of(&impl_def.module),
+            });
+            let mut scopes = ScopeStack::default();
+            scopes.push();
+            for param in &method.params {
+                let id = format!("{}/param/{}", method_id, param.name);
+                inspection.definitions.push(DefinitionInfo {
+                    id: id.clone(),
+                    kind: "parameter",
+                    name: param.name.clone(),
+                    owner: Some(method_id.clone()),
+                    signature: Some(param.ty.to_string()),
+                    span: param.span,
+                    name_span: Some(param.name_span),
+                    file: file_of(&impl_def.module),
+                });
+                scopes.insert(param.name.clone(), id);
+            }
+            inspect_expr(
+                &method.body,
+                &method_id,
+                &file_of(&impl_def.module),
+                &mut scopes,
+                &mut inspection,
+            );
+            scopes.pop();
+        }
+    }
+
     // Type-level references. The checker records raw name occurrences with
     // exact token spans; classification against the struct/enum registries
     // happens here, and owners are derived by span containment because type
@@ -468,11 +571,18 @@ fn inspect_expr(
             function,
             name_span,
             args,
+            through_trait,
         } => {
+            let target = if let Some(trait_key) = through_trait {
+                let simple = function.rsplit('/').next().unwrap_or(function);
+                format!("trait/{}/method/{}", trait_key, simple)
+            } else {
+                format!("function/{}", function)
+            };
             inspection.references.push(ReferenceInfo {
                 kind: "call",
                 name: function.clone(),
-                target: Some(format!("function/{}", function)),
+                target: Some(target),
                 owner: owner.to_owned(),
                 ty: expression.ty.to_string(),
                 span: *name_span,

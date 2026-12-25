@@ -177,6 +177,7 @@ impl Type {
                     .collect::<Vec<_>>()
                     .join(", ")
             ),
+            Type::Param(name) if name == "Self" => "Self".to_owned(),
             Type::Param(name) => crate::ident::rust_type_ident(name),
             // Storage representation: boxed trait object. Function parameter
             // and return positions on defns emit `impl Fn` instead — those

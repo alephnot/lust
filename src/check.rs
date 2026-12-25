@@ -2,10 +2,10 @@ use crate::ast::{Expr, ExprKind};
 use crate::diagnostic::{Diagnostic, Severity};
 use crate::source::Span;
 use crate::typed::{
-    BinaryOp, CheckedEnum, CheckedField, CheckedFunction, CheckedParam, CheckedProgram,
-    CheckedStruct, CheckedTypeParam, CheckedVariant, CheckedVariantField, LiteralPatternValue,
-    MemberReference, MemberReferenceKind, TypedBinding, TypedExpr, TypedExprKind, TypedMatchArm,
-    TypedPattern, TypedPatternBinding,
+    BinaryOp, CheckedEnum, CheckedField, CheckedFunction, CheckedImpl, CheckedParam,
+    CheckedProgram, CheckedStruct, CheckedTrait, CheckedTraitMethod, CheckedTypeParam,
+    CheckedVariant, CheckedVariantField, LiteralPatternValue, MemberReference, MemberReferenceKind,
+    TypedBinding, TypedExpr, TypedExprKind, TypedMatchArm, TypedPattern, TypedPatternBinding,
 };
 use crate::types::{
     Type, TypeNameRef, is_type_name, is_value_ident, parse_type_with_refs, qualify_type_params,
@@ -195,10 +195,29 @@ impl Env {
     }
 }
 
+/// An impl form whose signatures validated during registration, awaiting
+/// the body pass. Method forms are kept as syntax so bodies check with the
+/// module context of the impl.
+#[derive(Clone)]
+struct PendingImpl {
+    trait_key: String,
+    type_key: String,
+    module: String,
+    method_exprs: Vec<Expr>,
+    span: Span,
+}
+
 struct Checker {
     structs: HashMap<String, CheckedStruct>,
     enums: HashMap<String, CheckedEnum>,
     functions: HashMap<String, FunctionSig>,
+    traits: HashMap<String, CheckedTrait>,
+    /// Canonical method key (module/method) → (canonical trait key, method index).
+    trait_methods: HashMap<String, (String, usize)>,
+    /// (canonical trait key, canonical type key) pairs that have an impl.
+    impl_registry: HashSet<(String, String)>,
+    /// Parsed impl forms awaiting body checking, in module order.
+    pending_impls: Vec<PendingImpl>,
     diagnostics: Vec<Diagnostic>,
     current_return: Option<Type>,
     /// Nonzero inside closure bodies, where `return` is unsupported because
@@ -225,6 +244,10 @@ impl Checker {
             structs: HashMap::new(),
             enums: HashMap::new(),
             functions: HashMap::new(),
+            traits: HashMap::new(),
+            trait_methods: HashMap::new(),
+            impl_registry: HashSet::new(),
+            pending_impls: Vec::new(),
             diagnostics: Vec::new(),
             current_return: None,
             closure_depth: 0,
@@ -320,6 +343,45 @@ impl Checker {
             for expression in &module.expressions {
                 match expression.head_symbol() {
                     Some("mod") | Some("defmacro") => {}
+                    Some("deftrait") => {
+                        if let Some(trait_def) = self.parse_trait(expression) {
+                            let key = canonical_key(&root, &module.name, &trait_def.name);
+                            if !value_names.insert(key.clone()) {
+                                self.diagnostics.push(Diagnostic::error(
+                                    "PTH2006",
+                                    format!("duplicate top-level value/type name '{}'", key),
+                                    Some(trait_def.span),
+                                ));
+                            }
+                            if self.traits.insert(key.clone(), trait_def.clone()).is_some() {
+                                self.diagnostics.push(Diagnostic::error(
+                                    "PTH2032",
+                                    format!("duplicate trait '{}'", key),
+                                    Some(trait_def.span),
+                                ));
+                            } else {
+                                for (index, method) in trait_def.methods.iter().enumerate() {
+                                    let method_key =
+                                        canonical_key(&root, &module.name, &method.name);
+                                    if !value_names.insert(method_key.clone()) {
+                                        self.diagnostics.push(Diagnostic::error(
+                                            "PTH2006",
+                                            format!(
+                                                "duplicate top-level value/type name '{}'",
+                                                method_key
+                                            ),
+                                            Some(method.name_span),
+                                        ));
+                                    }
+                                    self.trait_methods.insert(method_key, (key.clone(), index));
+                                }
+                            }
+                        }
+                    }
+                    Some("impl") => {
+                        // Validated after registration completes, since impls
+                        // reference traits and types in any order.
+                    }
                     Some("defstruct") => {
                         if let Some(struct_def) = self.parse_struct(expression) {
                             let key = canonical_key(&root, &module.name, &struct_def.name);
@@ -418,6 +480,22 @@ impl Checker {
             self.stamp_file(batch, multi_file);
         }
 
+        // Impl validation pass: traits and types are fully registered now,
+        // so impls validate in any definition order.
+        for module in modules {
+            let batch = self.diagnostics.len();
+            self.current_module = module.name.clone();
+            self.current_imports = module.imports.clone();
+            self.current_path = module.path.clone();
+            for expression in &module.expressions {
+                if expression.head_symbol() == Some("impl") {
+                    self.validate_impl_form(expression);
+                }
+            }
+            self.stamp_file(batch, multi_file);
+        }
+
+        self.validate_bound_names();
         self.validate_type_parameter_shadowing();
         self.validate_struct_references();
         self.validate_sized_type_cycles();
@@ -439,6 +517,7 @@ impl Checker {
         // Body pass: per module so unqualified resolution and file
         // attribution are exact.
         let mut checked_functions = Vec::new();
+        let mut checked_impls = Vec::new();
         for module in modules {
             self.current_module = module.name.clone();
             self.current_imports = module.imports.clone();
@@ -459,6 +538,20 @@ impl Checker {
                 }
                 self.stamp_file(batch, multi_file);
             }
+            let pending: Vec<usize> = self
+                .pending_impls
+                .iter()
+                .enumerate()
+                .filter(|(_, pending)| pending.module == module.name)
+                .map(|(index, _)| index)
+                .collect();
+            for index in pending {
+                let batch = self.diagnostics.len();
+                if let Some(checked_impl) = self.check_impl_bodies(index) {
+                    checked_impls.push(checked_impl);
+                }
+                self.stamp_file(batch, multi_file);
+            }
         }
 
         CheckOutput {
@@ -476,6 +569,8 @@ impl Checker {
                 structs: checked_structs,
                 enums: checked_enums,
                 functions: checked_functions,
+                traits: self.traits.values().cloned().collect(),
+                impls: checked_impls,
             },
             diagnostics: self.diagnostics,
         }
@@ -700,14 +795,19 @@ impl Checker {
                     ));
                     continue;
                 };
-                if !is_known_trait(&bound_name) {
+                let bound_shape_ok = if let Some((module, simple)) = bound_name.split_once('/') {
+                    !module.is_empty() && !simple.is_empty() && is_type_name(simple)
+                } else {
+                    is_type_name(&bound_name)
+                };
+                if !bound_shape_ok {
                     self.diagnostics.push(
                         Diagnostic::error(
                             "PTH2027",
-                            format!("unknown trait bound '{}'", bound_name),
+                            format!("invalid trait bound name '{}'", bound_name),
                             Some(bound_expr.span),
                         )
-                        .help(format!("v0 supports exactly: {}", KNOWN_TRAITS.join(", "))),
+                        .help("trait bounds are UpperCamelCase names, optionally module-qualified; user-defined traits must be declared with deftrait"),
                     );
                     continue;
                 }
@@ -1064,6 +1164,646 @@ impl Checker {
             variants,
             span: expression.span,
         })
+    }
+
+    /// Late validation that every bound on every function signature names a
+    /// real trait: builtin derivables or a registered user trait. Runs after
+    /// registration so definition order is irrelevant.
+    fn validate_bound_names(&mut self) {
+        let keys: Vec<String> = self.functions.keys().cloned().collect();
+        let root = self.root_module.clone();
+        let mut rewrites: Vec<(String, Vec<crate::typed::CheckedTypeParam>)> = Vec::new();
+        for fn_key in keys {
+            let Some(signature) = self.functions.get(&fn_key).cloned() else {
+                continue;
+            };
+            self.current_module = signature.module.clone();
+            let mut rewritten = signature.type_params.clone();
+            let mut dirty = false;
+            for (param_index, param) in signature.type_params.iter().enumerate() {
+                for (bound_index, bound) in param.bounds.iter().enumerate() {
+                    if is_known_trait(&bound.name) {
+                        continue;
+                    }
+                    let key = canonical_key(&root, &signature.module, &bound.name);
+                    let resolved_key = if self.traits.contains_key(&key) {
+                        Some(key)
+                    } else if self.traits.contains_key(&bound.name) {
+                        Some(bound.name.clone())
+                    } else {
+                        self.current_imports = self
+                            .module_imports
+                            .get(&signature.module)
+                            .cloned()
+                            .unwrap_or_default();
+                        let mut found = None;
+                        if !bound.name.contains('/') {
+                            for import in &self.current_imports {
+                                let imported = format!("{}/{}", import, bound.name);
+                                if self.traits.contains_key(&imported) {
+                                    found = Some(imported);
+                                    break;
+                                }
+                            }
+                        }
+                        found
+                    };
+                    match resolved_key {
+                        Some(resolved) => {
+                            rewritten[param_index].bounds[bound_index].name = resolved;
+                            dirty = true;
+                        }
+                        None => {
+                            self.diagnostics.push(
+                                Diagnostic::error(
+                                    "PTH2027",
+                                    format!("unknown trait bound '{}'", bound.name),
+                                    Some(bound.span),
+                                )
+                                .help(format!(
+                                    "builtin bounds: {}; user traits must be defined with deftrait",
+                                    KNOWN_TRAITS.join(", ")
+                                )),
+                            );
+                        }
+                    }
+                }
+            }
+            if dirty {
+                rewrites.push((fn_key.clone(), rewritten));
+            }
+        }
+        for (key, type_params) in rewrites {
+            if let Some(signature) = self.functions.get_mut(&key) {
+                signature.type_params = type_params;
+            }
+        }
+    }
+
+    /// Resolve a trait name in the current module context, mirroring
+    /// function resolution: unqualified names check the current module then
+    /// imports then the root; qualified names are used as given.
+    fn resolve_trait_key(&self, name: &str) -> Option<String> {
+        let root = &self.root_module;
+        let module = &self.current_module;
+        let candidate = canonical_key(root, module, name);
+        if self.traits.contains_key(&candidate) {
+            return Some(candidate);
+        }
+        if !name.contains('/') {
+            let root_key = canonical_key(root, root, name);
+            if self.traits.contains_key(&root_key) {
+                return Some(root_key);
+            }
+            for import in &self.current_imports {
+                let imported = format!("{}/{}", import, name);
+                if self.traits.contains_key(&imported) {
+                    return Some(imported);
+                }
+            }
+        }
+        if self.traits.contains_key(name) {
+            return Some(name.to_owned());
+        }
+        None
+    }
+
+    /// Validate an `(impl Trait for Type (method ...) ...)` form after
+    /// registration: the trait and type must exist, the pair must be unique,
+    /// and every trait method must be implemented exactly once with a
+    /// matching signature.
+    fn validate_impl_form(&mut self, expression: &Expr) {
+        let Some(items) = expression.as_list() else {
+            return;
+        };
+        let malformed = |checker: &mut Self| {
+            checker.diagnostics.push(
+                Diagnostic::error("PTH2035", "malformed impl", Some(expression.span))
+                    .expected("(impl TraitName for TypeName (method-name ((param Type) ...) ReturnType body ...) ...)")
+            );
+        };
+        if items.len() < 5 || items.get(2).and_then(Expr::as_symbol) != Some("for") {
+            malformed(self);
+            return;
+        }
+        let Some(trait_name) = items[1].as_symbol().map(str::to_owned) else {
+            malformed(self);
+            return;
+        };
+        let Some(trait_key) = self.resolve_trait_key(&trait_name) else {
+            self.diagnostics.push(
+                Diagnostic::error(
+                    "PTH2036",
+                    format!("unknown trait '{}'", trait_name),
+                    Some(items[1].span),
+                )
+                .help("traits must be defined with deftrait before they can be implemented"),
+            );
+            return;
+        };
+        // The implementing type: a simple defined struct or enum. Generic
+        // instantiations are out of scope for now because they require
+        // coherence rules over type parameters.
+        let Some(type_name) = items[3].as_symbol().map(str::to_owned) else {
+            if items[3].as_list().is_some() {
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        "PTH2037",
+                        "impls for generic type instantiations are not yet supported",
+                        Some(items[3].span),
+                    )
+                    .help("implement traits for the concrete named type itself; generic implementations require coherence rules over type parameters that are not yet designed"),
+                );
+            } else {
+                malformed(self);
+            }
+            return;
+        };
+        let root = self.root_module.clone();
+        let module = self.current_module.clone();
+        let type_key = {
+            let candidate = canonical_key(&root, &module, &type_name);
+            if self.structs.contains_key(&candidate) || self.enums.contains_key(&candidate) {
+                candidate
+            } else if !type_name.contains('/') {
+                let root_key = canonical_key(&root, &root, &type_name);
+                if self.structs.contains_key(&root_key) || self.enums.contains_key(&root_key) {
+                    root_key
+                } else {
+                    let mut found = None;
+                    for import in &self.current_imports {
+                        let imported = format!("{}/{}", import, type_name);
+                        if self.structs.contains_key(&imported)
+                            || self.enums.contains_key(&imported)
+                        {
+                            found = Some(imported);
+                            break;
+                        }
+                    }
+                    if let Some(found) = found {
+                        found
+                    } else if self.structs.contains_key(&type_name)
+                        || self.enums.contains_key(&type_name)
+                    {
+                        type_name.clone()
+                    } else {
+                        self.diagnostics.push(Diagnostic::error(
+                            "PTH2036",
+                            format!("unknown type '{}' in impl", type_name),
+                            Some(items[3].span),
+                        ));
+                        return;
+                    }
+                }
+            } else if self.structs.contains_key(&type_name) || self.enums.contains_key(&type_name) {
+                type_name.clone()
+            } else {
+                self.diagnostics.push(Diagnostic::error(
+                    "PTH2036",
+                    format!("unknown type '{}' in impl", type_name),
+                    Some(items[3].span),
+                ));
+                return;
+            }
+        };
+        let pair = (trait_key.clone(), type_key.clone());
+        if !self.impl_registry.insert(pair) {
+            self.diagnostics.push(
+                Diagnostic::error(
+                    "PTH2038",
+                    format!(
+                        "duplicate impl of trait '{}' for type '{}'",
+                        trait_name, type_name
+                    ),
+                    Some(expression.span),
+                )
+                .help("each trait may be implemented at most once per type"),
+            );
+            return;
+        }
+        // Method coverage and signature agreement are validated lazily in
+        // the body pass, where substitution machinery is available.
+        let method_exprs: Vec<Expr> = items[4..].to_vec();
+        if method_exprs.is_empty() {
+            self.diagnostics.push(
+                Diagnostic::error(
+                    "PTH2039",
+                    format!(
+                        "impl of trait '{}' for type '{}' implements no methods",
+                        trait_name, type_name
+                    ),
+                    Some(expression.span),
+                )
+                .help("every trait method must be implemented"),
+            );
+        }
+        self.pending_impls.push(PendingImpl {
+            trait_key,
+            type_key,
+            module: self.current_module.clone(),
+            method_exprs,
+            span: expression.span,
+        });
+    }
+
+    /// Check the method bodies of one pending impl: parse each method as a
+    /// function-shaped form, validate its signature against the trait after
+    /// substituting `Self` with the implementing type, then run the ordinary
+    /// function-body checker. Returns the checked impl for emission.
+    fn check_impl_bodies(&mut self, index: usize) -> Option<CheckedImpl> {
+        let pending = self.pending_impls.get(index)?.clone();
+        let (trait_key, type_key, module, span) = (
+            pending.trait_key.clone(),
+            pending.type_key.clone(),
+            pending.module.clone(),
+            pending.span,
+        );
+        let method_exprs = pending.method_exprs.clone();
+        let trait_def = self.traits.get(&trait_key).cloned()?;
+        let concrete = Type::Struct(type_key.clone());
+        let mut methods = Vec::new();
+        let mut covered: HashSet<String> = HashSet::new();
+        for method_expr in &method_exprs {
+            let Some(method_items) = method_expr.as_list() else {
+                self.diagnostics.push(Diagnostic::error(
+                    "PTH2035",
+                    "impl method must be a (name ((param Type) ...) ReturnType body ...) list",
+                    Some(method_expr.span),
+                ));
+                continue;
+            };
+            if method_items.len() < 4 {
+                self.diagnostics.push(Diagnostic::error(
+                    "PTH2035",
+                    "impl method must contain a name, parameter list, return type, and body",
+                    Some(method_expr.span),
+                ));
+                continue;
+            }
+            let Some(method_name) = method_items[0].as_symbol().map(str::to_owned) else {
+                self.diagnostics.push(Diagnostic::error(
+                    "PTH2035",
+                    "impl method name must be a symbol",
+                    Some(method_items[0].span),
+                ));
+                continue;
+            };
+            let Some(trait_index) = trait_def
+                .methods
+                .iter()
+                .position(|method| method.name == method_name)
+            else {
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        "PTH2040",
+                        format!(
+                            "method '{}' is not declared in trait '{}'",
+                            method_name, trait_def.name
+                        ),
+                        Some(method_items[0].span),
+                    )
+                    .help("impls may only implement methods their trait declares"),
+                );
+                continue;
+            };
+            let declared = &trait_def.methods[trait_index];
+            if !covered.insert(method_name.clone()) {
+                self.diagnostics.push(Diagnostic::error(
+                    "PTH2040",
+                    format!("duplicate implementation of method '{}'", method_name),
+                    Some(method_items[0].span),
+                ));
+                continue;
+            }
+            // Build a synthetic defn-shaped expression so the ordinary
+            // signature parser and body checker apply unchanged. `Self`
+            // names the implementing type inside impl methods, as in Rust;
+            // substitute it at the syntax level — value identifiers are
+            // lowercase, so a bare Self symbol is unambiguously the type.
+            let type_simple = type_key.rsplit('/').next().unwrap_or(&type_key).to_owned();
+            let substitute_expr = |expr: &Expr| -> Expr {
+                fn walk(expr: &Expr, type_simple: &str) -> Expr {
+                    match &expr.kind {
+                        crate::ast::ExprKind::Symbol(symbol) if symbol == "Self" => {
+                            Expr::symbol(type_simple, expr.span)
+                        }
+                        crate::ast::ExprKind::List(items) => Expr::new(
+                            crate::ast::ExprKind::List(
+                                items.iter().map(|item| walk(item, type_simple)).collect(),
+                            ),
+                            expr.span,
+                        ),
+                        _ => expr.clone(),
+                    }
+                }
+                walk(expr, &type_simple)
+            };
+            let substituted_form = substitute_expr(method_expr);
+            let substituted_items = substituted_form.as_list().expect("list preserved");
+            let mut defn_items = vec![
+                Expr::symbol("defn", method_expr.span),
+                Expr::symbol(&method_name, method_items[0].span),
+                substituted_items[1].clone(),
+                substituted_items[2].clone(),
+            ];
+            defn_items.extend(substituted_items[3..].iter().cloned());
+            let defn_expr = Expr::new(crate::ast::ExprKind::List(defn_items), method_expr.span);
+            let Some(signature) = self.parse_function_signature(&defn_expr) else {
+                continue;
+            };
+            // Validate agreement with the trait signature after substitution.
+            let expected_params: Vec<Type> = declared
+                .params
+                .iter()
+                .map(|param| substitute_self(&param.ty, &concrete))
+                .collect();
+            let actual_params: Vec<Type> = signature
+                .params
+                .iter()
+                .map(|param| param.ty.clone())
+                .collect();
+            let expected_return = substitute_self(&declared.return_type, &concrete);
+            if actual_params != expected_params || signature.return_type != expected_return {
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        "PTH2041",
+                        format!(
+                            "impl method '{}' does not match its trait signature",
+                            method_name
+                        ),
+                        Some(method_expr.span),
+                    )
+                    .expected(format!(
+                        "({}) -> {}",
+                        expected_params
+                            .iter()
+                            .map(|ty| ty.to_string())
+                            .collect::<Vec<_>>()
+                            .join(", "),
+                        expected_return
+                    ))
+                    .help("with Self substituted by the implementing type, the impl signature must match the trait exactly"),
+                );
+                continue;
+            }
+            if let Some(checked) = self.check_function(&signature) {
+                methods.push(checked);
+            }
+        }
+        for declared in &trait_def.methods {
+            if !covered.contains(&declared.name) {
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        "PTH2039",
+                        format!(
+                            "impl of trait '{}' for type '{}' is missing method '{}'",
+                            trait_def.name, type_key, declared.name
+                        ),
+                        Some(span),
+                    )
+                    .help("every trait method must be implemented"),
+                );
+            }
+        }
+        Some(CheckedImpl {
+            trait_name: trait_key,
+            type_name: type_key,
+            module,
+            methods,
+            span,
+        })
+    }
+
+    /// Parse `(deftrait Name (method ((param Type) ...) ReturnType) ...)`.
+    /// `Self` is the only type parameter in scope; every method must take a
+    /// `Self` receiver as its first parameter.
+    fn parse_trait(&mut self, expression: &Expr) -> Option<CheckedTrait> {
+        let items = expression.as_list()?;
+        let public = items.get(1).and_then(Expr::as_symbol) == Some("pub");
+        let base = if public { 1 } else { 0 };
+        if items.len() < 3 + base {
+            self.diagnostics.push(
+                Diagnostic::error("PTH2033", "malformed deftrait", Some(expression.span))
+                    .expected("(deftrait Name (method ((param Type) ...) ReturnType) ...)")
+                    .help("a trait requires at least one method signature"),
+            );
+            return None;
+        }
+        let Some(name) = items[1 + base].as_symbol().map(str::to_owned) else {
+            self.diagnostics.push(Diagnostic::error(
+                "PTH2033",
+                "trait name must be a symbol",
+                items.get(1 + base).map(|item| item.span),
+            ));
+            return None;
+        };
+        if !is_type_name(&name) {
+            self.diagnostics.push(
+                Diagnostic::error(
+                    "PTH2033",
+                    format!("invalid trait name '{}'", name),
+                    Some(items[1 + base].span),
+                )
+                .help("use ASCII UpperCamelCase, as for struct and enum names"),
+            );
+            return None;
+        }
+        let name_span = items[1 + base].span;
+        let mut methods = Vec::new();
+        let mut seen_methods = HashSet::new();
+        let saved_params =
+            std::mem::replace(&mut self.current_type_params, vec!["Self".to_owned()]);
+        for method_expr in &items[2 + base..] {
+            let Some(method_items) = method_expr.as_list() else {
+                self.diagnostics.push(Diagnostic::error(
+                    "PTH2033",
+                    "trait method must be a (name ((param Type) ...) ReturnType) list",
+                    Some(method_expr.span),
+                ));
+                continue;
+            };
+            if method_items.len() != 3 {
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        "PTH2033",
+                        "trait method must contain exactly a name, parameter list, and return type",
+                        Some(method_expr.span),
+                    )
+                    .expected("(method-name ((param Type) ...) ReturnType)")
+                    .help("trait methods declare signatures only; bodies live in impl forms"),
+                );
+                continue;
+            }
+            let Some(method_name) = method_items[0].as_symbol().map(str::to_owned) else {
+                self.diagnostics.push(Diagnostic::error(
+                    "PTH2033",
+                    "trait method name must be a symbol",
+                    Some(method_items[0].span),
+                ));
+                continue;
+            };
+            if !is_value_ident(&method_name) {
+                self.diagnostics.push(Diagnostic::error(
+                    "PTH2033",
+                    format!("invalid trait method name '{}'", method_name),
+                    Some(method_items[0].span),
+                ));
+            }
+            if !seen_methods.insert(method_name.clone()) {
+                self.diagnostics.push(Diagnostic::error(
+                    "PTH2033",
+                    format!("duplicate method '{}' in trait '{}'", method_name, name),
+                    Some(method_items[0].span),
+                ));
+                continue;
+            }
+            let params = self.parse_trait_method_params(&method_items[1], &name);
+            let ref_start = self.type_references.len();
+            let return_type =
+                match parse_type_with_refs(&method_items[2], &mut self.type_references) {
+                    Ok(ty) => {
+                        self.canonicalize_refs(ref_start, &["Self".to_owned()]);
+                        let qualified = qualify_type_params(&ty, &["Self".to_owned()]);
+                        let root = self.root_module.clone();
+                        let module = self.current_module.clone();
+                        Some(canonicalize_type(&qualified, &root, &module))
+                    }
+                    Err(diagnostic) => {
+                        self.diagnostics.push(diagnostic);
+                        None
+                    }
+                };
+            if let (Some(params), Some(return_type)) = (params, return_type) {
+                methods.push(CheckedTraitMethod {
+                    name: method_name,
+                    name_span: method_items[0].span,
+                    params,
+                    return_type,
+                    span: method_expr.span,
+                });
+            }
+        }
+        self.current_type_params = saved_params;
+        if methods.is_empty() {
+            return None;
+        }
+        Some(CheckedTrait {
+            name,
+            name_span,
+            module: self.current_module.clone(),
+            public,
+            methods,
+            span: expression.span,
+        })
+    }
+
+    /// Parse a trait method parameter list with `Self` in scope, enforcing
+    /// the receiver rule: at least one parameter, the first of type exactly
+    /// `Self`, `(ref Self)`, or `(mutref Self)`.
+    fn parse_trait_method_params(
+        &mut self,
+        expression: &Expr,
+        trait_name: &str,
+    ) -> Option<Vec<CheckedParam>> {
+        let Some(param_items) = expression.as_list() else {
+            self.diagnostics.push(Diagnostic::error(
+                "PTH2033",
+                "trait method parameters must form a list",
+                Some(expression.span),
+            ));
+            return None;
+        };
+        if param_items.is_empty() {
+            self.diagnostics.push(
+                Diagnostic::error(
+                    "PTH2034",
+                    format!("trait method in '{}' requires a receiver parameter", trait_name),
+                    Some(expression.span),
+                )
+                .help("the first parameter of every trait method must have type Self, (ref Self), or (mutref Self); trait methods dispatch on their receiver"),
+            );
+            return None;
+        }
+        let mut params = Vec::new();
+        let mut seen = HashSet::new();
+        for param_expr in param_items {
+            let Some(parts) = param_expr.as_list() else {
+                self.diagnostics.push(Diagnostic::error(
+                    "PTH2033",
+                    "parameter must be a (name Type) list",
+                    Some(param_expr.span),
+                ));
+                continue;
+            };
+            if parts.len() != 2 {
+                self.diagnostics.push(Diagnostic::error(
+                    "PTH2033",
+                    "parameter must contain exactly a name and a type",
+                    Some(param_expr.span),
+                ));
+                continue;
+            }
+            let Some(param_name) = parts[0].as_symbol().map(str::to_owned) else {
+                self.diagnostics.push(Diagnostic::error(
+                    "PTH2033",
+                    "parameter name must be a symbol",
+                    Some(parts[0].span),
+                ));
+                continue;
+            };
+            if !seen.insert(param_name.clone()) {
+                self.diagnostics.push(Diagnostic::error(
+                    "PTH2009",
+                    format!("duplicate parameter '{}'", param_name),
+                    Some(parts[0].span),
+                ));
+                continue;
+            }
+            let ref_start = self.type_references.len();
+            match parse_type_with_refs(&parts[1], &mut self.type_references) {
+                Ok(ty) => {
+                    self.canonicalize_refs(ref_start, &["Self".to_owned()]);
+                    let qualified = qualify_type_params(&ty, &["Self".to_owned()]);
+                    let root = self.root_module.clone();
+                    let module = self.current_module.clone();
+                    params.push(CheckedParam {
+                        name: param_name,
+                        name_span: parts[0].span,
+                        type_span: parts[1].span,
+                        ty: canonicalize_type(&qualified, &root, &module),
+                        span: param_expr.span,
+                    });
+                }
+                Err(diagnostic) => self.diagnostics.push(diagnostic),
+            }
+        }
+        if let Some(first) = params.first() {
+            let receiver_ok = match &first.ty {
+                Type::Param(name) => name == "Self",
+                Type::Ref { inner, .. } => {
+                    matches!(inner.as_ref(), Type::Param(name) if name == "Self")
+                }
+                _ => false,
+            };
+            if !receiver_ok {
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        "PTH2034",
+                        format!(
+                            "first parameter of a trait method must be the receiver, of type Self, (ref Self), or (mutref Self); found {}",
+                            first.ty
+                        ),
+                        Some(first.span),
+                    )
+                    .help("trait methods dispatch statically on their first parameter's type"),
+                );
+            }
+        }
+        if params.len() == param_items.len() {
+            Some(params)
+        } else {
+            None
+        }
     }
 
     fn parse_function_signature(&mut self, expression: &Expr) -> Option<FunctionSig> {
@@ -1446,6 +2186,40 @@ impl Checker {
                 &self.root_module.clone(),
             );
             self.stamp_batch(&function.module, &mut batch);
+            diagnostics.extend(batch);
+        }
+        let mut trait_defs = self.traits.values().collect::<Vec<_>>();
+        trait_defs.sort_by_key(|definition| definition.span.start);
+        for trait_def in trait_defs {
+            let local_type_params: HashSet<String> = ["Self".to_owned()].into_iter().collect();
+            let mut batch = Vec::new();
+            for method in &trait_def.methods {
+                for param in &method.params {
+                    validate_named_type_usage_in(
+                        &param.ty,
+                        param.type_span,
+                        &self.structs,
+                        &self.enums,
+                        &local_type_params,
+                        &mut batch,
+                        &trait_def.module,
+                        &self.module_imports(&trait_def.module),
+                        &self.root_module.clone(),
+                    );
+                }
+                validate_named_type_usage_in(
+                    &method.return_type,
+                    method.span,
+                    &self.structs,
+                    &self.enums,
+                    &local_type_params,
+                    &mut batch,
+                    &trait_def.module,
+                    &self.module_imports(&trait_def.module),
+                    &self.root_module.clone(),
+                );
+            }
+            self.stamp_batch(&trait_def.module, &mut batch);
             diagnostics.extend(batch);
         }
         self.diagnostics.extend(diagnostics);
@@ -4465,6 +5239,194 @@ impl Checker {
         Some(canonical_key(&self.root_module, &self.current_module, name))
     }
 
+    /// Resolve a trait method name in the current module context using the
+    /// same module discipline as function resolution. Returns the canonical
+    /// method key plus its trait key and method index.
+    fn resolve_trait_method(&self, name: &str) -> Option<(String, String, usize)> {
+        let root = &self.root_module;
+        let module = &self.current_module;
+        let simple = name.rsplit('/').next().unwrap_or(name);
+        let candidates: Vec<String> = if name.contains('/') {
+            vec![canonical_key(root, module, simple)]
+        } else {
+            let mut found = vec![canonical_key(root, module, name)];
+            found.push(canonical_key(root, root, name));
+            for import in &self.current_imports {
+                found.push(format!("{}/{}", import, name));
+            }
+            found
+        };
+        for candidate in candidates {
+            if let Some((trait_key, index)) = self.trait_methods.get(&candidate) {
+                return Some((candidate, trait_key.clone(), *index));
+            }
+        }
+        if let Some((trait_key, index)) = self.trait_methods.get(name) {
+            return Some((name.to_owned(), trait_key.clone(), *index));
+        }
+        None
+    }
+
+    /// Whether a trait method resolved from another module is visible here:
+    /// traits follow the same privacy discipline as functions.
+    fn trait_method_visible(&self, trait_key: &str) -> bool {
+        self.traits
+            .get(trait_key)
+            .is_some_and(|trait_def| trait_def.public || trait_def.module == self.current_module)
+    }
+
+    /// Check a call to a trait method. Dispatch is static: the first
+    /// argument's type (the receiver, with references peeled) determines the
+    /// impl. Concrete types require a registered impl; type parameters
+    /// require the trait among their bounds.
+    fn check_trait_method_call(
+        &mut self,
+        expression: &Expr,
+        args: &[Expr],
+        env: &mut Env,
+        method: &(String, String, usize),
+        name_span: Span,
+    ) -> TypedExpr {
+        let (method_key, trait_key, method_index) = method;
+        let Some(trait_def) = self.traits.get(trait_key).cloned() else {
+            return TypedExpr::error(expression.span);
+        };
+        let declared = trait_def.methods[*method_index].clone();
+        if args.len() != declared.params.len() {
+            self.diagnostics.push(
+                Diagnostic::error(
+                    "PTH3003",
+                    format!(
+                        "trait method '{}' expects {} arguments but received {}",
+                        declared.name,
+                        declared.params.len(),
+                        args.len()
+                    ),
+                    Some(expression.span),
+                )
+                .expected(declared.params.len().to_string())
+                .actual(args.len().to_string()),
+            );
+            return TypedExpr::error(expression.span);
+        }
+        let mut typed_args = Vec::new();
+        for argument in args {
+            let mut typed = self.check_expr(argument, env, None);
+            default_inference(&mut typed);
+            typed_args.push(typed);
+        }
+        let Some(receiver) = typed_args.first() else {
+            return TypedExpr::error(expression.span);
+        };
+        // The witness type: the receiver with leading references peeled.
+        let mut witness = receiver.ty.clone();
+        while let Type::Ref { inner, .. } = witness.clone() {
+            witness = *inner;
+        }
+        let witness_key = match &witness {
+            Type::Struct(key) => Some(key.clone()),
+            Type::Generic { name, .. } => Some(name.clone()),
+            Type::Param(_) => None,
+            other => {
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        "PTH2042",
+                        format!(
+                            "trait method '{}' requires a user-defined type or type parameter receiver; found {}",
+                            declared.name, other
+                        ),
+                        Some(args[0].span),
+                    )
+                    .help("traits are implemented for structs and enums"),
+                );
+                return TypedExpr::error(expression.span);
+            }
+        };
+        let substituted: Vec<Type> = declared
+            .params
+            .iter()
+            .map(|param| substitute_self(&param.ty, &witness))
+            .collect();
+        match &witness {
+            Type::Param(param_name) => {
+                let simple = trait_key.rsplit('/').next().unwrap_or(trait_key);
+                let has_bound = self
+                    .current_type_bounds
+                    .get(param_name)
+                    .is_some_and(|bounds| {
+                        bounds.iter().any(|bound| {
+                            bound == trait_key
+                                || bound == simple
+                                || bound.rsplit('/').next() == Some(simple)
+                        })
+                    });
+                if !has_bound {
+                    self.diagnostics.push(
+                        Diagnostic::error(
+                            "PTH2043",
+                            format!(
+                                "type parameter '{}' does not implement trait '{}'",
+                                param_name, simple
+                            ),
+                            Some(args[0].span),
+                        )
+                        .help(format!(
+                            "add the bound to the function's type parameter: (({} {}) ...)",
+                            param_name, simple
+                        )),
+                    );
+                    return TypedExpr::error(expression.span);
+                }
+            }
+            _ => {
+                let key = witness_key.expect("concrete witness");
+                if !self
+                    .impl_registry
+                    .contains(&(trait_key.to_owned(), key.clone()))
+                {
+                    let simple = trait_key.rsplit('/').next().unwrap_or(trait_key);
+                    let type_simple = key.rsplit('/').next().unwrap_or(&key);
+                    self.diagnostics.push(
+                        Diagnostic::error(
+                            "PTH2042",
+                            format!(
+                                "type '{}' does not implement trait '{}'",
+                                type_simple, simple
+                            ),
+                            Some(args[0].span),
+                        )
+                        .help(format!(
+                            "write (impl {} for {} ...) with every trait method",
+                            simple, type_simple
+                        )),
+                    );
+                    return TypedExpr::error(expression.span);
+                }
+            }
+        }
+        for (index, typed) in typed_args.iter_mut().enumerate() {
+            let expected = &substituted[index];
+            unify_or_report(
+                &mut self.diagnostics,
+                &typed.ty,
+                expected,
+                args[index].span,
+                "trait method argument",
+            );
+            force_type(typed, expected);
+        }
+        TypedExpr {
+            kind: TypedExprKind::Call {
+                function: method_key.to_owned(),
+                name_span,
+                args: typed_args,
+                through_trait: Some(trait_key.to_owned()),
+            },
+            ty: substitute_self(&declared.return_type, &witness),
+            span: expression.span,
+        }
+    }
+
     fn check_call(
         &mut self,
         expression: &Expr,
@@ -4478,6 +5440,35 @@ impl Checker {
             return TypedExpr::error(expression.span);
         };
         let Some(signature) = self.functions.get(&canonical).cloned() else {
+            // Names that are not functions may be trait methods; dispatch is
+            // resolved statically from the receiver type.
+            if env.lookup(name).is_none()
+                && let Some((method_key, trait_key, method_index)) = self.resolve_trait_method(name)
+            {
+                if !self.trait_method_visible(&trait_key) {
+                    if let Some(trait_def) = self.traits.get(&trait_key).cloned() {
+                        self.diagnostics.push(
+                            Diagnostic::error(
+                                "PTH2044",
+                                format!(
+                                    "trait '{}' is private to module '{}'",
+                                    trait_def.name, trait_def.module
+                                ),
+                                Some(name_span),
+                            )
+                            .help("mark the trait definition pub: (deftrait pub Name ...)"),
+                        );
+                    }
+                    return TypedExpr::error(expression.span);
+                }
+                return self.check_trait_method_call(
+                    expression,
+                    args,
+                    env,
+                    &(method_key, trait_key, method_index),
+                    name_span,
+                );
+            }
             if let Some(info) = env.lookup(name) {
                 self.diagnostics.push(
                     Diagnostic::error(
@@ -4545,6 +5536,7 @@ impl Checker {
                     function: canonical.clone(),
                     name_span,
                     args: typed_args,
+                    through_trait: None,
                 },
                 ty: signature.return_type,
                 span: expression.span,
@@ -4671,6 +5663,7 @@ impl Checker {
                 function: canonical.clone(),
                 name_span,
                 args: typed_args,
+                through_trait: None,
             },
             ty: substitute_type(&signature.return_type, &substitutions),
             span: expression.span,
@@ -5533,6 +6526,34 @@ fn contains_reference(ty: &Type) -> bool {
         Type::Ref { .. } => true,
         Type::Generic { args, .. } => args.iter().any(contains_reference),
         _ => false,
+    }
+}
+
+/// Substitute the trait `Self` type parameter with a concrete type,
+/// recursively through composite types.
+fn substitute_self(ty: &Type, concrete: &Type) -> Type {
+    match ty {
+        Type::Param(name) if name == "Self" => concrete.clone(),
+        Type::Vec(inner) => Type::Vec(Box::new(substitute_self(inner, concrete))),
+        Type::Ref { mutable, inner } => Type::Ref {
+            mutable: *mutable,
+            inner: Box::new(substitute_self(inner, concrete)),
+        },
+        Type::Generic { name, args } => Type::Generic {
+            name: name.clone(),
+            args: args
+                .iter()
+                .map(|arg| substitute_self(arg, concrete))
+                .collect(),
+        },
+        Type::Fn { params, ret } => Type::Fn {
+            params: params
+                .iter()
+                .map(|param| substitute_self(param, concrete))
+                .collect(),
+            ret: Box::new(substitute_self(ret, concrete)),
+        },
+        other => other.clone(),
     }
 }
 
@@ -6663,6 +7684,150 @@ mod tests {
                 .diagnostics
                 .iter()
                 .any(|diagnostic| diagnostic.code == "PTH2018"),
+            "{:?}",
+            output.diagnostics
+        );
+    }
+
+    #[test]
+    fn user_trait_basic_dispatch_checks_cleanly() {
+        let output = check(
+            "(deftrait Show (show ((value (ref Self))) str))\
+             (defstruct Point (x i64))\
+             (impl Show for Point (show ((value (ref Point))) str \"pt\"))\
+             (defn main () unit (println (show (ref (make Point (x 1))))))",
+        );
+        assert!(output.diagnostics.is_empty(), "{:?}", output.diagnostics);
+    }
+
+    #[test]
+    fn missing_impl_is_a_frontend_error() {
+        let output = check(
+            "(deftrait Show (show ((value (ref Self))) str))\
+             (defstruct Point (x i64))\
+             (defn main () unit (println (show (ref (make Point (x 1))))))",
+        );
+        assert!(
+            output
+                .diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.code == "PTH2042"),
+            "{:?}",
+            output.diagnostics
+        );
+    }
+
+    #[test]
+    fn generic_dispatch_requires_the_bound() {
+        let output = check(
+            "(deftrait Show (show ((value (ref Self))) str))\
+             (defn print-all (T) ((xs (vec T))) unit (for ((x T) xs) (println (show (ref x)))))\
+             (defn main () unit (println 1))",
+        );
+        assert!(
+            output
+                .diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.code == "PTH2043"),
+            "{:?}",
+            output.diagnostics
+        );
+    }
+
+    #[test]
+    fn generic_dispatch_with_bound_passes() {
+        let output = check(
+            "(deftrait Show (show ((value (ref Self))) str))\
+             (defn print-all ((T Show)) ((xs (vec T))) unit (for ((x T) xs) (println (show (ref x)))))\
+             (defn main () unit (println 1))",
+        );
+        assert!(output.diagnostics.is_empty(), "{:?}", output.diagnostics);
+    }
+
+    #[test]
+    fn impl_signature_mismatch_is_rejected() {
+        let output = check(
+            "(deftrait Show (show ((value (ref Self))) str))\
+             (defstruct Point (x i64))\
+             (impl Show for Point (show ((value (ref Point))) i64 42))\
+             (defn main () unit (println 1))",
+        );
+        assert!(
+            output
+                .diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.code == "PTH2041"),
+            "{:?}",
+            output.diagnostics
+        );
+    }
+
+    #[test]
+    fn missing_impl_method_is_rejected() {
+        let output = check(
+            "(deftrait M (a ((value (ref Self))) i64) (b ((value (ref Self))) i64))\
+             (defstruct Point (x i64))\
+             (impl M for Point (a ((value (ref Point))) i64 1))\
+             (defn main () unit (println 1))",
+        );
+        assert!(
+            output
+                .diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.code == "PTH2039"),
+            "{:?}",
+            output.diagnostics
+        );
+    }
+
+    #[test]
+    fn duplicate_impl_is_rejected() {
+        let output = check(
+            "(deftrait Show (show ((value (ref Self))) str))\
+             (defstruct Point (x i64))\
+             (impl Show for Point (show ((value (ref Point))) str \"a\"))\
+             (impl Show for Point (show ((value (ref Point))) str \"b\"))\
+             (defn main () unit (println 1))",
+        );
+        assert!(
+            output
+                .diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.code == "PTH2038"),
+            "{:?}",
+            output.diagnostics
+        );
+    }
+
+    #[test]
+    fn trait_method_requires_self_receiver() {
+        let output = check(
+            "(deftrait Bad (method ((x i64)) i64))\
+             (defn main () unit (println 1))",
+        );
+        assert!(
+            output
+                .diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.code == "PTH2034"),
+            "{:?}",
+            output.diagnostics
+        );
+    }
+
+    #[test]
+    fn undeclared_impl_method_is_rejected() {
+        let output = check(
+            "(deftrait Show (show ((value (ref Self))) str))\
+             (defstruct Point (x i64))\
+             (impl Show for Point (extra ((value (ref Point))) str \"x\"))\
+             (defn main () unit (println 1))",
+        );
+        assert!(
+            output
+                .diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.code == "PTH2040"),
             "{:?}",
             output.diagnostics
         );

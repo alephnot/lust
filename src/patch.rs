@@ -902,6 +902,7 @@ fn resolve_rename(
             | "enum"
             | "field"
             | "enum-variant"
+            | "trait-method"
     );
     if !renameable {
         diagnostics.push(
@@ -913,7 +914,7 @@ fn resolve_rename(
                     definition.kind
                 ),
             )
-            .help("rename supports functions, parameters, locals, match/for bindings, structs, enums, fields, and enum variants"),
+            .help("rename supports functions, parameters, locals, match/for bindings, structs, enums, fields, enum variants, and trait methods"),
         );
         return;
     }

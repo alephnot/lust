@@ -87,7 +87,7 @@ Function type parameters may declare trait bounds in `(Name Trait ...)` form:
   (clone (unwrap-or value fallback)))
 ```
 
-The supported bounds are the marker traits generated data types derive: `Clone`, `Copy`, `PartialEq`, `Eq`, `PartialOrd`, `Ord`, `Display`, and `Debug`. Stronger traits imply weaker ones the way Rust does: `Copy` implies `Clone`, `Eq` implies `PartialEq`, and `Ord` implies `PartialOrd` and `PartialEq`.
+The supported builtin bounds are the marker traits generated data types derive: `Clone`, `Copy`, `PartialEq`, `Eq`, `PartialOrd`, `Ord`, `Display`, and `Debug`. User-defined traits (see below) are also valid bounds. Stronger traits imply weaker ones the way Rust does: `Copy` implies `Clone`, `Eq` implies `PartialEq`, and `Ord` implies `PartialOrd` and `PartialEq`.
 
 Bounds enable operations that otherwise refuse type parameters:
 
@@ -106,7 +106,7 @@ v0 limits:
 
 - bounds exist only on function type parameters, not on struct/enum definitions; generated data types already derive every supported trait, and conditional-impl rejection is deferred to rustc
 - `PartialEq`/`PartialOrd` are the practical requirements; `Eq`/`Ord` act as shorthands implying the weaker traits
-- there are no user-defined traits, higher-ranked types, associated types, variance controls, or user-written lifetimes
+- user-defined traits are non-generic and impls target concrete types only; there are no higher-ranked types, associated types, variance controls, or user-written lifetimes
 
 v0 generics are Rust-like parametric generics, not full type inference or trait polymorphism:
 
@@ -116,6 +116,39 @@ v0 generics are Rust-like parametric generics, not full type inference or trait 
 - operations on type parameters require declared bounds as described above; perform them at concrete instantiations otherwise
 
 Generic construction, field access, mutable places, vector operations, enum construction, nested patterns, and reference matching all substitute the instantiated field/variant types.
+
+## User-defined traits
+
+Traits define named interfaces with static dispatch. A trait is a collection of method signatures; an impl provides the behavior for one type:
+
+```lisp
+(deftrait Measurable
+  (area ((value (ref Self))) f64)
+  (perimeter ((value (ref Self))) f64))
+
+(impl Measurable for Circle
+  (area ((value (ref Circle))) f64
+    (* (* 3.14159 (field (deref value) radius)) (field (deref value) radius)))
+  (perimeter ((value (ref Circle))) f64
+    (* (* 2.0 3.14159) (field (deref value) radius))))
+```
+
+Rules:
+
+- `deftrait` takes an UpperCamelCase name (optionally after `pub`) followed by method signatures of shape `(name ((param Type) ...) ReturnType)`. Methods declare signatures only; bodies live in impls.
+- every method must take at least one parameter, and the first must be the receiver of type exactly `Self`, `(ref Self)`, or `(mutref Self)`. `Self` is the only type parameter in scope inside a trait. Dispatch resolves statically from the receiver type.
+- `impl` forms are `(impl TraitName for TypeName (name ((param Type) ...) ReturnType body ...) ...)`. The implementing type must be a concrete struct or enum, the impl signature must match the trait exactly with `Self` substituted, every method must be implemented exactly once, and no extra methods are allowed.
+- trait methods are invoked with ordinary function-call syntax: `(area (ref circle))`. Receivers pass explicitly — `(ref x)` for `(ref Self)`, `(mutref x)` for `(mutref Self)`, or the value itself for by-value receivers — consistent with the language's explicit reference discipline.
+- traits share the value namespace with functions; method names must be unique across a module's functions, traits, and methods. Trait methods are not first-class values.
+- user trait names are valid bounds on function type parameters: `(defn total-area ((T Measurable)) ...)`. Inside the generic function, calling the trait method requires the bound — the checker reports the missing bound with the exact declaration syntax. Unlike the builtin marker traits, user trait bounds do not propagate structurally through `(vec T)` or user types: Rust only implements a trait for the types that declare it.
+- visibility follows the function discipline: `pub` traits are visible across modules, private traits are module-local. Trait methods resolve with module qualification exactly like functions. Impls may appear in any module that can see both the trait and the type.
+- rename covers trait methods transactionally: renaming `trait/Name/method/method-name` rewrites the trait declaration, every impl, and every call site across the project in one patch operation.
+
+Limitations, deliberately:
+
+- no generic traits, no impls for generic type instantiations, no supertraits, associated types, default methods, or trait objects — each requires coherence design over type parameters that is not yet designed
+- the receiver is the only dispatch input; multi-parameter methods type-check their remaining arguments ordinarily
+- because everything compiles as one crate, orphan rules are vacuous
 
 ## Top-level forms
 

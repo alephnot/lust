@@ -1,0 +1,45 @@
+;; User-defined traits: named interfaces with static dispatch.
+;; A trait declares method signatures; each method's first parameter is the
+;; Self receiver. Impls provide the behavior per type, and generic functions
+;; bounded by the trait dispatch over any implementing type.
+(deftrait Measurable (area ((value (ref Self))) f64)
+  (perimeter ((value (ref Self))) f64))
+
+(defstruct Circle
+  (radius f64))
+
+(defstruct Rect
+  (width f64)
+  (height f64))
+
+(impl Measurable for Circle
+  (area ((value (ref Circle))) f64
+    (* (* 3.14159 (field (deref value) radius)) (field (deref value) radius)))
+  (perimeter ((value (ref Circle))) f64 (* (* 2.0 3.14159) (field (deref value) radius))))
+
+(impl Measurable for Rect
+  (area ((value (ref Rect))) f64
+    (* (field (deref value) width) (field (deref value) height)))
+  (perimeter ((value (ref Rect))) f64
+    (* 2.0 (+ (field (deref value) width) (field (deref value) height)))))
+
+;; Generic code written against the trait works for every implementing
+;; type, present and future — the open-extensibility axis enums close.
+(defn total-area ((T Measurable)) ((shapes (vec T)))
+  f64
+  (let ((mut sum f64 0.0))
+    (for ((shape T) shapes)
+      (set! sum (+ sum (area (ref shape)))))
+    sum))
+
+(defn main () unit
+  ;; two methods dispatching on one receiver type
+  (let ((c Circle (make Circle (radius 1.0))))
+    (println (area (ref c)))
+    (println (perimeter (ref c))))
+  ;; generic aggregation over each type
+  (println
+    (total-area (vector Circle (make Circle (radius 1.0)) (make Circle (radius 2.0)))))
+  (println
+    (total-area
+      (vector Rect (make Rect (width 2.0) (height 3.0)) (make Rect (width 1.0) (height 1.0))))))
