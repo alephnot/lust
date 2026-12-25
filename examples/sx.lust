@@ -1,0 +1,93 @@
+;; sx — an s-expression parser and evaluator.
+;; reads a file of arithmetic s-expressions, evaluates each, prints results.
+(defenum Sx
+  (Num i64)
+  (Sym string)
+  (List (vec Sx)))
+
+(defstruct Parser
+  (tokens (vec string))
+  (pos i64))
+
+;; tokenize: space-pad the parens, split, drop empty pieces
+(defn tokenize ((text (ref string))) (vec string)
+  (split-whitespace (replace (replace text "(" " ( ") ")" " ) ")))
+
+;; the current token, or a parse error at end of input
+(defn peek ((p (ref Parser))) (ref string)
+  (when (>= (field p pos) (as (len (field p tokens)) i64))
+    (panic "unexpected end of input — unclosed list?"))
+  (at-ref (field p tokens) (field p pos)))
+
+;; parse one s-expression starting at the cursor
+(defn parse-sx ((p (mutref Parser))) Sx
+  (let ((tok string (clone (peek p))))
+    (set! (field p pos) (+ (field p pos) 1))
+    (if (= tok "(")
+      (parse-list p)
+      (if (int-parses? tok)
+        (make Sx (Num (parse-int tok)))
+        (make Sx (Sym tok))))))
+
+;; accumulate list children until the closing paren
+(defn parse-list ((p (mutref Parser))) Sx
+  (let ((mut children (vec Sx) (vector Sx)))
+    (while (not (= (peek p) ")"))
+      (push! children (parse-sx p)))
+    (set! (field p pos) (+ (field p pos) 1))
+    (make Sx (List children))))
+
+;; evaluate: numbers are literal, lists apply the operator to arguments
+(defn eval-sx ((e (ref Sx))) i64
+  (match e
+    ((Num n) (deref n))
+    ((Sym s) (panic (fmt "bare symbol in eval: {}" s)))
+    ((List children)
+      (match (at-ref children 0)
+        ((Sym op) (eval-apply op children))
+        (_ (panic "list head is not an operator"))))))
+
+;; arithmetic operators fold over the argument children
+(defn eval-apply ((op (ref string)) (children (ref (vec Sx)))) i64
+  (if (= op "+")
+    (fold-values children 0 (fn ((a i64) (b i64)) (+ a b)))
+    (if (= op "*")
+      (fold-values children 1 (fn ((a i64) (b i64)) (* a b)))
+      (if (= op "-")
+        (eval-left-assoc children (fn ((a i64) (b i64)) (- a b)))
+        (if (= op "/")
+          (eval-left-assoc children (fn ((a i64) (b i64)) (/ a b)))
+          (panic (fmt "unknown operator {}" op)))))))
+
+;; fold over children[1..] with the operator closure
+(defn fold-values ((children (ref (vec Sx))) (init i64) (f (fn (i64 i64) i64))) i64
+  (let ((mut acc i64 init))
+    (for ((i usize) (range 1 (len children)))
+      (set! acc (f acc (eval-sx (at-ref children i)))))
+    acc))
+
+;; subtraction and division fold left: (- 10 3 2) is 5, (/ 20 5 2) is 2
+(defn eval-left-assoc ((children (ref (vec Sx))) (f (fn (i64 i64) i64))) i64
+  (let ((mut acc i64 (eval-sx (at-ref children 1))))
+    (for ((i usize) (range 2 (len children)))
+      (set! acc (f acc (eval-sx (at-ref children i)))))
+    acc))
+
+;; parse and evaluate every expression in the file as one token stream —
+;; expressions may span lines or share them
+(defn eval-file ((path (ref string))) unit
+  (let
+    ((text string (read-file path))
+      (mut parser Parser (make Parser (tokens (tokenize (ref text))) (pos 0))))
+    (while (< (field parser pos) (as (len (field parser tokens)) i64))
+      (println (eval-sx (ref (parse-sx (mutref parser))))))))
+
+(defn main () unit
+  (let ((argv (vec string) (args)))
+    (if (< (len argv) 2)
+      ;; self-contained demo: embedded expressions through the same pipeline
+      (let ((demo string "(+ 1 2)\n(* 3 4)\n(+ 1 (* 2 3))\n(- 10 3 2)\n(/ 20 5 2)"))
+        (let ((mut parser Parser (make Parser (tokens (tokenize (ref demo))) (pos 0))))
+          (while (< (field parser pos) (as (len (field parser tokens)) i64))
+            (println (eval-sx (ref (parse-sx (mutref parser))))))))
+      (eval-file (at-ref argv 1)))))

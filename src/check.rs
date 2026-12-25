@@ -2493,9 +2493,11 @@ impl Checker {
             "fmt" => self.check_format(expression, args, env),
             "print" => self.check_print(expression, args, env, false),
             "println" => self.check_print(expression, args, env, true),
-            "lines" | "split" | "join" | "trim" | "replace" | "contains" | "starts-with"
-            | "ends-with" | "uppercase" | "lowercase" | "read-file" | "write-file"
-            | "file-exists?" | "args" | "exit" => self.check_builtin(expression, head, args, env),
+            "lines" | "split" | "split-whitespace" | "join" | "trim" | "replace" | "contains"
+            | "starts-with" | "ends-with" | "uppercase" | "lowercase" | "read-file"
+            | "write-file" | "file-exists?" | "args" | "exit" | "parse-int" | "int-parses?" => {
+                self.check_builtin(expression, head, args, env)
+            }
             "assert" => self.check_assert(expression, args, env),
             "panic" => self.check_panic(expression, args, env),
             "sqrt" => self.check_sqrt(expression, args, env, expected),
@@ -4997,6 +4999,7 @@ impl Checker {
         let (op, arity): (crate::typed::BuiltinOp, usize) = match form {
             "lines" => (Lines, 1),
             "split" => (Split, 2),
+            "split-whitespace" => (SplitWhitespace, 1),
             "join" => (Join, 2),
             "trim" => (Trim, 1),
             "replace" => (Replace, 3),
@@ -5008,6 +5011,8 @@ impl Checker {
             "read-file" => (ReadFile, 1),
             "write-file" => (WriteFile, 2),
             "file-exists?" => (FileExists, 1),
+            "parse-int" => (ParseInt, 1),
+            "int-parses?" => (IntParses, 1),
             "args" => (Args, 0),
             "exit" => (Exit, 1),
             _ => unreachable!("dispatch guarantees a builtin form"),
@@ -5048,9 +5053,10 @@ impl Checker {
             }
         }
         let ty = match op {
-            Lines | Split => Type::Vec(Box::new(Type::String)),
+            Lines | Split | SplitWhitespace => Type::Vec(Box::new(Type::String)),
             Join | Trim | Replace | Uppercase | Lowercase | ReadFile => Type::String,
-            Contains | StartsWith | EndsWith | FileExists => Type::Bool,
+            Contains | StartsWith | EndsWith | FileExists | IntParses => Type::Bool,
+            ParseInt => Type::I64,
             WriteFile | Exit => Type::Unit,
             Args => Type::Vec(Box::new(Type::String)),
         };
@@ -5336,9 +5342,18 @@ impl Checker {
             .iter()
             .map(|arg| self.check_expr(arg, env, None))
             .collect();
-        let mut operand_type = typed_args[0].ty.clone();
+        // Arithmetic is reference-transparent like comparison: operators
+        // inspect rather than consume, and numeric operands are always copy
+        // types, so dereferencing a reference operand is a copy, never a
+        // move. One layer peels per side before unification; emission
+        // dereferences reference operands back to places.
+        let peeled = |ty: &Type| match ty {
+            Type::Ref { inner, .. } => inner.as_ref().clone(),
+            other => other.clone(),
+        };
+        let mut operand_type = peeled(&typed_args[0].ty);
         for argument in &typed_args[1..] {
-            operand_type = match numeric_unify(&operand_type, &argument.ty) {
+            operand_type = match numeric_unify(&operand_type, &peeled(&argument.ty)) {
                 Some(ty) => ty,
                 None => {
                     self.diagnostics.push(

@@ -271,6 +271,10 @@ pub enum BuiltinOp {
     Lines,
     /// `(split s sep)` — split on a separator, owned results.
     Split,
+    /// `(split-whitespace s)` — split on Unicode whitespace runs, skipping
+    /// empty pieces — the tokenization primitive, mirroring
+    /// str::split_whitespace exactly.
+    SplitWhitespace,
     /// `(join parts sep)` — concatenate with a separator.
     Join,
     /// `(trim s)` — strip leading and trailing whitespace.
@@ -299,6 +303,13 @@ pub enum BuiltinOp {
     Args,
     /// `(exit code)` — terminate the process.
     Exit,
+    /// `(parse-int s)` — parse an integer, panicking with the input in the
+    /// message on failure, mirroring I/O panic semantics. Parsers that must
+    /// tolerate non-numeric input guard with `int-parses?` first.
+    ParseInt,
+    /// `(int-parses? s)` — whether the string is a valid integer literal;
+    /// the validity pre-check for panic-free parsing decisions.
+    IntParses,
 }
 
 #[derive(Clone, Debug)]

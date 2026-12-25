@@ -130,7 +130,7 @@ pub fn guide_json() -> Value {
             "boolean": ["and", "or", "not"],
             "numeric": ["sqrt"],
             "strings": {
-                "ops": ["(lines s)", "(split s sep)", "(join parts sep)", "(trim s)", "(replace s from to)", "(contains s sub)", "(starts-with s prefix)", "(ends-with s suffix)", "(uppercase s)", "(lowercase s)"],
+                "ops": ["(lines s)", "(split s sep)", "(split-whitespace s)", "(join parts sep)", "(trim s)", "(replace s from to)", "(contains s sub)", "(starts-with s prefix)", "(ends-with s suffix)", "(uppercase s)", "(lowercase s)", "(parse-int s)", "(int-parses? s)"],
                 "contract": "operands accept str, string, or references of either and are never consumed; results are always owned because the language has no lifetimes to express borrowing"
             },
             "io": {
@@ -139,7 +139,8 @@ pub fn guide_json() -> Value {
                 "forwarding": "lust run file.lust -- arg ... forwards trailing arguments to the program"
             }
         },
-        "comparisonTransparency": "comparisons peel one reference layer per side before unifying because operators borrow rather than consume — (ref T) values compare directly against T values, as in (< (at-ref xs i) pivot)",
+        "operatorTransparency": "binary operators — comparison and arithmetic alike — peel one reference layer per side before unifying because operators inspect rather than consume; arithmetic operands are copy types so dereference is never a move",
+        "mutrefCoercion": "a mutable reference unifies into shared-reference expectations — passing a mutref where (ref T) is expected is free and the source stays usable; the reverse is refused",
         "macros": {
             "kind": "template macros over homoiconic s-expressions",
             "prelude": ["when", "unless"],

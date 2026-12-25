@@ -304,6 +304,23 @@ pub fn unify(left: &Type, right: &Type) -> Option<Type> {
         // borrowed side coerces with a mechanical allocation, mirroring how
         // Rust's own String/&str boundary resolves at owned positions.
         (Type::Str, Type::String) | (Type::String, Type::Str) => Some(Type::String),
+        // A mutable reference joins into the shared-reference expectation:
+        // rustc reborrows &mut as & automatically and the source stays
+        // usable, so this coercion is total and free. The reverse direction
+        // is correctly absent — shared references never widen to mutable.
+        (
+            Type::Ref {
+                mutable: true,
+                inner: mutable_inner,
+            },
+            Type::Ref {
+                mutable: false,
+                inner: shared_inner,
+            },
+        ) if mutable_inner == shared_inner => Some(Type::Ref {
+            mutable: false,
+            inner: shared_inner.clone(),
+        }),
         (
             Type::Fn {
                 params: left_params,

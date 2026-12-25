@@ -2551,3 +2551,195 @@ fn float_ranges_are_refused_in_the_frontend() {
         serde_json::to_string_pretty(&json).unwrap()
     );
 }
+
+#[test]
+fn parse_int_and_validity_predicate() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("parseint.lust");
+    write(
+        &source,
+        r#"(defn main () unit
+  (println (parse-int "42"))
+  (println (parse-int "-17"))
+  (println (int-parses? "99"))
+  (println (int-parses? "abc"))
+  (println (int-parses? "12x")))
+"#,
+    );
+    let output = run_lust(&["run", source.to_str().unwrap(), "--json"], temp.path());
+    let json = json_stdout(&output);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(json["stdout"], "42\n-17\ntrue\nfalse\nfalse\n");
+}
+
+#[test]
+fn parse_int_panics_with_the_input() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("badparse.lust");
+    write(
+        &source,
+        "(defn main () unit
+  (println (parse-int \"not-a-number\")))
+",
+    );
+    let output = run_lust(&["run", source.to_str().unwrap(), "--json"], temp.path());
+    let json = json_stdout(&output);
+    let stderr = json["stderr"].as_str().unwrap();
+    assert!(
+        stderr.contains("parse-int: invalid integer 'not-a-number'"),
+        "panic names the input: {}",
+        stderr
+    );
+}
+
+#[test]
+fn split_whitespace_handles_all_whitespace_without_empties() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("ws.lust");
+    write(
+        &source,
+        r#"(defn main () unit
+  (println (split-whitespace "a b	c
+d"))
+  (println (len (split-whitespace "  spaced   out  ")))
+  (println (len (split-whitespace ""))))
+"#,
+    );
+    let output = run_lust(&["run", source.to_str().unwrap(), "--json"], temp.path());
+    let json = json_stdout(&output);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(json["stdout"], "[\"a\", \"b\", \"c\", \"d\"]\n2\n0\n");
+}
+
+#[test]
+fn arithmetic_peels_references_like_comparisons() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("arithref.lust");
+    write(
+        &source,
+        r#"(defenum Sx
+  (Num i64)
+  (Sym string))
+
+(defn eval-sx ((e (ref Sx))) i64
+  (match e
+    ((Num n) (+ n 100))
+    ((Sym s) 0)))
+
+(defn main () unit
+  ;; match-through-reference binds (ref i64); arithmetic uses it directly
+  (println (eval-sx (ref (make Sx (Num 5)))))
+  (let ((x i64 7))
+    (println (* (ref x) 3))
+    (println (- (ref x) 2))))
+"#,
+    );
+    let output = run_lust(&["run", source.to_str().unwrap(), "--json"], temp.path());
+    let json = json_stdout(&output);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(json["stdout"], "105\n21\n5\n");
+}
+
+#[test]
+fn mutref_coerces_into_shared_ref_expectations() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("mutrefcoerce.lust");
+    write(
+        &source,
+        r#"(defstruct Box
+  (value i64))
+
+(defn read-value ((b (ref Box))) i64
+  (field b value))
+
+(defn main () unit
+  (let ((mut bx Box (make Box (value 41)))
+      (r (mutref Box) (mutref bx)))
+    ;; mutref passes where ref is expected, and stays usable afterward
+    (println (read-value r))
+    (set! (field r value) 42)
+    (println (read-value r))))
+"#,
+    );
+    let output = run_lust(&["run", source.to_str().unwrap(), "--json"], temp.path());
+    let json = json_stdout(&output);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(json["stdout"], "41\n42\n");
+}
+
+#[test]
+fn shared_ref_never_widens_to_mutable() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("nocoerce.lust");
+    write(
+        &source,
+        r#"(defstruct Box
+  (value i64))
+
+(defn mutate ((b (mutref Box))) unit
+  (set! (field b value) 0))
+
+(defn main () unit
+  (let ((bx Box (make Box (value 1)))
+      (r (ref Box) (ref bx)))
+    (mutate r)))
+"#,
+    );
+    let output = run_lust(&["check", source.to_str().unwrap(), "--json"], temp.path());
+    let json = json_stdout(&output);
+    assert!(
+        !json["diagnostics"].as_array().unwrap().is_empty(),
+        "shared-to-mutable is refused"
+    );
+}
+
+#[test]
+fn sx_evaluator_demo_and_file_mode() {
+    // the example parses and evaluates arithmetic s-expressions
+    let temp = tempfile::tempdir().unwrap();
+    let example = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/sx.lust");
+    let output = run_lust(&["run", example.to_str().unwrap(), "--json"], temp.path());
+    let json = json_stdout(&output);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(json["stdout"], "3\n12\n7\n5\n2\n");
+    // file mode: multiline expressions evaluate through the same pipeline
+    let fixture = temp.path().join("exprs.txt");
+    write(
+        &fixture,
+        "(+ 5 5) (* 2
+  (+ 1 2))
+",
+    );
+    let output = run_lust(
+        &[
+            "run",
+            example.to_str().unwrap(),
+            "--json",
+            "--",
+            fixture.to_str().unwrap(),
+        ],
+        temp.path(),
+    );
+    let json = json_stdout(&output);
+    assert_eq!(json["stdout"], "10\n6\n");
+}

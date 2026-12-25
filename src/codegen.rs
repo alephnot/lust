@@ -507,7 +507,7 @@ impl Emitter {
     fn emit_builtin(&mut self, op: crate::typed::BuiltinOp, args: &[TypedExpr]) {
         use crate::typed::BuiltinOp::*;
         match op {
-            Lines | Split => {
+            Lines | Split | SplitWhitespace => {
                 self.write("(");
                 self.emit_expr(&args[0]);
                 self.write(").");
@@ -515,6 +515,8 @@ impl Emitter {
                     self.write("split(");
                     self.emit_string_operand(&args[1]);
                     self.write(")");
+                } else if op == SplitWhitespace {
+                    self.write("split_whitespace()");
                 } else {
                     self.write("lines()");
                 }
@@ -596,6 +598,18 @@ impl Emitter {
                 self.write("std::process::exit((");
                 self.emit_expr(&args[0]);
                 self.write(") as i32)");
+            }
+            ParseInt => {
+                // Bind once so the input appears in the panic message without
+                // double evaluation, mirroring the I/O panic shapes.
+                self.write("{ let __lust_input = ");
+                self.emit_expr(&args[0]);
+                self.write("; __lust_input.trim().parse::<i64>().unwrap_or_else(|_| panic!(\"parse-int: invalid integer '{}'\", __lust_input)) }");
+            }
+            IntParses => {
+                self.write("(");
+                self.emit_expr(&args[0]);
+                self.write(").trim().parse::<i64>().is_ok()");
             }
         }
     }
@@ -761,6 +775,9 @@ impl Emitter {
                 // types because operators borrow rather than consume, and
                 // `(*r)` turns the reference back into the corresponding
                 // place so both sides are homogeneous for rustc.
+                // Arithmetic peels too: numeric operands are copy types, so
+                // dereferencing is a copy, and the transparency rule is uniform
+                // across every binary operator.
                 let comparison = matches!(
                     op,
                     BinaryOp::Eq
@@ -769,6 +786,11 @@ impl Emitter {
                         | BinaryOp::Le
                         | BinaryOp::Gt
                         | BinaryOp::Ge
+                        | BinaryOp::Add
+                        | BinaryOp::Sub
+                        | BinaryOp::Mul
+                        | BinaryOp::Div
+                        | BinaryOp::Rem
                 );
                 let emit_operand = |emitter: &mut Self, operand: &TypedExpr| {
                     if comparison && matches!(operand.ty, crate::types::Type::Ref { .. }) {

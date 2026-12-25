@@ -271,6 +271,8 @@ Current module limitations:
 String operations accept `str`, `string`, or a reference of either, and never consume their operands — emission is method-call style, which auto-borrows in Rust. Results are always owned because the language has no lifetimes to express borrowing results; the allocation cost is the deliberate price of the ownership model.
 
 - `(lines s)` / `(split s sep)` — `(vec string)` of pieces
+- `(split-whitespace s)` — split on Unicode whitespace runs, skipping empty pieces — the tokenization primitive, mirroring `str::split_whitespace`
+- `(parse-int s)` — parse an integer, panicking with the input in the message on failure; `(int-parses? s)` is the validity pre-check for panic-free parsing decisions
 - `(join parts sep)` — concatenate a vector of strings with a separator
 - `(trim s)` — strip leading and trailing whitespace
 - `(replace s from to)` — replace all occurrences
@@ -287,7 +289,9 @@ I/O failures panic with the path and the OS error, mirroring the panic semantics
 - `(args)` — command-line arguments as `(vec string)`, program name at index 0, mirroring Rust's `env::args`. `lust run file.lust -- arg ...` forwards trailing arguments to the program
 - `(exit code)` — terminate the process with an integer status
 
-Comparisons inspect and never consume — Rust's operators borrow both operands — so reference/owned distinctions do not matter: one reference layer per side is peeled before the operand types unify, mirroring the reference transparency of field access. `(< (at-ref words i) pivot)` comparing a `(ref string)` against an owned `string` is the canonical use.
+Binary operators — comparison and arithmetic alike — inspect and never consume, so reference/owned distinctions do not matter: one reference layer per side is peeled before the operand types unify, mirroring the reference transparency of field access. `(< (at-ref words i) pivot)` comparing a `(ref string)` against an owned `string` is the canonical use, and arithmetic operands are always copy types so dereference emission is a copy, never a move. The transparency is uniform: matching a reference and computing with the bindings needs no `deref` ceremony.
+
+A mutable reference coerces into shared-reference expectations: rustc reborrows `&mut` as `&` automatically and the source stays usable — passing a mutref to a `(ref T)` parameter is free and total. The reverse never holds.
 
 `and`/`or` evaluate as Rust boolean operators; do not assume Scheme truthiness. Only `bool` is a condition.
 
