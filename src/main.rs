@@ -1,15 +1,15 @@
 #![allow(clippy::result_large_err)]
 
 use clap::{Parser, Subcommand};
-use parenthium::backend::rustc_check_or_build;
-use parenthium::diagnostic::{Diagnostic, FixSafety, Severity, diagnostic_json, render_human};
-use parenthium::format::{format_program, format_program_with_comments};
-use parenthium::guide::{guide_human, guide_json};
-use parenthium::inspect::{inspect_program, inspection_json_in};
-use parenthium::parser::parse_source;
-use parenthium::patch::{parse_patch_document, patch_source};
-use parenthium::pipeline::{CompileResult, compile_source, validate_entrypoint};
-use parenthium::source::SourceFile;
+use lust::backend::rustc_check_or_build;
+use lust::diagnostic::{Diagnostic, FixSafety, Severity, diagnostic_json, render_human};
+use lust::format::{format_program, format_program_with_comments};
+use lust::guide::{guide_human, guide_json};
+use lust::inspect::{inspect_program, inspection_json_in};
+use lust::parser::parse_source;
+use lust::patch::{parse_patch_document, patch_source};
+use lust::pipeline::{CompileResult, compile_source, validate_entrypoint};
+use lust::source::SourceFile;
 use serde_json::{Map, Value, json};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -18,7 +18,7 @@ use std::process::{Command, ExitCode};
 mod mcp_server;
 
 #[derive(Parser)]
-#[command(name = "pth", version, about = "Parenthium: a Rust-native agentic Lisp", long_about = None)]
+#[command(name = "lust", version, about = "Lust: a Rust-native agentic Lisp", long_about = None)]
 struct Cli {
     #[command(subcommand)]
     command: Commands,
@@ -34,7 +34,7 @@ enum Commands {
         #[arg(long)]
         frontend_only: bool,
     },
-    /// Print macro-expanded Parenthium source
+    /// Print macro-expanded Lust source
     Expand {
         file: PathBuf,
         #[arg(long)]
@@ -214,11 +214,11 @@ fn attach_backend_diagnostics(result: &mut CompileResult) {
                 None,
                 tempdir.path(),
                 false,
-                !parenthium::pipeline::has_entrypoint(result),
+                !lust::pipeline::has_entrypoint(result),
             ) {
                 Ok(rustc) => {
                     let mut backend_diagnostics = rustc.diagnostics;
-                    parenthium::pipeline::apply_expansion_context(
+                    lust::pipeline::apply_expansion_context(
                         &result.expanded,
                         &mut backend_diagnostics,
                     );
@@ -279,7 +279,7 @@ fn expand_command(file: &Path, json_output: bool) -> ExitCode {
         .any(|diagnostic| diagnostic.severity == Severity::Error)
     {
         let parsed = parse_source(&source);
-        let expansion = parenthium::expand::expand_program(&parsed.expressions);
+        let expansion = lust::expand::expand_program(&parsed.expressions);
         diagnostics.extend(expansion.diagnostics);
         if !diagnostics
             .iter()
@@ -420,8 +420,8 @@ fn fmt_command(file: &Path, check: bool, write: bool, json_output: bool) -> Exit
             let _ = check;
             if changed {
                 diagnostics.push(
-                    Diagnostic::error("PTH6001", "file is not in canonical format", None)
-                        .help("run pth fmt --write"),
+                    Diagnostic::error("LST6001", "file is not in canonical format", None)
+                        .help("run lust fmt --write"),
                 );
             }
         }
@@ -474,7 +474,7 @@ fn fix_command(
     struct Candidate {
         id: String,
         safety: FixSafety,
-        edits: Vec<parenthium::diagnostic::TextEdit>,
+        edits: Vec<lust::diagnostic::TextEdit>,
     }
 
     let mut candidates = Vec::new();
@@ -513,7 +513,7 @@ fn fix_command(
         .flat_map(|candidate| candidate.edits.iter().cloned())
         .collect::<Vec<_>>();
     edits.sort_by_key(|edit| edit.start);
-    let mut merged_edits: Vec<parenthium::diagnostic::TextEdit> = Vec::new();
+    let mut merged_edits: Vec<lust::diagnostic::TextEdit> = Vec::new();
     for edit in edits {
         if let Some(last) = merged_edits.last_mut()
             && last.start == edit.start
@@ -536,12 +536,12 @@ fn fix_command(
         } else {
             "no automatically applicable fixes are available".to_owned()
         };
-        output_diagnostics.push(Diagnostic::error("PTH7001", message, None).help(
+        output_diagnostics.push(Diagnostic::error("LST7001", message, None).help(
             "inspect check --json and select a manual-review fix with --fix-id when appropriate",
         ));
     } else if !non_overlapping {
         output_diagnostics.push(Diagnostic::error(
-            "PTH7002",
+            "LST7002",
             "selected fixes overlap and were not applied",
             None,
         ));
@@ -585,7 +585,7 @@ fn fix_command(
     let ok = applied > 0
         && !verification_had_errors
         && !output_diagnostics.iter().any(|diagnostic| {
-            matches!(diagnostic.code.as_str(), "PTH7001" | "PTH7002" | "PTH0001")
+            matches!(diagnostic.code.as_str(), "LST7001" | "LST7002" | "LST0001")
         });
     if json_output {
         print_command_json("fix", file, &source, &output_diagnostics, ok, extra);
@@ -679,7 +679,7 @@ fn patch_execute(
                 file,
                 &source,
                 &[Diagnostic::error(
-                    "PTH8001",
+                    "LST8001",
                     "patch produced no result",
                     None,
                 )],
@@ -689,7 +689,7 @@ fn patch_execute(
             PatchExecution::failed(
                 &source,
                 vec![Diagnostic::error(
-                    "PTH8001",
+                    "LST8001",
                     "patch produced no result",
                     None,
                 )],
@@ -726,7 +726,7 @@ fn patch_execute(
         if !stale.is_empty() {
             write_diagnostic = Some(
                 Diagnostic::error(
-                    "PTH8013",
+                    "LST8013",
                     format!(
                         "write refused: {} changed since the patch was resolved",
                         stale.join(", ")
@@ -902,7 +902,7 @@ fn patch_command(
         Err(error) => {
             let source = read_source(file).unwrap_or_else(|(source, _)| source);
             let diagnostic = Diagnostic::error(
-                "PTH8001",
+                "LST8001",
                 format!("patch document is not valid JSON: {}", error),
                 None,
             );
@@ -977,7 +977,7 @@ fn build_internal(
 ) -> (CompileResult, PathBuf, PathBuf) {
     let mut result = compile_file(file);
     result.diagnostics.extend(validate_entrypoint(&result));
-    let build_dir = PathBuf::from("target/pth");
+    let build_dir = PathBuf::from("target/lust");
     let stem = file
         .file_stem()
         .and_then(|stem| stem.to_str())
@@ -1015,10 +1015,7 @@ fn build_internal(
     match rustc_check_or_build(&generated, rust, Some(&binary), &build_dir, release, false) {
         Ok(rustc) => {
             let mut backend_diagnostics = rustc.diagnostics;
-            parenthium::pipeline::apply_expansion_context(
-                &result.expanded,
-                &mut backend_diagnostics,
-            );
+            lust::pipeline::apply_expansion_context(&result.expanded, &mut backend_diagnostics);
             result.diagnostics.extend(backend_diagnostics);
         }
         Err(error) => result
@@ -1030,7 +1027,7 @@ fn build_internal(
 
 fn compile_file(file: &Path) -> CompileResult {
     if file.exists() {
-        parenthium::pipeline::compile_project_path(file)
+        lust::pipeline::compile_project_path(file)
     } else {
         compile_source(file.display().to_string(), String::new()).with_io_error(io_diagnostic(
             file,
@@ -1079,7 +1076,7 @@ fn read_source(file: &Path) -> Result<SourceFile, (SourceFile, Diagnostic)> {
 
 fn io_diagnostic(path: &Path, operation: &str, error: &std::io::Error) -> Diagnostic {
     Diagnostic::error(
-        "PTH0001",
+        "LST0001",
         format!("failed to {} at {}: {}", operation, path.display(), error),
         None,
     )
@@ -1161,7 +1158,7 @@ fn command_json_value_in(
     object.insert("schemaVersion".to_owned(), json!(1));
     object.insert(
         "tool".to_owned(),
-        json!({ "name": "parenthium", "version": env!("CARGO_PKG_VERSION") }),
+        json!({ "name": "lust", "version": env!("CARGO_PKG_VERSION") }),
     );
     object.insert("command".to_owned(), json!(command));
     object.insert("input".to_owned(), json!(file.display().to_string()));

@@ -366,7 +366,7 @@ pub fn parse_type_with_refs(expr: &Expr, refs: &mut Vec<TypeNameRef>) -> Result<
                 Ok(Type::Struct(name.clone()))
             }
             _ => Err(Diagnostic::error(
-                "PTH2002",
+                "LST2002",
                 format!("unknown type '{}'", name),
                 Some(expr.span),
             )
@@ -515,7 +515,7 @@ pub fn type_param_names(ty: &Type, output: &mut Vec<String>) {
 }
 
 fn invalid_type(expr: &Expr) -> Diagnostic {
-    Diagnostic::error("PTH2002", "invalid type form", Some(expr.span))
+    Diagnostic::error("LST2002", "invalid type form", Some(expr.span))
         .expected(
             "a primitive type, struct/enum name, (Name Type...), (vec T), (ref T), or (mutref T)",
         )

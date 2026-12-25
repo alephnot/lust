@@ -348,14 +348,14 @@ impl Checker {
                             let key = canonical_key(&root, &module.name, &trait_def.name);
                             if !value_names.insert(key.clone()) {
                                 self.diagnostics.push(Diagnostic::error(
-                                    "PTH2006",
+                                    "LST2006",
                                     format!("duplicate top-level value/type name '{}'", key),
                                     Some(trait_def.span),
                                 ));
                             }
                             if self.traits.insert(key.clone(), trait_def.clone()).is_some() {
                                 self.diagnostics.push(Diagnostic::error(
-                                    "PTH2032",
+                                    "LST2032",
                                     format!("duplicate trait '{}'", key),
                                     Some(trait_def.span),
                                 ));
@@ -365,7 +365,7 @@ impl Checker {
                                         canonical_key(&root, &module.name, &method.name);
                                     if !value_names.insert(method_key.clone()) {
                                         self.diagnostics.push(Diagnostic::error(
-                                            "PTH2006",
+                                            "LST2006",
                                             format!(
                                                 "duplicate top-level value/type name '{}'",
                                                 method_key
@@ -387,7 +387,7 @@ impl Checker {
                             let key = canonical_key(&root, &module.name, &struct_def.name);
                             if !value_names.insert(key.clone()) {
                                 self.diagnostics.push(Diagnostic::error(
-                                    "PTH2006",
+                                    "LST2006",
                                     format!("duplicate top-level value/type name '{}'", key),
                                     Some(struct_def.span),
                                 ));
@@ -398,7 +398,7 @@ impl Checker {
                                 .is_some()
                             {
                                 self.diagnostics.push(Diagnostic::error(
-                                    "PTH2004",
+                                    "LST2004",
                                     format!("duplicate struct '{}'", key),
                                     Some(struct_def.span),
                                 ));
@@ -412,14 +412,14 @@ impl Checker {
                             let key = canonical_key(&root, &module.name, &enum_def.name);
                             if !value_names.insert(key.clone()) {
                                 self.diagnostics.push(Diagnostic::error(
-                                    "PTH2006",
+                                    "LST2006",
                                     format!("duplicate top-level value/type name '{}'", key),
                                     Some(enum_def.span),
                                 ));
                             }
                             if self.enums.insert(key.clone(), enum_def.clone()).is_some() {
                                 self.diagnostics.push(Diagnostic::error(
-                                    "PTH2015",
+                                    "LST2015",
                                     format!("duplicate enum '{}'", key),
                                     Some(enum_def.span),
                                 ));
@@ -433,7 +433,7 @@ impl Checker {
                             let key = canonical_key(&root, &module.name, &function.name);
                             if !value_names.insert(key.clone()) {
                                 self.diagnostics.push(Diagnostic::error(
-                                    "PTH2006",
+                                    "LST2006",
                                     format!("duplicate top-level value/type name '{}'", key),
                                     Some(function.span),
                                 ));
@@ -444,7 +444,7 @@ impl Checker {
                                 .is_some()
                             {
                                 self.diagnostics.push(Diagnostic::error(
-                                    "PTH2005",
+                                    "LST2005",
                                     format!("duplicate function '{}'", key),
                                     Some(function.span),
                                 ));
@@ -456,7 +456,7 @@ impl Checker {
                     Some(other) => {
                         self.diagnostics.push(
                             Diagnostic::error(
-                                "PTH2001",
+                                "LST2001",
                                 format!("invalid top-level form '{}'", other),
                                 Some(expression.span),
                             )
@@ -468,7 +468,7 @@ impl Checker {
                     None => {
                         self.diagnostics.push(
                             Diagnostic::error(
-                                "PTH2001",
+                                "LST2001",
                                 "invalid top-level expression",
                                 Some(expression.span),
                             )
@@ -660,7 +660,7 @@ impl Checker {
         if !is_type_name(name) {
             self.diagnostics.push(
                 Diagnostic::error(
-                    "PTH2019",
+                    "LST2019",
                     format!("invalid type parameter '{}'", name),
                     Some(span),
                 )
@@ -670,7 +670,7 @@ impl Checker {
         }
         if !seen.insert(name.to_owned()) {
             self.diagnostics.push(Diagnostic::error(
-                "PTH2020",
+                "LST2020",
                 format!("duplicate type parameter '{}'", name),
                 Some(span),
             ));
@@ -690,7 +690,7 @@ impl Checker {
         let items = expression.as_list()?;
         if items.is_empty() {
             self.diagnostics.push(Diagnostic::error(
-                "PTH2003",
+                "LST2003",
                 format!("{} name/type-parameter form must not be empty", kind),
                 Some(expression.span),
             ));
@@ -698,7 +698,7 @@ impl Checker {
         }
         let Some(name) = items[0].as_symbol().map(str::to_owned) else {
             self.diagnostics.push(Diagnostic::error(
-                "PTH2003",
+                "LST2003",
                 format!("{} name must be a symbol", kind),
                 Some(items[0].span),
             ));
@@ -707,7 +707,7 @@ impl Checker {
         if items.len() == 1 {
             self.diagnostics.push(
                 Diagnostic::error(
-                    "PTH2003",
+                    "LST2003",
                     "parenthesized generic type-name form requires at least one type parameter",
                     Some(expression.span),
                 )
@@ -721,7 +721,7 @@ impl Checker {
             if parameter.as_list().is_some() {
                 self.diagnostics.push(
                     Diagnostic::error(
-                        "PTH2028",
+                        "LST2028",
                         "trait bounds belong on function type parameters, not data types",
                         Some(parameter.span),
                     )
@@ -731,7 +731,7 @@ impl Checker {
             }
             let Some(param_name) = parameter.as_symbol().map(str::to_owned) else {
                 self.diagnostics.push(Diagnostic::error(
-                    "PTH2019",
+                    "LST2019",
                     "type parameter must be a symbol",
                     Some(parameter.span),
                 ));
@@ -757,7 +757,7 @@ impl Checker {
             } else if let Some(items) = parameter.as_list() {
                 if items.is_empty() {
                     self.diagnostics.push(Diagnostic::error(
-                        "PTH2019",
+                        "LST2019",
                         "type parameter bound form must not be empty",
                         Some(parameter.span),
                     ));
@@ -766,7 +766,7 @@ impl Checker {
                 let Some(name) = items[0].as_symbol().map(str::to_owned) else {
                     self.diagnostics.push(
                         Diagnostic::error(
-                            "PTH2019",
+                            "LST2019",
                             "type parameter bound form must start with the parameter name",
                             Some(items[0].span),
                         )
@@ -777,7 +777,7 @@ impl Checker {
                 (name, items[0].span, &items[1..])
             } else {
                 self.diagnostics.push(Diagnostic::error(
-                    "PTH2019",
+                    "LST2019",
                     "type parameter must be a symbol or (Name Trait...) form",
                     Some(parameter.span),
                 ));
@@ -789,7 +789,7 @@ impl Checker {
             for bound_expr in bound_exprs {
                 let Some(bound_name) = bound_expr.as_symbol().map(str::to_owned) else {
                     self.diagnostics.push(Diagnostic::error(
-                        "PTH2027",
+                        "LST2027",
                         "trait bound must be a symbol",
                         Some(bound_expr.span),
                     ));
@@ -803,7 +803,7 @@ impl Checker {
                 if !bound_shape_ok {
                     self.diagnostics.push(
                         Diagnostic::error(
-                            "PTH2027",
+                            "LST2027",
                             format!("invalid trait bound name '{}'", bound_name),
                             Some(bound_expr.span),
                         )
@@ -813,7 +813,7 @@ impl Checker {
                 }
                 if !seen_bounds.insert(bound_name.clone()) {
                     self.diagnostics.push(Diagnostic::error(
-                        "PTH2027",
+                        "LST2027",
                         format!("duplicate trait bound '{}'", bound_name),
                         Some(bound_expr.span),
                     ));
@@ -838,7 +838,7 @@ impl Checker {
         if items.len() < 2 {
             self.diagnostics.push(
                 Diagnostic::error(
-                    "PTH2003",
+                    "LST2003",
                     "defstruct requires a name",
                     Some(expression.span),
                 )
@@ -851,7 +851,7 @@ impl Checker {
         if items.len() <= name_index {
             self.diagnostics.push(
                 Diagnostic::error(
-                    "PTH2003",
+                    "LST2003",
                     "defstruct pub requires a name",
                     Some(expression.span),
                 )
@@ -864,7 +864,7 @@ impl Checker {
         else {
             self.diagnostics.push(
                 Diagnostic::error(
-                    "PTH2003",
+                    "LST2003",
                     "struct name must be a symbol or (Name TypeParam...) form",
                     Some(items[1].span),
                 )
@@ -879,7 +879,7 @@ impl Checker {
         if !is_type_name(&name) {
             self.diagnostics.push(
                 Diagnostic::error(
-                    "PTH2007",
+                    "LST2007",
                     format!("struct name '{}' is not UpperCamelCase", name),
                     Some(items[1].span),
                 )
@@ -893,7 +893,7 @@ impl Checker {
             let Some(field_items) = field_expr.as_list() else {
                 self.diagnostics.push(
                     Diagnostic::error(
-                        "PTH2003",
+                        "LST2003",
                         "struct field must be a (name Type) list",
                         Some(field_expr.span),
                     )
@@ -904,7 +904,7 @@ impl Checker {
             if field_items.len() != 2 {
                 self.diagnostics.push(
                     Diagnostic::error(
-                        "PTH2003",
+                        "LST2003",
                         "struct field must contain exactly a name and a type",
                         Some(field_expr.span),
                     )
@@ -915,7 +915,7 @@ impl Checker {
             }
             let Some(field_name) = field_items[0].as_symbol().map(str::to_owned) else {
                 self.diagnostics.push(Diagnostic::error(
-                    "PTH2003",
+                    "LST2003",
                     "struct field name must be a symbol",
                     Some(field_items[0].span),
                 ));
@@ -923,14 +923,14 @@ impl Checker {
             };
             if !is_value_ident(&field_name) {
                 self.diagnostics.push(Diagnostic::error(
-                    "PTH2008",
+                    "LST2008",
                     format!("invalid field identifier '{}'", field_name),
                     Some(field_items[0].span),
                 ));
             }
             if !seen.insert(field_name.clone()) {
                 self.diagnostics.push(Diagnostic::error(
-                    "PTH2009",
+                    "LST2009",
                     format!("duplicate field '{}'", field_name),
                     Some(field_items[0].span),
                 ));
@@ -946,7 +946,7 @@ impl Checker {
                     if contains_reference(&ty) {
                         self.diagnostics.push(
                             Diagnostic::error(
-                                "PTH2017",
+                                "LST2017",
                                 "struct fields cannot yet store references",
                                 Some(field_items[1].span),
                             )
@@ -973,7 +973,7 @@ impl Checker {
             if !used_type_params.iter().any(|name| name == &parameter.name) {
                 self.diagnostics.push(
                     Diagnostic::error(
-                        "PTH2023",
+                        "LST2023",
                         format!(
                             "type parameter '{}' is not used in struct '{}'",
                             parameter.name, name
@@ -1001,7 +1001,7 @@ impl Checker {
         if items.len() < 3 {
             self.diagnostics.push(
                 Diagnostic::error(
-                    "PTH2003",
+                    "LST2003",
                     "defenum requires a name and at least one variant",
                     Some(expression.span),
                 )
@@ -1014,7 +1014,7 @@ impl Checker {
         if items.len() <= name_index {
             self.diagnostics.push(
                 Diagnostic::error(
-                    "PTH2003",
+                    "LST2003",
                     "defenum pub requires a name",
                     Some(expression.span),
                 )
@@ -1027,7 +1027,7 @@ impl Checker {
         else {
             self.diagnostics.push(
                 Diagnostic::error(
-                    "PTH2003",
+                    "LST2003",
                     "enum name must be a symbol or (Name TypeParam...) form",
                     Some(items[1].span),
                 )
@@ -1042,7 +1042,7 @@ impl Checker {
         if !is_type_name(&name) {
             self.diagnostics.push(
                 Diagnostic::error(
-                    "PTH2007",
+                    "LST2007",
                     format!("enum name '{}' is not UpperCamelCase", name),
                     Some(items[1].span),
                 )
@@ -1056,7 +1056,7 @@ impl Checker {
             let Some(variant_items) = variant_expr.as_list() else {
                 self.diagnostics.push(
                     Diagnostic::error(
-                        "PTH2003",
+                        "LST2003",
                         "enum variant must be a (Variant Type...) list",
                         Some(variant_expr.span),
                     )
@@ -1066,7 +1066,7 @@ impl Checker {
             };
             if variant_items.is_empty() {
                 self.diagnostics.push(Diagnostic::error(
-                    "PTH2003",
+                    "LST2003",
                     "enum variant must not be empty",
                     Some(variant_expr.span),
                 ));
@@ -1074,7 +1074,7 @@ impl Checker {
             }
             let Some(variant_name) = variant_items[0].as_symbol().map(str::to_owned) else {
                 self.diagnostics.push(Diagnostic::error(
-                    "PTH2003",
+                    "LST2003",
                     "enum variant name must be a symbol",
                     Some(variant_items[0].span),
                 ));
@@ -1083,7 +1083,7 @@ impl Checker {
             if !is_type_name(&variant_name) {
                 self.diagnostics.push(
                     Diagnostic::error(
-                        "PTH2007",
+                        "LST2007",
                         format!("enum variant '{}' is not UpperCamelCase", variant_name),
                         Some(variant_items[0].span),
                     )
@@ -1092,7 +1092,7 @@ impl Checker {
             }
             if !seen.insert(variant_name.clone()) {
                 self.diagnostics.push(Diagnostic::error(
-                    "PTH2016",
+                    "LST2016",
                     format!("duplicate variant '{}'", variant_name),
                     Some(variant_items[0].span),
                 ));
@@ -1107,7 +1107,7 @@ impl Checker {
                         if contains_reference(&ty) {
                             self.diagnostics.push(
                                 Diagnostic::error(
-                                    "PTH2017",
+                                    "LST2017",
                                     "enum variant fields cannot yet store references",
                                     Some(field_type.span),
                                 )
@@ -1143,7 +1143,7 @@ impl Checker {
             if !used_type_params.iter().any(|name| name == &parameter.name) {
                 self.diagnostics.push(
                     Diagnostic::error(
-                        "PTH2023",
+                        "LST2023",
                         format!(
                             "type parameter '{}' is not used in enum '{}'",
                             parameter.name, name
@@ -1216,7 +1216,7 @@ impl Checker {
                         None => {
                             self.diagnostics.push(
                                 Diagnostic::error(
-                                    "PTH2027",
+                                    "LST2027",
                                     format!("unknown trait bound '{}'", bound.name),
                                     Some(bound.span),
                                 )
@@ -1278,7 +1278,7 @@ impl Checker {
         };
         let malformed = |checker: &mut Self| {
             checker.diagnostics.push(
-                Diagnostic::error("PTH2035", "malformed impl", Some(expression.span))
+                Diagnostic::error("LST2035", "malformed impl", Some(expression.span))
                     .expected("(impl TraitName for TypeName (method-name ((param Type) ...) ReturnType body ...) ...)")
             );
         };
@@ -1293,7 +1293,7 @@ impl Checker {
         let Some(trait_key) = self.resolve_trait_key(&trait_name) else {
             self.diagnostics.push(
                 Diagnostic::error(
-                    "PTH2036",
+                    "LST2036",
                     format!("unknown trait '{}'", trait_name),
                     Some(items[1].span),
                 )
@@ -1308,7 +1308,7 @@ impl Checker {
             if items[3].as_list().is_some() {
                 self.diagnostics.push(
                     Diagnostic::error(
-                        "PTH2037",
+                        "LST2037",
                         "impls for generic type instantiations are not yet supported",
                         Some(items[3].span),
                     )
@@ -1348,7 +1348,7 @@ impl Checker {
                         type_name.clone()
                     } else {
                         self.diagnostics.push(Diagnostic::error(
-                            "PTH2036",
+                            "LST2036",
                             format!("unknown type '{}' in impl", type_name),
                             Some(items[3].span),
                         ));
@@ -1359,7 +1359,7 @@ impl Checker {
                 type_name.clone()
             } else {
                 self.diagnostics.push(Diagnostic::error(
-                    "PTH2036",
+                    "LST2036",
                     format!("unknown type '{}' in impl", type_name),
                     Some(items[3].span),
                 ));
@@ -1370,7 +1370,7 @@ impl Checker {
         if !self.impl_registry.insert(pair) {
             self.diagnostics.push(
                 Diagnostic::error(
-                    "PTH2038",
+                    "LST2038",
                     format!(
                         "duplicate impl of trait '{}' for type '{}'",
                         trait_name, type_name
@@ -1387,7 +1387,7 @@ impl Checker {
         if method_exprs.is_empty() {
             self.diagnostics.push(
                 Diagnostic::error(
-                    "PTH2039",
+                    "LST2039",
                     format!(
                         "impl of trait '{}' for type '{}' implements no methods",
                         trait_name, type_name
@@ -1426,7 +1426,7 @@ impl Checker {
         for method_expr in &method_exprs {
             let Some(method_items) = method_expr.as_list() else {
                 self.diagnostics.push(Diagnostic::error(
-                    "PTH2035",
+                    "LST2035",
                     "impl method must be a (name ((param Type) ...) ReturnType body ...) list",
                     Some(method_expr.span),
                 ));
@@ -1434,7 +1434,7 @@ impl Checker {
             };
             if method_items.len() < 4 {
                 self.diagnostics.push(Diagnostic::error(
-                    "PTH2035",
+                    "LST2035",
                     "impl method must contain a name, parameter list, return type, and body",
                     Some(method_expr.span),
                 ));
@@ -1442,7 +1442,7 @@ impl Checker {
             }
             let Some(method_name) = method_items[0].as_symbol().map(str::to_owned) else {
                 self.diagnostics.push(Diagnostic::error(
-                    "PTH2035",
+                    "LST2035",
                     "impl method name must be a symbol",
                     Some(method_items[0].span),
                 ));
@@ -1455,7 +1455,7 @@ impl Checker {
             else {
                 self.diagnostics.push(
                     Diagnostic::error(
-                        "PTH2040",
+                        "LST2040",
                         format!(
                             "method '{}' is not declared in trait '{}'",
                             method_name, trait_def.name
@@ -1469,7 +1469,7 @@ impl Checker {
             let declared = &trait_def.methods[trait_index];
             if !covered.insert(method_name.clone()) {
                 self.diagnostics.push(Diagnostic::error(
-                    "PTH2040",
+                    "LST2040",
                     format!("duplicate implementation of method '{}'", method_name),
                     Some(method_items[0].span),
                 ));
@@ -1526,7 +1526,7 @@ impl Checker {
             if actual_params != expected_params || signature.return_type != expected_return {
                 self.diagnostics.push(
                     Diagnostic::error(
-                        "PTH2041",
+                        "LST2041",
                         format!(
                             "impl method '{}' does not match its trait signature",
                             method_name
@@ -1554,7 +1554,7 @@ impl Checker {
             if !covered.contains(&declared.name) {
                 self.diagnostics.push(
                     Diagnostic::error(
-                        "PTH2039",
+                        "LST2039",
                         format!(
                             "impl of trait '{}' for type '{}' is missing method '{}'",
                             trait_def.name, type_key, declared.name
@@ -1583,7 +1583,7 @@ impl Checker {
         let base = if public { 1 } else { 0 };
         if items.len() < 3 + base {
             self.diagnostics.push(
-                Diagnostic::error("PTH2033", "malformed deftrait", Some(expression.span))
+                Diagnostic::error("LST2033", "malformed deftrait", Some(expression.span))
                     .expected("(deftrait Name (method ((param Type) ...) ReturnType) ...)")
                     .help("a trait requires at least one method signature"),
             );
@@ -1591,7 +1591,7 @@ impl Checker {
         }
         let Some(name) = items[1 + base].as_symbol().map(str::to_owned) else {
             self.diagnostics.push(Diagnostic::error(
-                "PTH2033",
+                "LST2033",
                 "trait name must be a symbol",
                 items.get(1 + base).map(|item| item.span),
             ));
@@ -1600,7 +1600,7 @@ impl Checker {
         if !is_type_name(&name) {
             self.diagnostics.push(
                 Diagnostic::error(
-                    "PTH2033",
+                    "LST2033",
                     format!("invalid trait name '{}'", name),
                     Some(items[1 + base].span),
                 )
@@ -1616,7 +1616,7 @@ impl Checker {
         for method_expr in &items[2 + base..] {
             let Some(method_items) = method_expr.as_list() else {
                 self.diagnostics.push(Diagnostic::error(
-                    "PTH2033",
+                    "LST2033",
                     "trait method must be a (name ((param Type) ...) ReturnType) list",
                     Some(method_expr.span),
                 ));
@@ -1625,7 +1625,7 @@ impl Checker {
             if method_items.len() != 3 {
                 self.diagnostics.push(
                     Diagnostic::error(
-                        "PTH2033",
+                        "LST2033",
                         "trait method must contain exactly a name, parameter list, and return type",
                         Some(method_expr.span),
                     )
@@ -1636,7 +1636,7 @@ impl Checker {
             }
             let Some(method_name) = method_items[0].as_symbol().map(str::to_owned) else {
                 self.diagnostics.push(Diagnostic::error(
-                    "PTH2033",
+                    "LST2033",
                     "trait method name must be a symbol",
                     Some(method_items[0].span),
                 ));
@@ -1644,14 +1644,14 @@ impl Checker {
             };
             if !is_value_ident(&method_name) {
                 self.diagnostics.push(Diagnostic::error(
-                    "PTH2033",
+                    "LST2033",
                     format!("invalid trait method name '{}'", method_name),
                     Some(method_items[0].span),
                 ));
             }
             if !seen_methods.insert(method_name.clone()) {
                 self.diagnostics.push(Diagnostic::error(
-                    "PTH2033",
+                    "LST2033",
                     format!("duplicate method '{}' in trait '{}'", method_name, name),
                     Some(method_items[0].span),
                 ));
@@ -1707,7 +1707,7 @@ impl Checker {
     ) -> Option<Vec<CheckedParam>> {
         let Some(param_items) = expression.as_list() else {
             self.diagnostics.push(Diagnostic::error(
-                "PTH2033",
+                "LST2033",
                 "trait method parameters must form a list",
                 Some(expression.span),
             ));
@@ -1716,7 +1716,7 @@ impl Checker {
         if param_items.is_empty() {
             self.diagnostics.push(
                 Diagnostic::error(
-                    "PTH2034",
+                    "LST2034",
                     format!("trait method in '{}' requires a receiver parameter", trait_name),
                     Some(expression.span),
                 )
@@ -1729,7 +1729,7 @@ impl Checker {
         for param_expr in param_items {
             let Some(parts) = param_expr.as_list() else {
                 self.diagnostics.push(Diagnostic::error(
-                    "PTH2033",
+                    "LST2033",
                     "parameter must be a (name Type) list",
                     Some(param_expr.span),
                 ));
@@ -1737,7 +1737,7 @@ impl Checker {
             };
             if parts.len() != 2 {
                 self.diagnostics.push(Diagnostic::error(
-                    "PTH2033",
+                    "LST2033",
                     "parameter must contain exactly a name and a type",
                     Some(param_expr.span),
                 ));
@@ -1745,7 +1745,7 @@ impl Checker {
             }
             let Some(param_name) = parts[0].as_symbol().map(str::to_owned) else {
                 self.diagnostics.push(Diagnostic::error(
-                    "PTH2033",
+                    "LST2033",
                     "parameter name must be a symbol",
                     Some(parts[0].span),
                 ));
@@ -1753,7 +1753,7 @@ impl Checker {
             };
             if !seen.insert(param_name.clone()) {
                 self.diagnostics.push(Diagnostic::error(
-                    "PTH2009",
+                    "LST2009",
                     format!("duplicate parameter '{}'", param_name),
                     Some(parts[0].span),
                 ));
@@ -1788,7 +1788,7 @@ impl Checker {
             if !receiver_ok {
                 self.diagnostics.push(
                     Diagnostic::error(
-                        "PTH2034",
+                        "LST2034",
                         format!(
                             "first parameter of a trait method must be the receiver, of type Self, (ref Self), or (mutref Self); found {}",
                             first.ty
@@ -1832,7 +1832,7 @@ impl Checker {
         let body_index = return_index + 1;
         if items.len() <= body_index {
             self.diagnostics.push(
-                Diagnostic::error("PTH2003", "malformed defn", Some(expression.span))
+                Diagnostic::error("LST2003", "malformed defn", Some(expression.span))
                     .expected("(defn name ((param Type) ...) ReturnType body ...) or (defn name (T ...) ((param Type) ...) ReturnType body ...)")
                     .help("even a parameterless function requires the empty parameter list: (defn main () unit ...)"),
             );
@@ -1841,7 +1841,7 @@ impl Checker {
         let Some(name) = items[1 + base].as_symbol().map(str::to_owned) else {
             self.diagnostics.push(
                 Diagnostic::error(
-                    "PTH2003",
+                    "LST2003",
                     "function name must be a symbol",
                     items.get(1 + base).map(|item| item.span),
                 )
@@ -1851,7 +1851,7 @@ impl Checker {
         };
         if !is_value_ident(&name) {
             self.diagnostics.push(Diagnostic::error(
-                "PTH2008",
+                "LST2008",
                 format!("invalid function identifier '{}'", name),
                 Some(items[1 + base].span),
             ));
@@ -1870,7 +1870,7 @@ impl Checker {
         let Some(param_items) = items[param_index].as_list() else {
             self.diagnostics.push(
                 Diagnostic::error(
-                    "PTH2003",
+                    "LST2003",
                     "function parameters must form a list",
                     Some(items[param_index].span),
                 )
@@ -1883,7 +1883,7 @@ impl Checker {
         for param_expr in param_items {
             let Some(parts) = param_expr.as_list() else {
                 self.diagnostics.push(Diagnostic::error(
-                    "PTH2003",
+                    "LST2003",
                     "parameter must be a (name Type) list",
                     Some(param_expr.span),
                 ));
@@ -1892,7 +1892,7 @@ impl Checker {
             if parts.len() != 2 {
                 self.diagnostics.push(
                     Diagnostic::error(
-                        "PTH2003",
+                        "LST2003",
                         "parameter must contain exactly a name and a type",
                         Some(param_expr.span),
                     )
@@ -1902,7 +1902,7 @@ impl Checker {
             }
             let Some(param_name) = parts[0].as_symbol().map(str::to_owned) else {
                 self.diagnostics.push(Diagnostic::error(
-                    "PTH2003",
+                    "LST2003",
                     "parameter name must be a symbol",
                     Some(parts[0].span),
                 ));
@@ -1910,14 +1910,14 @@ impl Checker {
             };
             if !is_value_ident(&param_name) {
                 self.diagnostics.push(Diagnostic::error(
-                    "PTH2008",
+                    "LST2008",
                     format!("invalid parameter identifier '{}'", param_name),
                     Some(parts[0].span),
                 ));
             }
             if !seen.insert(param_name.clone()) {
                 self.diagnostics.push(Diagnostic::error(
-                    "PTH2010",
+                    "LST2010",
                     format!("duplicate parameter '{}'", param_name),
                     Some(parts[0].span),
                 ));
@@ -1968,7 +1968,7 @@ impl Checker {
             {
                 self.diagnostics.push(
                     Diagnostic::error(
-                        "PTH2026",
+                        "LST2026",
                         format!(
                             "type parameter '{}' does not occur in the signature of function '{}'",
                             parameter.name, name
@@ -2047,7 +2047,7 @@ impl Checker {
                     if type_names.contains(&shadowed) {
                         diagnostics.push(
                         Diagnostic::error(
-                            "PTH2024",
+                            "LST2024",
                             format!(
                                 "type parameter '{}' shadows a user-defined type",
                                 parameter.name
@@ -2324,7 +2324,7 @@ impl Checker {
             if !is_last && !matches!(item.ty, Type::Unit | Type::Never | Type::Error) {
                 self.diagnostics.push(
                     Diagnostic::warning(
-                        "PTH3501",
+                        "LST3501",
                         format!("discarding a non-unit value of type {}", item.ty),
                         Some(item.span),
                     )
@@ -2425,7 +2425,7 @@ impl Checker {
                 }
                 self.diagnostics.push(
                     Diagnostic::error(
-                        "PTH3001",
+                        "LST3001",
                         format!("unknown variable '{}'", name),
                         Some(expression.span),
                     )
@@ -2448,7 +2448,7 @@ impl Checker {
         if items.is_empty() {
             self.diagnostics.push(
                 Diagnostic::error(
-                    "PTH3009",
+                    "LST3009",
                     "empty list is not a value",
                     Some(expression.span),
                 )
@@ -2511,7 +2511,7 @@ impl Checker {
             "fn" => self.check_closure(expression, args, env),
             "quasiquote" | "unquote" | "unquote-splicing" => {
                 self.diagnostics.push(Diagnostic::error(
-                    "PTH4005",
+                    "LST4005",
                     format!("{} is only valid inside a macro template", head),
                     Some(expression.span),
                 ));
@@ -2549,7 +2549,7 @@ impl Checker {
         if args.len() < 2 {
             self.diagnostics.push(
                 Diagnostic::error(
-                    "PTH3003",
+                    "LST3003",
                     "fn requires a parameter list and at least one body expression",
                     Some(expression.span),
                 )
@@ -2562,7 +2562,7 @@ impl Checker {
         let Some(param_exprs) = args[0].as_list() else {
             self.diagnostics.push(
                 Diagnostic::error(
-                    "PTH3003",
+                    "LST3003",
                     "closure parameters must form a list",
                     Some(args[0].span),
                 )
@@ -2575,7 +2575,7 @@ impl Checker {
         for param_expr in param_exprs {
             let Some(parts) = param_expr.as_list() else {
                 self.diagnostics.push(Diagnostic::error(
-                    "PTH3003",
+                    "LST3003",
                     "closure parameter must be a (name Type) list",
                     Some(param_expr.span),
                 ));
@@ -2584,7 +2584,7 @@ impl Checker {
             if parts.len() != 2 {
                 self.diagnostics.push(
                     Diagnostic::error(
-                        "PTH3003",
+                        "LST3003",
                         "closure parameter must be a (name Type) list",
                         Some(param_expr.span),
                     )
@@ -2594,7 +2594,7 @@ impl Checker {
             }
             let Some(name) = parts[0].as_symbol().map(str::to_owned) else {
                 self.diagnostics.push(Diagnostic::error(
-                    "PTH3003",
+                    "LST3003",
                     "closure parameter name must be a symbol",
                     Some(parts[0].span),
                 ));
@@ -2602,14 +2602,14 @@ impl Checker {
             };
             if !is_value_ident(&name) {
                 self.diagnostics.push(Diagnostic::error(
-                    "PTH2008",
+                    "LST2008",
                     format!("invalid parameter identifier '{}'", name),
                     Some(parts[0].span),
                 ));
             }
             if !seen.insert(name.clone()) {
                 self.diagnostics.push(Diagnostic::error(
-                    "PTH2009",
+                    "LST2009",
                     format!("duplicate parameter '{}'", name),
                     Some(parts[0].span),
                 ));
@@ -2683,7 +2683,7 @@ impl Checker {
             if !matches!(callee.ty, Type::Error) {
                 self.diagnostics.push(
                     Diagnostic::error(
-                        "PTH3010",
+                        "LST3010",
                         format!("cannot call value of type {} as a function", callee.ty),
                         Some(callee.span),
                     )
@@ -2695,7 +2695,7 @@ impl Checker {
         if args.len() != params.len() {
             self.diagnostics.push(
                 Diagnostic::error(
-                    "PTH3003",
+                    "LST3003",
                     format!(
                         "closure expects {} arguments but received {}",
                         params.len(),
@@ -2748,7 +2748,7 @@ impl Checker {
         if args.len() < 2 {
             self.diagnostics.push(
                 Diagnostic::error(
-                    "PTH3003",
+                    "LST3003",
                     "let requires bindings and at least one body expression",
                     Some(expression.span),
                 )
@@ -2759,7 +2759,7 @@ impl Checker {
         let Some(binding_exprs) = args[0].as_list() else {
             self.diagnostics.push(
                 Diagnostic::error(
-                    "PTH3003",
+                    "LST3003",
                     "let bindings must form a list",
                     Some(args[0].span),
                 )
@@ -2772,7 +2772,7 @@ impl Checker {
         for binding_expr in binding_exprs {
             let Some(parts) = binding_expr.as_list() else {
                 self.diagnostics.push(Diagnostic::error(
-                    "PTH3003",
+                    "LST3003",
                     "let binding must be (name Type init) or (mut name Type init)",
                     Some(binding_expr.span),
                 ));
@@ -2785,7 +2785,7 @@ impl Checker {
             };
             if parts.len() != offset + 3 {
                 self.diagnostics.push(
-                    Diagnostic::error("PTH3003", "malformed let binding", Some(binding_expr.span))
+                    Diagnostic::error("LST3003", "malformed let binding", Some(binding_expr.span))
                         .expected(if mutable {
                             "(mut name Type init)"
                         } else {
@@ -2796,7 +2796,7 @@ impl Checker {
             }
             let Some(name) = parts[offset].as_symbol().map(str::to_owned) else {
                 self.diagnostics.push(Diagnostic::error(
-                    "PTH3003",
+                    "LST3003",
                     "let binding name must be a symbol",
                     Some(parts[offset].span),
                 ));
@@ -2804,7 +2804,7 @@ impl Checker {
             };
             if !is_value_ident(&name) {
                 self.diagnostics.push(Diagnostic::error(
-                    "PTH2008",
+                    "LST2008",
                     format!("invalid binding identifier '{}'", name),
                     Some(parts[offset].span),
                 ));
@@ -2905,7 +2905,7 @@ impl Checker {
         if let Some(name) = expression.as_symbol() {
             let Some(info) = env.lookup(name) else {
                 self.diagnostics.push(Diagnostic::error(
-                    "PTH3001",
+                    "LST3001",
                     format!("unknown variable '{}'", name),
                     Some(expression.span),
                 ));
@@ -2930,7 +2930,7 @@ impl Checker {
             "deref" => {
                 if items.len() != 2 {
                     self.diagnostics.push(Diagnostic::error(
-                        "PTH3003",
+                        "LST3003",
                         "deref assignment target requires exactly one reference",
                         Some(expression.span),
                     ));
@@ -2940,7 +2940,7 @@ impl Checker {
                 let Type::Ref { inner, .. } = reference.ty.clone() else {
                     self.diagnostics.push(
                         Diagnostic::error(
-                            "PTH3004",
+                            "LST3004",
                             "deref assignment requires a reference",
                             Some(items[1].span),
                         )
@@ -2959,7 +2959,7 @@ impl Checker {
                 if items.len() != 3 {
                     self.diagnostics.push(
                         Diagnostic::error(
-                            "PTH3003",
+                            "LST3003",
                             "field assignment target requires a base and field name",
                             Some(expression.span),
                         )
@@ -2970,7 +2970,7 @@ impl Checker {
                 let base = self.check_place_base(&items[1], env)?;
                 let Some(field_name) = items[2].as_symbol().map(str::to_owned) else {
                     self.diagnostics.push(Diagnostic::error(
-                        "PTH3003",
+                        "LST3003",
                         "field name must be a symbol",
                         Some(items[2].span),
                     ));
@@ -2983,7 +2983,7 @@ impl Checker {
                 else {
                     self.diagnostics.push(
                         Diagnostic::error(
-                            "PTH3004",
+                            "LST3004",
                             "field assignment requires a struct place or reference",
                             Some(items[1].span),
                         )
@@ -2999,7 +2999,7 @@ impl Checker {
                     .find(|field| field.name == field_name)
                 else {
                     self.diagnostics.push(Diagnostic::error(
-                        "PTH3006",
+                        "LST3006",
                         format!("struct '{}' has no field '{}'", struct_name, field_name),
                         Some(items[2].span),
                     ));
@@ -3025,7 +3025,7 @@ impl Checker {
                 if items.len() != 3 {
                     self.diagnostics.push(
                         Diagnostic::error(
-                            "PTH3003",
+                            "LST3003",
                             "vector assignment target requires a vector and index",
                             Some(expression.span),
                         )
@@ -3039,7 +3039,7 @@ impl Checker {
                     None => {
                         self.diagnostics.push(
                             Diagnostic::error(
-                                "PTH3004",
+                                "LST3004",
                                 "vector assignment requires a vector place or reference",
                                 Some(items[1].span),
                             )
@@ -3095,7 +3095,7 @@ impl Checker {
                 } else {
                     self.diagnostics.push(
                         Diagnostic::error(
-                            "PTH3005",
+                            "LST3005",
                             format!("cannot assign to immutable binding '{}'", name),
                             Some(target.span),
                         )
@@ -3109,7 +3109,7 @@ impl Checker {
                 Type::Ref { mutable: false, .. } => {
                     self.diagnostics.push(
                         Diagnostic::error(
-                            "PTH3005",
+                            "LST3005",
                             "cannot assign through a shared reference",
                             Some(target.span),
                         )
@@ -3126,7 +3126,7 @@ impl Checker {
                     }
                     self.diagnostics.push(
                         Diagnostic::error(
-                            "PTH3005",
+                            "LST3005",
                             "cannot mutate through a shared reference",
                             Some(base.span),
                         )
@@ -3139,7 +3139,7 @@ impl Checker {
             _ => {
                 self.diagnostics.push(
                     Diagnostic::error(
-                        "PTH3024",
+                        "LST3024",
                         "unsupported assignment target",
                         Some(target.span),
                     )
@@ -3154,7 +3154,7 @@ impl Checker {
     fn unsupported_assign_target(&mut self, expression: &Expr) {
         self.diagnostics.push(
             Diagnostic::error(
-                "PTH3024",
+                "LST3024",
                 "unsupported assignment target",
                 Some(expression.span),
             )
@@ -3180,10 +3180,16 @@ impl Checker {
             Some(ty) => ty,
             None => {
                 self.diagnostics.push(
-                    Diagnostic::error("PTH3004", "if branches have incompatible types", Some(expression.span))
-                        .expected(then_branch.ty.to_string())
-                        .actual(else_branch.ty.to_string())
-                        .help("if is an expression in Parenthium, so both branches are required and must agree"),
+                    Diagnostic::error(
+                        "LST3004",
+                        "if branches have incompatible types",
+                        Some(expression.span),
+                    )
+                    .expected(then_branch.ty.to_string())
+                    .actual(else_branch.ty.to_string())
+                    .help(
+                        "if is an expression in Lust, so both branches are required and must agree",
+                    ),
                 );
                 Type::Error
             }
@@ -3231,7 +3237,7 @@ impl Checker {
         if args.len() < 2 {
             self.diagnostics.push(
                 Diagnostic::error(
-                    "PTH3003",
+                    "LST3003",
                     "while requires a condition and at least one body expression",
                     Some(expression.span),
                 )
@@ -3260,7 +3266,7 @@ impl Checker {
         if args.len() < 2 {
             self.diagnostics.push(
                 Diagnostic::error(
-                    "PTH3003",
+                    "LST3003",
                     "for requires an iteration spec and at least one body expression",
                     Some(expression.span),
                 )
@@ -3271,7 +3277,7 @@ impl Checker {
         let Some(spec) = args[0].as_list() else {
             self.diagnostics.push(
                 Diagnostic::error(
-                    "PTH3003",
+                    "LST3003",
                     "for iteration spec must be a list",
                     Some(args[0].span),
                 )
@@ -3282,7 +3288,7 @@ impl Checker {
         if spec.len() != 2 {
             self.diagnostics.push(
                 Diagnostic::error(
-                    "PTH3003",
+                    "LST3003",
                     "for iteration spec must contain a binding and iterable",
                     Some(args[0].span),
                 )
@@ -3293,7 +3299,7 @@ impl Checker {
         let Some(binding) = spec[0].as_list() else {
             self.diagnostics.push(
                 Diagnostic::error(
-                    "PTH3003",
+                    "LST3003",
                     "for binding must be (name Type)",
                     Some(spec[0].span),
                 )
@@ -3308,7 +3314,7 @@ impl Checker {
         };
         if binding.len() != offset + 2 {
             self.diagnostics.push(
-                Diagnostic::error("PTH3003", "malformed for binding", Some(spec[0].span)).expected(
+                Diagnostic::error("LST3003", "malformed for binding", Some(spec[0].span)).expected(
                     if mutable {
                         "(mut name Type)"
                     } else {
@@ -3320,7 +3326,7 @@ impl Checker {
         }
         let Some(name) = binding[offset].as_symbol().map(str::to_owned) else {
             self.diagnostics.push(Diagnostic::error(
-                "PTH3003",
+                "LST3003",
                 "for binding name must be a symbol",
                 Some(binding[offset].span),
             ));
@@ -3328,7 +3334,7 @@ impl Checker {
         };
         if !is_value_ident(&name) {
             self.diagnostics.push(Diagnostic::error(
-                "PTH2008",
+                "LST2008",
                 format!("invalid binding identifier '{}'", name),
                 Some(binding[offset].span),
             ));
@@ -3344,7 +3350,7 @@ impl Checker {
         let Some(item_type) = iteration_item_type(&iterable.ty) else {
             self.diagnostics.push(
                 Diagnostic::error(
-                    "PTH3030",
+                    "LST3030",
                     "for requires a vector, vector reference, or range",
                     Some(spec[1].span),
                 )
@@ -3401,7 +3407,7 @@ impl Checker {
         }
         if self.loop_depth == 0 {
             self.diagnostics.push(Diagnostic::error(
-                "PTH3018",
+                "LST3018",
                 format!("{} used outside a loop", name),
                 Some(expression.span),
             ));
@@ -3421,7 +3427,7 @@ impl Checker {
         if self.closure_depth > 0 {
             self.diagnostics.push(
                 Diagnostic::error(
-                    "PTH3012",
+                    "LST3012",
                     "return is not supported inside closures in v0",
                     Some(expression.span),
                 )
@@ -3436,7 +3442,7 @@ impl Checker {
             if return_type != Type::Unit {
                 self.diagnostics.push(
                     Diagnostic::error(
-                        "PTH3004",
+                        "LST3004",
                         "bare return in non-unit function",
                         Some(expression.span),
                     )
@@ -3469,7 +3475,7 @@ impl Checker {
         if args.is_empty() {
             self.diagnostics.push(
                 Diagnostic::error(
-                    "PTH3003",
+                    "LST3003",
                     "vector requires an element type",
                     Some(expression.span),
                 )
@@ -3526,7 +3532,7 @@ impl Checker {
             None => {
                 self.diagnostics.push(
                     Diagnostic::error(
-                        "PTH3004",
+                        "LST3004",
                         format!("{} requires a vector", form),
                         Some(args[0].span),
                     )
@@ -3580,7 +3586,7 @@ impl Checker {
             contains_type_param(&element_type) && self.capability_satisfied(&element_type, "Copy");
         if !by_ref && !element_type.is_copy() && !copy_capable {
             let diagnostic = Diagnostic::error(
-                "PTH3019",
+                "LST3019",
                 format!(
                     "at cannot move or copy non-copy element type {}",
                     element_type
@@ -3628,7 +3634,7 @@ impl Checker {
         if !is_sequence_like(&value.ty) {
             self.diagnostics.push(
                 Diagnostic::error(
-                    "PTH3004",
+                    "LST3004",
                     "len requires a vector or string",
                     Some(args[0].span),
                 )
@@ -3701,7 +3707,7 @@ impl Checker {
             _ => {
                 self.diagnostics.push(
                     Diagnostic::error(
-                        "PTH3004",
+                        "LST3004",
                         "range requires integer bounds",
                         Some(expression.span),
                     )
@@ -3742,7 +3748,7 @@ impl Checker {
         if vector_element_type(&vector.ty).is_none() {
             self.diagnostics.push(
                 Diagnostic::error(
-                    "PTH3004",
+                    "LST3004",
                     "swap! requires a vector place or reference",
                     Some(args[0].span),
                 )
@@ -3755,7 +3761,7 @@ impl Checker {
             Type::Ref { mutable: false, .. } => {
                 self.diagnostics.push(
                     Diagnostic::error(
-                        "PTH3005",
+                        "LST3005",
                         "cannot swap through a shared vector reference",
                         Some(args[0].span),
                     )
@@ -3791,7 +3797,7 @@ impl Checker {
         let Some(element_type) = vector_element_type(&vector.ty) else {
             self.diagnostics.push(
                 Diagnostic::error(
-                    "PTH3004",
+                    "LST3004",
                     "pop! requires a vector place or reference",
                     Some(args[0].span),
                 )
@@ -3804,7 +3810,7 @@ impl Checker {
             Type::Ref { mutable: false, .. } => {
                 self.diagnostics.push(
                     Diagnostic::error(
-                        "PTH3005",
+                        "LST3005",
                         "cannot pop through a shared vector reference",
                         Some(args[0].span),
                     )
@@ -3836,7 +3842,7 @@ impl Checker {
         let Some(element_type) = vector_element_type(&vector.ty) else {
             self.diagnostics.push(
                 Diagnostic::error(
-                    "PTH3004",
+                    "LST3004",
                     "push! requires a vector place or reference",
                     Some(args[0].span),
                 )
@@ -3849,7 +3855,7 @@ impl Checker {
             Type::Ref { mutable: false, .. } => {
                 self.diagnostics.push(
                     Diagnostic::error(
-                        "PTH3005",
+                        "LST3005",
                         "cannot push through a shared vector reference",
                         Some(args[0].span),
                     )
@@ -3892,7 +3898,7 @@ impl Checker {
         if args.len() < 2 {
             self.diagnostics.push(
                 Diagnostic::error(
-                    "PTH3003",
+                    "LST3003",
                     "match requires a scrutinee and at least one arm",
                     Some(expression.span),
                 )
@@ -3938,7 +3944,7 @@ impl Checker {
             Type::Ref { .. } => {
                 self.diagnostics.push(
                     Diagnostic::error(
-                        "PTH3025",
+                        "LST3025",
                         "match supports at most one reference layer, and references only over enums, in v0",
                         Some(args[0].span),
                     )
@@ -3950,7 +3956,7 @@ impl Checker {
             other => {
                 self.diagnostics.push(
                     Diagnostic::error(
-                        "PTH3025",
+                        "LST3025",
                         "match requires an enum value or a scalar value",
                         Some(args[0].span),
                     )
@@ -3974,7 +3980,7 @@ impl Checker {
                 None => {
                     self.diagnostics.push(
                         Diagnostic::error(
-                            "PTH3025",
+                            "LST3025",
                             format!("type '{}' is not an enum", enum_name),
                             Some(args[0].span),
                         )
@@ -3991,7 +3997,7 @@ impl Checker {
             let Some(arm_items) = arm_expr.as_list() else {
                 self.diagnostics.push(
                     Diagnostic::error(
-                        "PTH3003",
+                        "LST3003",
                         "match arm must be a (pattern body...) list",
                         Some(arm_expr.span),
                     )
@@ -4002,7 +4008,7 @@ impl Checker {
             if arm_items.len() < 2 {
                 self.diagnostics.push(
                     Diagnostic::error(
-                        "PTH3003",
+                        "LST3003",
                         "match arm requires a pattern and at least one body expression",
                         Some(arm_expr.span),
                     )
@@ -4012,7 +4018,7 @@ impl Checker {
             }
             if saw_catchall {
                 self.diagnostics.push(Diagnostic::error(
-                    "PTH3028",
+                    "LST3028",
                     "match arm is unreachable because a catch-all arm already appeared",
                     Some(arm_expr.span),
                 ));
@@ -4042,7 +4048,7 @@ impl Checker {
             if guard.is_some() && body_items.is_empty() {
                 self.diagnostics.push(
                     Diagnostic::error(
-                        "PTH3003",
+                        "LST3003",
                         "guarded match arm requires at least one body expression",
                         Some(arm_expr.span),
                     )
@@ -4075,13 +4081,13 @@ impl Checker {
                     None => {
                         self.diagnostics.push(
                             Diagnostic::error(
-                                "PTH3004",
+                                "LST3004",
                                 "match arms have incompatible types",
                                 Some(arm.span),
                             )
                             .expected(existing.to_string())
                             .actual(arm.body.ty.to_string())
-                            .help("match is an expression in Parenthium, so every arm must agree"),
+                            .help("match is an expression in Lust, so every arm must agree"),
                         );
                         Type::Error
                     }
@@ -4140,7 +4146,7 @@ impl Checker {
                 message.push_str(&format!("; for example, no arm covers {}", witness));
             }
             self.diagnostics.push(
-                Diagnostic::error("PTH3029", message, Some(expression.span)).help(
+                Diagnostic::error("LST3029", message, Some(expression.span)).help(
                     "cover every variant, complete nested coverage, or add a final (_ ...) arm",
                 ),
             );
@@ -4172,14 +4178,14 @@ impl Checker {
             }
             if !is_value_ident(&name) {
                 self.diagnostics.push(Diagnostic::error(
-                    "PTH2008",
+                    "LST2008",
                     format!("invalid match binding identifier '{}'", name),
                     Some(pattern_expr.span),
                 ));
             }
             if !binding_names.insert(name.clone()) {
                 self.diagnostics.push(Diagnostic::error(
-                    "PTH2010",
+                    "LST2010",
                     format!("duplicate match binding '{}'", name),
                     Some(pattern_expr.span),
                 ));
@@ -4232,7 +4238,7 @@ impl Checker {
                 if !valid && *expected_type != Type::Error {
                     self.diagnostics.push(
                         Diagnostic::error(
-                            "PTH3004",
+                            "LST3004",
                             "integer literal pattern does not match the scrutinee type",
                             Some(pattern_expr.span),
                         )
@@ -4250,7 +4256,7 @@ impl Checker {
                 if *expected_type != Type::Str && *expected_type != Type::Error {
                     self.diagnostics.push(
                         Diagnostic::error(
-                            "PTH3004",
+                            "LST3004",
                             "string literal pattern does not match the scrutinee type",
                             Some(pattern_expr.span),
                         )
@@ -4268,7 +4274,7 @@ impl Checker {
                 if *expected_type != Type::Bool && *expected_type != Type::Error {
                     self.diagnostics.push(
                         Diagnostic::error(
-                            "PTH3004",
+                            "LST3004",
                             "boolean literal pattern does not match the scrutinee type",
                             Some(pattern_expr.span),
                         )
@@ -4285,7 +4291,7 @@ impl Checker {
             crate::ast::ExprKind::Float(_) => {
                 self.diagnostics.push(
                     Diagnostic::error(
-                        "PTH3032",
+                        "LST3032",
                         "float literal patterns are not supported",
                         Some(pattern_expr.span),
                     )
@@ -4299,7 +4305,7 @@ impl Checker {
         let Some(items) = pattern_expr.as_list() else {
             self.diagnostics.push(
                 Diagnostic::error(
-                    "PTH3031",
+                    "LST3031",
                     "unsupported match pattern",
                     Some(pattern_expr.span),
                 )
@@ -4309,7 +4315,7 @@ impl Checker {
         };
         if items.is_empty() {
             self.diagnostics.push(Diagnostic::error(
-                "PTH3003",
+                "LST3003",
                 "match pattern must not be empty",
                 Some(pattern_expr.span),
             ));
@@ -4317,7 +4323,7 @@ impl Checker {
         }
         let Some(head_name) = items[0].as_symbol().map(str::to_owned) else {
             self.diagnostics.push(Diagnostic::error(
-                "PTH3003",
+                "LST3003",
                 "match variant pattern must begin with a symbol",
                 Some(items[0].span),
             ));
@@ -4331,7 +4337,7 @@ impl Checker {
             if items.len() < 3 {
                 self.diagnostics.push(
                     Diagnostic::error(
-                        "PTH3003",
+                        "LST3003",
                         "or-patterns require at least two alternatives",
                         Some(pattern_expr.span),
                     )
@@ -4371,7 +4377,7 @@ impl Checker {
                     if names != *expected {
                         self.diagnostics.push(
                             Diagnostic::error(
-                                "PTH3033",
+                                "LST3033",
                                 "or-pattern alternatives must bind the same names",
                                 Some(alternative_expr.span),
                             )
@@ -4404,7 +4410,7 @@ impl Checker {
         else {
             self.diagnostics.push(
                 Diagnostic::error(
-                    "PTH3031",
+                    "LST3031",
                     "constructor patterns require an enum-typed value",
                     Some(pattern_expr.span),
                 )
@@ -4415,7 +4421,7 @@ impl Checker {
         let Some(pattern_enum) = self.enums.get(&pattern_enum_name).cloned() else {
             self.diagnostics.push(
                 Diagnostic::error(
-                    "PTH3031",
+                    "LST3031",
                     format!("type '{}' is not an enum", pattern_enum_name),
                     Some(pattern_expr.span),
                 )
@@ -4431,7 +4437,7 @@ impl Checker {
         else {
             self.diagnostics.push(
                 Diagnostic::error(
-                    "PTH3026",
+                    "LST3026",
                     format!(
                         "enum '{}' has no variant '{}'",
                         pattern_enum_name, variant_name
@@ -4449,7 +4455,7 @@ impl Checker {
         if pattern_count != variant.fields.len() {
             self.diagnostics.push(
                 Diagnostic::error(
-                    "PTH3003",
+                    "LST3003",
                     format!(
                         "variant '{}' expects {} nested pattern(s) but received {}",
                         variant_name,
@@ -4503,7 +4509,7 @@ impl Checker {
         if args.len() < 2 {
             self.diagnostics.push(
                 Diagnostic::error(
-                    "PTH3003",
+                    "LST3003",
                     "make requires a struct type and fields",
                     Some(expression.span),
                 )
@@ -4515,7 +4521,7 @@ impl Checker {
             Ok(ty) if ty.named_parts().is_some() => ty,
             Ok(other) => {
                 self.diagnostics.push(
-                    Diagnostic::error("PTH3004", "make requires a struct type", Some(args[0].span))
+                    Diagnostic::error("LST3004", "make requires a struct type", Some(args[0].span))
                         .actual(other.to_string()),
                 );
                 return TypedExpr::error(expression.span);
@@ -4553,7 +4559,7 @@ impl Checker {
         for field_init in &args[1..] {
             let Some(parts) = field_init.as_list() else {
                 self.diagnostics.push(Diagnostic::error(
-                    "PTH3003",
+                    "LST3003",
                     "struct initializer field must be (name value)",
                     Some(field_init.span),
                 ));
@@ -4561,7 +4567,7 @@ impl Checker {
             };
             if parts.len() != 2 {
                 self.diagnostics.push(Diagnostic::error(
-                    "PTH3003",
+                    "LST3003",
                     "struct initializer field must contain exactly a name and value",
                     Some(field_init.span),
                 ));
@@ -4569,7 +4575,7 @@ impl Checker {
             }
             let Some(field_name) = parts[0].as_symbol().map(str::to_owned) else {
                 self.diagnostics.push(Diagnostic::error(
-                    "PTH3003",
+                    "LST3003",
                     "struct initializer field name must be a symbol",
                     Some(parts[0].span),
                 ));
@@ -4577,14 +4583,14 @@ impl Checker {
             };
             if !seen.insert(field_name.clone()) {
                 self.diagnostics.push(Diagnostic::error(
-                    "PTH3007",
+                    "LST3007",
                     format!("duplicate initializer for field '{}'", field_name),
                     Some(parts[0].span),
                 ));
             }
             let Some(field_type) = expected_fields.get(&field_name).cloned() else {
                 self.diagnostics.push(Diagnostic::error(
-                    "PTH3006",
+                    "LST3006",
                     format!("struct '{}' has no field '{}'", struct_name, field_name),
                     Some(parts[0].span),
                 ));
@@ -4613,7 +4619,7 @@ impl Checker {
         for required in expected_fields.keys() {
             if !seen.contains(required) {
                 self.diagnostics.push(Diagnostic::error(
-                    "PTH3008",
+                    "LST3008",
                     format!("missing initializer for field '{}'", required),
                     Some(expression.span),
                 ));
@@ -4640,7 +4646,7 @@ impl Checker {
         if args.len() != 2 {
             self.diagnostics.push(
                 Diagnostic::error(
-                    "PTH3003",
+                    "LST3003",
                     "enum construction requires exactly a type and one variant form",
                     Some(expression.span),
                 )
@@ -4661,7 +4667,7 @@ impl Checker {
         let Some(constructor_items) = args[1].as_list() else {
             self.diagnostics.push(
                 Diagnostic::error(
-                    "PTH3003",
+                    "LST3003",
                     "enum constructor must be a (Variant value...) list",
                     Some(args[1].span),
                 )
@@ -4675,7 +4681,7 @@ impl Checker {
             .map(str::to_owned)
         else {
             self.diagnostics.push(Diagnostic::error(
-                "PTH3003",
+                "LST3003",
                 "enum constructor must begin with a variant symbol",
                 Some(args[1].span),
             ));
@@ -4688,7 +4694,7 @@ impl Checker {
             .cloned()
         else {
             self.diagnostics.push(Diagnostic::error(
-                "PTH3026",
+                "LST3026",
                 format!("enum '{}' has no variant '{}'", enum_name, variant_name),
                 Some(constructor_items[0].span),
             ));
@@ -4705,7 +4711,7 @@ impl Checker {
         if value_count != variant.fields.len() {
             self.diagnostics.push(
                 Diagnostic::error(
-                    "PTH3003",
+                    "LST3003",
                     format!(
                         "variant '{}' expects {} value(s) but received {}",
                         variant_name,
@@ -4759,7 +4765,7 @@ impl Checker {
         let base = self.check_expr(&args[0], env, None);
         let Some(field_name) = args[1].as_symbol().map(str::to_owned) else {
             self.diagnostics.push(Diagnostic::error(
-                "PTH3003",
+                "LST3003",
                 "field name must be a symbol",
                 Some(args[1].span),
             ));
@@ -4772,7 +4778,7 @@ impl Checker {
         else {
             self.diagnostics.push(
                 Diagnostic::error(
-                    "PTH3004",
+                    "LST3004",
                     "field access requires a struct value or reference",
                     Some(args[0].span),
                 )
@@ -4782,7 +4788,7 @@ impl Checker {
         };
         let Some(struct_def) = self.structs.get(&struct_name).cloned() else {
             self.diagnostics.push(Diagnostic::error(
-                "PTH3006",
+                "LST3006",
                 format!("unknown struct '{}'", struct_name),
                 Some(args[0].span),
             ));
@@ -4795,7 +4801,7 @@ impl Checker {
             .find(|field| field.name == field_name)
         else {
             self.diagnostics.push(Diagnostic::error(
-                "PTH3006",
+                "LST3006",
                 format!("struct '{}' has no field '{}'", struct_name, field_name),
                 Some(args[1].span),
             ));
@@ -4851,7 +4857,7 @@ impl Checker {
         let base = self.check_expr(&args[0], env, None);
         let Type::Ref { inner, .. } = base.ty.clone() else {
             self.diagnostics.push(
-                Diagnostic::error("PTH3004", "deref requires a reference", Some(args[0].span))
+                Diagnostic::error("LST3004", "deref requires a reference", Some(args[0].span))
                     .actual(base.ty.to_string()),
             );
             return TypedExpr::error(expression.span);
@@ -4874,14 +4880,14 @@ impl Checker {
         };
         if matches!(ty, Type::Never | Type::Error) {
             self.diagnostics.push(Diagnostic::error(
-                "PTH3004",
+                "LST3004",
                 format!("type {} cannot be cloned", ty),
                 Some(args[0].span),
             ));
         } else if contains_type_param(&ty) && !self.capability_satisfied(&ty, "Clone") {
             self.diagnostics.push(
                 Diagnostic::error(
-                    "PTH3034",
+                    "LST3034",
                     format!("clone requires a Clone bound on the type parameter in {}", ty),
                     Some(args[0].span),
                 )
@@ -4911,7 +4917,7 @@ impl Checker {
         if !base.ty.is_numeric() || !target.is_numeric() {
             self.diagnostics.push(
                 Diagnostic::error(
-                    "PTH3021",
+                    "LST3021",
                     "as currently supports only numeric-to-numeric casts",
                     Some(expression.span),
                 )
@@ -4934,7 +4940,7 @@ impl Checker {
         if args.is_empty() {
             self.diagnostics.push(
                 Diagnostic::error(
-                    "PTH3003",
+                    "LST3003",
                     "fmt requires a string literal template",
                     Some(expression.span),
                 )
@@ -4945,7 +4951,7 @@ impl Checker {
         let ExprKind::String(template) = &args[0].kind else {
             self.diagnostics.push(
                 Diagnostic::error(
-                    "PTH3022",
+                    "LST3022",
                     "fmt template must be a string literal",
                     Some(args[0].span),
                 )
@@ -4963,7 +4969,7 @@ impl Checker {
         }
         if let Err(message) = validate_format_template(template, typed_args.len()) {
             self.diagnostics
-                .push(Diagnostic::error("PTH3023", message, Some(args[0].span)));
+                .push(Diagnostic::error("LST3023", message, Some(args[0].span)));
         }
         TypedExpr {
             kind: TypedExprKind::Format {
@@ -5033,7 +5039,7 @@ impl Checker {
             if !stringish(&checked[position].ty) {
                 self.diagnostics.push(
                     Diagnostic::error(
-                        "PTH3004",
+                        "LST3004",
                         format!("{} requires string operands", form),
                         Some(args[position].span),
                     )
@@ -5065,7 +5071,7 @@ impl Checker {
             if !valid {
                 self.diagnostics.push(
                     Diagnostic::error(
-                        "PTH3004",
+                        "LST3004",
                         "join requires a vector of strings",
                         Some(args[0].span),
                     )
@@ -5092,7 +5098,7 @@ impl Checker {
         {
             self.diagnostics.push(
                 Diagnostic::error(
-                    "PTH3004",
+                    "LST3004",
                     "exit requires an integer status code",
                     Some(args[0].span),
                 )
@@ -5124,7 +5130,7 @@ impl Checker {
         if contains_type_param(&value.ty) && !self.capability_satisfied(&value.ty, "Debug") {
             self.diagnostics.push(
                 Diagnostic::error(
-                    "PTH3034",
+                    "LST3034",
                     format!(
                         "{} requires a Debug bound on the type parameter in {}",
                         form, value.ty
@@ -5168,7 +5174,7 @@ impl Checker {
         if contains_type_param(&value.ty) && !self.capability_satisfied(&value.ty, "Debug") {
             self.diagnostics.push(
                 Diagnostic::error(
-                    "PTH3034",
+                    "LST3034",
                     format!(
                         "panic requires a Debug bound on the type parameter in {}",
                         value.ty
@@ -5205,7 +5211,7 @@ impl Checker {
             } else {
                 self.diagnostics.push(
                     Diagnostic::error(
-                        "PTH3004",
+                        "LST3004",
                         "sqrt requires a floating-point number",
                         Some(args[0].span),
                     )
@@ -5233,7 +5239,7 @@ impl Checker {
             matches!(value.ty, Type::Param(_)) && self.capability_satisfied(&value.ty, "Display");
         if !value.ty.is_display() && !display_capable {
             let diagnostic = Diagnostic::error(
-                "PTH3004",
+                "LST3004",
                 format!("type {} cannot be converted with string", value.ty),
                 Some(args[0].span),
             );
@@ -5275,7 +5281,7 @@ impl Checker {
     ) -> TypedExpr {
         if args.is_empty() {
             self.diagnostics.push(Diagnostic::error(
-                "PTH3003",
+                "LST3003",
                 format!("{} requires at least one operand", head),
                 Some(expression.span),
             ));
@@ -5317,7 +5323,7 @@ impl Checker {
     ) -> TypedExpr {
         if args.is_empty() {
             self.diagnostics.push(Diagnostic::error(
-                "PTH3003",
+                "LST3003",
                 format!("{} requires at least one operand", head),
                 Some(expression.span),
             ));
@@ -5337,13 +5343,13 @@ impl Checker {
                 None => {
                     self.diagnostics.push(
                         Diagnostic::error(
-                            "PTH3004",
+                            "LST3004",
                             format!("operator {} received incompatible numeric types", head),
                             Some(argument.span),
                         )
                         .expected(operand_type.to_string())
                         .actual(argument.ty.to_string())
-                        .help("Parenthium has no implicit numeric conversions; use as explicitly"),
+                        .help("Lust has no implicit numeric conversions; use as explicitly"),
                     );
                     Type::Error
                 }
@@ -5355,7 +5361,7 @@ impl Checker {
         {
             self.diagnostics.push(
                 Diagnostic::error(
-                    "PTH3004",
+                    "LST3004",
                     format!("operator {} requires numeric operands", head),
                     Some(expression.span),
                 )
@@ -5419,7 +5425,7 @@ impl Checker {
     ) -> TypedExpr {
         if args.len() != 2 {
             self.diagnostics.push(
-                Diagnostic::error("PTH3003", format!("{} requires exactly two operands in v0", head), Some(expression.span))
+                Diagnostic::error("LST3003", format!("{} requires exactly two operands in v0", head), Some(expression.span))
                     .help("variadic chained comparisons are planned once temporaries preserve ownership semantics"),
             );
             return TypedExpr::error(expression.span);
@@ -5440,7 +5446,7 @@ impl Checker {
             None => {
                 self.diagnostics.push(
                     Diagnostic::error(
-                        "PTH3004",
+                        "LST3004",
                         format!("comparison {} received incompatible types", head),
                         Some(expression.span),
                     )
@@ -5466,7 +5472,7 @@ impl Checker {
         {
             let (code, message, extra) = if contains_type_param(&unified) {
                 (
-                    "PTH3034",
+                    "LST3034",
                     format!(
                         "ordering requires a PartialOrd bound on the type parameter in {}",
                         unified
@@ -5477,7 +5483,7 @@ impl Checker {
                 )
             } else {
                 (
-                    "PTH3004",
+                    "LST3004",
                     format!(
                         "ordering comparison requires numbers or strings, got {}",
                         unified
@@ -5497,7 +5503,7 @@ impl Checker {
         {
             self.diagnostics.push(
                 Diagnostic::error(
-                    "PTH3034",
+                    "LST3034",
                     format!(
                         "equality requires a PartialEq bound on the type parameter in {}",
                         unified
@@ -5543,7 +5549,7 @@ impl Checker {
             if name.matches('/').count() != 1 || module.is_empty() || name.ends_with('/') {
                 self.diagnostics.push(
                     Diagnostic::error(
-                        "PTH6006",
+                        "LST6006",
                         format!("malformed qualified reference '{}'", name),
                         Some(span),
                     )
@@ -5564,7 +5570,7 @@ impl Checker {
             if !self.current_imports.iter().any(|import| import == module) {
                 self.diagnostics.push(
                     Diagnostic::error(
-                        "PTH6007",
+                        "LST6007",
                         format!("module '{}' is not declared in this file", module),
                         Some(span),
                     )
@@ -5584,7 +5590,7 @@ impl Checker {
             {
                 self.diagnostics.push(
                     Diagnostic::error(
-                        "PTH6008",
+                        "LST6008",
                         format!("function '{}' is private to module '{}'", name, module),
                         Some(span),
                     )
@@ -5653,7 +5659,7 @@ impl Checker {
         if args.len() != declared.params.len() {
             self.diagnostics.push(
                 Diagnostic::error(
-                    "PTH3003",
+                    "LST3003",
                     format!(
                         "trait method '{}' expects {} arguments but received {}",
                         declared.name,
@@ -5688,7 +5694,7 @@ impl Checker {
             other => {
                 self.diagnostics.push(
                     Diagnostic::error(
-                        "PTH2042",
+                        "LST2042",
                         format!(
                             "trait method '{}' requires a user-defined type or type parameter receiver; found {}",
                             declared.name, other
@@ -5721,7 +5727,7 @@ impl Checker {
                 if !has_bound {
                     self.diagnostics.push(
                         Diagnostic::error(
-                            "PTH2043",
+                            "LST2043",
                             format!(
                                 "type parameter '{}' does not implement trait '{}'",
                                 param_name, simple
@@ -5746,7 +5752,7 @@ impl Checker {
                     let type_simple = key.rsplit('/').next().unwrap_or(&key);
                     self.diagnostics.push(
                         Diagnostic::error(
-                            "PTH2042",
+                            "LST2042",
                             format!(
                                 "type '{}' does not implement trait '{}'",
                                 type_simple, simple
@@ -5807,7 +5813,7 @@ impl Checker {
                     if let Some(trait_def) = self.traits.get(&trait_key).cloned() {
                         self.diagnostics.push(
                             Diagnostic::error(
-                                "PTH2044",
+                                "LST2044",
                                 format!(
                                     "trait '{}' is private to module '{}'",
                                     trait_def.name, trait_def.module
@@ -5830,7 +5836,7 @@ impl Checker {
             if let Some(info) = env.lookup(name) {
                 self.diagnostics.push(
                     Diagnostic::error(
-                        "PTH3010",
+                        "LST3010",
                         format!(
                             "cannot call variable '{}' of type {} as a function",
                             name, info.ty
@@ -5842,7 +5848,7 @@ impl Checker {
             } else {
                 self.diagnostics.push(
                     Diagnostic::error(
-                        "PTH3002",
+                        "LST3002",
                         format!("unknown function or builtin '{}'", name),
                         Some(expression.span),
                     )
@@ -5854,7 +5860,7 @@ impl Checker {
         if args.len() != signature.params.len() {
             self.diagnostics.push(
                 Diagnostic::error(
-                    "PTH3003",
+                    "LST3003",
                     format!(
                         "function '{}' expects {} arguments but received {}",
                         name,
@@ -5920,7 +5926,7 @@ impl Checker {
                 failed_argument_indices.insert(index);
                 self.diagnostics.push(
                     Diagnostic::error(
-                        "PTH3033",
+                        "LST3033",
                         format!(
                             "cannot use argument of type {} as generic parameter type {}",
                             typed.ty, param.ty
@@ -5950,7 +5956,7 @@ impl Checker {
             if !inference_failed {
                 self.diagnostics.push(
                     Diagnostic::error(
-                        "PTH3032",
+                        "LST3032",
                         format!(
                             "cannot infer type parameter '{}' for function '{}'",
                             type_param.name, name
@@ -5982,7 +5988,7 @@ impl Checker {
                 if !self.capability_satisfied(instantiated, &bound.name) {
                     self.diagnostics.push(
                         Diagnostic::error(
-                            "PTH3034",
+                            "LST3034",
                             format!(
                                 "type parameter in {} does not satisfy the {} bound required by '{}'",
                                 instantiated, bound.name, name
@@ -6048,7 +6054,7 @@ impl Checker {
     ) -> TypedExpr {
         self.diagnostics.push(
             Diagnostic::error(
-                "PTH3003",
+                "LST3003",
                 format!(
                     "{} expects {} argument(s) but received {}",
                     form, expected, actual
@@ -6173,7 +6179,7 @@ fn box_coerce(expression: &mut TypedExpr, env: &Env, diagnostics: &mut Vec<Diagn
             {
                 diagnostics.push(
                     Diagnostic::error(
-                        "PTH2031",
+                        "LST2031",
                         format!(
                             "closure parameter '{}' cannot be stored in v0",
                             name
@@ -6232,7 +6238,7 @@ fn validate_named_type_usage_in(
         if !referring_imports.iter().any(|import| import == module) {
             diagnostics.push(
                 Diagnostic::error(
-                    "PTH6007",
+                    "LST6007",
                     format!("module '{}' is not declared in this file", module),
                     Some(span),
                 )
@@ -6247,7 +6253,7 @@ fn validate_named_type_usage_in(
         if public == Some(false) {
             diagnostics.push(
                 Diagnostic::error(
-                    "PTH6008",
+                    "LST6008",
                     format!("type '{}' is private to module '{}'", name, module),
                     Some(span),
                 )
@@ -6270,7 +6276,7 @@ fn validate_named_type_usage_in(
                 Some(expected) => {
                     diagnostics.push(
                         Diagnostic::error(
-                            "PTH2022",
+                            "LST2022",
                             format!(
                                 "generic type '{}' requires {} type argument(s)",
                                 name, expected
@@ -6283,7 +6289,7 @@ fn validate_named_type_usage_in(
                 }
                 None => {
                     diagnostics.push(Diagnostic::error(
-                        "PTH2011",
+                        "LST2011",
                         format!("unknown user-defined type '{}'", name),
                         Some(span),
                     ));
@@ -6294,7 +6300,7 @@ fn validate_named_type_usage_in(
             if local_type_params.contains(name) {
                 diagnostics.push(
                     Diagnostic::error(
-                        "PTH2025",
+                        "LST2025",
                         format!(
                             "type parameter '{}' cannot be used as a type constructor",
                             name
@@ -6317,7 +6323,7 @@ fn validate_named_type_usage_in(
                     Some(expected) => {
                         diagnostics.push(
                             Diagnostic::error(
-                                "PTH2021",
+                                "LST2021",
                                 format!(
                                     "type '{}' expects {} type argument(s) but received {}",
                                     name,
@@ -6332,7 +6338,7 @@ fn validate_named_type_usage_in(
                     }
                     None => {
                         diagnostics.push(Diagnostic::error(
-                            "PTH2011",
+                            "LST2011",
                             format!("unknown user-defined type '{}'", name),
                             Some(span),
                         ));
@@ -6516,7 +6522,7 @@ fn visit_type_node(
                         cycle.push(target.clone());
                         diagnostics.push(
                             Diagnostic::error(
-                                "PTH2018",
+                                "LST2018",
                                 "recursive type definition has infinite size",
                                 Some(*span),
                             )
@@ -6830,7 +6836,7 @@ fn unify_or_report(
     } else {
         diagnostics.push(
             Diagnostic::error(
-                "PTH3004",
+                "LST3004",
                 format!("type mismatch in {}", context),
                 Some(span),
             )
@@ -7177,7 +7183,7 @@ mod tests {
     use crate::source::SourceFile;
 
     fn check(source: &str) -> CheckOutput {
-        let source = SourceFile::new("test.pth", source);
+        let source = SourceFile::new("test.lust", source);
         let parsed = parse_source(&source);
         assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
         check_program(&parsed.expressions)
@@ -7197,7 +7203,7 @@ mod tests {
             output
                 .diagnostics
                 .iter()
-                .any(|diagnostic| diagnostic.code == "PTH3004")
+                .any(|diagnostic| diagnostic.code == "LST3004")
         );
     }
 
@@ -7208,7 +7214,7 @@ mod tests {
             output
                 .diagnostics
                 .iter()
-                .any(|diagnostic| diagnostic.code == "PTH3005")
+                .any(|diagnostic| diagnostic.code == "LST3005")
         );
     }
 
@@ -7254,7 +7260,7 @@ mod tests {
             output
                 .diagnostics
                 .iter()
-                .any(|diagnostic| diagnostic.code == "PTH3005"),
+                .any(|diagnostic| diagnostic.code == "LST3005"),
             "{:?}",
             output.diagnostics
         );
@@ -7286,7 +7292,7 @@ mod tests {
             output
                 .diagnostics
                 .iter()
-                .any(|diagnostic| diagnostic.code == "PTH3004"),
+                .any(|diagnostic| diagnostic.code == "LST3004"),
             "{:?}",
             output.diagnostics
         );
@@ -7301,7 +7307,7 @@ mod tests {
         let count = output
             .diagnostics
             .iter()
-            .filter(|diagnostic| diagnostic.code == "PTH2017")
+            .filter(|diagnostic| diagnostic.code == "LST2017")
             .count();
         assert_eq!(count, 2, "{:?}", output.diagnostics);
     }
@@ -7329,7 +7335,7 @@ mod tests {
         );
         assert!(
             output.diagnostics.iter().any(|diagnostic| {
-                diagnostic.code == "PTH3025"
+                diagnostic.code == "LST3025"
                     && diagnostic.message.contains("at most one reference layer")
             }),
             "{:?}",
@@ -7364,7 +7370,7 @@ mod tests {
         );
         assert!(
             output.diagnostics.iter().any(|diagnostic| {
-                diagnostic.code == "PTH3029"
+                diagnostic.code == "LST3029"
                     && diagnostic.message.contains("nested patterns")
                     && diagnostic.message.contains("(Single (None))")
             }),
@@ -7401,7 +7407,7 @@ mod tests {
             output
                 .diagnostics
                 .iter()
-                .any(|diagnostic| diagnostic.code == "PTH2010"),
+                .any(|diagnostic| diagnostic.code == "LST2010"),
             "{:?}",
             output.diagnostics
         );
@@ -7419,7 +7425,7 @@ mod tests {
             output
                 .diagnostics
                 .iter()
-                .any(|diagnostic| diagnostic.code == "PTH2018"),
+                .any(|diagnostic| diagnostic.code == "LST2018"),
             "{:?}",
             output.diagnostics
         );
@@ -7491,7 +7497,7 @@ mod tests {
             output
                 .diagnostics
                 .iter()
-                .any(|diagnostic| diagnostic.code == "PTH3033"),
+                .any(|diagnostic| diagnostic.code == "LST3033"),
             "{:?}",
             output.diagnostics
         );
@@ -7507,7 +7513,7 @@ mod tests {
             output
                 .diagnostics
                 .iter()
-                .any(|diagnostic| diagnostic.code == "PTH3032"),
+                .any(|diagnostic| diagnostic.code == "LST3032"),
             "{:?}",
             output.diagnostics
         );
@@ -7524,7 +7530,7 @@ mod tests {
             output
                 .diagnostics
                 .iter()
-                .any(|diagnostic| diagnostic.code == "PTH2022"),
+                .any(|diagnostic| diagnostic.code == "LST2022"),
             "{:?}",
             output.diagnostics
         );
@@ -7532,7 +7538,7 @@ mod tests {
             output
                 .diagnostics
                 .iter()
-                .any(|diagnostic| diagnostic.code == "PTH2021"),
+                .any(|diagnostic| diagnostic.code == "LST2021"),
             "{:?}",
             output.diagnostics
         );
@@ -7548,7 +7554,7 @@ mod tests {
         let count = output
             .diagnostics
             .iter()
-            .filter(|diagnostic| diagnostic.code == "PTH2023")
+            .filter(|diagnostic| diagnostic.code == "LST2023")
             .count();
         assert_eq!(count, 2, "{:?}", output.diagnostics);
     }
@@ -7562,7 +7568,7 @@ mod tests {
         let count = output
             .diagnostics
             .iter()
-            .filter(|diagnostic| diagnostic.code == "PTH3034")
+            .filter(|diagnostic| diagnostic.code == "LST3034")
             .count();
         assert_eq!(count, 2, "{:?}", output.diagnostics);
     }
@@ -7607,7 +7613,7 @@ mod tests {
             output
                 .diagnostics
                 .iter()
-                .any(|diagnostic| diagnostic.code == "PTH3034"),
+                .any(|diagnostic| diagnostic.code == "LST3034"),
             "{:?}",
             output.diagnostics
         );
@@ -7623,7 +7629,7 @@ mod tests {
             negative
                 .diagnostics
                 .iter()
-                .any(|diagnostic| diagnostic.code == "PTH3034"),
+                .any(|diagnostic| diagnostic.code == "LST3034"),
             "{:?}",
             negative.diagnostics
         );
@@ -7654,7 +7660,7 @@ mod tests {
             negative
                 .diagnostics
                 .iter()
-                .any(|diagnostic| diagnostic.code == "PTH3019"),
+                .any(|diagnostic| diagnostic.code == "LST3019"),
             "{:?}",
             negative.diagnostics
         );
@@ -7667,7 +7673,7 @@ mod tests {
             unknown
                 .diagnostics
                 .iter()
-                .any(|diagnostic| diagnostic.code == "PTH2027"),
+                .any(|diagnostic| diagnostic.code == "LST2027"),
             "{:?}",
             unknown.diagnostics
         );
@@ -7689,7 +7695,7 @@ mod tests {
             output
                 .diagnostics
                 .iter()
-                .any(|diagnostic| diagnostic.code == "PTH2028"),
+                .any(|diagnostic| diagnostic.code == "LST2028"),
             "{:?}",
             output.diagnostics
         );
@@ -7744,7 +7750,7 @@ mod tests {
             output
                 .diagnostics
                 .iter()
-                .any(|diagnostic| diagnostic.code == "PTH3010"
+                .any(|diagnostic| diagnostic.code == "LST3010"
                     && diagnostic
                         .message
                         .contains("cannot call variable 'x' of type i64")),
@@ -7764,7 +7770,7 @@ mod tests {
             output
                 .diagnostics
                 .iter()
-                .any(|diagnostic| diagnostic.code == "PTH3004"),
+                .any(|diagnostic| diagnostic.code == "LST3004"),
             "{:?}",
             output.diagnostics
         );
@@ -7791,7 +7797,7 @@ mod tests {
             output
                 .diagnostics
                 .iter()
-                .any(|diagnostic| diagnostic.code == "PTH3012"),
+                .any(|diagnostic| diagnostic.code == "LST3012"),
             "{:?}",
             output.diagnostics
         );
@@ -7838,7 +7844,7 @@ mod tests {
             output
                 .diagnostics
                 .iter()
-                .any(|diagnostic| diagnostic.code == "PTH2031"),
+                .any(|diagnostic| diagnostic.code == "LST2031"),
             "{:?}",
             output.diagnostics
         );
@@ -7909,7 +7915,7 @@ mod tests {
             mismatched
                 .diagnostics
                 .iter()
-                .any(|diagnostic| diagnostic.code == "PTH3004"),
+                .any(|diagnostic| diagnostic.code == "LST3004"),
             "{:?}",
             mismatched.diagnostics
         );
@@ -7933,7 +7939,7 @@ mod tests {
             incomplete
                 .diagnostics
                 .iter()
-                .any(|diagnostic| diagnostic.code == "PTH3029"),
+                .any(|diagnostic| diagnostic.code == "LST3029"),
             "{:?}",
             incomplete.diagnostics
         );
@@ -7951,7 +7957,7 @@ mod tests {
             inconsistent
                 .diagnostics
                 .iter()
-                .any(|diagnostic| diagnostic.code == "PTH3033"),
+                .any(|diagnostic| diagnostic.code == "LST3033"),
             "{:?}",
             inconsistent.diagnostics
         );
@@ -7977,7 +7983,7 @@ mod tests {
             incomplete
                 .diagnostics
                 .iter()
-                .any(|diagnostic| diagnostic.code == "PTH3029"),
+                .any(|diagnostic| diagnostic.code == "LST3029"),
             "{:?}",
             incomplete.diagnostics
         );
@@ -7996,7 +8002,7 @@ mod tests {
             !output
                 .diagnostics
                 .iter()
-                .any(|diagnostic| diagnostic.code == "PTH3028"),
+                .any(|diagnostic| diagnostic.code == "LST3028"),
             "{:?}",
             output.diagnostics
         );
@@ -8014,7 +8020,7 @@ mod tests {
             output
                 .diagnostics
                 .iter()
-                .any(|diagnostic| diagnostic.code == "PTH3032"),
+                .any(|diagnostic| diagnostic.code == "LST3032"),
             "{:?}",
             output.diagnostics
         );
@@ -8047,7 +8053,7 @@ mod tests {
             output
                 .diagnostics
                 .iter()
-                .any(|diagnostic| diagnostic.code == "PTH2026"),
+                .any(|diagnostic| diagnostic.code == "LST2026"),
             "{:?}",
             output.diagnostics
         );
@@ -8068,7 +8074,7 @@ mod tests {
             output
                 .diagnostics
                 .iter()
-                .any(|diagnostic| diagnostic.code == "PTH2025"),
+                .any(|diagnostic| diagnostic.code == "LST2025"),
             "{:?}",
             output.diagnostics
         );
@@ -8080,7 +8086,7 @@ mod tests {
             output
                 .diagnostics
                 .iter()
-                .any(|diagnostic| diagnostic.code == "PTH2018"),
+                .any(|diagnostic| diagnostic.code == "LST2018"),
             "{:?}",
             output.diagnostics
         );
@@ -8108,7 +8114,7 @@ mod tests {
             output
                 .diagnostics
                 .iter()
-                .any(|diagnostic| diagnostic.code == "PTH2042"),
+                .any(|diagnostic| diagnostic.code == "LST2042"),
             "{:?}",
             output.diagnostics
         );
@@ -8125,7 +8131,7 @@ mod tests {
             output
                 .diagnostics
                 .iter()
-                .any(|diagnostic| diagnostic.code == "PTH2043"),
+                .any(|diagnostic| diagnostic.code == "LST2043"),
             "{:?}",
             output.diagnostics
         );
@@ -8153,7 +8159,7 @@ mod tests {
             output
                 .diagnostics
                 .iter()
-                .any(|diagnostic| diagnostic.code == "PTH2041"),
+                .any(|diagnostic| diagnostic.code == "LST2041"),
             "{:?}",
             output.diagnostics
         );
@@ -8171,7 +8177,7 @@ mod tests {
             output
                 .diagnostics
                 .iter()
-                .any(|diagnostic| diagnostic.code == "PTH2039"),
+                .any(|diagnostic| diagnostic.code == "LST2039"),
             "{:?}",
             output.diagnostics
         );
@@ -8190,7 +8196,7 @@ mod tests {
             output
                 .diagnostics
                 .iter()
-                .any(|diagnostic| diagnostic.code == "PTH2038"),
+                .any(|diagnostic| diagnostic.code == "LST2038"),
             "{:?}",
             output.diagnostics
         );
@@ -8206,7 +8212,7 @@ mod tests {
             output
                 .diagnostics
                 .iter()
-                .any(|diagnostic| diagnostic.code == "PTH2034"),
+                .any(|diagnostic| diagnostic.code == "LST2034"),
             "{:?}",
             output.diagnostics
         );
@@ -8224,7 +8230,7 @@ mod tests {
             output
                 .diagnostics
                 .iter()
-                .any(|diagnostic| diagnostic.code == "PTH2040"),
+                .any(|diagnostic| diagnostic.code == "LST2040"),
             "{:?}",
             output.diagnostics
         );

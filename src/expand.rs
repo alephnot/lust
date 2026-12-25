@@ -97,14 +97,14 @@ impl Expander {
         let items = expression.as_list()?;
         if items.len() != 4 {
             self.diagnostics.push(
-                Diagnostic::error("PTH4001", "malformed defmacro", Some(expression.span))
+                Diagnostic::error("LST4001", "malformed defmacro", Some(expression.span))
                     .expected("(defmacro name (param ...) (quasiquote template))"),
             );
             return None;
         }
         let Some(name) = items[1].as_symbol().map(str::to_owned) else {
             self.diagnostics.push(Diagnostic::error(
-                "PTH4001",
+                "LST4001",
                 "macro name must be a symbol",
                 Some(items[1].span),
             ));
@@ -113,7 +113,7 @@ impl Expander {
         if is_reserved_form(&name) {
             self.diagnostics.push(
                 Diagnostic::error(
-                    "PTH4006",
+                    "LST4006",
                     format!("macro '{}' attempts to shadow a core form", name),
                     Some(items[1].span),
                 )
@@ -123,7 +123,7 @@ impl Expander {
         }
         if self.macros.contains_key(&name) {
             self.diagnostics.push(Diagnostic::error(
-                "PTH4002",
+                "LST4002",
                 format!("duplicate macro '{}'", name),
                 Some(items[1].span),
             ));
@@ -131,7 +131,7 @@ impl Expander {
         }
         let Some(param_exprs) = items[2].as_list() else {
             self.diagnostics.push(Diagnostic::error(
-                "PTH4001",
+                "LST4001",
                 "macro parameters must form a list",
                 Some(items[2].span),
             ));
@@ -142,7 +142,7 @@ impl Expander {
         for (index, parameter) in param_exprs.iter().enumerate() {
             let Some(parameter_name) = parameter.as_symbol() else {
                 self.diagnostics.push(Diagnostic::error(
-                    "PTH4001",
+                    "LST4001",
                     "macro parameter must be a symbol",
                     Some(parameter.span),
                 ));
@@ -151,7 +151,7 @@ impl Expander {
             if parameter_name == "..." {
                 if index != param_exprs.len() - 1 || index == 0 || rest_param.is_some() {
                     self.diagnostics.push(Diagnostic::error(
-                        "PTH4001",
+                        "LST4001",
                         "macro rest marker ... must appear once after the final parameter",
                         Some(parameter.span),
                     ));
@@ -164,7 +164,7 @@ impl Expander {
                     .any(|existing| existing == parameter_name)
                 {
                     self.diagnostics.push(Diagnostic::error(
-                        "PTH4001",
+                        "LST4001",
                         format!("duplicate macro parameter '{}'", parameter_name),
                         Some(parameter.span),
                     ));
@@ -193,7 +193,7 @@ impl Expander {
     fn expand_expr(&mut self, expression: &Expr, depth: usize) -> Expr {
         if depth > 64 {
             self.diagnostics.push(Diagnostic::error(
-                "PTH4004",
+                "LST4004",
                 "macro expansion exceeded 64 levels; this is probably recursive",
                 Some(expression.span),
             ));
@@ -258,7 +258,7 @@ impl Expander {
             };
             self.diagnostics.push(
                 Diagnostic::error(
-                    "PTH4003",
+                    "LST4003",
                     format!(
                         "macro arity mismatch: expected {}, received {}",
                         expectation,
@@ -288,14 +288,14 @@ impl Expander {
 fn parse_quasiquote_template(expression: &Expr) -> Result<Expr, Diagnostic> {
     let Some(items) = expression.as_list() else {
         return Err(Diagnostic::error(
-            "PTH4001",
+            "LST4001",
             "macro body must be (quasiquote template)",
             Some(expression.span),
         ));
     };
     if items.len() != 2 || !items[0].is_symbol("quasiquote") {
         return Err(Diagnostic::error(
-            "PTH4001",
+            "LST4001",
             "macro body must be exactly (quasiquote template)",
             Some(expression.span),
         )
@@ -324,7 +324,7 @@ fn instantiate_template(
             if items.first().is_some_and(|head| head.is_symbol("unquote")) {
                 if items.len() != 2 {
                     diagnostics.push(Diagnostic::error(
-                        "PTH4005",
+                        "LST4005",
                         "unquote requires exactly one parameter name",
                         Some(template.span),
                     ));
@@ -332,7 +332,7 @@ fn instantiate_template(
                 }
                 let Some(name) = items[1].as_symbol() else {
                     diagnostics.push(Diagnostic::error(
-                        "PTH4005",
+                        "LST4005",
                         "unquote currently accepts only a macro parameter name",
                         Some(items[1].span),
                     ));
@@ -342,7 +342,7 @@ fn instantiate_template(
                     Some(MacroValue::One(value)) => value.clone(),
                     Some(MacroValue::Many(_)) => {
                         diagnostics.push(Diagnostic::error(
-                            "PTH4005",
+                            "LST4005",
                             format!(
                                 "rest parameter '{}' must be used with unquote-splicing",
                                 name
@@ -353,7 +353,7 @@ fn instantiate_template(
                     }
                     None => {
                         diagnostics.push(Diagnostic::error(
-                            "PTH4005",
+                            "LST4005",
                             format!("unbound macro parameter '{}'", name),
                             Some(items[1].span),
                         ));
@@ -369,7 +369,7 @@ fn instantiate_template(
                     };
                     if list.len() != 2 {
                         diagnostics.push(Diagnostic::error(
-                            "PTH4005",
+                            "LST4005",
                             "unquote-splicing requires exactly one rest parameter",
                             Some(item.span),
                         ));
@@ -377,7 +377,7 @@ fn instantiate_template(
                     }
                     let Some(name) = list[1].as_symbol() else {
                         diagnostics.push(Diagnostic::error(
-                            "PTH4005",
+                            "LST4005",
                             "unquote-splicing currently accepts only a macro parameter name",
                             Some(list[1].span),
                         ));
@@ -386,12 +386,12 @@ fn instantiate_template(
                     match bindings.get(name) {
                         Some(MacroValue::Many(values)) => output.extend(values.iter().cloned()),
                         Some(MacroValue::One(_)) => diagnostics.push(Diagnostic::error(
-                            "PTH4005",
+                            "LST4005",
                             format!("fixed parameter '{}' cannot be spliced", name),
                             Some(list[1].span),
                         )),
                         None => diagnostics.push(Diagnostic::error(
-                            "PTH4005",
+                            "LST4005",
                             format!("unbound macro rest parameter '{}'", name),
                             Some(list[1].span),
                         )),
@@ -469,7 +469,7 @@ mod tests {
     use crate::source::SourceFile;
 
     fn expand(source: &str) -> ExpandOutput {
-        let source = SourceFile::new("test.pth", source);
+        let source = SourceFile::new("test.lust", source);
         let parsed = parse_source(&source);
         assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
         expand_program(&parsed.expressions)
@@ -501,7 +501,7 @@ mod tests {
             output
                 .diagnostics
                 .iter()
-                .any(|diagnostic| diagnostic.code == "PTH4003")
+                .any(|diagnostic| diagnostic.code == "LST4003")
         );
     }
     #[test]

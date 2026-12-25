@@ -3,12 +3,12 @@ use std::fs;
 use std::path::Path;
 use std::process::{Command, Output};
 
-fn run_pth(args: &[&str], cwd: &Path) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_parenthium"))
+fn run_lust(args: &[&str], cwd: &Path) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_lust"))
         .args(args)
         .current_dir(cwd)
         .output()
-        .expect("pth executable runs")
+        .expect("lust executable runs")
 }
 
 fn write(path: &Path, text: &str) {
@@ -27,9 +27,9 @@ fn json_stdout(output: &Output) -> Value {
 #[test]
 fn builds_and_runs_hello() {
     let temp = tempfile::tempdir().unwrap();
-    let source = temp.path().join("hello.pth");
+    let source = temp.path().join("hello.lust");
     write(&source, "(defn main () unit\n  (println \"hello\"))\n");
-    let output = run_pth(&["run", source.to_str().unwrap(), "--json"], temp.path());
+    let output = run_lust(&["run", source.to_str().unwrap(), "--json"], temp.path());
     let json = json_stdout(&output);
     assert!(
         output.status.success(),
@@ -43,12 +43,12 @@ fn builds_and_runs_hello() {
 #[test]
 fn prelude_macros_expand_and_execute() {
     let temp = tempfile::tempdir().unwrap();
-    let source = temp.path().join("macros.pth");
+    let source = temp.path().join("macros.lust");
     write(
         &source,
         "(defn main () unit\n  (when true (println \"when\"))\n  (unless false (println \"unless\")))\n",
     );
-    let output = run_pth(&["run", source.to_str().unwrap(), "--json"], temp.path());
+    let output = run_lust(&["run", source.to_str().unwrap(), "--json"], temp.path());
     let json = json_stdout(&output);
     assert!(
         output.status.success(),
@@ -61,12 +61,12 @@ fn prelude_macros_expand_and_execute() {
 #[test]
 fn ownership_error_is_structured_and_remapped() {
     let temp = tempfile::tempdir().unwrap();
-    let source = temp.path().join("bad.pth");
+    let source = temp.path().join("bad.lust");
     write(
         &source,
         "(defn consume ((xs (vec i64))) unit\n  pass)\n\n(defn main () unit\n  (let ((values (vec i64) (vector i64 1 2 3)))\n    (consume values)\n    (consume values)))\n",
     );
-    let output = run_pth(&["check", source.to_str().unwrap(), "--json"], temp.path());
+    let output = run_lust(&["check", source.to_str().unwrap(), "--json"], temp.path());
     assert!(!output.status.success());
     let json = json_stdout(&output);
     assert_eq!(json["ok"], false);
@@ -89,12 +89,12 @@ fn ownership_error_is_structured_and_remapped() {
 #[test]
 fn inspect_reports_resolved_call_graph_facts() {
     let temp = tempfile::tempdir().unwrap();
-    let source = temp.path().join("fib.pth");
+    let source = temp.path().join("fib.lust");
     write(
         &source,
         "(defn fib ((n i64)) i64\n  (if (< n 2)\n    n\n    (+ (fib (- n 1)) (fib (- n 2)))))\n\n(defn main () unit\n  (println (fib 4)))\n",
     );
-    let output = run_pth(
+    let output = run_lust(
         &["inspect", source.to_str().unwrap(), "--json"],
         temp.path(),
     );
@@ -125,9 +125,9 @@ fn inspect_reports_resolved_call_graph_facts() {
 #[test]
 fn mechanical_parser_fix_merges_nested_missing_delimiters() {
     let temp = tempfile::tempdir().unwrap();
-    let source = temp.path().join("broken.pth");
+    let source = temp.path().join("broken.lust");
     write(&source, "(defn main () unit\n  (println \"x\"\n");
-    let output = run_pth(
+    let output = run_lust(
         &["fix", source.to_str().unwrap(), "--dry-run", "--json"],
         temp.path(),
     );
@@ -146,12 +146,12 @@ fn mechanical_parser_fix_merges_nested_missing_delimiters() {
 #[test]
 fn reviewed_backend_fixes_are_translated_to_surface_syntax_and_verified() {
     let temp = tempfile::tempdir().unwrap();
-    let source = temp.path().join("ownership.pth");
+    let source = temp.path().join("ownership.lust");
     write(
         &source,
         "(defn consume ((xs (vec i64))) unit\n  pass)\n\n(defn main () unit\n  (let ((values (vec i64) (vector i64 1 2 3)))\n    (consume values)\n    (consume values)))\n",
     );
-    let output = run_pth(
+    let output = run_lust(
         &[
             "fix",
             source.to_str().unwrap(),
@@ -171,7 +171,7 @@ fn reviewed_backend_fixes_are_translated_to_surface_syntax_and_verified() {
     assert!(repaired.contains("((_xs (vec i64)))"), "{repaired}");
     assert!(repaired.contains("(consume (clone values))"), "{repaired}");
 
-    let verify = run_pth(&["check", source.to_str().unwrap(), "--json"], temp.path());
+    let verify = run_lust(&["check", source.to_str().unwrap(), "--json"], temp.path());
     let verify_json = json_stdout(&verify);
     assert_eq!(verify_json["ok"], true);
 }
@@ -179,12 +179,12 @@ fn reviewed_backend_fixes_are_translated_to_surface_syntax_and_verified() {
 #[test]
 fn enums_construct_match_and_run() {
     let temp = tempfile::tempdir().unwrap();
-    let source = temp.path().join("enums.pth");
+    let source = temp.path().join("enums.lust");
     write(
         &source,
         "(defenum Maybe\n  (None)\n  (Some i64))\n\n(defn unwrap-or ((value Maybe) (default i64)) i64\n  (match value\n    ((Some x) x)\n    ((None) default)))\n\n(defn main () unit\n  (println (unwrap-or (make Maybe (Some 41)) 0))\n  (println (unwrap-or (make Maybe (None)) 7)))\n",
     );
-    let output = run_pth(&["run", source.to_str().unwrap(), "--json"], temp.path());
+    let output = run_lust(&["run", source.to_str().unwrap(), "--json"], temp.path());
     let json = json_stdout(&output);
     assert!(
         output.status.success(),
@@ -197,12 +197,12 @@ fn enums_construct_match_and_run() {
 #[test]
 fn non_exhaustive_match_is_a_frontend_diagnostic() {
     let temp = tempfile::tempdir().unwrap();
-    let source = temp.path().join("bad-match.pth");
+    let source = temp.path().join("bad-match.lust");
     write(
         &source,
         "(defenum Maybe\n  (None)\n  (Some i64))\n\n(defn f ((value Maybe)) i64\n  (match value\n    ((Some x) x)))\n\n(defn main () unit pass)\n",
     );
-    let output = run_pth(&["check", source.to_str().unwrap(), "--json"], temp.path());
+    let output = run_lust(&["check", source.to_str().unwrap(), "--json"], temp.path());
     assert!(!output.status.success());
     let json = json_stdout(&output);
     assert!(
@@ -211,7 +211,7 @@ fn non_exhaustive_match_is_a_frontend_diagnostic() {
             .unwrap()
             .iter()
             .any(|diagnostic| {
-                diagnostic["code"] == "PTH3029"
+                diagnostic["code"] == "LST3029"
                     && diagnostic["message"].as_str().unwrap().contains("None")
             })
     );
@@ -220,12 +220,12 @@ fn non_exhaustive_match_is_a_frontend_diagnostic() {
 #[test]
 fn formatter_preserves_supported_comments_and_rewrites_canonical_layout() {
     let temp = tempfile::tempdir().unwrap();
-    let source = temp.path().join("comments.pth");
+    let source = temp.path().join("comments.lust");
     write(
         &source,
         "; module docs\n(defn main () unit (println \"hi\")) ; trailing\n\n; footer\n",
     );
-    let output = run_pth(
+    let output = run_lust(
         &["fmt", source.to_str().unwrap(), "--write", "--json"],
         temp.path(),
     );
@@ -238,7 +238,7 @@ fn formatter_preserves_supported_comments_and_rewrites_canonical_layout() {
         fs::read_to_string(&source).unwrap(),
         "; module docs\n(defn main () unit\n  (println \"hi\"))  ; trailing\n\n; footer\n"
     );
-    let check = run_pth(&["fmt", source.to_str().unwrap(), "--json"], temp.path());
+    let check = run_lust(&["fmt", source.to_str().unwrap(), "--json"], temp.path());
     assert!(
         check.status.success(),
         "{}",
@@ -249,12 +249,12 @@ fn formatter_preserves_supported_comments_and_rewrites_canonical_layout() {
 #[test]
 fn mutable_places_and_for_loops_run() {
     let temp = tempfile::tempdir().unwrap();
-    let source = temp.path().join("places.pth");
+    let source = temp.path().join("places.lust");
     write(
         &source,
         "(defstruct Counter\n  (count i64)\n  (values (vec i64)))\n\n(defn bump ((counter (mutref Counter))) unit\n  (set! (field counter count) (+ (field counter count) 1)))\n\n(defn main () unit\n  (let ((mut counter Counter (make Counter (count 0) (values (vector i64 1 2 3)))))\n    (bump (mutref counter))\n    (set! (at (field counter values) 0) 9)\n    (push! (field counter values) 4)\n    (println (field counter count))\n    (println (at (field counter values) 0))\n    (for ((value (mutref i64)) (mutref (field counter values)))\n      (set! (deref value) (+ (deref value) 10)))\n    (let ((mut total i64 0))\n      (for ((value (ref i64)) (ref (field counter values)))\n        (set! total (+ total (deref value))))\n      (println total))))\n",
     );
-    let output = run_pth(&["run", source.to_str().unwrap(), "--json"], temp.path());
+    let output = run_lust(&["run", source.to_str().unwrap(), "--json"], temp.path());
     let json = json_stdout(&output);
     assert!(
         output.status.success(),
@@ -267,12 +267,12 @@ fn mutable_places_and_for_loops_run() {
 #[test]
 fn inspect_reports_for_bindings_and_nested_writes() {
     let temp = tempfile::tempdir().unwrap();
-    let source = temp.path().join("inspect-places.pth");
+    let source = temp.path().join("inspect-places.lust");
     write(
         &source,
         "(defn main () unit\n  (let ((mut xs (vec i64) (vector i64 1)))\n    (for ((x (ref i64)) (ref xs))\n      (println (deref x)))\n    (set! (at xs 0) 2)))\n",
     );
-    let output = run_pth(
+    let output = run_lust(
         &["inspect", source.to_str().unwrap(), "--json"],
         temp.path(),
     );
@@ -307,12 +307,12 @@ fn inspect_reports_for_bindings_and_nested_writes() {
 #[test]
 fn matches_through_references_without_moving() {
     let temp = tempfile::tempdir().unwrap();
-    let source = temp.path().join("refmatch.pth");
+    let source = temp.path().join("refmatch.lust");
     write(
         &source,
         "(defenum Maybe\n  (None)\n  (Some i64))\n\n(defn read-or ((value (ref Maybe)) (default i64)) i64\n  (match value\n    ((Some x) (deref x))\n    ((None) default)))\n\n(defn increment ((value (mutref Maybe))) unit\n  (match value\n    ((Some x) (set! (deref x) (+ (deref x) 1)))\n    ((None) pass)))\n\n(defn main () unit\n  (let ((mut value Maybe (make Maybe (Some 41))))\n    (println (read-or (ref value) 0))\n    (increment (mutref value))\n    (println (read-or (ref value) 0))))\n",
     );
-    let output = run_pth(&["run", source.to_str().unwrap(), "--json"], temp.path());
+    let output = run_lust(&["run", source.to_str().unwrap(), "--json"], temp.path());
     let json = json_stdout(&output);
     assert!(
         output.status.success(),
@@ -325,12 +325,12 @@ fn matches_through_references_without_moving() {
 #[test]
 fn nested_patterns_execute_and_mutate_through_references() {
     let temp = tempfile::tempdir().unwrap();
-    let source = temp.path().join("patterns.pth");
+    let source = temp.path().join("patterns.lust");
     write(
         &source,
         "(defenum Maybe\n  (None)\n  (Some i64))\n\n(defenum Response\n  (Empty)\n  (Single Maybe)\n  (Pair Maybe Maybe))\n\n(defn score ((response Response)) i64\n  (match response\n    ((Empty) -1)\n    ((Single (Some x)) x)\n    ((Single (None)) 0)\n    ((Pair (Some x) (Some y)) (+ x y))\n    ((Pair _ _) 9)))\n\n(defn increment ((response (mutref Response))) unit\n  (match response\n    ((Single (Some x)) (set! (deref x) (+ (deref x) 1)))\n    ((Single (None)) pass)\n    ((Pair _ _) pass)\n    ((Empty) pass)))\n\n(defn main () unit\n  (println (score (make Response (Empty))))\n  (let ((mut response Response (make Response (Single (make Maybe (Some 4))))))\n    (increment (mutref response))\n    (println (score response)))\n  (println (score (make Response (Pair (make Maybe (Some 2)) (make Maybe (Some 3))))))\n  (println (score (make Response (Pair (make Maybe (None)) (make Maybe (Some 3)))))))\n",
     );
-    let output = run_pth(&["run", source.to_str().unwrap(), "--json"], temp.path());
+    let output = run_lust(&["run", source.to_str().unwrap(), "--json"], temp.path());
     let json = json_stdout(&output);
     assert!(
         output.status.success(),
@@ -343,12 +343,12 @@ fn nested_patterns_execute_and_mutate_through_references() {
 #[test]
 fn incomplete_nested_pattern_coverage_is_a_frontend_diagnostic() {
     let temp = tempfile::tempdir().unwrap();
-    let source = temp.path().join("bad-nested-match.pth");
+    let source = temp.path().join("bad-nested-match.lust");
     write(
         &source,
         "(defenum Maybe\n  (None)\n  (Some i64))\n\n(defenum Response\n  (Empty)\n  (Single Maybe))\n\n(defn score ((response Response)) i64\n  (match response\n    ((Empty) -1)\n    ((Single (Some x)) x)))\n\n(defn main () unit pass)\n",
     );
-    let output = run_pth(&["check", source.to_str().unwrap(), "--json"], temp.path());
+    let output = run_lust(&["check", source.to_str().unwrap(), "--json"], temp.path());
     assert!(!output.status.success());
     let json = json_stdout(&output);
     assert!(
@@ -357,7 +357,7 @@ fn incomplete_nested_pattern_coverage_is_a_frontend_diagnostic() {
             .unwrap()
             .iter()
             .any(|diagnostic| {
-                diagnostic["code"] == "PTH3029"
+                diagnostic["code"] == "LST3029"
                     && diagnostic["message"]
                         .as_str()
                         .unwrap()
@@ -369,12 +369,12 @@ fn incomplete_nested_pattern_coverage_is_a_frontend_diagnostic() {
 #[test]
 fn inspect_reports_nested_match_binding_reference_types() {
     let temp = tempfile::tempdir().unwrap();
-    let source = temp.path().join("inspect-nested.pth");
+    let source = temp.path().join("inspect-nested.lust");
     write(
         &source,
         "(defenum Maybe\n  (None)\n  (Some i64))\n\n(defenum Response\n  (Empty)\n  (Single Maybe))\n\n(defn f ((response (ref Response))) i64\n  (match response\n    ((Single (Some x)) (deref x))\n    ((Single (None)) 0)\n    ((Empty) -1)))\n\n(defn main () unit pass)\n",
     );
-    let output = run_pth(
+    let output = run_lust(
         &["inspect", source.to_str().unwrap(), "--json"],
         temp.path(),
     );
@@ -402,12 +402,12 @@ fn inspect_reports_nested_match_binding_reference_types() {
 #[test]
 fn generics_execute_and_infer_numeric_types() {
     let temp = tempfile::tempdir().unwrap();
-    let source = temp.path().join("generics.pth");
+    let source = temp.path().join("generics.lust");
     write(
         &source,
         "(defstruct (Pair2 A B)\n  (first A)\n  (second B))\n\n(defenum (Maybe T)\n  (None)\n  (Some T))\n\n(defn make-pair (A B) ((a A) (b B)) (Pair2 A B)\n  (make (Pair2 A B) (first a) (second b)))\n\n(defn second-of (A B) ((pair (Pair2 A B))) B\n  (field pair second))\n\n(defn unwrap-or (T) ((value (Maybe T)) (default T)) T\n  (match value\n    ((Some x) x)\n    ((None) default)))\n\n(defn identity (T) ((x T)) T\n  x)\n\n(defn main () unit\n  (println (second-of (make-pair 1 \"x\")))\n  (println (unwrap-or (make (Maybe i64) (Some 9)) 3))\n  (println (unwrap-or (make (Maybe i64) (None)) 3))\n  (let ((small u8 (identity 4)))\n    (println small)))\n",
     );
-    let output = run_pth(&["run", source.to_str().unwrap(), "--json"], temp.path());
+    let output = run_lust(&["run", source.to_str().unwrap(), "--json"], temp.path());
     let json = json_stdout(&output);
     assert!(
         output.status.success(),
@@ -420,12 +420,12 @@ fn generics_execute_and_infer_numeric_types() {
 #[test]
 fn generic_inference_conflicts_are_frontend_diagnostics() {
     let temp = tempfile::tempdir().unwrap();
-    let source = temp.path().join("bad-generics.pth");
+    let source = temp.path().join("bad-generics.lust");
     write(
         &source,
         "(defn same (T) ((x T) (y T)) T\n  x)\n\n(defn main () unit\n  (println (same 1 true)))\n",
     );
-    let output = run_pth(&["check", source.to_str().unwrap(), "--json"], temp.path());
+    let output = run_lust(&["check", source.to_str().unwrap(), "--json"], temp.path());
     assert!(!output.status.success());
     let json = json_stdout(&output);
     assert!(
@@ -433,7 +433,7 @@ fn generic_inference_conflicts_are_frontend_diagnostics() {
             .as_array()
             .unwrap()
             .iter()
-            .any(|diagnostic| diagnostic["code"] == "PTH3033"),
+            .any(|diagnostic| diagnostic["code"] == "LST3033"),
         "{}",
         json["diagnostics"]
     );
@@ -442,12 +442,12 @@ fn generic_inference_conflicts_are_frontend_diagnostics() {
 #[test]
 fn inspect_reports_generic_signatures_and_instantiated_types() {
     let temp = tempfile::tempdir().unwrap();
-    let source = temp.path().join("inspect-generics.pth");
+    let source = temp.path().join("inspect-generics.lust");
     write(
         &source,
         "(defstruct (Box T)\n  (value T))\n\n(defn identity (T) ((x T)) T\n  x)\n\n(defn main () unit\n  (let ((box (Box i64) (make (Box i64) (value 1))))\n    (println (identity (field box value)))))\n",
     );
-    let output = run_pth(
+    let output = run_lust(
         &["inspect", source.to_str().unwrap(), "--json"],
         temp.path(),
     );
@@ -489,7 +489,7 @@ fn inspect_reports_generic_signatures_and_instantiated_types() {
 #[test]
 fn patch_cli_renames_and_verifies() {
     let temp = tempfile::tempdir().unwrap();
-    let source = temp.path().join("patch.pth");
+    let source = temp.path().join("patch.lust");
     write(
         &source,
         "(defn helper ((x i64)) i64 (+ x 1))\n\n(defn main () unit\n  (println (helper 2)))\n",
@@ -497,7 +497,7 @@ fn patch_cli_renames_and_verifies() {
     let patch = r#"{"schemaVersion": 1, "operations": [
         {"op": "rename", "id": "function/helper", "newName": "assist"}
     ]}"#;
-    let mut child = Command::new(env!("CARGO_BIN_EXE_parenthium"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_lust"))
         .args(["patch", source.to_str().unwrap(), "--json"])
         .current_dir(temp.path())
         .stdin(std::process::Stdio::piped())
@@ -532,13 +532,13 @@ fn patch_cli_renames_and_verifies() {
 #[test]
 fn patch_cli_dry_run_does_not_write() {
     let temp = tempfile::tempdir().unwrap();
-    let source = temp.path().join("dry.pth");
+    let source = temp.path().join("dry.lust");
     let original = "(defn main () unit\n  (println 1))\n";
     write(&source, original);
     let patch = r#"{"schemaVersion": 1, "operations": [
         {"op": "insert-definition", "text": "(defn extra () unit pass)"}
     ]}"#;
-    let mut child = Command::new(env!("CARGO_BIN_EXE_parenthium"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_lust"))
         .args(["patch", source.to_str().unwrap(), "--dry-run", "--json"])
         .current_dir(temp.path())
         .stdin(std::process::Stdio::piped())
@@ -568,12 +568,12 @@ fn patch_cli_dry_run_does_not_write() {
 #[test]
 fn patch_cli_rejects_stale_base_hash() {
     let temp = tempfile::tempdir().unwrap();
-    let source = temp.path().join("stale.pth");
+    let source = temp.path().join("stale.lust");
     write(&source, "(defn main () unit pass)\n");
     let patch = r#"{"schemaVersion": 1, "baseSha256": "0000", "operations": [
         {"op": "delete", "span": {"startByte": 0, "endByte": 1}}
     ]}"#;
-    let mut child = Command::new(env!("CARGO_BIN_EXE_parenthium"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_lust"))
         .args(["patch", source.to_str().unwrap(), "--json"])
         .current_dir(temp.path())
         .stdin(std::process::Stdio::piped())
@@ -595,7 +595,7 @@ fn patch_cli_rejects_stale_base_hash() {
             .as_array()
             .unwrap()
             .iter()
-            .any(|diagnostic| diagnostic["code"] == "PTH8002")
+            .any(|diagnostic| diagnostic["code"] == "LST8002")
     );
 }
 
@@ -604,12 +604,12 @@ fn patch_cli_rejects_stale_base_hash() {
 #[test]
 fn mcp_session_serves_compiler_tools() {
     let temp = tempfile::tempdir().unwrap();
-    let source = temp.path().join("mcp.pth");
+    let source = temp.path().join("mcp.lust");
     write(
         &source,
         "(defn helper ((x i64)) i64 (+ x 1))\n\n(defn main () unit\n  (println (helper 2)))\n",
     );
-    let mut child = Command::new(env!("CARGO_BIN_EXE_parenthium"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_lust"))
         .arg("mcp")
         .current_dir(temp.path())
         .stdin(std::process::Stdio::piped())
@@ -655,7 +655,7 @@ fn mcp_session_serves_compiler_tools() {
     let initialize = &responses[0];
     assert_eq!(initialize["id"], 1);
     assert_eq!(initialize["result"]["protocolVersion"], "2025-06-18");
-    assert_eq!(initialize["result"]["serverInfo"]["name"], "parenthium");
+    assert_eq!(initialize["result"]["serverInfo"]["name"], "lust");
 
     let tools = &responses[1];
     let names: Vec<&str> = tools["result"]["tools"]
@@ -692,9 +692,9 @@ fn mcp_session_serves_compiler_tools() {
 #[test]
 fn mcp_reports_tool_errors_inside_results() {
     let temp = tempfile::tempdir().unwrap();
-    let source = temp.path().join("broken.pth");
+    let source = temp.path().join("broken.lust");
     write(&source, "(defn main () unit\n  (undefined-fn))\n");
-    let mut child = Command::new(env!("CARGO_BIN_EXE_parenthium"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_lust"))
         .arg("mcp")
         .current_dir(temp.path())
         .stdin(std::process::Stdio::piped())
@@ -729,26 +729,26 @@ fn mcp_reports_tool_errors_inside_results() {
             .as_array()
             .unwrap()
             .iter()
-            .any(|diagnostic| diagnostic["code"] == "PTH3002")
+            .any(|diagnostic| diagnostic["code"] == "LST3002")
     );
 }
 
 #[test]
 fn expansion_provenance_appears_in_diagnostics_json() {
     let temp = tempfile::tempdir().unwrap();
-    let source = temp.path().join("prov.pth");
+    let source = temp.path().join("prov.lust");
     write(
         &source,
         "(defmacro twice (body)\n  (quasiquote (do (unquote body) (unquote body))))\n\n(defn main () unit\n  (twice (println (undefined-fn 1))))\n",
     );
-    let output = run_pth(&["check", source.to_str().unwrap(), "--json"], temp.path());
+    let output = run_lust(&["check", source.to_str().unwrap(), "--json"], temp.path());
     assert!(!output.status.success());
     let json = json_stdout(&output);
     let diagnostics = json["diagnostics"].as_array().unwrap();
     // Duplicated substitution produces exactly one diagnostic.
     let type_errors: Vec<_> = diagnostics
         .iter()
-        .filter(|diagnostic| diagnostic["code"] == "PTH3002")
+        .filter(|diagnostic| diagnostic["code"] == "LST3002")
         .collect();
     assert_eq!(type_errors.len(), 1, "{}", json["diagnostics"]);
     let diagnostic = type_errors[0];
@@ -768,19 +768,19 @@ fn expansion_provenance_appears_in_diagnostics_json() {
 #[test]
 fn user_template_errors_point_into_defmacro_with_invocation_note() {
     let temp = tempfile::tempdir().unwrap();
-    let source = temp.path().join("template-err.pth");
+    let source = temp.path().join("template-err.lust");
     write(
         &source,
         "(defmacro bad (body)\n  (quasiquote (+ (unquote body) \"text\")))\n\n(defn main () unit\n  (println (bad 3)))\n",
     );
-    let output = run_pth(&["check", source.to_str().unwrap(), "--json"], temp.path());
+    let output = run_lust(&["check", source.to_str().unwrap(), "--json"], temp.path());
     assert!(!output.status.success());
     let json = json_stdout(&output);
     let diagnostic = json["diagnostics"]
         .as_array()
         .unwrap()
         .iter()
-        .find(|diagnostic| diagnostic["code"] == "PTH3004")
+        .find(|diagnostic| diagnostic["code"] == "LST3004")
         .expect("type error diagnostic");
     let span = &diagnostic["span"];
     let text = fs::read_to_string(&source).unwrap();
@@ -796,9 +796,9 @@ fn user_template_errors_point_into_defmacro_with_invocation_note() {
 #[test]
 fn prelude_template_errors_point_at_invocation_not_synthetic_spans() {
     let temp = tempfile::tempdir().unwrap();
-    let source = temp.path().join("prelude.pth");
+    let source = temp.path().join("prelude.lust");
     write(&source, "(defn main () unit\n  (when true 1))\n");
-    let output = run_pth(&["check", source.to_str().unwrap(), "--json"], temp.path());
+    let output = run_lust(&["check", source.to_str().unwrap(), "--json"], temp.path());
     assert!(!output.status.success());
     let json = json_stdout(&output);
     let text = fs::read_to_string(&source).unwrap();
@@ -819,8 +819,8 @@ fn prelude_template_errors_point_at_invocation_not_synthetic_spans() {
 // ---------------------------------------------------------------------------
 
 fn write_module_project(dir: &Path, geometry: &str, main: &str) -> std::path::PathBuf {
-    write(&dir.join("geometry.pth"), geometry);
-    let main_path = dir.join("main.pth");
+    write(&dir.join("geometry.lust"), geometry);
+    let main_path = dir.join("main.lust");
     write(&main_path, main);
     main_path
 }
@@ -833,7 +833,7 @@ fn module_project_compiles_and_runs() {
         "(defstruct pub Point (x f64) (y f64))\n\n(defn pub distance-from-origin ((p Point)) f64\n  (+ (* (field p x) (field p x)) (* (field p y) (field p y))))\n",
         "(mod geometry)\n\n(defn main () unit\n  (let ((origin geometry/Point (make geometry/Point (x 3.0) (y 4.0))))\n    (println (geometry/distance-from-origin origin))))\n",
     );
-    let output = run_pth(&["run", main.to_str().unwrap(), "--json"], temp.path());
+    let output = run_lust(&["run", main.to_str().unwrap(), "--json"], temp.path());
     let json = json_stdout(&output);
     assert!(
         output.status.success(),
@@ -851,7 +851,7 @@ fn module_generic_enums_work_across_files() {
         "(defenum pub (Maybe T)\n  (None)\n  (Some T))\n\n(defn pub unwrap-or (T) ((value (Maybe T)) (default T)) T\n  (match value\n    ((Some x) x)\n    ((None) default)))\n",
         "(mod geometry)\n\n(defn main () unit\n  (println (geometry/unwrap-or (make (geometry/Maybe i64) (Some 9)) 3))\n  (println (geometry/unwrap-or (make (geometry/Maybe i64) (None)) 3)))\n",
     );
-    let output = run_pth(&["run", main.to_str().unwrap(), "--json"], temp.path());
+    let output = run_lust(&["run", main.to_str().unwrap(), "--json"], temp.path());
     let json = json_stdout(&output);
     assert!(
         output.status.success(),
@@ -869,17 +869,17 @@ fn module_privacy_is_enforced_at_reference_sites() {
         "(defn private-fn ((x i64)) i64 (+ x 1))\n",
         "(mod geometry)\n\n(defn main () unit\n  (println (geometry/private-fn 1)))\n",
     );
-    let output = run_pth(&["check", main.to_str().unwrap(), "--json"], temp.path());
+    let output = run_lust(&["check", main.to_str().unwrap(), "--json"], temp.path());
     let json = json_stdout(&output);
     assert_eq!(json["ok"], false);
     let diagnostic = &json["diagnostics"][0];
-    assert_eq!(diagnostic["code"], "PTH6008");
+    assert_eq!(diagnostic["code"], "LST6008");
     // The error belongs to the importing file, at the reference site.
     assert!(
         diagnostic["span"]["path"]
             .as_str()
             .unwrap()
-            .ends_with("main.pth")
+            .ends_with("main.lust")
     );
 }
 
@@ -887,15 +887,15 @@ fn module_privacy_is_enforced_at_reference_sites() {
 fn undeclared_module_reference_is_rejected() {
     let temp = tempfile::tempdir().unwrap();
     write(
-        &temp.path().join("other.pth"),
+        &temp.path().join("other.lust"),
         "(defn pub other-fn ((x i64)) i64 x)\n",
     );
-    let main_path = temp.path().join("main.pth");
+    let main_path = temp.path().join("main.lust");
     write(
         &main_path,
         "(defn main () unit\n  (println (other/other-fn 1)))\n",
     );
-    let output = run_pth(
+    let output = run_lust(
         &["check", main_path.to_str().unwrap(), "--json"],
         temp.path(),
     );
@@ -906,8 +906,8 @@ fn undeclared_module_reference_is_rejected() {
             .as_array()
             .unwrap()
             .iter()
-            .any(|d| d["code"] == "PTH6007"),
-        "expected PTH6007: {}",
+            .any(|d| d["code"] == "LST6007"),
+        "expected LST6007: {}",
         serde_json::to_string_pretty(&json["diagnostics"]).unwrap()
     );
 }
@@ -920,7 +920,7 @@ fn module_errors_render_against_their_own_file() {
         "(defn pub broken ((x i64)) i64\n  (+ x \"not-a-number\"))\n",
         "(mod geometry)\n\n(defn main () unit\n  (println (geometry/broken 1)))\n",
     );
-    let output = run_pth(&["check", main.to_str().unwrap(), "--json"], temp.path());
+    let output = run_lust(&["check", main.to_str().unwrap(), "--json"], temp.path());
     let json = json_stdout(&output);
     assert_eq!(json["ok"], false);
     let diagnostic = json["diagnostics"]
@@ -933,15 +933,15 @@ fn module_errors_render_against_their_own_file() {
         diagnostic["span"]["path"]
             .as_str()
             .unwrap()
-            .ends_with("geometry.pth"),
-        "error must attribute geometry.pth: {}",
+            .ends_with("geometry.lust"),
+        "error must attribute geometry.lust: {}",
         serde_json::to_string_pretty(diagnostic).unwrap()
     );
     // And human rendering must show the module file's source line.
-    let human = run_pth(&["check", main.to_str().unwrap()], temp.path());
+    let human = run_lust(&["check", main.to_str().unwrap()], temp.path());
     let stderr = String::from_utf8_lossy(&human.stderr);
     assert!(
-        stderr.contains("geometry.pth") && stderr.contains("\"not-a-number\""),
+        stderr.contains("geometry.lust") && stderr.contains("\"not-a-number\""),
         "human output renders the module file: {}",
         stderr
     );
@@ -951,7 +951,7 @@ fn module_errors_render_against_their_own_file() {
 fn circular_module_imports_are_tolerated() {
     let temp = tempfile::tempdir().unwrap();
     write(
-        &temp.path().join("util.pth"),
+        &temp.path().join("util.lust"),
         "(mod geometry)\n\n(defn pub util-fn ((x i64)) i64\n  (+ x 1))\n",
     );
     let main = write_module_project(
@@ -959,7 +959,7 @@ fn circular_module_imports_are_tolerated() {
         "(mod util)\n\n(defn pub use-util ((x i64)) i64\n  (util/util-fn x))\n",
         "(mod geometry)\n\n(defn main () unit\n  (println (geometry/use-util 41)))\n",
     );
-    let output = run_pth(&["run", main.to_str().unwrap(), "--json"], temp.path());
+    let output = run_lust(&["run", main.to_str().unwrap(), "--json"], temp.path());
     let json = json_stdout(&output);
     assert!(
         output.status.success(),
@@ -972,9 +972,9 @@ fn circular_module_imports_are_tolerated() {
 #[test]
 fn missing_module_file_reports_declaration_site() {
     let temp = tempfile::tempdir().unwrap();
-    let main_path = temp.path().join("main.pth");
+    let main_path = temp.path().join("main.lust");
     write(&main_path, "(mod missing)\n\n(defn main () unit pass)\n");
-    let output = run_pth(
+    let output = run_lust(
         &["check", main_path.to_str().unwrap(), "--json"],
         temp.path(),
     );
@@ -985,8 +985,8 @@ fn missing_module_file_reports_declaration_site() {
             .as_array()
             .unwrap()
             .iter()
-            .any(|d| d["code"] == "PTH6001"),
-        "expected PTH6001: {}",
+            .any(|d| d["code"] == "LST6001"),
+        "expected LST6001: {}",
         serde_json::to_string_pretty(&json["diagnostics"]).unwrap()
     );
 }
@@ -999,7 +999,7 @@ fn inspect_ids_are_qualified_across_modules() {
         "(defstruct pub Point (x f64) (y f64))\n",
         "(mod geometry)\n\n(defn main () unit\n  (let ((p geometry/Point (make geometry/Point (x 1.0) (y 2.0))))\n    (println (field p x))))\n",
     );
-    let output = run_pth(&["inspect", main.to_str().unwrap(), "--json"], temp.path());
+    let output = run_lust(&["inspect", main.to_str().unwrap(), "--json"], temp.path());
     let json = json_stdout(&output);
     let ids: Vec<&str> = json["definitions"]
         .as_array()
@@ -1013,8 +1013,8 @@ fn inspect_ids_are_qualified_across_modules() {
         "ids: {:?}",
         ids
     );
-    // References carry per-file attribution: the type reference in main.pth
-    // points at main.pth even though its target lives in geometry.
+    // References carry per-file attribution: the type reference in main.lust
+    // points at main.lust even though its target lives in geometry.
     let type_ref = json["references"]
         .as_array()
         .unwrap()
@@ -1025,7 +1025,7 @@ fn inspect_ids_are_qualified_across_modules() {
         type_ref["span"]["path"]
             .as_str()
             .unwrap()
-            .ends_with("main.pth"),
+            .ends_with("main.lust"),
         "type reference attributed to importing file: {}",
         serde_json::to_string_pretty(type_ref).unwrap()
     );
@@ -1045,7 +1045,7 @@ fn rename_of_unknown_id_is_refused_without_writes() {
         &patch_path,
         r#"{"schemaVersion": 1, "operations": [{"op": "rename", "id": "function/geometry/nonexistent", "newName": "assist"}]}"#,
     );
-    let output = run_pth(
+    let output = run_lust(
         &[
             "patch",
             main.to_str().unwrap(),
@@ -1062,8 +1062,8 @@ fn rename_of_unknown_id_is_refused_without_writes() {
             .as_array()
             .unwrap()
             .iter()
-            .any(|d| d["code"] == "PTH8006"),
-        "expected PTH8006 unknown id: {}",
+            .any(|d| d["code"] == "LST8006"),
+        "expected LST8006 unknown id: {}",
         serde_json::to_string_pretty(&json["diagnostics"]).unwrap()
     );
     assert_eq!(fs::read_to_string(&main).unwrap(), original);
@@ -1073,19 +1073,19 @@ fn rename_of_unknown_id_is_refused_without_writes() {
 fn same_named_definitions_in_different_modules_stay_distinct() {
     let temp = tempfile::tempdir().unwrap();
     write(
-        &temp.path().join("a.pth"),
+        &temp.path().join("a.lust"),
         "(defn pub compute ((x i64)) i64\n  (+ x 1))\n",
     );
     write(
-        &temp.path().join("b.pth"),
+        &temp.path().join("b.lust"),
         "(defn pub compute ((x i64)) i64\n  (+ x 100))\n",
     );
-    let main_path = temp.path().join("main.pth");
+    let main_path = temp.path().join("main.lust");
     write(
         &main_path,
         "(mod a)\n(mod b)\n\n(defn compute ((x i64)) i64\n  (+ x 10))\n\n(defn main () unit\n  (println (a/compute 0))\n  (println (b/compute 0))\n  (println (compute 0)))\n",
     );
-    let output = run_pth(&["run", main_path.to_str().unwrap(), "--json"], temp.path());
+    let output = run_lust(&["run", main_path.to_str().unwrap(), "--json"], temp.path());
     let json = json_stdout(&output);
     assert!(
         output.status.success(),
@@ -1099,15 +1099,15 @@ fn same_named_definitions_in_different_modules_stay_distinct() {
 fn modules_can_import_the_root_module() {
     let temp = tempfile::tempdir().unwrap();
     write(
-        &temp.path().join("util.pth"),
+        &temp.path().join("util.lust"),
         "(mod main)\n\n(defn pub describe ((t main/Token)) str\n  (field t text))\n",
     );
-    let main_path = temp.path().join("main.pth");
+    let main_path = temp.path().join("main.lust");
     write(
         &main_path,
         "(mod util)\n\n(defstruct pub Token (text str))\n\n(defn main () unit\n  (println (util/describe (make Token (text \"hi\")))))\n",
     );
-    let output = run_pth(&["run", main_path.to_str().unwrap(), "--json"], temp.path());
+    let output = run_lust(&["run", main_path.to_str().unwrap(), "--json"], temp.path());
     let json = json_stdout(&output);
     assert!(
         output.status.success(),
@@ -1122,15 +1122,15 @@ fn root_type_references_require_import_and_visibility() {
     let temp = tempfile::tempdir().unwrap();
     // No (mod main) declaration in util.
     write(
-        &temp.path().join("util.pth"),
+        &temp.path().join("util.lust"),
         "(defn pub describe ((t main/Token)) str\n  (field t text))\n",
     );
-    let main_path = temp.path().join("main.pth");
+    let main_path = temp.path().join("main.lust");
     write(
         &main_path,
         "(mod util)\n\n(defstruct pub Token (text str))\n\n(defn main () unit pass)\n",
     );
-    let output = run_pth(
+    let output = run_lust(
         &["check", main_path.to_str().unwrap(), "--json"],
         temp.path(),
     );
@@ -1140,21 +1140,21 @@ fn root_type_references_require_import_and_visibility() {
             .as_array()
             .unwrap()
             .iter()
-            .any(|d| d["code"] == "PTH6007"),
-        "expected PTH6007 for undeclared root reference: {}",
+            .any(|d| d["code"] == "LST6007"),
+        "expected LST6007 for undeclared root reference: {}",
         serde_json::to_string_pretty(&json["diagnostics"]).unwrap()
     );
 
     // With the import but a private root type.
     write(
-        &temp.path().join("util.pth"),
+        &temp.path().join("util.lust"),
         "(mod main)\n\n(defn pub describe ((t main/Token)) str\n  (field t text))\n",
     );
     write(
         &main_path,
         "(mod util)\n\n(defstruct Token (text str))\n\n(defn main () unit pass)\n",
     );
-    let output = run_pth(
+    let output = run_lust(
         &["check", main_path.to_str().unwrap(), "--json"],
         temp.path(),
     );
@@ -1164,8 +1164,8 @@ fn root_type_references_require_import_and_visibility() {
             .as_array()
             .unwrap()
             .iter()
-            .any(|d| d["code"] == "PTH6008"),
-        "expected PTH6008 for private root type: {}",
+            .any(|d| d["code"] == "LST6008"),
+        "expected LST6008 for private root type: {}",
         serde_json::to_string_pretty(&json["diagnostics"]).unwrap()
     );
 }
@@ -1174,12 +1174,12 @@ fn root_type_references_require_import_and_visibility() {
 fn module_files_check_standalone_as_libraries() {
     let temp = tempfile::tempdir().unwrap();
     // A module file with no main checks clean on its own — library-style.
-    let module_path = temp.path().join("geometry.pth");
+    let module_path = temp.path().join("geometry.lust");
     write(
         &module_path,
         "(defstruct pub Point (x f64) (y f64))\n\n(defn pub distance ((p Point)) f64\n  (field p x))\n",
     );
-    let output = run_pth(
+    let output = run_lust(
         &["check", module_path.to_str().unwrap(), "--json"],
         temp.path(),
     );
@@ -1190,7 +1190,7 @@ fn module_files_check_standalone_as_libraries() {
         serde_json::to_string_pretty(&json["diagnostics"]).unwrap()
     );
     // But build still requires an entrypoint.
-    let output = run_pth(
+    let output = run_lust(
         &["build", module_path.to_str().unwrap(), "--json"],
         temp.path(),
     );
@@ -1200,7 +1200,7 @@ fn module_files_check_standalone_as_libraries() {
             .as_array()
             .unwrap()
             .iter()
-            .any(|d| d["code"] == "PTH2014"),
+            .any(|d| d["code"] == "LST2014"),
         "build requires main: {}",
         serde_json::to_string_pretty(&json["diagnostics"]).unwrap()
     );
@@ -1219,7 +1219,7 @@ fn cross_file_rename_rewrites_project_atomically() {
         &patch_path,
         r#"{"schemaVersion": 1, "operations": [{"op": "rename", "id": "function/geometry/helper", "newName": "assist"}]}"#,
     );
-    let output = run_pth(
+    let output = run_lust(
         &[
             "patch",
             main.to_str().unwrap(),
@@ -1252,7 +1252,7 @@ fn cross_file_rename_rewrites_project_atomically() {
     // Qualified reference narrows to the final segment; bare same-module
     // reference and the definition itself rewrite too.
     let main_text = fs::read_to_string(&main).unwrap();
-    let geometry_text = fs::read_to_string(temp.path().join("geometry.pth")).unwrap();
+    let geometry_text = fs::read_to_string(temp.path().join("geometry.lust")).unwrap();
     assert!(
         main_text.contains("(geometry/assist 41)"),
         "main: {}",
@@ -1271,7 +1271,7 @@ fn cross_file_rename_rewrites_project_atomically() {
     assert!(!main_text.contains("helper") || main_text.contains("use-helper"));
 
     // And the rewritten project compiles and runs correctly.
-    let output = run_pth(&["run", main.to_str().unwrap(), "--json"], temp.path());
+    let output = run_lust(&["run", main.to_str().unwrap(), "--json"], temp.path());
     let json = json_stdout(&output);
     assert_eq!(json["stdout"], "42\n2\n");
 }
@@ -1289,7 +1289,7 @@ fn cross_file_type_rename_follows_fields_and_annotations() {
         &patch_path,
         r#"{"schemaVersion": 1, "operations": [{"op": "rename", "id": "struct/geometry/Point", "newName": "Vec2"}]}"#,
     );
-    let output = run_pth(
+    let output = run_lust(
         &[
             "patch",
             main.to_str().unwrap(),
@@ -1306,7 +1306,7 @@ fn cross_file_type_rename_follows_fields_and_annotations() {
         serde_json::to_string_pretty(&json["diagnostics"]).unwrap()
     );
     let main_text = fs::read_to_string(&main).unwrap();
-    let geometry_text = fs::read_to_string(temp.path().join("geometry.pth")).unwrap();
+    let geometry_text = fs::read_to_string(temp.path().join("geometry.lust")).unwrap();
     assert!(main_text.contains("geometry/Vec2"), "main: {}", main_text);
     assert!(
         geometry_text.contains("(defstruct pub Vec2"),
@@ -1319,7 +1319,7 @@ fn cross_file_type_rename_follows_fields_and_annotations() {
         geometry_text
     );
 
-    let output = run_pth(&["run", main.to_str().unwrap(), "--json"], temp.path());
+    let output = run_lust(&["run", main.to_str().unwrap(), "--json"], temp.path());
     let json = json_stdout(&output);
     assert_eq!(json["stdout"], "3\n");
 }
@@ -1332,7 +1332,7 @@ fn failed_multi_file_write_rolls_back_exactly() {
         "(defn pub helper ((a i64)) i64\n  (+ a 1))\n",
         "(mod geometry)\n\n(defn main () unit\n  (println (geometry/helper 41)))\n",
     );
-    let geometry = temp.path().join("geometry.pth");
+    let geometry = temp.path().join("geometry.lust");
     let original_main = fs::read_to_string(&main).unwrap();
     let original_geometry = fs::read_to_string(&geometry).unwrap();
 
@@ -1348,7 +1348,7 @@ fn failed_multi_file_write_rolls_back_exactly() {
         &patch_path,
         r#"{"schemaVersion": 1, "operations": [{"op": "rename", "id": "function/geometry/helper", "newName": "assist"}]}"#,
     );
-    let output = run_pth(
+    let output = run_lust(
         &[
             "patch",
             main.to_str().unwrap(),
@@ -1367,7 +1367,7 @@ fn failed_multi_file_write_rolls_back_exactly() {
     assert_eq!(json["written"], false);
     assert!(
         json["diagnostics"].as_array().unwrap().iter().any(
-            |d| d["code"] == "PTH0001" || d["message"].as_str().unwrap_or("").contains("write")
+            |d| d["code"] == "LST0001" || d["message"].as_str().unwrap_or("").contains("write")
         ),
         "write failure reported: {}",
         serde_json::to_string_pretty(&json["diagnostics"]).unwrap()
@@ -1397,7 +1397,7 @@ fn cross_file_rename_dry_run_reports_all_files() {
         &patch_path,
         r#"{"schemaVersion": 1, "operations": [{"op": "rename", "id": "function/geometry/helper", "newName": "assist"}]}"#,
     );
-    let output = run_pth(
+    let output = run_lust(
         &[
             "patch",
             main.to_str().unwrap(),
@@ -1439,12 +1439,12 @@ fn cross_file_rename_dry_run_reports_all_files() {
 #[test]
 fn bounded_generic_functions_compile_and_run() {
     let temp = tempfile::tempdir().unwrap();
-    let source = temp.path().join("bounds.pth");
+    let source = temp.path().join("bounds.lust");
     write(
         &source,
         "(defenum (Maybe T)\n  (None)\n  (Some T))\n\n(defn same ((T PartialEq)) ((x T) (y T)) bool\n  (= x y))\n\n(defn copy-twice ((T Clone)) ((x T)) T\n  (clone x))\n\n(defn sorted-pair ((T PartialOrd)) ((a T) (b T)) bool\n  (<= a b))\n\n(defn same-maybe ((T PartialEq Clone)) ((a (Maybe T)) (b (Maybe T))) bool\n  (= (clone a) b))\n\n(defn main () unit\n  (println (same 2 2))\n  (println (copy-twice 41))\n  (println (sorted-pair 1 2))\n  (println (same-maybe (make (Maybe i64) (Some 1)) (make (Maybe i64) (Some 1)))))\n",
     );
-    let output = run_pth(&["run", source.to_str().unwrap(), "--json"], temp.path());
+    let output = run_lust(&["run", source.to_str().unwrap(), "--json"], temp.path());
     let json = json_stdout(&output);
     assert!(
         output.status.success(),
@@ -1457,19 +1457,19 @@ fn bounded_generic_functions_compile_and_run() {
 #[test]
 fn unbounded_type_parameters_report_actionable_errors() {
     let temp = tempfile::tempdir().unwrap();
-    let source = temp.path().join("bounds.pth");
+    let source = temp.path().join("bounds.lust");
     write(
         &source,
         "(defn same (T) ((x T) (y T)) bool\n  (= x y))\n\n(defn main () unit pass)\n",
     );
-    let output = run_pth(&["check", source.to_str().unwrap(), "--json"], temp.path());
+    let output = run_lust(&["check", source.to_str().unwrap(), "--json"], temp.path());
     assert!(!output.status.success());
     let json = json_stdout(&output);
     let diagnostics = json["diagnostics"].as_array().unwrap();
     let gate = diagnostics
         .iter()
-        .find(|diagnostic| diagnostic["code"] == "PTH3034")
-        .expect("PTH3034 diagnostic");
+        .find(|diagnostic| diagnostic["code"] == "LST3034")
+        .expect("LST3034 diagnostic");
     assert!(
         gate["message"]
             .as_str()
@@ -1488,19 +1488,19 @@ fn unbounded_type_parameters_report_actionable_errors() {
 #[test]
 fn instantiation_requires_caller_side_bounds() {
     let temp = tempfile::tempdir().unwrap();
-    let source = temp.path().join("propagate.pth");
+    let source = temp.path().join("propagate.lust");
     write(
         &source,
         "(defn same ((T PartialEq)) ((x T) (y T)) bool\n  (= x y))\n\n(defn outer (T) ((x T) (y T)) bool\n  (same x y))\n\n(defn main () unit pass)\n",
     );
-    let output = run_pth(&["check", source.to_str().unwrap(), "--json"], temp.path());
+    let output = run_lust(&["check", source.to_str().unwrap(), "--json"], temp.path());
     assert!(!output.status.success());
     let json = json_stdout(&output);
     let diagnostics = json["diagnostics"].as_array().unwrap();
     assert!(
         diagnostics
             .iter()
-            .any(|diagnostic| diagnostic["code"] == "PTH3034"
+            .any(|diagnostic| diagnostic["code"] == "LST3034"
                 && diagnostic["message"]
                     .as_str()
                     .unwrap()
@@ -1512,7 +1512,7 @@ fn instantiation_requires_caller_side_bounds() {
         &source,
         "(defn same ((T PartialEq)) ((x T) (y T)) bool\n  (= x y))\n\n(defn outer ((T PartialEq)) ((x T) (y T)) bool\n  (same x y))\n\n(defn main () unit\n  (println (outer 1 1)))\n",
     );
-    let output = run_pth(&["run", source.to_str().unwrap(), "--json"], temp.path());
+    let output = run_lust(&["run", source.to_str().unwrap(), "--json"], temp.path());
     let json = json_stdout(&output);
     assert!(
         output.status.success(),
@@ -1525,12 +1525,12 @@ fn instantiation_requires_caller_side_bounds() {
 #[test]
 fn copy_bound_unlocks_implicit_vector_element_copies() {
     let temp = tempfile::tempdir().unwrap();
-    let source = temp.path().join("copyat.pth");
+    let source = temp.path().join("copyat.lust");
     write(
         &source,
         "(defn first-or ((T Copy)) ((xs (vec T)) (fallback T)) T\n  (if (> (len xs) 0)\n    (at xs 0)\n    fallback))\n\n(defn main () unit\n  (println (first-or (vector i64 7 8) 0)))\n",
     );
-    let output = run_pth(&["run", source.to_str().unwrap(), "--json"], temp.path());
+    let output = run_lust(&["run", source.to_str().unwrap(), "--json"], temp.path());
     let json = json_stdout(&output);
     assert!(
         output.status.success(),
@@ -1544,15 +1544,15 @@ fn copy_bound_unlocks_implicit_vector_element_copies() {
 fn bounded_generics_work_across_modules() {
     let temp = tempfile::tempdir().unwrap();
     write(
-        &temp.path().join("util.pth"),
+        &temp.path().join("util.lust"),
         "(defn pub same ((T PartialEq)) ((x T) (y T)) bool\n  (= x y))\n",
     );
-    let main = temp.path().join("main.pth");
+    let main = temp.path().join("main.lust");
     write(
         &main,
         "(mod util)\n\n(defn outer ((T PartialEq Clone)) ((x T)) bool\n  (util/same (clone x) x))\n\n(defn main () unit\n  (println (outer 3)))\n",
     );
-    let output = run_pth(&["run", main.to_str().unwrap(), "--json"], temp.path());
+    let output = run_lust(&["run", main.to_str().unwrap(), "--json"], temp.path());
     let json = json_stdout(&output);
     assert!(
         output.status.success(),
@@ -1565,12 +1565,12 @@ fn bounded_generics_work_across_modules() {
 #[test]
 fn closures_compile_and_run() {
     let temp = tempfile::tempdir().unwrap();
-    let source = temp.path().join("closures.pth");
+    let source = temp.path().join("closures.lust");
     write(
         &source,
         "(defn apply-twice ((f (fn (i64) i64)) (x i64)) i64\n  (f (f x)))\n\n(defn make-adder ((k i64)) (fn (i64) i64)\n  (fn move ((n i64)) (+ n k)))\n\n(defn main () unit\n  (let ((offset i64 100))\n    (println (apply-twice (fn ((n i64)) (+ n offset)) 5)))\n  (let ((double (fn (i64) i64) (fn ((n i64)) (* n 2))))\n    (println (double 21)))\n  (let ((add5 (fn (i64) i64) (make-adder 5)))\n    (println (add5 10)))\n  (println ((fn ((x i64)) (* x x)) 9)))\n",
     );
-    let output = run_pth(&["run", source.to_str().unwrap(), "--json"], temp.path());
+    let output = run_lust(&["run", source.to_str().unwrap(), "--json"], temp.path());
     let json = json_stdout(&output);
     assert!(
         output.status.success(),
@@ -1583,12 +1583,12 @@ fn closures_compile_and_run() {
 #[test]
 fn user_defined_generic_map_and_fold() {
     let temp = tempfile::tempdir().unwrap();
-    let source = temp.path().join("higher.pth");
+    let source = temp.path().join("higher.lust");
     write(
         &source,
         "(defn map (T U) ((f (fn (T) U)) (xs (vec T))) (vec U)\n  (let ((mut out (vec U) (vector U)))\n    (for ((x T) xs)\n      (push! out (f x)))\n    out))\n\n(defn fold (T U) ((f (fn (U T) U)) (init U) (xs (vec T))) U\n  (let ((mut acc U init))\n    (for ((x T) xs)\n      (set! acc (f acc x)))\n    acc))\n\n(defn main () unit\n  (println (fold (fn ((acc i64) (x i64)) (+ acc x)) 0 (map (fn ((n i64)) (* n n)) (vector i64 1 2 3)))))\n",
     );
-    let output = run_pth(&["run", source.to_str().unwrap(), "--json"], temp.path());
+    let output = run_lust(&["run", source.to_str().unwrap(), "--json"], temp.path());
     let json = json_stdout(&output);
     assert!(
         output.status.success(),
@@ -1601,12 +1601,12 @@ fn user_defined_generic_map_and_fold() {
 #[test]
 fn closure_capture_lifetime_escape_suggests_move() {
     let temp = tempfile::tempdir().unwrap();
-    let source = temp.path().join("escape.pth");
+    let source = temp.path().join("escape.lust");
     write(
         &source,
         "(defn make-adder ((k i64)) (fn (i64) i64)\n  (fn ((n i64)) (+ n k)))\n\n(defn main () unit pass)\n",
     );
-    let output = run_pth(&["check", source.to_str().unwrap(), "--json"], temp.path());
+    let output = run_lust(&["check", source.to_str().unwrap(), "--json"], temp.path());
     assert!(!output.status.success());
     let json = json_stdout(&output);
     let diagnostics = json["diagnostics"].as_array().unwrap();
@@ -1624,31 +1624,31 @@ fn closure_capture_lifetime_escape_suggests_move() {
 #[test]
 fn closure_parameter_storage_refusal_is_frontend() {
     let temp = tempfile::tempdir().unwrap();
-    let source = temp.path().join("positions.pth");
+    let source = temp.path().join("positions.lust");
     write(
         &source,
         "(defstruct Handler\n  (callback (fn (i64) i64)))\n\n(defn wrap ((f (fn (i64) i64))) Handler\n  (make Handler (callback f)))\n\n(defn main () unit pass)\n",
     );
-    let output = run_pth(&["check", source.to_str().unwrap(), "--json"], temp.path());
+    let output = run_lust(&["check", source.to_str().unwrap(), "--json"], temp.path());
     assert!(!output.status.success());
     let json = json_stdout(&output);
     let diagnostics = json["diagnostics"].as_array().unwrap();
     let refusal = diagnostics
         .iter()
-        .find(|diagnostic| diagnostic["code"] == "PTH2031")
-        .expect("PTH2031 diagnostic");
+        .find(|diagnostic| diagnostic["code"] == "LST2031")
+        .expect("LST2031 diagnostic");
     assert!(refusal["span"]["line"].as_u64().unwrap() >= 1);
 }
 
 #[test]
 fn closure_parameters_rename_through_the_graph() {
     let temp = tempfile::tempdir().unwrap();
-    let source = temp.path().join("rename.pth");
+    let source = temp.path().join("rename.lust");
     write(
         &source,
         "(defn main () unit\n  (let ((double (fn (i64) i64) (fn ((n i64)) (* n 2))))\n    (println (double 21))))\n",
     );
-    let inspect = run_pth(
+    let inspect = run_lust(
         &["inspect", source.to_str().unwrap(), "--json"],
         temp.path(),
     );
@@ -1663,7 +1663,7 @@ fn closure_parameters_rename_through_the_graph() {
         r#"{{"schemaVersion": 1, "operations": [{{"op": "rename", "id": "{}", "newName": "num"}}]}}"#,
         param["id"].as_str().unwrap()
     );
-    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_parenthium"))
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_lust"))
         .args(["patch", source.to_str().unwrap(), "--json"])
         .current_dir(temp.path())
         .stdin(std::process::Stdio::piped())
@@ -1690,15 +1690,15 @@ fn closure_parameters_rename_through_the_graph() {
 fn higher_order_functions_work_across_modules() {
     let temp = tempfile::tempdir().unwrap();
     write(
-        &temp.path().join("ops.pth"),
+        &temp.path().join("ops.lust"),
         "(defn pub apply-twice ((f (fn (i64) i64)) (x i64)) i64\n  (f (f x)))\n",
     );
-    let main = temp.path().join("main.pth");
+    let main = temp.path().join("main.lust");
     write(
         &main,
         "(mod ops)\n\n(defn main () unit\n  (println (ops/apply-twice (fn ((n i64)) (+ n 3)) 10)))\n",
     );
-    let output = run_pth(&["run", main.to_str().unwrap(), "--json"], temp.path());
+    let output = run_lust(&["run", main.to_str().unwrap(), "--json"], temp.path());
     let json = json_stdout(&output);
     assert!(
         output.status.success(),
@@ -1711,12 +1711,12 @@ fn higher_order_functions_work_across_modules() {
 #[test]
 fn closures_store_in_structs_enums_and_vectors() {
     let temp = tempfile::tempdir().unwrap();
-    let source = temp.path().join("storage.pth");
+    let source = temp.path().join("storage.lust");
     write(
         &source,
         "(defstruct Handler\n  (name str)\n  (callback (fn (i64) i64)))\n\n(defenum Action\n  (Noop)\n  (Transform (fn (i64) i64)))\n\n(defn apply-action ((a Action) (x i64)) i64\n  (match a\n    ((Noop) x)\n    ((Transform f) (f x))))\n\n(defn main () unit\n  (let ((h Handler (make Handler (name \"double\") (callback (fn ((x i64)) (* x 2))))))\n    (println ((field h callback) 21)))\n  (println (apply-action (make Action (Transform (fn ((n i64)) (+ n 100)))) 5))\n  (let ((ops (vec (fn (i64) i64)) (vector (fn (i64) i64)\n             (fn ((x i64)) (+ x 1))\n             (fn ((x i64)) (* x 10)))))\n    (println ((at-ref ops 0) 1))\n    (println ((at-ref ops 1) 1))))\n",
     );
-    let output = run_pth(&["run", source.to_str().unwrap(), "--json"], temp.path());
+    let output = run_lust(&["run", source.to_str().unwrap(), "--json"], temp.path());
     let json = json_stdout(&output);
     assert!(
         output.status.success(),
@@ -1729,12 +1729,12 @@ fn closures_store_in_structs_enums_and_vectors() {
 #[test]
 fn currying_and_closure_taking_closures_run() {
     let temp = tempfile::tempdir().unwrap();
-    let source = temp.path().join("higher.pth");
+    let source = temp.path().join("higher.lust");
     write(
         &source,
         "(defn adder () (fn (i64) (fn (i64) i64))\n  (fn ((x i64)) (fn move ((y i64)) (+ x y))))\n\n(defn main () unit\n  (println (((adder) 1) 2))\n  (println ((fn ((f (fn (i64) i64)) (x i64)) (f (f x)))\n    (fn ((n i64)) (+ n 1))\n    5)))\n",
     );
-    let output = run_pth(&["run", source.to_str().unwrap(), "--json"], temp.path());
+    let output = run_lust(&["run", source.to_str().unwrap(), "--json"], temp.path());
     let json = json_stdout(&output);
     assert!(
         output.status.success(),
@@ -1747,12 +1747,12 @@ fn currying_and_closure_taking_closures_run() {
 #[test]
 fn reboxed_values_move_without_double_boxing() {
     let temp = tempfile::tempdir().unwrap();
-    let source = temp.path().join("rebox.pth");
+    let source = temp.path().join("rebox.lust");
     write(
         &source,
         "(defstruct Handler\n  (callback (fn (i64) i64)))\n\n(defn main () unit\n  (let ((h1 Handler (make Handler (callback (fn ((x i64)) (* x 2))))))\n    (let ((h2 Handler (make Handler (callback (field h1 callback)))))\n      (println ((field h2 callback) 21)))))\n",
     );
-    let output = run_pth(&["run", source.to_str().unwrap(), "--json"], temp.path());
+    let output = run_lust(&["run", source.to_str().unwrap(), "--json"], temp.path());
     let json = json_stdout(&output);
     assert!(
         output.status.success(),
@@ -1765,12 +1765,12 @@ fn reboxed_values_move_without_double_boxing() {
 #[test]
 fn borrow_capture_into_storage_is_lifetime_checked() {
     let temp = tempfile::tempdir().unwrap();
-    let source = temp.path().join("escape.pth");
+    let source = temp.path().join("escape.lust");
     write(
         &source,
         "(defstruct Handler\n  (callback (fn (i64) i64)))\n\n(defn main () unit\n  (let ((offset i64 10))\n    (let ((h Handler (make Handler (callback (fn ((x i64)) (+ x offset))))))\n      pass)))\n",
     );
-    let output = run_pth(&["check", source.to_str().unwrap(), "--json"], temp.path());
+    let output = run_lust(&["check", source.to_str().unwrap(), "--json"], temp.path());
     assert!(!output.status.success());
     let json = json_stdout(&output);
     let diagnostics = json["diagnostics"].as_array().unwrap();
@@ -1785,7 +1785,7 @@ fn borrow_capture_into_storage_is_lifetime_checked() {
         &source,
         "(defstruct Handler\n  (callback (fn (i64) i64)))\n\n(defn main () unit\n  (let ((offset i64 10))\n    (let ((h Handler (make Handler (callback (fn move ((x i64)) (+ x offset))))))\n      (println ((field h callback) 5)))))\n",
     );
-    let output = run_pth(&["run", source.to_str().unwrap(), "--json"], temp.path());
+    let output = run_lust(&["run", source.to_str().unwrap(), "--json"], temp.path());
     let json = json_stdout(&output);
     assert!(
         output.status.success(),
@@ -1798,12 +1798,12 @@ fn borrow_capture_into_storage_is_lifetime_checked() {
 #[test]
 fn fmt_preserves_comments_inside_forms() {
     let temp = tempfile::tempdir().unwrap();
-    let source = temp.path().join("commented.pth");
+    let source = temp.path().join("commented.lust");
     write(
         &source,
         "(defn main () unit\n  ;; explain the first step\n  (println \"one\")\n  (println \"two\")  ;; trailing note\n  )\n",
     );
-    let output = run_pth(
+    let output = run_lust(
         &["fmt", source.to_str().unwrap(), "--write", "--json"],
         temp.path(),
     );
@@ -1816,22 +1816,22 @@ fn fmt_preserves_comments_inside_forms() {
     assert!(written.contains(";; explain the first step"), "{written}");
     assert!(written.contains(";; trailing note"), "{written}");
     // and the result is canonical and stable
-    let output = run_pth(&["fmt", source.to_str().unwrap(), "--json"], temp.path());
+    let output = run_lust(&["fmt", source.to_str().unwrap(), "--json"], temp.path());
     assert!(
         output.status.success(),
         "formatted output should be canonical: {}",
         String::from_utf8_lossy(&output.stderr)
     );
     // the file still compiles and runs identically
-    let output = run_pth(&["run", source.to_str().unwrap(), "--json"], temp.path());
+    let output = run_lust(&["run", source.to_str().unwrap(), "--json"], temp.path());
     let json = json_stdout(&output);
     assert_eq!(json["stdout"], "one\ntwo\n");
 }
 
 #[test]
 fn fmt_commented_closures_example_stays_canonical() {
-    let output = run_pth(
-        &["fmt", "examples/closures.pth", "--json"],
+    let output = run_lust(
+        &["fmt", "examples/closures.lust", "--json"],
         std::path::Path::new("."),
     );
     assert!(
@@ -1844,12 +1844,12 @@ fn fmt_commented_closures_example_stays_canonical() {
 #[test]
 fn literal_or_and_guard_patterns_run() {
     let temp = tempfile::tempdir().unwrap();
-    let source = temp.path().join("patterns.pth");
+    let source = temp.path().join("patterns.lust");
     write(
         &source,
         "(defn classify ((x i64)) str\n  (match x\n    (n when (< n 0) \"negative\")\n    (0 \"zero\")\n    ((or 1 2 3) \"small\")\n    (42 \"answer\")\n    (_ \"other\")))\n\n(defn greet ((name str)) str\n  (match name\n    (\"world\" \"classic\")\n    (_ \"hello\")))\n\n(defn bool-check ((flag bool)) str\n  (match flag\n    (true \"yes\")\n    (false \"no\")))\n\n(defn main () unit\n  (println (classify -5))\n  (println (classify 0))\n  (println (classify 2))\n  (println (classify 42))\n  (println (classify 99))\n  (println (greet \"world\"))\n  (println (bool-check false)))\n",
     );
-    let output = run_pth(&["run", source.to_str().unwrap(), "--json"], temp.path());
+    let output = run_lust(&["run", source.to_str().unwrap(), "--json"], temp.path());
     let json = json_stdout(&output);
     assert!(
         output.status.success(),
@@ -1865,12 +1865,12 @@ fn literal_or_and_guard_patterns_run() {
 #[test]
 fn nested_or_patterns_in_variants_run() {
     let temp = tempfile::tempdir().unwrap();
-    let source = temp.path().join("nested.pth");
+    let source = temp.path().join("nested.lust");
     write(
         &source,
         "(defenum Maybe\n  (None)\n  (Some i64)\n  (Other i64))\n\n(defn f ((m Maybe)) i64\n  (match m\n    ((or (Some x) (Other x)) x)\n    ((Some 0) 100)\n    ((None) 0)))\n\n(defn main () unit\n  (println (f (make Maybe (Some 5))))\n  (println (f (make Maybe (Other 7))))\n  (println (f (make Maybe (None)))))\n",
     );
-    let output = run_pth(&["run", source.to_str().unwrap(), "--json"], temp.path());
+    let output = run_lust(&["run", source.to_str().unwrap(), "--json"], temp.path());
     let json = json_stdout(&output);
     assert!(
         output.status.success(),
@@ -1883,7 +1883,7 @@ fn nested_or_patterns_in_variants_run() {
 #[test]
 fn user_traits_dispatch_statically() {
     let temp = tempfile::tempdir().unwrap();
-    let source = temp.path().join("t.pth");
+    let source = temp.path().join("t.lust");
     write(
         &source,
         "(deftrait Show (show ((value (ref Self))) str))
@@ -1901,7 +1901,7 @@ fn user_traits_dispatch_statically() {
   (print-two (make Shape (Circle 1)) (make Shape (Square 2))))
 ",
     );
-    let output = run_pth(&["run", source.to_str().unwrap()], temp.path());
+    let output = run_lust(&["run", source.to_str().unwrap()], temp.path());
     assert!(
         output.status.success(),
         "stderr: {}",
@@ -1914,7 +1914,7 @@ fn user_traits_dispatch_statically() {
 #[test]
 fn user_traits_mutable_receivers_mutate() {
     let temp = tempfile::tempdir().unwrap();
-    let source = temp.path().join("t.pth");
+    let source = temp.path().join("t.lust");
     write(
         &source,
         "(deftrait Counter
@@ -1933,7 +1933,7 @@ fn user_traits_mutable_receivers_mutate() {
     (println (current (ref t)))))
 ",
     );
-    let output = run_pth(&["run", source.to_str().unwrap()], temp.path());
+    let output = run_lust(&["run", source.to_str().unwrap()], temp.path());
     assert!(
         output.status.success(),
         "stderr: {}",
@@ -1946,14 +1946,14 @@ fn user_traits_mutable_receivers_mutate() {
 fn user_traits_cross_module_dispatch() {
     let temp = tempfile::tempdir().unwrap();
     write(
-        &temp.path().join("measure.pth"),
+        &temp.path().join("measure.lust"),
         "(deftrait pub Measurable (measure ((value (ref Self))) i64))
 (defstruct pub Stick (len i64))
 (impl Measurable for Stick
   (measure ((value (ref Stick))) i64 (field (deref value) len)))
 ",
     );
-    let main = temp.path().join("main.pth");
+    let main = temp.path().join("main.lust");
     write(
         &main,
         "(mod measure)
@@ -1965,7 +1965,7 @@ fn user_traits_cross_module_dispatch() {
   (println (measure (ref (make Rope (length 7))))))
 ",
     );
-    let output = run_pth(&["run", main.to_str().unwrap()], temp.path());
+    let output = run_lust(&["run", main.to_str().unwrap()], temp.path());
     assert!(
         output.status.success(),
         "stderr: {}",
@@ -1977,7 +1977,7 @@ fn user_traits_cross_module_dispatch() {
 #[test]
 fn trait_method_rename_rewrites_trait_impl_and_calls() {
     let temp = tempfile::tempdir().unwrap();
-    let source = temp.path().join("t.pth");
+    let source = temp.path().join("t.lust");
     write(
         &source,
         "(deftrait Show (show ((value (ref Self))) str))
@@ -1988,12 +1988,12 @@ fn trait_method_rename_rewrites_trait_impl_and_calls() {
   (println (show (ref (make Point (x 1))))))
 ",
     );
-    let format = run_pth(&["fmt", source.to_str().unwrap(), "--write"], temp.path());
+    let format = run_lust(&["fmt", source.to_str().unwrap(), "--write"], temp.path());
     assert!(format.status.success());
-    let patch = run_pth(&["patch", source.to_str().unwrap(), "--json"], temp.path());
+    let patch = run_lust(&["patch", source.to_str().unwrap(), "--json"], temp.path());
     // patch reads the transaction on stdin — use a shell-free spawn with input
     use std::io::Write as _;
-    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_parenthium"))
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_lust"))
         .args(["patch", source.to_str().unwrap(), "--json"])
         .current_dir(temp.path())
         .stdin(std::process::Stdio::piped())
@@ -2015,7 +2015,7 @@ fn trait_method_rename_rewrites_trait_impl_and_calls() {
     assert!(text.contains("(render (ref (make Point"), "{}", text);
     assert!(!text.contains("show"), "{}", text);
     drop(patch);
-    let run = run_pth(&["run", source.to_str().unwrap()], temp.path());
+    let run = run_lust(&["run", source.to_str().unwrap()], temp.path());
     assert!(
         run.status.success(),
         "stderr: {}",
@@ -2026,7 +2026,7 @@ fn trait_method_rename_rewrites_trait_impl_and_calls() {
 #[test]
 fn missing_impl_is_a_frontend_error() {
     let temp = tempfile::tempdir().unwrap();
-    let source = temp.path().join("t.pth");
+    let source = temp.path().join("t.lust");
     write(
         &source,
         "(deftrait Show (show ((value (ref Self))) str))
@@ -2035,13 +2035,13 @@ fn missing_impl_is_a_frontend_error() {
   (println (show (ref (make Point (x 1))))))
 ",
     );
-    let output = run_pth(&["check", source.to_str().unwrap(), "--json"], temp.path());
+    let output = run_lust(&["check", source.to_str().unwrap(), "--json"], temp.path());
     let json = json_stdout(&output);
     let diagnostics = json["diagnostics"].as_array().unwrap();
     assert!(
         diagnostics
             .iter()
-            .any(|diagnostic| diagnostic["code"] == "PTH2042"),
+            .any(|diagnostic| diagnostic["code"] == "LST2042"),
         "json: {}",
         json
     );
@@ -2050,7 +2050,7 @@ fn missing_impl_is_a_frontend_error() {
 #[test]
 fn pop_removes_and_returns_last_elements() {
     let temp = tempfile::tempdir().unwrap();
-    let source = temp.path().join("t.pth");
+    let source = temp.path().join("t.lust");
     write(
         &source,
         "(defn main () unit
@@ -2061,7 +2061,7 @@ fn pop_removes_and_returns_last_elements() {
     (println (pop! xs))))
 ",
     );
-    let output = run_pth(&["run", source.to_str().unwrap()], temp.path());
+    let output = run_lust(&["run", source.to_str().unwrap()], temp.path());
     assert!(
         output.status.success(),
         "stderr: {}",
@@ -2073,7 +2073,7 @@ fn pop_removes_and_returns_last_elements() {
 #[test]
 fn pop_through_shared_reference_is_rejected() {
     let temp = tempfile::tempdir().unwrap();
-    let source = temp.path().join("t.pth");
+    let source = temp.path().join("t.lust");
     write(
         &source,
         "(defn main () unit
@@ -2082,7 +2082,7 @@ fn pop_through_shared_reference_is_rejected() {
       (println (pop! (deref r))))))
 ",
     );
-    let output = run_pth(&["check", source.to_str().unwrap(), "--json"], temp.path());
+    let output = run_lust(&["check", source.to_str().unwrap(), "--json"], temp.path());
     let json = json_stdout(&output);
     assert!(
         !json["ok"].as_bool().unwrap(),
@@ -2094,7 +2094,7 @@ fn pop_through_shared_reference_is_rejected() {
 #[test]
 fn integer_indices_coerce_to_usize() {
     let temp = tempfile::tempdir().unwrap();
-    let source = temp.path().join("t.pth");
+    let source = temp.path().join("t.lust");
     write(
         &source,
         "(defn main () unit
@@ -2105,7 +2105,7 @@ fn integer_indices_coerce_to_usize() {
     (println (at xs 0))))
 ",
     );
-    let output = run_pth(&["run", source.to_str().unwrap()], temp.path());
+    let output = run_lust(&["run", source.to_str().unwrap()], temp.path());
     assert!(
         output.status.success(),
         "stderr: {}",
@@ -2117,7 +2117,7 @@ fn integer_indices_coerce_to_usize() {
 #[test]
 fn str_coerces_into_string_positions() {
     let temp = tempfile::tempdir().unwrap();
-    let source = temp.path().join("t.pth");
+    let source = temp.path().join("t.lust");
     write(
         &source,
         "(defn takes-string ((s string)) unit (println s))
@@ -2129,7 +2129,7 @@ fn str_coerces_into_string_positions() {
   (println (= (fmt \"x{}\" 1) \"x1\")))
 ",
     );
-    let output = run_pth(&["run", source.to_str().unwrap()], temp.path());
+    let output = run_lust(&["run", source.to_str().unwrap()], temp.path());
     assert!(
         output.status.success(),
         "stderr: {}",
@@ -2144,13 +2144,13 @@ fn str_coerces_into_string_positions() {
 #[test]
 fn vm_interpreter_computes_recursive_fibonacci() {
     let temp = tempfile::tempdir().unwrap();
-    let source = temp.path().join("vm.pth");
+    let source = temp.path().join("vm.lust");
     fs::copy(
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/vm.pth"),
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/vm.lust"),
         &source,
     )
     .unwrap();
-    let output = run_pth(&["run", source.to_str().unwrap()], temp.path());
+    let output = run_lust(&["run", source.to_str().unwrap()], temp.path());
     assert!(
         output.status.success(),
         "stderr: {}",
@@ -2165,7 +2165,7 @@ fn vm_interpreter_computes_recursive_fibonacci() {
 #[test]
 fn string_operations_roundtrip() {
     let temp = tempfile::tempdir().unwrap();
-    let source = temp.path().join("strings.pth");
+    let source = temp.path().join("strings.lust");
     write(
         &source,
         r#"(defn main () unit
@@ -2185,7 +2185,7 @@ fn string_operations_roundtrip() {
     (println text)))
 "#,
     );
-    let output = run_pth(&["run", source.to_str().unwrap(), "--json"], temp.path());
+    let output = run_lust(&["run", source.to_str().unwrap(), "--json"], temp.path());
     let json = json_stdout(&output);
     assert!(
         output.status.success(),
@@ -2201,7 +2201,7 @@ fn string_operations_roundtrip() {
 #[test]
 fn file_io_roundtrip_and_predicates() {
     let temp = tempfile::tempdir().unwrap();
-    let source = temp.path().join("io.pth");
+    let source = temp.path().join("io.lust");
     let target = temp.path().join("out.txt");
     let program = r#"(defn main () unit
   (write-file "TARGET" "file contents")
@@ -2210,7 +2210,7 @@ fn file_io_roundtrip_and_predicates() {
   (println (file-exists? "missing-no-such-file.txt")))"#
         .replace("TARGET", &target.display().to_string());
     write(&source, &program);
-    let output = run_pth(&["run", source.to_str().unwrap(), "--json"], temp.path());
+    let output = run_lust(&["run", source.to_str().unwrap(), "--json"], temp.path());
     let json = json_stdout(&output);
     assert!(
         output.status.success(),
@@ -2223,14 +2223,14 @@ fn file_io_roundtrip_and_predicates() {
 #[test]
 fn missing_file_panics_with_path_and_os_error() {
     let temp = tempfile::tempdir().unwrap();
-    let source = temp.path().join("missing.pth");
+    let source = temp.path().join("missing.lust");
     write(
         &source,
         "(defn main () unit
   (println (read-file \"definitely-missing.txt\")))
 ",
     );
-    let output = run_pth(&["run", source.to_str().unwrap(), "--json"], temp.path());
+    let output = run_lust(&["run", source.to_str().unwrap(), "--json"], temp.path());
     let json = json_stdout(&output);
     let stderr = json["stderr"].as_str().unwrap();
     assert!(
@@ -2248,7 +2248,7 @@ fn missing_file_panics_with_path_and_os_error() {
 #[test]
 fn program_args_forward_after_double_dash() {
     let temp = tempfile::tempdir().unwrap();
-    let source = temp.path().join("args.pth");
+    let source = temp.path().join("args.lust");
     write(
         &source,
         "(defn main () unit
@@ -2256,7 +2256,7 @@ fn program_args_forward_after_double_dash() {
   (println (at-ref (args) 1)))
 ",
     );
-    let output = run_pth(
+    let output = run_lust(
         &[
             "run",
             source.to_str().unwrap(),
@@ -2279,7 +2279,7 @@ fn program_args_forward_after_double_dash() {
 #[test]
 fn exit_code_propagates_and_halts() {
     let temp = tempfile::tempdir().unwrap();
-    let source = temp.path().join("exit.pth");
+    let source = temp.path().join("exit.lust");
     write(
         &source,
         "(defn main () unit
@@ -2288,7 +2288,7 @@ fn exit_code_propagates_and_halts() {
   (println \"after\"))
 ",
     );
-    let output = run_pth(&["run", source.to_str().unwrap()], temp.path());
+    let output = run_lust(&["run", source.to_str().unwrap()], temp.path());
     assert_eq!(output.status.code(), Some(3));
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(stdout.contains("before"));
@@ -2298,7 +2298,7 @@ fn exit_code_propagates_and_halts() {
 #[test]
 fn swap_reorders_noncopy_elements() {
     let temp = tempfile::tempdir().unwrap();
-    let source = temp.path().join("swap.pth");
+    let source = temp.path().join("swap.lust");
     write(
         &source,
         r#"(defn main () unit
@@ -2306,7 +2306,7 @@ fn swap_reorders_noncopy_elements() {
     (swap! words 0 2)
     (println words)))"#,
     );
-    let output = run_pth(&["run", source.to_str().unwrap(), "--json"], temp.path());
+    let output = run_lust(&["run", source.to_str().unwrap(), "--json"], temp.path());
     let json = json_stdout(&output);
     assert!(
         output.status.success(),
@@ -2319,7 +2319,7 @@ fn swap_reorders_noncopy_elements() {
 #[test]
 fn swap_through_shared_reference_refused() {
     let temp = tempfile::tempdir().unwrap();
-    let source = temp.path().join("badswap.pth");
+    let source = temp.path().join("badswap.lust");
     write(
         &source,
         r#"(defn inspect ((v (ref (vec i64)))) unit
@@ -2328,7 +2328,7 @@ fn swap_through_shared_reference_refused() {
 (defn main () unit
   (println "x"))"#,
     );
-    let output = run_pth(&["check", source.to_str().unwrap(), "--json"], temp.path());
+    let output = run_lust(&["check", source.to_str().unwrap(), "--json"], temp.path());
     let json = json_stdout(&output);
     let diagnostics = json["diagnostics"].as_array().unwrap();
     assert!(
@@ -2344,7 +2344,7 @@ fn swap_through_shared_reference_refused() {
 #[test]
 fn comparisons_peel_references() {
     let temp = tempfile::tempdir().unwrap();
-    let source = temp.path().join("cmp.pth");
+    let source = temp.path().join("cmp.lust");
     write(
         &source,
         r#"(defn contains-value ((T PartialEq)) ((items (vec T)) (target T)) bool
@@ -2364,7 +2364,7 @@ fn comparisons_peel_references() {
   (let ((n i64 5))
     (println (= (ref n) 5))))"#,
     );
-    let output = run_pth(&["run", source.to_str().unwrap(), "--json"], temp.path());
+    let output = run_lust(&["run", source.to_str().unwrap(), "--json"], temp.path());
     let json = json_stdout(&output);
     assert!(
         output.status.success(),
@@ -2379,8 +2379,8 @@ fn wordfreq_counts_a_fixture_correctly() {
     let temp = tempfile::tempdir().unwrap();
     let fixture = temp.path().join("input.txt");
     write(&fixture, "the quick brown fox\nthe fox\nthe end\n");
-    let example = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/wordfreq.pth");
-    let output = run_pth(
+    let example = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/wordfreq.lust");
+    let output = run_lust(
         &[
             "run",
             example.to_str().unwrap(),
@@ -2408,14 +2408,14 @@ fn wordfreq_counts_a_fixture_correctly() {
 #[test]
 fn string_op_type_errors_are_precise() {
     let temp = tempfile::tempdir().unwrap();
-    let source = temp.path().join("badop.pth");
+    let source = temp.path().join("badop.lust");
     write(
         &source,
         "(defn main () unit
   (println (trim 5)))
 ",
     );
-    let output = run_pth(&["check", source.to_str().unwrap(), "--json"], temp.path());
+    let output = run_lust(&["check", source.to_str().unwrap(), "--json"], temp.path());
     let json = json_stdout(&output);
     let diagnostics = json["diagnostics"].as_array().unwrap();
     assert!(
@@ -2431,7 +2431,7 @@ fn string_op_type_errors_are_precise() {
 #[test]
 fn range_loops_cover_the_iteration_matrix() {
     let temp = tempfile::tempdir().unwrap();
-    let source = temp.path().join("range.pth");
+    let source = temp.path().join("range.lust");
     write(
         &source,
         r#"(defn main () unit
@@ -2455,7 +2455,7 @@ fn range_loops_cover_the_iteration_matrix() {
     (println i)))
 "#,
     );
-    let output = run_pth(&["run", source.to_str().unwrap(), "--json"], temp.path());
+    let output = run_lust(&["run", source.to_str().unwrap(), "--json"], temp.path());
     let json = json_stdout(&output);
     assert!(
         output.status.success(),
@@ -2468,7 +2468,7 @@ fn range_loops_cover_the_iteration_matrix() {
 #[test]
 fn range_rejects_non_integer_bounds() {
     let temp = tempfile::tempdir().unwrap();
-    let source = temp.path().join("badrange.pth");
+    let source = temp.path().join("badrange.lust");
     write(
         &source,
         "(defn main () unit
@@ -2476,7 +2476,7 @@ fn range_rejects_non_integer_bounds() {
     (println i)))
 ",
     );
-    let output = run_pth(&["check", source.to_str().unwrap(), "--json"], temp.path());
+    let output = run_lust(&["check", source.to_str().unwrap(), "--json"], temp.path());
     let json = json_stdout(&output);
     let diagnostics = json["diagnostics"].as_array().unwrap();
     assert!(
@@ -2494,7 +2494,7 @@ fn range_loops_are_zero_cost_counting() {
     // The partition loop shape from wordfreq: mutation of state separate
     // from the counter, dynamic bounds from parameters.
     let temp = tempfile::tempdir().unwrap();
-    let source = temp.path().join("counting.pth");
+    let source = temp.path().join("counting.lust");
     write(
         &source,
         r#"(defn count-evens ((lo i64) (hi i64)) i64
@@ -2509,7 +2509,7 @@ fn range_loops_are_zero_cost_counting() {
   (println (count-evens -5 5)))
 "#,
     );
-    let output = run_pth(&["run", source.to_str().unwrap(), "--json"], temp.path());
+    let output = run_lust(&["run", source.to_str().unwrap(), "--json"], temp.path());
     let json = json_stdout(&output);
     assert!(
         output.status.success(),
@@ -2524,7 +2524,7 @@ fn float_ranges_are_refused_in_the_frontend() {
     // Rust ranges iterate only over Step types; floats must not leak to a
     // backend trait error.
     let temp = tempfile::tempdir().unwrap();
-    let source = temp.path().join("floatrange.pth");
+    let source = temp.path().join("floatrange.lust");
     write(
         &source,
         "(defn main () unit
@@ -2532,7 +2532,7 @@ fn float_ranges_are_refused_in_the_frontend() {
     (println x)))
 ",
     );
-    let output = run_pth(&["check", source.to_str().unwrap(), "--json"], temp.path());
+    let output = run_lust(&["check", source.to_str().unwrap(), "--json"], temp.path());
     let json = json_stdout(&output);
     let diagnostics = json["diagnostics"].as_array().unwrap();
     assert!(
@@ -2546,7 +2546,7 @@ fn float_ranges_are_refused_in_the_frontend() {
     assert!(
         !diagnostics
             .iter()
-            .any(|d| d["code"].as_str().unwrap_or("") == "PTH5001"),
+            .any(|d| d["code"].as_str().unwrap_or("") == "LST5001"),
         "no backend leak: {}",
         serde_json::to_string_pretty(&json).unwrap()
     );

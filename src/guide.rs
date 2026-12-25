@@ -4,9 +4,9 @@ pub fn guide_json() -> Value {
     json!({
         "schemaVersion": 1,
         "language": {
-            "name": "Parenthium",
+            "name": "Lust",
             "version": "0.1.0",
-            "fileExtension": ".pth",
+            "fileExtension": ".lust",
             "status": "experimental vertical slice"
         },
         "agentContract": {
@@ -20,7 +20,7 @@ pub fn guide_json() -> Value {
             ],
             "commands": {
                 "check": "parse, macro-expand, type-check, compile metadata through rustc, and report normalized diagnostics",
-                "expand": "print macro-expanded Parenthium source",
+                "expand": "print macro-expanded Lust source",
                 "emit": "print generated Rust source",
                 "build": "build a native optimized binary through rustc",
                 "run": "build and execute a program",
@@ -42,7 +42,7 @@ pub fn guide_json() -> Value {
             "defenum": "(defenum TypeName (Variant Type...) ...) or (defenum (TypeName T ...) (Variant Type...) ...)",
             "defn": "(defn name ((param Type) ...) ReturnType body ...) or (defn name (T ...) ((param Type) ...) ReturnType body ...)",
             "defmacro": "(defmacro name (param rest-param ...) (quasiquote template))",
-            "mod": "(mod name) — loads name.pth beside this file; reference its pub definitions as name/item, including in type positions",
+            "mod": "(mod name) — loads name.lust beside this file; reference its pub definitions as name/item, including in type positions",
             "expression": "literal | variable | (operator operand ...)",
             "pattern": "binding | _ | (Variant pattern ...)"
         },
@@ -136,7 +136,7 @@ pub fn guide_json() -> Value {
             "io": {
                 "ops": ["(read-file path) -> string", "(write-file path contents)", "(file-exists? path) -> bool", "(args) -> (vec string), program name at index 0", "(exit integer-code)"],
                 "contract": "I/O failure panics with the path and OS error, mirroring indexing panic semantics; check file-exists? before reading when absence is expected",
-                "forwarding": "pth run file.pth -- arg ... forwards trailing arguments to the program"
+                "forwarding": "lust run file.lust -- arg ... forwards trailing arguments to the program"
             }
         },
         "comparisonTransparency": "comparisons peel one reference layer per side before unifying because operators borrow rather than consume — (ref T) values compare directly against T values, as in (< (at-ref xs i) pivot)",
@@ -154,7 +154,7 @@ pub fn guide_json() -> Value {
         "ownership": {
             "model": "Rust ownership, moves, borrowing, lifetimes, and drops are enforced by rustc on generated Rust",
             "visibleCosts": "clone is explicit; vector at requires copy data; use (clone (at-ref xs i)) for intentional copies",
-            "currentLimitation": "Parenthium does not yet implement ownership inference or lifetime annotations; named structs/enums cannot directly declare reference fields in v0, and direct infinitely sized type recursion is rejected"
+            "currentLimitation": "Lust does not yet implement ownership inference or lifetime annotations; named structs/enums cannot directly declare reference fields in v0, and direct infinitely sized type recursion is rejected"
         },
         "patching": {
             "document": {
@@ -190,7 +190,7 @@ pub fn guide_json() -> Value {
             }
         },
         "mcp": {
-            "command": "pth mcp",
+            "command": "lust mcp",
             "transport": "newline-delimited JSON-RPC 2.0 over stdio (MCP stdio binding); one message per line, no embedded newlines",
             "protocolVersion": "2025-06-18",
             "tools": ["check", "inspect", "expand", "run", "patch", "fmt", "guide"],
@@ -221,9 +221,9 @@ pub fn guide_json() -> Value {
 }
 
 pub fn guide_human() -> String {
-    "Parenthium v0.1 — Rust-native agentic Lisp\n\
+    "Lust v0.1 — Rust-native agentic Lisp\n\
      \n\
      Core forms: defn, defstruct, defenum, match, defmacro, let, if, while, for, vector, make, field, ref, clone, fmt.\n\
      Agent contract: stable JSON diagnostics, canonical formatting, explicit types, inspectable macro expansion.\n\
-     Run `pth guide --json` for the complete versioned machine-readable grammar.\n".to_owned()
+     Run `lust guide --json` for the complete versioned machine-readable grammar.\n".to_owned()
 }

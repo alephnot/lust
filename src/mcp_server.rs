@@ -13,13 +13,13 @@ use crate::{
     attach_backend_diagnostics, build_internal, command_json_value, compile_file, patch_execute,
     validate_entrypoint,
 };
-use parenthium::diagnostic::Severity;
-use parenthium::expand::expand_program;
-use parenthium::format::{format_program, format_program_with_comments};
-use parenthium::guide::guide_json;
-use parenthium::inspect::{inspect_program, inspection_json};
-use parenthium::parser::parse_source;
-use parenthium::source::SourceFile;
+use lust::diagnostic::Severity;
+use lust::expand::expand_program;
+use lust::format::{format_program, format_program_with_comments};
+use lust::guide::guide_json;
+use lust::inspect::{inspect_program, inspection_json};
+use lust::parser::parse_source;
+use lust::source::SourceFile;
 use serde_json::{Map, Value, json};
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
@@ -35,7 +35,7 @@ pub fn serve() -> ExitCode {
         let line = match line {
             Ok(line) => line,
             Err(error) => {
-                eprintln!("pth mcp: failed to read stdin: {}", error);
+                eprintln!("lust mcp: failed to read stdin: {}", error);
                 return ExitCode::FAILURE;
             }
         };
@@ -45,7 +45,7 @@ pub fn serve() -> ExitCode {
         if let Some(response) = handle_line(&line) {
             let serialized = serde_json::to_string(&response).expect("response serializes");
             if writeln!(output, "{}", serialized).is_err() {
-                eprintln!("pth mcp: client closed stdout");
+                eprintln!("lust mcp: client closed stdout");
                 return ExitCode::FAILURE;
             }
             if output.flush().is_err() {
@@ -106,15 +106,15 @@ fn initialize_result() -> Value {
             "tools": {},
         },
         "serverInfo": {
-            "name": "parenthium",
+            "name": "lust",
             "version": env!("CARGO_PKG_VERSION"),
         },
         "instructions": concat!(
-            "Parenthium compiler tools. Spans are UTF-8 byte offsets. ",
+            "Lust compiler tools. Spans are UTF-8 byte offsets. ",
             "Typical loop: inspect or check a file, apply exact edits with patch ",
             "(include baseSha256 for optimistic concurrency), then read the patch ",
             "response's diagnostics and verificationOk. guide returns the machine-",
-            "readable language reference; use it before writing Parenthium syntax."
+            "readable language reference; use it before writing Lust syntax."
         ),
     })
 }
@@ -123,11 +123,11 @@ fn tool_definitions() -> Value {
     json!([
         {
             "name": "check",
-            "description": "Parse, macro-expand, type-check, and rustc-check a Parenthium file; returns structured PTH diagnostics with byte-precise spans.",
+            "description": "Parse, macro-expand, type-check, and rustc-check a Lust file; returns structured LST diagnostics with byte-precise spans.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "path": { "type": "string", "description": "path to the .pth source file" },
+                    "path": { "type": "string", "description": "path to the .lust source file" },
                     "frontendOnly": { "type": "boolean", "description": "skip rustc validation for lower latency" }
                 },
                 "required": ["path"],
@@ -139,29 +139,29 @@ fn tool_definitions() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "path": { "type": "string", "description": "path to the .pth source file" }
+                    "path": { "type": "string", "description": "path to the .lust source file" }
                 },
                 "required": ["path"],
             },
         },
         {
             "name": "expand",
-            "description": "Print the macro-expanded Parenthium source.",
+            "description": "Print the macro-expanded Lust source.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "path": { "type": "string", "description": "path to the .pth source file" }
+                    "path": { "type": "string", "description": "path to the .lust source file" }
                 },
                 "required": ["path"],
             },
         },
         {
             "name": "run",
-            "description": "Build and execute a Parenthium program in a temporary directory; returns exit code and captured stdout/stderr.",
+            "description": "Build and execute a Lust program in a temporary directory; returns exit code and captured stdout/stderr.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "path": { "type": "string", "description": "path to the .pth source file" },
+                    "path": { "type": "string", "description": "path to the .lust source file" },
                     "release": { "type": "boolean", "description": "build with optimizations" }
                 },
                 "required": ["path"],
@@ -181,7 +181,7 @@ fn tool_definitions() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "path": { "type": "string", "description": "path to the .pth source file" },
+                    "path": { "type": "string", "description": "path to the .lust source file" },
                     "operations": {
                         "type": "array",
                         "description": "patch operations; see the patch tool description and guide",
@@ -197,11 +197,11 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "fmt",
-            "description": "Check or apply canonical Parenthium formatting.",
+            "description": "Check or apply canonical Lust formatting.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "path": { "type": "string", "description": "path to the .pth source file" },
+                    "path": { "type": "string", "description": "path to the .lust source file" },
                     "write": { "type": "boolean", "description": "write the formatted source instead of only checking" }
                 },
                 "required": ["path"],
@@ -209,7 +209,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "guide",
-            "description": "Return the versioned machine-readable Parenthium language guide: grammar, forms, types, generics, diagnostics contract, and patching rules.",
+            "description": "Return the versioned machine-readable Lust language guide: grammar, forms, types, generics, diagnostics contract, and patching rules.",
             "inputSchema": {
                 "type": "object",
                 "properties": {},
@@ -446,20 +446,20 @@ fn fmt_tool(arguments: &Map<String, Value>) -> Result<(Value, bool), String> {
         changed = formatted != source.text;
         if write {
             if let Err(error) = std::fs::write(file, &formatted) {
-                diagnostics.push(parenthium::diagnostic::Diagnostic::error(
-                    "PTH0001",
+                diagnostics.push(lust::diagnostic::Diagnostic::error(
+                    "LST0001",
                     format!("failed to write formatted source: {}", error),
                     None,
                 ));
             }
         } else if changed {
             diagnostics.push(
-                parenthium::diagnostic::Diagnostic::error(
-                    "PTH6001",
+                lust::diagnostic::Diagnostic::error(
+                    "LST6001",
                     "file is not in canonical format",
                     None,
                 )
-                .help("run pth fmt --write"),
+                .help("run lust fmt --write"),
             );
         }
     }

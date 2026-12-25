@@ -71,11 +71,11 @@ pub fn lex(source: &str) -> (Vec<Token>, Vec<Diagnostic>, Vec<Comment>) {
                 let span = Span::new(index, index + 1);
                 diagnostics.push(
                     Diagnostic::error(
-                        "PTH1006",
+                        "LST1006",
                         format!("unsupported reader character '{}'", byte as char),
                         Some(span),
                     )
-                    .help("Parenthium uses explicit forms such as quasiquote/unquote; braces and reader quote are not part of v0 syntax"),
+                    .help("Lust uses explicit forms such as quasiquote/unquote; braces and reader quote are not part of v0 syntax"),
                 );
                 index += 1;
             }
@@ -108,7 +108,7 @@ pub fn lex(source: &str) -> (Vec<Token>, Vec<Diagnostic>, Vec<Comment>) {
                                     let span = Span::new(index.saturating_sub(1), index + 1);
                                     diagnostics.push(
                                         Diagnostic::error(
-                                            "PTH1007",
+                                            "LST1007",
                                             format!("unknown string escape '\\{}'", other as char),
                                             Some(span),
                                         )
@@ -131,7 +131,7 @@ pub fn lex(source: &str) -> (Vec<Token>, Vec<Diagnostic>, Vec<Comment>) {
                 let span = Span::new(start, index);
                 if !terminated {
                     diagnostics.push(
-                        Diagnostic::error("PTH1008", "unterminated string literal", Some(span))
+                        Diagnostic::error("LST1008", "unterminated string literal", Some(span))
                             .help("close the string with a double quote")
                             .fix(fix(
                                 "close-string-at-eof",
@@ -165,7 +165,7 @@ pub fn lex(source: &str) -> (Vec<Token>, Vec<Diagnostic>, Vec<Comment>) {
                     let width = utf8_width(bytes[index]);
                     let span = Span::new(index, index + width);
                     diagnostics.push(Diagnostic::error(
-                        "PTH1009",
+                        "LST1009",
                         format!(
                             "unexpected character '{}'",
                             source[index..index + width].to_owned()

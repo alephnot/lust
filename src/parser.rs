@@ -22,7 +22,7 @@ pub fn parse_tokens(tokens: &[Token], source_len: usize) -> (Vec<Expr>, Vec<Diag
         if matches!(parser.peek_kind(), Some(TokenKind::Close(_))) {
             let span = parser.peek_span().unwrap();
             parser.diagnostics.push(
-                Diagnostic::error("PTH1003", "unexpected closing delimiter", Some(span))
+                Diagnostic::error("LST1003", "unexpected closing delimiter", Some(span))
                     .help("remove this delimiter or add a matching opening delimiter before it")
                     .fix(fix(
                         "remove-unexpected-close",
@@ -97,7 +97,7 @@ impl Parser<'_> {
                             } else {
                                 self.diagnostics.push(
                                     Diagnostic::error(
-                                        "PTH1002",
+                                        "LST1002",
                                         format!("mismatched delimiter: opened with '{}' and closed with '{}'", open, actual),
                                         Some(close_span),
                                     )
@@ -123,18 +123,24 @@ impl Parser<'_> {
                     let span = Span::new(self.source_len, self.source_len);
                     self.diagnostics.push(
                         Diagnostic::error(
-                            "PTH1001",
+                            "LST1001",
                             format!("unclosed list opened with '{}'", open),
                             Some(Span::new(token.span.start, end)),
                         )
                         .expected(expected_close.to_string())
                         .actual("end of file".to_owned())
-                        .help("close the list; Parenthium accepts [] as input but canonical output uses ()")
+                        .help(
+                            "close the list; Lust accepts [] as input but canonical output uses ()",
+                        )
                         .fix(fix(
                             "close-list-at-eof",
                             "Insert the missing closing delimiter at end of file",
                             FixSafety::Mechanical,
-                            vec![TextEdit { start: span.start, end: span.end, replacement: expected_close.to_string() }],
+                            vec![TextEdit {
+                                start: span.start,
+                                end: span.end,
+                                replacement: expected_close.to_string(),
+                            }],
                         )),
                     );
                 }
@@ -221,7 +227,7 @@ mod tests {
 
     #[test]
     fn parses_nested_forms_and_literals() {
-        let source = SourceFile::new("test.pth", "(+ 1.5 -2 true \"x\")");
+        let source = SourceFile::new("test.lust", "(+ 1.5 -2 true \"x\")");
         let parsed = parse_source(&source);
         assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
         assert_eq!(parsed.expressions.len(), 1);
@@ -229,13 +235,13 @@ mod tests {
 
     #[test]
     fn reports_unclosed_list_with_mechanical_fix() {
-        let source = SourceFile::new("test.pth", "(+ 1 2");
+        let source = SourceFile::new("test.lust", "(+ 1 2");
         let parsed = parse_source(&source);
         assert!(
             parsed
                 .diagnostics
                 .iter()
-                .any(|diagnostic| diagnostic.code == "PTH1001")
+                .any(|diagnostic| diagnostic.code == "LST1001")
         );
         assert!(
             parsed.diagnostics[0]
@@ -246,7 +252,7 @@ mod tests {
     }
     #[test]
     fn nested_unclosed_lists_each_get_diagnostics() {
-        let source = SourceFile::new("test.pth", "(defn main () unit\n  (println \"x\"\n");
+        let source = SourceFile::new("test.lust", "(defn main () unit\n  (println \"x\"\n");
         let parsed = parse_source(&source);
         eprintln!(
             "diags {:?}",
@@ -260,7 +266,7 @@ mod tests {
             parsed
                 .diagnostics
                 .iter()
-                .filter(|diagnostic| diagnostic.code == "PTH1001")
+                .filter(|diagnostic| diagnostic.code == "LST1001")
                 .count(),
             2
         );

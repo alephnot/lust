@@ -1,10 +1,10 @@
-# Parenthium v0 specification
+# Lust v0 specification
 
 This document describes the implemented vertical slice. Anything not listed here should be treated as unimplemented rather than implied by Lisp, Scheme, or Rust familiarity.
 
 ## Lexical syntax
 
-Parenthium source is Unicode text tokenized as:
+Lust source is Unicode text tokenized as:
 
 - parentheses `(` `)`; square brackets `[` `]` are accepted as input but canonical formatting rewrites them as parentheses
 - symbols such as `name`, `set!`, `unquote-splicing`, and operator names
@@ -102,7 +102,7 @@ Bounds enable operations that otherwise refuse type parameters:
 | `(println x)` / `(print x)` / `(panic x)` | `Debug` |
 | `(string x)` | `Display` |
 
-Capabilities propagate through composite types the way Rust's derived implementations do: `(vec T)` is `Clone` when `T` is, and `(Maybe T)` is `PartialEq` when `T` is. Shared references are always `Clone`/`Copy` regardless of their target. Calls that pass the caller's own type parameters into a bounded generic are validated at the instantiation site — the caller must declare at least the callee's bounds — so bound errors surface as frontend `PTH3034` diagnostics with the declaration syntax in the help text rather than as remapped rustc errors.
+Capabilities propagate through composite types the way Rust's derived implementations do: `(vec T)` is `Clone` when `T` is, and `(Maybe T)` is `PartialEq` when `T` is. Shared references are always `Clone`/`Copy` regardless of their target. Calls that pass the caller's own type parameters into a bounded generic are validated at the instantiation site — the caller must declare at least the callee's bounds — so bound errors surface as frontend `LST3034` diagnostics with the declaration syntax in the help text rather than as remapped rustc errors.
 
 v0 limits:
 
@@ -112,8 +112,8 @@ v0 limits:
 
 v0 generics are Rust-like parametric generics, not full type inference or trait polymorphism:
 
-- struct/enum type parameters must occur in at least one field (`PTH2023`), and function type parameters must occur in the value-parameter or return signature (`PTH2026`)
-- missing or incorrect type arguments are frontend errors (`PTH2022`/`PTH2021`)
+- struct/enum type parameters must occur in at least one field (`LST2023`), and function type parameters must occur in the value-parameter or return signature (`LST2026`)
+- missing or incorrect type arguments are frontend errors (`LST2022`/`LST2021`)
 - type parameters are type-scoped, cannot themselves be type constructors, and may not shadow user-defined type names
 - operations on type parameters require declared bounds as described above; perform them at concrete instantiations otherwise
 
@@ -180,7 +180,7 @@ A runnable program currently requires:
 (defn main () unit ...)
 ```
 
-Direct struct/enum recursion without indirection is rejected with `PTH2018` because it would have infinite size in Rust. Recursive data can use vector indirection, for example `(children (vec Node))`.
+Direct struct/enum recursion without indirection is rejected with `LST2018` because it would have infinite size in Rust. Recursive data can use vector indirection, for example `(children (vec Node))`.
 
 ## Modules
 
@@ -190,18 +190,18 @@ A program can span multiple files in one directory. A file brings a sibling modu
 (mod geometry)
 ```
 
-`(mod geometry)` loads `geometry.pth` from the same directory, relative to the file containing the declaration. Loading is transitive and circular imports are tolerated: modules are loaded once each and definitions are checked against the whole graph.
+`(mod geometry)` loads `geometry.lust` from the same directory, relative to the file containing the declaration. Loading is transitive and circular imports are tolerated: modules are loaded once each and definitions are checked against the whole graph.
 
 Namespacing and visibility:
 
 - Inside its own module, a definition is referenced by its bare name.
 - From an importing module, only definitions marked `pub` are visible, and they are referenced with qualified names: `geometry/Point`, `(geometry/distance-from-origin point)`. This applies uniformly to functions, structs, enums, and type positions.
-- Definitions default to private. Cross-module use of a private definition is rejected with `PTH6008` at the reference site.
+- Definitions default to private. Cross-module use of a private definition is rejected with `LST6008` at the reference site.
 - Same-named definitions in different modules are distinct and coexist; each module's bare name resolves to its own.
 - Type parameters, builtins, and primitive types are never qualified.
 
 ```lisp
-;; geometry.pth
+;; geometry.lust
 (defstruct pub Point
   (x f64)
   (y f64))
@@ -209,7 +209,7 @@ Namespacing and visibility:
 (defn pub distance-from-origin ((point Point)) f64
   (sqrt (+ (* (field point x) (field point x)) (* (field point y) (field point y)))))
 
-;; main.pth
+;; main.lust
 (mod geometry)
 
 (defn main () unit
@@ -218,12 +218,12 @@ Namespacing and visibility:
 
 Module diagnostics:
 
-- `PTH6001` module file not found, reported at the declaration
-- `PTH6005` duplicate module declaration
-- `PTH6007` qualified reference to a module the file does not declare
-- `PTH6008` cross-module use of a private definition
+- `LST6001` module file not found, reported at the declaration
+- `LST6005` duplicate module declaration
+- `LST6007` qualified reference to a module the file does not declare
+- `LST6008` cross-module use of a private definition
 
-Diagnostic attribution is per-file: a type error inside `geometry.pth` renders against `geometry.pth`'s own source, in both human and JSON output, whichever file was compiled. Module files can also be checked standalone — `pth check geometry.pth` compiles them as library crates, so no `main` is required; `check` never requires an entrypoint, while `build` and `run` do (`PTH2014`).
+Diagnostic attribution is per-file: a type error inside `geometry.lust` renders against `geometry.lust`'s own source, in both human and JSON output, whichever file was compiled. Module files can also be checked standalone — `lust check geometry.lust` compiles them as library crates, so no `main` is required; `check` never requires an entrypoint, while `build` and `run` do (`LST2014`).
 
 Compilation is whole-program: all modules compile together into a single Rust crate, so cross-module inlining, monomorphization, and dead-code analysis behave exactly as in a single file. Separate compilation is intentionally out of scope for v0.
 
@@ -284,7 +284,7 @@ I/O failures panic with the path and the OS error, mirroring the panic semantics
 - `(read-file path)` — file contents as an owned string
 - `(write-file path contents)` — write (creating or truncating) the file
 - `(file-exists? path)` — bool
-- `(args)` — command-line arguments as `(vec string)`, program name at index 0, mirroring Rust's `env::args`. `pth run file.pth -- arg ...` forwards trailing arguments to the program
+- `(args)` — command-line arguments as `(vec string)`, program name at index 0, mirroring Rust's `env::args`. `lust run file.lust -- arg ...` forwards trailing arguments to the program
 - `(exit code)` — terminate the process with an integer status
 
 Comparisons inspect and never consume — Rust's operators borrow both operands — so reference/owned distinctions do not matter: one reference layer per side is peeled before the operand types unify, mirroring the reference transparency of field access. `(< (at-ref words i) pivot)` comparing a `(ref string)` against an owned `string` is the canonical use.
@@ -340,9 +340,9 @@ The boxing is mostly invisible: constructing with a closure literal just writes 
 
 Branching joins unify representation automatically: `if`/`match` arms of function type box every unboxed branch, since distinct closure literals never share a Rust type. Currying works through boxed returns: `(fn ((x i64)) (fn move ((y i64)) (+ x y)))` is a closure returning a closure.
 
-v0 limits, enforced as frontend `PTH2031`/`PTH3012` diagnostics or rustc remapping:
+v0 limits, enforced as frontend `LST2031`/`LST3012` diagnostics or rustc remapping:
 
-- defn *parameters* of function type cannot enter storage (`PTH2031`): a parameter's concrete type is generic at the callee, so Rust cannot prove it `'static`. Return-position and literal closures store freely because their types are concrete
+- defn *parameters* of function type cannot enter storage (`LST2031`): a parameter's concrete type is generic at the callee, so Rust cannot prove it `'static`. Return-position and literal closures store freely because their types are concrete
 - stored closures must satisfy the boxed `'static` object lifetime: captures must move or be owned. rustc reports escapes with a suggestion to write `(fn move ...)`
 - `return` is not supported inside closure bodies; the final expression is the value
 - a function-typed local variable shadows a same-named function in callee position; non-function variables do not
@@ -459,14 +459,14 @@ Current limitations:
 
 ## Ownership semantics
 
-Parenthium does not implement a separate borrow checker. It emits typed Rust and invokes `rustc`, which enforces:
+Lust does not implement a separate borrow checker. It emits typed Rust and invokes `rustc`, which enforces:
 
 - moves and use-after-move
 - shared/mutable aliasing rules
 - lifetimes needed by generated code
 - drops and ownership of vectors/strings/structs
 
-Named struct/enum type definitions cannot directly declare reference-typed fields in v0 because user-defined lifetime parameters do not exist yet. The frontend reports `PTH2017` for such fields instead of emitting Rust that cannot compile. References remain valid in local variables, function parameters, and iteration. A reference may instantiate a generic type parameter, as in `(Box (ref i64))`; rustc then tracks the lifetime inside that concrete type argument, although returning such borrowed structures can still require explicit lifetime syntax that v0 does not have.
+Named struct/enum type definitions cannot directly declare reference-typed fields in v0 because user-defined lifetime parameters do not exist yet. The frontend reports `LST2017` for such fields instead of emitting Rust that cannot compile. References remain valid in local variables, function parameters, and iteration. A reference may instantiate a generic type parameter, as in `(Box (ref i64))`; rustc then tracks the lifetime inside that concrete type argument, although returning such borrowed structures can still require explicit lifetime syntax that v0 does not have.
 
 Costs are explicit:
 
@@ -491,7 +491,7 @@ Every command JSON envelope contains:
 Diagnostic objects may contain:
 
 - `severity`: `error`, `warning`, or note-level values as serialized by the compiler
-- `code`: stable Parenthium `PTH....` code
+- `code`: stable Lust `LST....` code
 - `backendCode`: original rustc error or lint code when applicable
 - `message`
 - `span` with byte and line/column coordinates
@@ -503,20 +503,20 @@ Code families:
 
 | Family | Meaning |
 | --- | --- |
-| `PTH0xxx` | I/O and toolchain errors |
-| `PTH1xxx` | lexing/parsing |
-| `PTH2xxx` | declarations, types, entrypoint |
-| `PTH3xxx` | expression/type semantics, including match correctness |
-| `PTH4xxx` | macro definition/expansion |
-| `PTH5xxx` | rustc backend diagnostics (`5001` error, `5501` warning, `5801` note) |
-| `PTH6xxx` | canonical formatting |
-| `PTH7xxx` | repair orchestration |
+| `LST0xxx` | I/O and toolchain errors |
+| `LST1xxx` | lexing/parsing |
+| `LST2xxx` | declarations, types, entrypoint |
+| `LST3xxx` | expression/type semantics, including match correctness |
+| `LST4xxx` | macro definition/expansion |
+| `LST5xxx` | rustc backend diagnostics (`5001` error, `5501` warning, `5801` note) |
+| `LST6xxx` | canonical formatting |
+| `LST7xxx` | repair orchestration |
 
 The schema is versioned, but v0 is experimental; additions are more likely than removals, and consumers should ignore unknown fields.
 
 ## Repair semantics
 
-`pth fix` distinguishes:
+`lust fix` distinguishes:
 
 - `mechanical` — delimiter/balancing-style repairs intended for automation
 - `behavior-preserving` — expected not to alter program behavior
@@ -532,7 +532,7 @@ Rust postfix suggestions are not inserted literally into Lisp source. In particu
 
 ## Inspection
 
-`pth inspect FILE --json` emits:
+`lust inspect FILE --json` emits:
 
 - definitions with stable intra-file ids such as `function/fib`, `function/fib/param/n`, and `function/main/local/x@123`
 - references classified as `read`, `write`, or `call`
@@ -543,7 +543,7 @@ Ids are stable within one inspected file revision, but they are not yet content 
 
 ## Patch transactions
 
-`pth patch FILE [--ops PATCH.json|-] [--dry-run] [--require-clean] [--frontend-only] [--json]` applies a versioned JSON patch document atomically. With `--ops` omitted the document is read from stdin; `pth mcp` exposes the same engine as the `patch` tool.
+`lust patch FILE [--ops PATCH.json|-] [--dry-run] [--require-clean] [--frontend-only] [--json]` applies a versioned JSON patch document atomically. With `--ops` omitted the document is read from stdin; `lust mcp` exposes the same engine as the `patch` tool.
 
 ```json
 {
@@ -565,8 +565,8 @@ Semantics:
 
 - every byte span addresses the **original** document; operations never see each other's effects
 - edits are lowered to byte edits, validated pairwise for overlap within each file, and applied atomically — a patch is all-or-nothing
-- overlapping edits (including coincident inserts from two operations) are rejected with `PTH8005`
-- `baseSha256` is optimistic concurrency control: when present and the file's current digest differs, the patch is rejected with `PTH8002`; chain transactions by feeding each response's `patchedSha256` into the next `baseSha256`
+- overlapping edits (including coincident inserts from two operations) are rejected with `LST8005`
+- `baseSha256` is optimistic concurrency control: when present and the file's current digest differs, the patch is rejected with `LST8002`; chain transactions by feeding each response's `patchedSha256` into the next `baseSha256`
 - the patched project is recompiled through the frontend and rustc (unless `--frontend-only`) with every patched file overlaid in memory, and the response carries the resulting diagnostics plus `verificationOk`
 - writing is the default once operations apply; `--dry-run` validates and returns `patchedSource` without writing; `--require-clean` refuses to write when error diagnostics remain
 
@@ -574,7 +574,7 @@ Multi-file transactions:
 
 - span/definition operations target the patched file; `rename` follows references wherever they live and rewrites **every file the symbol touches** in one transaction
 - qualified references narrow to the symbol segment: rewriting `helper` in `(geometry/helper x)` replaces only the final segment, preserving the module prefix
-- before writing, every target file is re-read and compared against the content resolution used; a file that changed underneath the patch refuses the whole transaction with `PTH8013`
+- before writing, every target file is re-read and compared against the content resolution used; a file that changed underneath the patch refuses the whole transaction with `LST8013`
 - writes roll back exactly: because resolution captures every file's original content, a write failure partway through restores already-written files byte-for-byte — a transaction lands whole or not at all
 - responses carry `filesWritten` (paths), `patchedHashes` (per-file digests for chaining), and in `--dry-run` `patchedFiles` (per-file patched content) when more than one file is involved
 
@@ -584,18 +584,18 @@ Graph-aware operations:
 - `insert-definition` adds blank-line separation automatically; position defaults to end of file, or use `before`/`after` with a definition id
 - `delete-definition` consumes separation whitespace so the result stays conventionally formatted
 - `rename` rewrites the definition token and every reference whose resolved inspect target is the id — shadowing is respected because resolution is scope-aware. Renameable kinds: functions, parameters, local/match/for bindings, structs, enums, struct fields, and enum variants. New names are validated per kind: UpperCamelCase for types/variants, value identifiers otherwise. Type-level rename is **type-directed** — field and variant references resolve against the receiver/scrutinee type, so two structs sharing a field name (or two enums sharing a variant name) rename independently. Type references cover every position where type syntax appears: parameter/return/let/for annotations, struct fields, variant payloads, `make` type arguments, `as` casts, and `vector` element types, including inside macro arguments and user macro templates.
-- rename is **self-verifying**: every rewrite target must slice exactly to the old symbol text. Expansion keeps natural spans, so references inside macro arguments rewrite the invocation and references inside user templates rewrite the defmacro; references inside *prelude* template expansions are retargeted to invocation spans and therefore fail the slice check, refusing the rename with `PTH8008` rather than corrupting source
-- rename requires a frontend-clean original (`PTH8011` otherwise); definition operations require only a parse-clean original; raw span operations tolerate any content
+- rename is **self-verifying**: every rewrite target must slice exactly to the old symbol text. Expansion keeps natural spans, so references inside macro arguments rewrite the invocation and references inside user templates rewrite the defmacro; references inside *prelude* template expansions are retargeted to invocation spans and therefore fail the slice check, refusing the rename with `LST8008` rather than corrupting source
+- rename requires a frontend-clean original (`LST8011` otherwise); definition operations require only a parse-clean original; raw span operations tolerate any content
 
-Patch diagnostics use the `PTH8xxx` range: `PTH8001` malformed document, `PTH8002` base hash mismatch, `PTH8003` unknown operation, `PTH8004` span out of bounds/inverted/mid-character, `PTH8005` overlapping edits, `PTH8006` unknown definition id, `PTH8007` unrenameable definition kind, `PTH8008` imprecise reference span, `PTH8009` invalid replacement identifier, `PTH8010` conflicting operation arguments, `PTH8011` graph/definitions unavailable, `PTH8013` write-time staleness or write failure.
+Patch diagnostics use the `LST8xxx` range: `LST8001` malformed document, `LST8002` base hash mismatch, `LST8003` unknown operation, `LST8004` span out of bounds/inverted/mid-character, `LST8005` overlapping edits, `LST8006` unknown definition id, `LST8007` unrenameable definition kind, `LST8008` imprecise reference span, `LST8009` invalid replacement identifier, `LST8010` conflicting operation arguments, `LST8011` graph/definitions unavailable, `LST8013` write-time staleness or write failure.
 
 ## MCP server
 
-`pth mcp` runs a Model Context Protocol server over the stdio binding: newline-delimited JSON-RPC 2.0, one message per line, no embedded newlines, nothing but protocol messages on stdout. Protocol version `2025-06-18`. EOF on stdin shuts the server down; the server is sequential.
+`lust mcp` runs a Model Context Protocol server over the stdio binding: newline-delimited JSON-RPC 2.0, one message per line, no embedded newlines, nothing but protocol messages on stdout. Protocol version `2025-06-18`. EOF on stdin shuts the server down; the server is sequential.
 
 Tools: `check`, `inspect`, `expand`, `run`, `patch`, `fmt`, `guide`. Every tool returns the same versioned envelope as the corresponding CLI command, both as serialized text content and as `structuredContent`. Tool-level failures (compile errors, invalid patches) are reported inside results with `isError: true` — never as JSON-RPC protocol errors — so calling agents can read diagnostics and self-correct. The `patch` tool takes `operations` and `baseSha256` directly as arguments rather than a document file.
 
-`run`/`build` artifacts are written under `target/pth` of the server's working directory, matching CLI behavior.
+`run`/`build` artifacts are written under `target/lust` of the server's working directory, matching CLI behavior.
 
 ## Canonical formatting
 

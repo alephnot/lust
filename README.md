@@ -1,6 +1,6 @@
-# Parenthium
+# Lust
 
-Parenthium is an experimental **Rust-native, agent-first Lisp**. Source files use `.pth` and the compiler binary is `pth`.
+Lust is an experimental **Rust-native, agent-first Lisp**. Source files use `.lust` and the compiler binary is `lust`.
 
 It is not a Scheme implementation and it is not merely parentheses around Rust syntax. The core bet is:
 
@@ -27,9 +27,9 @@ The examples in `examples/` compile and run. Implemented language features inclu
 - multi-file modules: `(mod geometry)` imports sibling files, `pub` controls visibility, qualified references like `geometry/distance-from-origin`, circular imports tolerated, per-file diagnostic attribution
 - trait bounds on function type parameters: `(defn same ((T PartialEq)) ...)`, with structural capability propagation and instantiation-site validation
 - user-defined traits with static dispatch: `(deftrait Measurable (area ((value (ref Self))) f64))`, per-type impls, generic functions bounded by user traits, and transactional cross-file method rename
-- ergonomic coercions at mechanical boundaries: any integer type indexes vectors (widening to usize), and `str` coerces into `string` positions — both validated by dogfooding a stack-machine VM written in the language (`examples/vm.pth`)
+- ergonomic coercions at mechanical boundaries: any integer type indexes vectors (widening to usize), and `str` coerces into `string` positions — both validated by dogfooding a stack-machine VM written in the language (`examples/vm.lust`)
 - `(range lo hi)` numeric iteration — half-open Rust ranges in `for` loops, so counting loops need no manual counter-increment ceremony and `(range 0 (len xs))` loop variables index vectors directly
-- standard-library surface for real programs: string manipulation (`lines`, `split`, `join`, `trim`, `replace`, `contains`, `starts-with`, `ends-with`, `uppercase`, `lowercase`) that never consumes its operands, file and process I/O (`read-file`, `write-file`, `file-exists?`, `args`, `exit`) with panic-on-failure semantics, and `swap!` for reordering non-copy vector elements — validated by `examples/wordfreq.pth`, a word-frequency counter with hand-written quicksort
+- standard-library surface for real programs: string manipulation (`lines`, `split`, `join`, `trim`, `replace`, `contains`, `starts-with`, `ends-with`, `uppercase`, `lowercase`) that never consumes its operands, file and process I/O (`read-file`, `write-file`, `file-exists?`, `args`, `exit`) with panic-on-failure semantics, and `swap!` for reordering non-copy vector elements — validated by `examples/wordfreq.lust`, a word-frequency counter with hand-written quicksort
 - closures: `(fn ((x i64)) (+ x 1))` literals with lexical captures, `(fn (T ...) R)` types in parameter/return position, optional `(fn move ...)` capture, and user-definable higher-order generics like `map` and `fold`
 - canonical formatting
 - native binaries through `rustc`
@@ -71,14 +71,14 @@ Closest prior art:
 | Project | Relationship |
 | --- | --- |
 | Carp | Closest philosophical ancestor: statically typed Lisp with ownership/linear types and no GC, but it implements its own memory system and compiles to C rather than delegating those semantics to Rust. |
-| Knave | Closest direct competitor: Lisp compiled to readable Rust with inferred types/ownership. Parenthium differs by emphasizing explicit cost/type boundaries and an agent/compiler protocol. |
+| Knave | Closest direct competitor: Lisp compiled to readable Rust with inferred types/ownership. Lust differs by emphasizing explicit cost/type boundaries and an agent/compiler protocol. |
 | rust-but-lisp / rlisp | Demonstrates the thin s-expression-to-Rust translation strategy, but is primarily a syntax experiment. |
 | Oxur | Explores Rust semantics and bidirectional Rust interop through an s-expression surface. |
 | Loon | Explores ownership inference, effects, macros, tooling, and AI integration, but is not principally a Rust-codegen native compiler. |
 | crab-scheme, scheme-rs, CapyScheme | Sophisticated Scheme implementations in Rust, but they implement Scheme semantics rather than Rust ownership semantics. |
 | Zerolang, Lom, fastC, ANCP, Anvil | Important agent-native language/tooling prior art; generally not the combination of static Rust-native ownership semantics and homoiconic macros. |
 
-Parenthium's intended whitespace is the intersection: **Rust-native systems semantics + Lisp homoiconicity + machine-first compiler repair and inspection interfaces**.
+Lust's intended whitespace is the intersection: **Rust-native systems semantics + Lisp homoiconicity + machine-first compiler repair and inspection interfaces**.
 
 ## Agent-first compiler surface
 
@@ -87,56 +87,56 @@ Every major command can emit a versioned JSON envelope:
 ```json
 {
   "schemaVersion": 1,
-  "tool": { "name": "parenthium", "version": "0.1.0" },
+  "tool": { "name": "lust", "version": "0.1.0" },
   "command": "check",
-  "input": "examples/fib.pth",
+  "input": "examples/fib.lust",
   "ok": true,
   "diagnostics": []
 }
 ```
 
-Diagnostics have stable `PTH....` codes, source spans in both byte and line/column coordinates, expected/actual fields where applicable, backend rustc codes, and structured byte-exact fixes.
+Diagnostics have stable `LST....` codes, source spans in both byte and line/column coordinates, expected/actual fields where applicable, backend rustc codes, and structured byte-exact fixes.
 
 The agent loop is deliberately explicit:
 
-1. `pth check file.pth --json` obtains normalized frontend and rustc diagnostics.
-2. `pth inspect file.pth --json` obtains resolved definitions and references with token-exact spans.
-3. `pth patch` applies transactional edits — byte-exact span operations, whole-definition operations, and graph-aware rename — against original-document coordinates, then recompiles and reports `verificationOk`. Optional `baseSha256` chaining prevents silently clobbering concurrent edits.
-4. `pth mcp` serves all compiler surfaces as MCP tools over stdio for direct agent-harness integration.
-5. `pth expand file.pth` inspects macro expansion without guessing what a macro did.
-6. `pth fix file.pth --dry-run --json` previews mechanical repairs; `fix` re-verifies the repaired virtual source and reports `verificationOk`.
+1. `lust check file.lust --json` obtains normalized frontend and rustc diagnostics.
+2. `lust inspect file.lust --json` obtains resolved definitions and references with token-exact spans.
+3. `lust patch` applies transactional edits — byte-exact span operations, whole-definition operations, and graph-aware rename — against original-document coordinates, then recompiles and reports `verificationOk`. Optional `baseSha256` chaining prevents silently clobbering concurrent edits.
+4. `lust mcp` serves all compiler surfaces as MCP tools over stdio for direct agent-harness integration.
+5. `lust expand file.lust` inspects macro expansion without guessing what a macro did.
+6. `lust fix file.lust --dry-run --json` previews mechanical repairs; `fix` re-verifies the repaired virtual source and reports `verificationOk`.
 
-A key detail: backend suggestions are translated back to Parenthium rather than copied blindly. Rust's postfix `.clone()` suggestion becomes surface syntax `(clone value)` before it is applied.
+A key detail: backend suggestions are translated back to Lust rather than copied blindly. Rust's postfix `.clone()` suggestion becomes surface syntax `(clone value)` before it is applied.
 
 ## Commands
 
 | Command | Purpose |
 | --- | --- |
-| `pth check FILE [--json] [--frontend-only]` | parse, expand, type-check, and rustc-check |
-| `pth expand FILE [--json]` | print macro-expanded Parenthium |
-| `pth emit FILE [-o OUT] [--json]` | print or write generated Rust |
-| `pth build FILE [-o BIN] [--release] [--json]` | build native binary |
-| `pth run FILE [--release] [--json]` | build and execute |
-| `pth fmt FILE [--check] [--write] [--json]` | canonical formatting |
-| `pth fix FILE [--dry-run] [--fix-id ID] [--apply-reviewed] [--json]` | structured repair and verification |
-| `pth inspect FILE [--json]` | resolved symbol/reference graph |
-| `pth patch FILE [--ops PATCH.json] [--dry-run] [--require-clean] [--json]` | transactional exact edits: spans, definitions, graph-aware rename |
-| `pth mcp` | serve compiler tools over Model Context Protocol stdio |
-| `pth guide [--json]` | embedded versioned language guide |
+| `lust check FILE [--json] [--frontend-only]` | parse, expand, type-check, and rustc-check |
+| `lust expand FILE [--json]` | print macro-expanded Lust |
+| `lust emit FILE [-o OUT] [--json]` | print or write generated Rust |
+| `lust build FILE [-o BIN] [--release] [--json]` | build native binary |
+| `lust run FILE [--release] [--json]` | build and execute |
+| `lust fmt FILE [--check] [--write] [--json]` | canonical formatting |
+| `lust fix FILE [--dry-run] [--fix-id ID] [--apply-reviewed] [--json]` | structured repair and verification |
+| `lust inspect FILE [--json]` | resolved symbol/reference graph |
+| `lust patch FILE [--ops PATCH.json] [--dry-run] [--require-clean] [--json]` | transactional exact edits: spans, definitions, graph-aware rename |
+| `lust mcp` | serve compiler tools over Model Context Protocol stdio |
+| `lust guide [--json]` | embedded versioned language guide |
 
-`pth guide --json` is the most compact way for an agent to discover the implemented grammar without reading the compiler.
+`lust guide --json` is the most compact way for an agent to discover the implemented grammar without reading the compiler.
 
 ## Performance model and smoke benchmark
 
-Parenthium does not implement a garbage collector or a bespoke optimizer. It emits Rust and lets `rustc`/LLVM optimize. Runtime performance should therefore be close to equivalent Rust for the current expression-oriented subset, aside from any explicit copies or clones written in the source.
+Lust does not implement a garbage collector or a bespoke optimizer. It emits Rust and lets `rustc`/LLVM optimize. Runtime performance should therefore be close to equivalent Rust for the current expression-oriented subset, aside from any explicit copies or clones written in the source.
 
 The benchmark suite in `bench/` (`python3 bench/run.py`, results in `bench/results.json`) measures two families reproducibly:
 
-**Runtime parity** — four kernel pairs (recursion, vector iteration, string building, closure dispatch) compiled in release mode and timed best-of-five, process wall time, with output equality validated. Parenthium-generated binaries land within noise of the handwritten Rust equivalents — measured ratios 0.98×–1.09× across the kernels on this machine. This is evidence the pipeline adds no runtime interpreter or GC overhead: the generated code *is* the Rust it compiles to.
+**Runtime parity** — four kernel pairs (recursion, vector iteration, string building, closure dispatch) compiled in release mode and timed best-of-five, process wall time, with output equality validated. Lust-generated binaries land within noise of the handwritten Rust equivalents — measured ratios 0.98×–1.09× across the kernels on this machine. This is evidence the pipeline adds no runtime interpreter or GC overhead: the generated code *is* the Rust it compiles to.
 
-**Compile latency** — `pth check` invokes rustc with `--emit=metadata`, so validation never runs codegen. End-to-end check latency scales with input size, measured on synthetic programs:
+**Compile latency** — `lust check` invokes rustc with `--emit=metadata`, so validation never runs codegen. End-to-end check latency scales with input size, measured on synthetic programs:
 
-| functions | `pth check` | rustc `--emit=metadata` baseline | frontend overhead |
+| functions | `lust check` | rustc `--emit=metadata` baseline | frontend overhead |
 |---|---|---|---|
 | 10 | ~27 ms | ~25 ms | ~1–2 ms |
 | 100 | ~39 ms | ~34 ms | ~5–6 ms |
@@ -179,7 +179,7 @@ rustc dominates end-to-end latency as expected; the frontend adds single-digit-m
 - `src/inspect.rs` — resolved symbol/reference graph
 - `src/format.rs` — canonical formatter
 - `src/guide.rs` — embedded machine-readable language guide
-- `src/main.rs` — `pth` CLI and command envelopes
+- `src/main.rs` — `lust` CLI and command envelopes
 - `tests/end_to_end.rs` — end-to-end compiler/repair tests
 - `examples/` — runnable language examples
 
@@ -198,7 +198,7 @@ Full local validation:
 
 ```sh
 cargo test
-for f in examples/*.pth; do cargo run --quiet -- check "$f" >/dev/null || exit 1; done
+for f in examples/*.lust; do cargo run --quiet -- check "$f" >/dev/null || exit 1; done
 ```
 
 ## Roadmap

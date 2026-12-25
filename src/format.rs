@@ -554,7 +554,7 @@ mod tests {
 
     #[test]
     fn formats_defn_canonically() {
-        let source = SourceFile::new("x.pth", "(defn main () unit (println \"hello\"))");
+        let source = SourceFile::new("x.lust", "(defn main () unit (println \"hello\"))");
         let parsed = parse_source(&source);
         assert_eq!(
             format_program(&parsed.expressions),
@@ -562,7 +562,7 @@ mod tests {
         );
     }
     fn format_source(text: &str) -> String {
-        let source = SourceFile::new("x.pth", text);
+        let source = SourceFile::new("x.lust", text);
         let parsed = parse_source(&source);
         format_program_with_comments(&parsed.expressions, &parsed.comments, &source)
     }
@@ -631,7 +631,7 @@ mod tests {
             "(defn main () unit\n  ;; entry\n  (let ((x i64 5)  ;; documented\n        (y i64 10))\n    (println (+ x y))  ;; trailing\n    ;; final\n    ))\n",
         );
         let twice = {
-            let source = SourceFile::new("x.pth", once.clone());
+            let source = SourceFile::new("x.lust", once.clone());
             let parsed = parse_source(&source);
             format_program_with_comments(&parsed.expressions, &parsed.comments, &source)
         };
@@ -654,7 +654,7 @@ mod tests {
     #[test]
     fn preserves_top_level_and_trailing_comments() {
         let source = SourceFile::new(
-            "x.pth",
+            "x.lust",
             "; module docs\n(defn main () unit (println \"hello\")) ; trailing\n\n; footer\n",
         );
         let parsed = parse_source(&source);

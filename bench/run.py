@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Parenthium benchmark suite.
+"""Lust benchmark suite.
 
 Two measurement families:
 
-1. runtime parity — Parenthium-compiled binaries vs handwritten Rust
+1. runtime parity — Lust-compiled binaries vs handwritten Rust
    equivalents, release mode, best-of-N process wall time
-2. compile latency — end-to-end `pth check` wall time across input sizes,
+2. compile latency — end-to-end `lust check` wall time across input sizes,
    with rustc-only baseline on comparable generated Rust for the split
 
 Emits a table and bench/results.json. Not part of verify: benchmarks
@@ -27,9 +27,9 @@ WARMUP = 1
 def run(cmd, **kwargs):
     return subprocess.run(cmd, capture_output=True, text=True, **kwargs)
 
-def build_pth():
+def build_lust():
     subprocess.run(["cargo", "build", "--release"], cwd=REPO, capture_output=True, check=True)
-    return REPO / "target" / "release" / "parenthium"
+    return REPO / "target" / "release" / "lust"
 
 def time_best(cmd, repetitions=REPETITIONS, warmup=WARMUP):
     for _ in range(warmup):
@@ -42,32 +42,32 @@ def time_best(cmd, repetitions=REPETITIONS, warmup=WARMUP):
         best = elapsed if best is None else min(best, elapsed)
     return best
 
-def runtime_parity(pth, workdir):
+def runtime_parity(lust, workdir):
     results = []
-    for kernel in sorted(KERNELS.glob("*.pth")):
+    for kernel in sorted(KERNELS.glob("*.lust")):
         name = kernel.stem
         rs = kernel.with_suffix(".rs")
-        pth_bin = workdir / f"{name}-pth"
+        lust_bin = workdir / f"{name}-lust"
         rs_bin = workdir / f"{name}-rs"
-        build = run([str(pth), "build", str(kernel), "--release", "--output", str(pth_bin)])
+        build = run([str(lust), "build", str(kernel), "--release", "--output", str(lust_bin)])
         if build.returncode != 0:
-            print(f"  {name}: pth build failed: {build.stderr[:200]}")
+            print(f"  {name}: lust build failed: {build.stderr[:200]}")
             continue
         compile_rs = run(["rustc", "-O", str(rs), "-o", str(rs_bin)])
         if compile_rs.returncode != 0:
             print(f"  {name}: rustc failed: {compile_rs.stderr[:200]}")
             continue
-        pth_time = time_best([str(pth_bin)])
+        lust_time = time_best([str(lust_bin)])
         rs_time = time_best([str(rs_bin)])
         # validate outputs agree
-        pth_out = run([str(pth_bin)]).stdout
+        lust_out = run([str(lust_bin)]).stdout
         rs_out = run([str(rs_bin)]).stdout
-        agree = pth_out == rs_out
+        agree = lust_out == rs_out
         results.append({
             "kernel": name,
-            "parenthiumMs": round(pth_time * 1000, 2),
+            "lustMs": round(lust_time * 1000, 2),
             "rustMs": round(rs_time * 1000, 2),
-            "ratio": round(pth_time / rs_time, 3) if rs_time else None,
+            "ratio": round(lust_time / rs_time, 3) if rs_time else None,
             "outputsAgree": agree,
         })
     return results
@@ -98,17 +98,17 @@ def synthetic_rust(functions):
     lines.append(f"fn main() {{\n    println!(\"{{}}\", 0 + {calls});\n}}")
     return "\n\n".join(lines) + "\n"
 
-def compile_latency(pth, workdir):
+def compile_latency(lust, workdir):
     results = []
     for size in [10, 100, 500]:
-        pth_file = workdir / f"synth{size}.pth"
+        lust_file = workdir / f"synth{size}.lust"
         rs_file = workdir / f"synth{size}.rs"
-        pth_file.write_text(synthetic_program(size))
+        lust_file.write_text(synthetic_program(size))
         rs_file.write_text(synthetic_rust(size))
-        check_time = time_best([str(pth), "check", str(pth_file)], repetitions=3, warmup=0)
-        # The baseline matches what `pth check` asks of rustc exactly:
+        check_time = time_best([str(lust), "check", str(lust_file)], repetitions=3, warmup=0)
+        # The baseline matches what `lust check` asks of rustc exactly:
         # metadata emission only, no codegen — the difference is the
-        # parenthium frontend itself.
+        # lust frontend itself.
         rs_time = time_best(
             [
                 "rustc", "--edition", "2021", "--emit=metadata",
@@ -119,32 +119,32 @@ def compile_latency(pth, workdir):
         )
         results.append({
             "functions": size,
-            "pthCheckMs": round(check_time * 1000, 1),
+            "lustCheckMs": round(check_time * 1000, 1),
             "rustcBaselineMs": round(rs_time * 1000, 1),
             "pipelineOverheadMs": round((check_time - rs_time) * 1000, 1),
         })
     return results
 
 def main():
-    print("building pth release binary...")
-    pth = build_pth()
+    print("building lust release binary...")
+    lust = build_lust()
     with tempfile.TemporaryDirectory() as tmp:
         workdir = Path(tmp)
         print("runtime parity (release, best of 5, process wall time):")
-        parity = runtime_parity(pth, workdir)
-        print(f"  {'kernel':<12} {'parenthium':>12} {'rust':>10} {'ratio':>8}  outputs")
+        parity = runtime_parity(lust, workdir)
+        print(f"  {'kernel':<12} {'lust':>12} {'rust':>10} {'ratio':>8}  outputs")
         for row in parity:
             agree = "agree" if row["outputsAgree"] else "MISMATCH"
-            print(f"  {row['kernel']:<12} {row['parenthiumMs']:>10.2f}ms {row['rustMs']:>8.2f}ms {row['ratio']:>8.3f}  {agree}")
+            print(f"  {row['kernel']:<12} {row['lustMs']:>10.2f}ms {row['rustMs']:>8.2f}ms {row['ratio']:>8.3f}  {agree}")
         print()
-        print("compile latency (pth check end-to-end vs rustc-only baseline):")
-        latency = compile_latency(pth, workdir)
-        print(f"  {'functions':>10} {'pth check':>12} {'rustc only':>12} {'overhead':>12}")
+        print("compile latency (lust check end-to-end vs rustc-only baseline):")
+        latency = compile_latency(lust, workdir)
+        print(f"  {'functions':>10} {'lust check':>12} {'rustc only':>12} {'overhead':>12}")
         for row in latency:
-            print(f"  {row['functions']:>10} {row['pthCheckMs']:>10.1f}ms {row['rustcBaselineMs']:>10.1f}ms {row['pipelineOverheadMs']:>10.1f}ms")
+            print(f"  {row['functions']:>10} {row['lustCheckMs']:>10.1f}ms {row['rustcBaselineMs']:>10.1f}ms {row['pipelineOverheadMs']:>10.1f}ms")
         out = {
             "schemaVersion": 1,
-            "checkEmitMode": "metadata-only (no codegen), matching pth check's rustc invocation",
+            "checkEmitMode": "metadata-only (no codegen), matching lust check's rustc invocation",
             "repetitions": REPETITIONS,
             "runtimeParity": parity,
             "compileLatency": latency,

@@ -1,7 +1,7 @@
 //! Module-graph loading: discovery, transitive file loading, and per-file
 //! parsing/expansion. Modules are deliberately simple in v0:
 //!
-//! - `(mod geometry)` at top level loads `geometry.pth` next to the importing
+//! - `(mod geometry)` at top level loads `geometry.lust` next to the importing
 //!   file; nested paths and explicit extensions are rejected
 //! - loading is transitive, deduplicated by module name, and cycle-tolerant —
 //!   circular imports are legal because everything compiles as one crate
@@ -111,7 +111,7 @@ impl Loader {
             None => {
                 self.modules[index].diagnostics.push(
                     Diagnostic::error(
-                        "PTH6001",
+                        "LST6001",
                         format!("cannot read module file '{}'", path.display()),
                         None,
                     )
@@ -137,7 +137,7 @@ impl Loader {
             if items.len() != 2 {
                 diagnostics.push(
                     Diagnostic::error(
-                        "PTH6003",
+                        "LST6003",
                         "mod requires exactly one module name",
                         Some(expression.span),
                     )
@@ -147,28 +147,28 @@ impl Loader {
             }
             let Some(module_name) = items[1].as_symbol().map(str::to_owned) else {
                 diagnostics.push(Diagnostic::error(
-                    "PTH6003",
+                    "LST6003",
                     "module name must be a symbol",
                     Some(items[1].span),
                 ));
                 continue;
             };
-            if module_name.contains('/') || module_name.ends_with(".pth") {
+            if module_name.contains('/') || module_name.ends_with(".lust") {
                 diagnostics.push(
                     Diagnostic::error(
-                        "PTH6004",
+                        "LST6004",
                         format!("unsupported module name '{}'", module_name),
                         Some(items[1].span),
                     )
                     .help(
-                        "v0 modules are flat sibling files: write (mod geometry) for geometry.pth",
+                        "v0 modules are flat sibling files: write (mod geometry) for geometry.lust",
                     ),
                 );
                 continue;
             }
             if !is_value_ident(&module_name) {
                 diagnostics.push(Diagnostic::error(
-                    "PTH6004",
+                    "LST6004",
                     format!("invalid module name '{}'", module_name),
                     Some(items[1].span),
                 ));
@@ -176,7 +176,7 @@ impl Loader {
             }
             if imports.contains(&module_name) {
                 diagnostics.push(Diagnostic::error(
-                    "PTH6005",
+                    "LST6005",
                     format!("duplicate module declaration '{}'", module_name),
                     Some(items[1].span),
                 ));
@@ -186,11 +186,11 @@ impl Loader {
             let child_path: PathBuf = path
                 .parent()
                 .unwrap_or_else(|| Path::new("."))
-                .join(format!("{}.pth", module_name));
+                .join(format!("{}.lust", module_name));
             if !child_path.exists() {
                 diagnostics.push(
                     Diagnostic::error(
-                        "PTH6001",
+                        "LST6001",
                         format!(
                             "module '{}' not found: expected file '{}'",
                             module_name,

@@ -26,7 +26,7 @@ pub fn rustc_check_or_build(
         .arg("--edition=2024")
         .arg("--error-format=json")
         .arg("--crate-name")
-        .arg("parenthium_program");
+        .arg("lust_program");
     if let Some(output_binary) = output_binary {
         if release {
             command.arg("-O");
@@ -97,7 +97,7 @@ fn rustc_result_from_output(
     if !output.status.success() && diagnostics.is_empty() {
         diagnostics.push(
             Diagnostic::error(
-                "PTH5001",
+                "LST5001",
                 format!(
                     "rustc failed with status {} and no machine-readable diagnostic",
                     output.status
@@ -133,9 +133,9 @@ fn convert_diagnostic(
     let source_segment = primary.and_then(|span| rust.map_segment(span.byte_start));
     let source_span = source_segment.map(|segment| segment.source_span);
     let code = match severity {
-        Severity::Error => "PTH5001",
-        Severity::Warning => "PTH5501",
-        Severity::Note => "PTH5801",
+        Severity::Error => "LST5001",
+        Severity::Warning => "LST5501",
+        Severity::Note => "LST5801",
     };
     let mut diagnostic = if severity == Severity::Warning {
         Diagnostic::warning(code, rustc.message.clone(), source_span)
@@ -173,7 +173,7 @@ fn convert_diagnostic(
                     return Vec::new();
                 };
                 // Rust suggests `.clone()` as a postfix insertion, but that is
-                // not valid Parenthium surface syntax. Translate it into the
+                // not valid Lust surface syntax. Translate it into the
                 // explicit surface form `(clone expr)` using the source-map
                 // segment that contains the insertion point.
                 if replacement == ".clone()" && span.byte_start == span.byte_end {

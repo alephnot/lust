@@ -1,7 +1,7 @@
 //! Exact, transactional source patching for agents.
 //!
 //! A patch document is a versioned JSON value describing operations against a
-//! single `.pth` source file. Operations come in two tiers:
+//! single `.lust` source file. Operations come in two tiers:
 //!
 //! - span operations (`replace`/`insert`/`delete`) address raw byte ranges of
 //!   the original document;
@@ -101,7 +101,7 @@ pub struct PatchedFile {
 }
 
 pub struct PatchOutcome {
-    /// PTH8xxx patch-protocol diagnostics. Empty means the document and all
+    /// LST8xxx patch-protocol diagnostics. Empty means the document and all
     /// operations were valid and applied.
     pub diagnostics: Vec<Diagnostic>,
     pub resolved_edits: Vec<ResolvedEdit>,
@@ -164,7 +164,7 @@ pub fn parse_patch_document(document: &Value) -> (Option<PatchDocument>, Vec<Dia
         return (
             None,
             vec![
-                Diagnostic::error("PTH8001", "patch document must be a JSON object", None)
+                Diagnostic::error("LST8001", "patch document must be a JSON object", None)
                     .expected(r#"{"schemaVersion": 1, "operations": [...]}"#),
             ],
         );
@@ -173,14 +173,14 @@ pub fn parse_patch_document(document: &Value) -> (Option<PatchDocument>, Vec<Dia
         Some(1) => {}
         Some(other) => diagnostics.push(
             Diagnostic::error(
-                "PTH8001",
+                "LST8001",
                 format!("unsupported patch schemaVersion {}", other),
                 None,
             )
             .expected("1"),
         ),
         None => diagnostics.push(
-            Diagnostic::error("PTH8001", "patch document requires schemaVersion: 1", None)
+            Diagnostic::error("LST8001", "patch document requires schemaVersion: 1", None)
                 .help("the version field lets the protocol evolve without breaking agents"),
         ),
     }
@@ -190,7 +190,7 @@ pub fn parse_patch_document(document: &Value) -> (Option<PatchDocument>, Vec<Dia
             Some(hash) => Some(hash.to_owned()),
             None => {
                 diagnostics.push(Diagnostic::error(
-                    "PTH8001",
+                    "LST8001",
                     "baseSha256 must be a hex string",
                     None,
                 ));
@@ -210,7 +210,7 @@ pub fn parse_patch_document(document: &Value) -> (Option<PatchDocument>, Vec<Dia
         }
         None => diagnostics.push(
             Diagnostic::error(
-                "PTH8001",
+                "LST8001",
                 "patch document requires an operations array",
                 None,
             )
@@ -219,7 +219,7 @@ pub fn parse_patch_document(document: &Value) -> (Option<PatchDocument>, Vec<Dia
     }
     if operations.is_empty() && diagnostics.is_empty() {
         diagnostics.push(Diagnostic::error(
-            "PTH8001",
+            "LST8001",
             "patch document contains no operations",
             None,
         ));
@@ -250,14 +250,14 @@ fn parse_operation(index: usize, value: &Value) -> Result<PatchOperation, Vec<Di
     let Some(object) = value.as_object() else {
         return Err(vec![op_error(
             index,
-            "PTH8001",
+            "LST8001",
             "operation must be a JSON object",
         )]);
     };
     let Some(op) = object.get("op").and_then(Value::as_str) else {
         return Err(vec![op_error(
             index,
-            "PTH8001",
+            "LST8001",
             "operation requires an \"op\" string",
         )
         .expected(
@@ -273,7 +273,7 @@ fn parse_operation(index: usize, value: &Value) -> Result<PatchOperation, Vec<Di
             _ => {
                 errors.push(op_error(
                     index,
-                    "PTH8001",
+                    "LST8001",
                     "span requires integer startByte and endByte",
                 ));
                 None
@@ -286,7 +286,7 @@ fn parse_operation(index: usize, value: &Value) -> Result<PatchOperation, Vec<Di
             None => {
                 errors.push(op_error(
                     index,
-                    "PTH8001",
+                    "LST8001",
                     "operation requires a \"text\" string",
                 ));
                 None
@@ -299,7 +299,7 @@ fn parse_operation(index: usize, value: &Value) -> Result<PatchOperation, Vec<Di
             None => {
                 errors.push(op_error(
                     index,
-                    "PTH8001",
+                    "LST8001",
                     "operation requires an \"id\" string such as function/main",
                 ));
                 None
@@ -335,7 +335,7 @@ fn parse_operation(index: usize, value: &Value) -> Result<PatchOperation, Vec<Di
             }
             None => Err(vec![op_error(
                 index,
-                "PTH8001",
+                "LST8001",
                 "insert requires an integer atByte",
             )]),
         },
@@ -373,7 +373,7 @@ fn parse_operation(index: usize, value: &Value) -> Result<PatchOperation, Vec<Di
             if before.is_some() && after.is_some() {
                 errors.push(op_error(
                     index,
-                    "PTH8010",
+                    "LST8010",
                     "insert-definition accepts either before or after, not both",
                 ));
             }
@@ -404,7 +404,7 @@ fn parse_operation(index: usize, value: &Value) -> Result<PatchOperation, Vec<Di
                 None => {
                     errors.push(op_error(
                         index,
-                        "PTH8001",
+                        "LST8001",
                         "rename requires a \"newName\" string",
                     ));
                     None
@@ -421,7 +421,7 @@ fn parse_operation(index: usize, value: &Value) -> Result<PatchOperation, Vec<Di
         }
         other => Err(vec![op_error(
             index,
-            "PTH8003",
+            "LST8003",
             format!("unknown operation '{}'", other),
         )
         .expected(
@@ -551,7 +551,7 @@ pub fn patch_source(path: &str, text: &str, document: &PatchDocument) -> PatchOu
     {
         diagnostics.push(
             Diagnostic::error(
-                "PTH8002",
+                "LST8002",
                 "base hash mismatch: the file changed since the patch was computed",
                 None,
             )
@@ -584,10 +584,10 @@ pub fn patch_source(path: &str, text: &str, document: &PatchDocument) -> PatchOu
         let (definitions, parse_clean) = scan_top_level_definitions(&source);
         if !parse_clean {
             diagnostics.push(Diagnostic::error(
-                "PTH8011",
+                "LST8011",
                 "definition and rename operations require a syntactically valid original file",
                 None,
-            ).help("repair syntax first (pth fix), or use raw span operations which tolerate broken surroundings"));
+            ).help("repair syntax first (lust fix), or use raw span operations which tolerate broken surroundings"));
         } else {
             top_level = definitions;
         }
@@ -598,11 +598,11 @@ pub fn patch_source(path: &str, text: &str, document: &PatchDocument) -> PatchOu
         let compile = compile_graph_source(path, text);
         if compile.has_errors() || compile.checked.is_none() {
             diagnostics.push(Diagnostic::error(
-                "PTH8011",
+                "LST8011",
                 "rename requires a frontend-clean original file so the reference graph is accurate",
                 None,
             )
-            .help("run pth check to see the errors that block graph resolution"));
+            .help("run lust check to see the errors that block graph resolution"));
         } else if let Some(checked) = &compile.checked {
             inspection = Some(inspect_program(&checked.program));
             foreign_files = compile.files.clone();
@@ -777,7 +777,7 @@ fn resolve_operation(
                 diagnostics.push(
                     op_error(
                         index,
-                        "PTH8004",
+                        "LST8004",
                         format!("insert position {} is out of bounds or mid-character", at),
                     )
                     .actual(format!("document length {} bytes", text.len())),
@@ -869,7 +869,7 @@ fn resolve_rename(
     let Some(inspection) = inspection else {
         diagnostics.push(op_error(
             index,
-            "PTH8011",
+            "LST8011",
             "rename requires the reference graph but it is unavailable",
         ));
         return;
@@ -882,10 +882,10 @@ fn resolve_rename(
         diagnostics.push(
             op_error(
                 index,
-                "PTH8006",
+                "LST8006",
                 format!("no graph definition with id '{}'", id),
             )
-            .help("run pth inspect --json and use an id from definitions"),
+            .help("run lust inspect --json and use an id from definitions"),
         );
         return;
     };
@@ -908,7 +908,7 @@ fn resolve_rename(
         diagnostics.push(
             op_error(
                 index,
-                "PTH8007",
+                "LST8007",
                 format!(
                     "renaming {} definitions is not yet supported",
                     definition.kind
@@ -936,8 +936,8 @@ fn resolve_rename(
         diagnostics.push(
             op_error(
                 index,
-                "PTH8009",
-                format!("'{}' is not a valid Parenthium {}", new_name, what),
+                "LST8009",
+                format!("'{}' is not a valid Lust {}", new_name, what),
             )
             .help(hint),
         );
@@ -946,7 +946,7 @@ fn resolve_rename(
     let Some(name_span) = definition.name_span else {
         diagnostics.push(op_error(
             index,
-            "PTH8007",
+            "LST8007",
             "the compiler does not know the exact identifier span for this definition",
         ));
         return;
@@ -1036,7 +1036,7 @@ fn resolve_rename(
         diagnostics.push(
             op_error(
                 index,
-                "PTH8008",
+                "LST8008",
                 format!(
                     "rename refused: {} at bytes {}..{} does not slice exactly to '{}'",
                     origin, span.start, span.end, old_name
@@ -1073,7 +1073,7 @@ fn valid_span(text: &str, start: usize, end: usize) -> bool {
 fn invalid_span_diagnostic(index: usize, start: usize, end: usize, len: usize) -> Diagnostic {
     op_error(
         index,
-        "PTH8004",
+        "LST8004",
         format!(
             "span {}..{} is out of bounds, inverted, or mid-character",
             start, end
@@ -1090,7 +1090,7 @@ fn unknown_id_diagnostic(index: usize, id: &str, top_level: &[TopLevelDefinition
         .join(", ");
     op_error(
         index,
-        "PTH8006",
+        "LST8006",
         format!("no top-level definition with id '{}'", id),
     )
     .help(format!("available definitions: {}", available))
@@ -1137,7 +1137,7 @@ fn validate_edit_layout(
             if overlap || coincident_inserts {
                 diagnostics.push(
                     Diagnostic::error(
-                        "PTH8005",
+                        "LST8005",
                         format!(
                             "edits from operations {} and {} overlap at bytes {}..{} in {}",
                             first.operation,
@@ -1168,7 +1168,7 @@ mod tests {
     }
 
     fn patch(text: &str, value: Value) -> PatchOutcome {
-        patch_source("test.pth", text, &document(value))
+        patch_source("test.lust", text, &document(value))
     }
 
     const SAMPLE: &str = "(defn helper ((x i64)) i64 (+ x 1))\n\n(defn main () unit\n  (let ((y i64 (helper 2)))\n    (println (helper y))))\n";
@@ -1201,7 +1201,7 @@ mod tests {
             outcome
                 .diagnostics
                 .iter()
-                .any(|diagnostic| diagnostic.code == "PTH8005"),
+                .any(|diagnostic| diagnostic.code == "LST8005"),
             "{:?}",
             outcome.diagnostics
         );
@@ -1220,7 +1220,7 @@ mod tests {
             outcome
                 .diagnostics
                 .iter()
-                .any(|diagnostic| diagnostic.code == "PTH8002"),
+                .any(|diagnostic| diagnostic.code == "LST8002"),
             "{:?}",
             outcome.diagnostics
         );
@@ -1262,7 +1262,7 @@ mod tests {
     fn rename_local_respects_shadowing() {
         let source = "(defn main () unit\n  (let ((x i64 1))\n    (let ((x i64 2))\n      (println x))\n    (println x)))\n";
         // Rename the outer x: find its id via inspect first.
-        let compile = compile_source("test.pth".to_owned(), source.to_owned());
+        let compile = compile_source("test.lust".to_owned(), source.to_owned());
         let inspection = inspect_program(&compile.checked.expect("checked").program);
         let outer = inspection
             .definitions
@@ -1434,7 +1434,7 @@ mod tests {
         assert!(
             diagnostics
                 .iter()
-                .any(|diagnostic| diagnostic.code == "PTH8003"),
+                .any(|diagnostic| diagnostic.code == "LST8003"),
             "{:?}",
             diagnostics
         );
@@ -1452,7 +1452,7 @@ mod tests {
             outcome
                 .diagnostics
                 .iter()
-                .any(|diagnostic| diagnostic.code == "PTH8006"),
+                .any(|diagnostic| diagnostic.code == "LST8006"),
             "{:?}",
             outcome.diagnostics
         );
@@ -1471,7 +1471,7 @@ mod tests {
             outcome
                 .diagnostics
                 .iter()
-                .any(|diagnostic| diagnostic.code == "PTH8004"),
+                .any(|diagnostic| diagnostic.code == "LST8004"),
             "{:?}",
             outcome.diagnostics
         );
@@ -1501,7 +1501,7 @@ mod tests {
     #[test]
     fn rename_match_binding() {
         let source = "(defenum Maybe (None) (Some i64))\n\n(defn main () unit\n  (match (make Maybe (Some 1))\n    ((Some x) (println x))\n    ((None) pass)))\n";
-        let compile = compile_source("test.pth".to_owned(), source.to_owned());
+        let compile = compile_source("test.lust".to_owned(), source.to_owned());
         let inspection = inspect_program(&compile.checked.expect("checked").program);
         let binding = inspection
             .definitions
@@ -1537,7 +1537,7 @@ mod tests {
             outcome
                 .diagnostics
                 .iter()
-                .any(|diagnostic| diagnostic.code == "PTH8005"),
+                .any(|diagnostic| diagnostic.code == "LST8005"),
             "{:?}",
             outcome.diagnostics
         );
@@ -1555,7 +1555,7 @@ mod tests {
             outcome
                 .diagnostics
                 .iter()
-                .any(|diagnostic| diagnostic.code == "PTH8009"),
+                .any(|diagnostic| diagnostic.code == "LST8009"),
             "{:?}",
             outcome.diagnostics
         );
@@ -1807,7 +1807,7 @@ mod tests {
             outcome
                 .diagnostics
                 .iter()
-                .any(|diagnostic| diagnostic.code == "PTH8009"),
+                .any(|diagnostic| diagnostic.code == "LST8009"),
             "{:?}",
             outcome.diagnostics
         );
@@ -1827,7 +1827,7 @@ mod tests {
             outcome
                 .diagnostics
                 .iter()
-                .any(|diagnostic| diagnostic.code == "PTH8009"),
+                .any(|diagnostic| diagnostic.code == "LST8009"),
             "{:?}",
             outcome.diagnostics
         );

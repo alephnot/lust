@@ -85,7 +85,7 @@ mod tests {
 
     #[test]
     fn line_col_counts_unicode_scalars() {
-        let source = SourceFile::new("x.pth", "αβ\nzz");
+        let source = SourceFile::new("x.lust", "αβ\nzz");
         assert_eq!(source.line_col(0), (1, 1));
         assert_eq!(source.line_col("α".len()), (1, 2));
         assert_eq!(source.line_col(source.text.len()), (2, 3));

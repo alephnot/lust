@@ -75,7 +75,7 @@ fn is_rust_keyword(name: &str) -> bool {
     )
 }
 
-/// Convert a possibly module-qualified Parenthium type name into a Rust path.
+/// Convert a possibly module-qualified Lust type name into a Rust path.
 /// Qualified references emit crate-absolute (`crate::geometry::Point`), which
 /// is valid Rust even inside the owning module, so codegen never needs
 /// module context. Bare names (type parameters and root-module types in root

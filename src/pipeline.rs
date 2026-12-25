@@ -193,14 +193,14 @@ pub fn validate_entrypoint(result: &CompileResult) -> Vec<Diagnostic> {
         Some(main) => {
             if !main.params.is_empty() {
                 diagnostics.push(
-                    Diagnostic::error("PTH2013", "main must not take parameters", Some(main.span))
+                    Diagnostic::error("LST2013", "main must not take parameters", Some(main.span))
                         .expected("()")
                         .actual(format!("{} parameter(s)", main.params.len())),
                 );
             }
             if main.return_type != crate::types::Type::Unit {
                 diagnostics.push(
-                    Diagnostic::error("PTH2013", "main must return unit in v0", Some(main.span))
+                    Diagnostic::error("LST2013", "main must return unit in v0", Some(main.span))
                         .expected("unit")
                         .actual(main.return_type.to_string())
                         .help("use process-exit and result-oriented entrypoints when they are added; for now print or panic instead"),
@@ -209,7 +209,7 @@ pub fn validate_entrypoint(result: &CompileResult) -> Vec<Diagnostic> {
         }
         None => {
             diagnostics.push(
-                Diagnostic::error("PTH2014", "program has no main function", None)
+                Diagnostic::error("LST2014", "program has no main function", None)
                     .help("add (defn main () unit ...)"),
             );
         }

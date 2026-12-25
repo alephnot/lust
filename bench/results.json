@@ -1,55 +1,55 @@
 {
   "schemaVersion": 1,
-  "checkEmitMode": "metadata-only (no codegen), matching pth check's rustc invocation",
+  "checkEmitMode": "metadata-only (no codegen), matching lust check's rustc invocation",
   "repetitions": 5,
   "runtimeParity": [
     {
       "kernel": "closures",
-      "parenthiumMs": 5.85,
-      "rustMs": 5.73,
-      "ratio": 1.022,
+      "lustMs": 8.1,
+      "rustMs": 8.01,
+      "ratio": 1.012,
       "outputsAgree": true
     },
     {
       "kernel": "fib",
-      "parenthiumMs": 7.27,
-      "rustMs": 7.1,
-      "ratio": 1.024,
+      "lustMs": 9.04,
+      "rustMs": 8.08,
+      "ratio": 1.119,
       "outputsAgree": true
     },
     {
       "kernel": "strings",
-      "parenthiumMs": 1.33,
-      "rustMs": 1.42,
-      "ratio": 0.935,
+      "lustMs": 1.87,
+      "rustMs": 1.71,
+      "ratio": 1.094,
       "outputsAgree": true
     },
     {
       "kernel": "vec_sum",
-      "parenthiumMs": 7.9,
-      "rustMs": 7.85,
-      "ratio": 1.007,
+      "lustMs": 11.38,
+      "rustMs": 11.34,
+      "ratio": 1.004,
       "outputsAgree": true
     }
   ],
   "compileLatency": [
     {
       "functions": 10,
-      "pthCheckMs": 24.0,
-      "rustcBaselineMs": 21.9,
-      "pipelineOverheadMs": 2.1
+      "lustCheckMs": 31.5,
+      "rustcBaselineMs": 30.7,
+      "pipelineOverheadMs": 0.8
     },
     {
       "functions": 100,
-      "pthCheckMs": 35.2,
-      "rustcBaselineMs": 29.4,
-      "pipelineOverheadMs": 5.9
+      "lustCheckMs": 51.2,
+      "rustcBaselineMs": 41.5,
+      "pipelineOverheadMs": 9.7
     },
     {
       "functions": 500,
-      "pthCheckMs": 95.7,
-      "rustcBaselineMs": 63.3,
-      "pipelineOverheadMs": 32.4
+      "lustCheckMs": 141.1,
+      "rustcBaselineMs": 89.9,
+      "pipelineOverheadMs": 51.3
     }
   ]
 }
