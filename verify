@@ -11,4 +11,9 @@ for f in examples/*.pth; do
   echo "format-checking $f"
   cargo run --quiet -- fmt "$f" >/dev/null
 done
+for f in bench/kernels/*.pth; do
+  echo "checking $f"
+  cargo run --quiet -- check "$f" --json >/tmp/pth-verify-check.json
+  python3 -c 'import json,sys; d=json.load(open("/tmp/pth-verify-check.json")); sys.exit(0 if d["ok"] and not d["diagnostics"] else 1)'
+done
 echo "parenthium verification ok"

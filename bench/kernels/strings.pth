@@ -1,0 +1,10 @@
+(defn concat-count ((n i64)) usize
+  (let ((mut acc string (fmt "")))
+    (let ((mut i i64 0))
+      (while (< i n)
+        (set! acc (fmt "{}x{}" acc i))
+        (set! i (+ i 1)))
+      (len acc))))
+
+(defn main () unit
+  (println (fmt "len = {}" (concat-count 3000))))

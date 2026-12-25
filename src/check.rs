@@ -2923,10 +2923,14 @@ impl Checker {
                     | Type::I16
                     | Type::I32
                     | Type::I64
+                    | Type::I128
+                    | Type::Isize
                     | Type::U8
                     | Type::U16
                     | Type::U32
                     | Type::U64
+                    | Type::U128
+                    | Type::Usize
                     | Type::InferInt
                     | Type::F32
                     | Type::F64
@@ -3223,10 +3227,14 @@ impl Checker {
                         | Type::I16
                         | Type::I32
                         | Type::I64
+                        | Type::I128
+                        | Type::Isize
                         | Type::U8
                         | Type::U16
                         | Type::U32
                         | Type::U64
+                        | Type::U128
+                        | Type::Usize
                         | Type::InferInt
                 );
                 if !valid && *expected_type != Type::Error {

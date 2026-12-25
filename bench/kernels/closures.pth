@@ -1,0 +1,26 @@
+(defn map (T U) ((f (fn (T) U)) (xs (vec T))) (vec U)
+  (let ((mut out (vec U) (vector U)))
+    (for ((x T) xs)
+      (push! out (f x)))
+    out))
+
+(defn fold (T U) ((f (fn (U T) U)) (init U) (xs (vec T))) U
+  (let ((mut acc U init))
+    (for ((x T) xs)
+      (set! acc (f acc x)))
+    acc))
+
+(defn build ((n i64)) (vec i64)
+  (let ((mut xs (vec i64) (vector i64)))
+    (let ((mut i i64 0))
+      (while (< i n)
+        (push! xs i)
+        (set! i (+ i 1))))
+    xs))
+
+(defn main () unit
+  (println
+    (fmt "dispatch = {}"
+      (fold (fn ((acc i64) (x i64)) (+ acc x)) 0
+        (map (fn ((n i64)) (* n n))
+          (map (fn ((n i64)) (+ n 1)) (build 500000)))))))

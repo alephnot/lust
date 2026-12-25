@@ -1,0 +1,13 @@
+(defn sum-range ((n i64)) i64
+  (let ((mut xs (vec i64) (vector i64)))
+    (let ((mut i i64 0))
+      (while (< i n)
+        (push! xs (* i 3))
+        (set! i (+ i 1))))
+    (let ((mut total i64 0))
+      (for ((x i64) xs)
+        (set! total (+ total x)))
+      total)))
+
+(defn main () unit
+  (println (fmt "sum = {}" (sum-range 2000000))))

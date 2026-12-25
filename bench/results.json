@@ -1,0 +1,55 @@
+{
+  "schemaVersion": 1,
+  "checkEmitMode": "metadata-only (no codegen), matching pth check's rustc invocation",
+  "repetitions": 5,
+  "runtimeParity": [
+    {
+      "kernel": "closures",
+      "parenthiumMs": 6.65,
+      "rustMs": 6.53,
+      "ratio": 1.019,
+      "outputsAgree": true
+    },
+    {
+      "kernel": "fib",
+      "parenthiumMs": 7.64,
+      "rustMs": 7.46,
+      "ratio": 1.024,
+      "outputsAgree": true
+    },
+    {
+      "kernel": "strings",
+      "parenthiumMs": 1.47,
+      "rustMs": 1.34,
+      "ratio": 1.092,
+      "outputsAgree": true
+    },
+    {
+      "kernel": "vec_sum",
+      "parenthiumMs": 8.98,
+      "rustMs": 8.43,
+      "ratio": 1.065,
+      "outputsAgree": true
+    }
+  ],
+  "compileLatency": [
+    {
+      "functions": 10,
+      "pthCheckMs": 26.8,
+      "rustcBaselineMs": 25.3,
+      "pipelineOverheadMs": 1.5
+    },
+    {
+      "functions": 100,
+      "pthCheckMs": 39.2,
+      "rustcBaselineMs": 33.5,
+      "pipelineOverheadMs": 5.7
+    },
+    {
+      "functions": 500,
+      "pthCheckMs": 109.5,
+      "rustcBaselineMs": 73.8,
+      "pipelineOverheadMs": 35.7
+    }
+  ]
+}

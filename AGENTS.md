@@ -7,6 +7,7 @@ Use the narrowest tier first; `./verify` is the full local gate:
 1. `cargo check` — fast compile validation
 2. `cargo test --lib` — parser/expander/checker/codegen unit tests
 3. `cargo test --test end_to_end` — CLI, JSON, macro, ownership-remap, and repair tests
+4. `python3 bench/run.py` — benchmark suite (runtime parity vs handwritten Rust, compile-latency scaling); measures, never gates. `bench/kernels/*.pth` compile in `./verify` so they cannot bitrot
 4. `cargo clippy --all-targets -- -D warnings` — lint gate (currently clean)
 5. `cargo test` — full suite
 

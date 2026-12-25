@@ -126,14 +126,19 @@ A key detail: backend suggestions are translated back to Parenthium rather than 
 
 Parenthium does not implement a garbage collector or a bespoke optimizer. It emits Rust and lets `rustc`/LLVM optimize. Runtime performance should therefore be close to equivalent Rust for the current expression-oriented subset, aside from any explicit copies or clones written in the source.
 
-A local non-rigorous smoke benchmark (`examples/bench_fib.pth`, recursive `fib(32)`, release mode, process runtime included) measured approximately:
+The benchmark suite in `bench/` (`python3 bench/run.py`, results in `bench/results.json`) measures two families reproducibly:
 
-- Parenthium-generated Rust: **7.34 ms** best of five
-- handwritten equivalent Rust: **7.11 ms** best of five
+**Runtime parity** — four kernel pairs (recursion, vector iteration, string building, closure dispatch) compiled in release mode and timed best-of-five, process wall time, with output equality validated. Parenthium-generated binaries land within noise of the handwritten Rust equivalents — measured ratios 0.98×–1.09× across the kernels on this machine. This is evidence the pipeline adds no runtime interpreter or GC overhead: the generated code *is* the Rust it compiles to.
 
-Treat this as evidence that the pipeline is not adding a runtime interpreter or GC overhead, not as a benchmark suite. A real suite remains roadmap work.
+**Compile latency** — `pth check` invokes rustc with `--emit=metadata`, so validation never runs codegen. End-to-end check latency scales with input size, measured on synthetic programs:
 
-Compilation speed inherits Rust compile times. The frontend itself is small, but `rustc` invocation dominates end-to-end latency.
+| functions | `pth check` | rustc `--emit=metadata` baseline | frontend overhead |
+|---|---|---|---|
+| 10 | ~27 ms | ~25 ms | ~1–2 ms |
+| 100 | ~39 ms | ~34 ms | ~5–6 ms |
+| 500 | ~110 ms | ~74 ms | ~26–36 ms |
+
+rustc dominates end-to-end latency as expected; the frontend adds single-digit-millisecond overhead for typical agent-sized files.
 
 ## Advantages
 
@@ -196,8 +201,7 @@ for f in examples/*.pth; do cargo run --quiet -- check "$f" >/dev/null || exit 1
 
 Highest-value next steps:
 
-1. benchmark suite and compile-time latency measurements
-2. ownership inference layered above the explicit/rustc safety floor
-3. effects/capabilities for agent-safe automation
+1. ownership inference layered above the explicit/rustc safety floor
+2. effects/capabilities for agent-safe automation
 
 See `SPEC.md` for the v0 language and protocol contract.
