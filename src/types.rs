@@ -39,6 +39,11 @@ pub enum Type {
     /// An owned Rust String.
     String,
     Vec(Box<Type>),
+    /// A half-open integer range `[lo, hi)` — the numeric iteration value.
+    /// The type is internal-only in v0: range values appear as `for`
+    /// iterables but cannot be named in surface type annotations, since
+    /// storage and passage patterns beyond iteration are unexplored.
+    Range(Box<Type>),
     Ref {
         mutable: bool,
         inner: Box<Type>,
@@ -112,6 +117,7 @@ impl Type {
             | Type::Usize
             | Type::F32
             | Type::F64 => true,
+            Type::Range(_) => true,
             Type::Ref { mutable, .. } => !mutable,
             _ => false,
         }
@@ -121,6 +127,7 @@ impl Type {
         match self {
             Type::Unit
             | Type::Vec(_)
+            | Type::Range(_)
             | Type::Struct(_)
             | Type::Generic { .. }
             | Type::Param(_)
@@ -161,6 +168,7 @@ impl Type {
             Type::Str => "&'static str".to_owned(),
             Type::String => "String".to_owned(),
             Type::Vec(inner) => format!("Vec<{}>", inner.rust_name()),
+            Type::Range(inner) => format!("std::ops::Range<{}>", inner.rust_name()),
             Type::Ref { mutable, inner } => {
                 if *mutable {
                     format!("&mut {}", inner.rust_name())
@@ -238,6 +246,7 @@ impl Type {
             Type::Str => "str".to_owned(),
             Type::String => "string".to_owned(),
             Type::Vec(inner) => format!("(vec {})", inner.language_name()),
+            Type::Range(inner) => format!("(range {})", inner.language_name()),
             Type::Ref { mutable, inner } => {
                 if *mutable {
                     format!("(mutref {})", inner.language_name())

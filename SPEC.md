@@ -240,6 +240,7 @@ Current module limitations:
 - `(if condition then else)` — both branches required
 - `(while condition body ...)`
 - `(for ((name Type) iterable) body ...)` or `(for ((mut name Type) iterable) body ...)`
+- `(range lo hi)` — a half-open integer range `[lo, hi)`, the numeric iteration value: `(for ((i i64) (range 0 10)) ...)` replaces counter-increment while loops. Both bounds unify to one integer type with inference converging as in arithmetic — `(range 0 (len xs))` counts in usize, so loop variables index vectors with no conversion ceremony. Empty when `lo >= hi` (descending counts are empty too), matching Rust exactly; negative bounds count upward through zero. Ranges are internal-only values in v0: valid as `for` iterables and printable through Debug, but `(range T)` cannot be written in type annotations, so they cannot be stored or passed
 - `(return expr)` / `(return)`
 - `break`, `continue`, `pass`
 - `(vector T element ...)`

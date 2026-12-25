@@ -2481,6 +2481,7 @@ impl Checker {
             "push!" => self.check_push(expression, args, env),
             "pop!" => self.check_pop(expression, args, env),
             "swap!" => self.check_swap(expression, args, env),
+            "range" => self.check_range(expression, args, env),
             "make" => self.check_make(expression, args, env),
             "match" => self.check_match(expression, args, env, expected),
             "field" => self.check_field(expression, args, env),
@@ -3344,10 +3345,10 @@ impl Checker {
             self.diagnostics.push(
                 Diagnostic::error(
                     "PTH3030",
-                    "for requires an owned vector or a reference to a vector",
+                    "for requires a vector, vector reference, or range",
                     Some(spec[1].span),
                 )
-                .expected("(vec T), (ref (vec T)), or (mutref (vec T))")
+                .expected("(vec T), (ref (vec T)), (mutref (vec T)), or (range lo hi)")
                 .actual(iterable.ty.to_string()),
             );
             return TypedExpr::error(expression.span);
@@ -3679,6 +3680,56 @@ impl Checker {
         force_type(&mut index, &Type::Usize);
         default_inference(&mut index);
         index
+    }
+
+    /// Check `(range lo hi)`: both operands unify to one integer type, with
+    /// inference converging the way arithmetic does — `(range 0 (len x))`
+    /// types the literal 0 as usize through unification. The result is the
+    /// half-open Rust range, empty when lo >= hi, matching Rust exactly.
+    fn check_range(&mut self, expression: &Expr, args: &[Expr], env: &mut Env) -> TypedExpr {
+        if args.len() != 2 {
+            return self.arity_error(expression, "range", 2, args.len());
+        }
+        let mut lo = self.check_expr(&args[0], env, None);
+        let mut hi = self.check_expr(&args[1], env, None);
+        // Integer inference may stay undecided — it defaults to i64 later —
+        // but float inference must not pass: Rust ranges iterate only over
+        // Step types, which floats are not, and the user deserves a frontend
+        // error rather than a trait-error leak from the backend.
+        let unified = match unify(&lo.ty, &hi.ty) {
+            Some(ty) if ty.is_integer() || ty == Type::InferInt => ty,
+            _ => {
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        "PTH3004",
+                        "range requires integer bounds",
+                        Some(expression.span),
+                    )
+                    .expected(format!("{} and {}", lo.ty, hi.ty))
+                    .help("both bounds must be the same integer type; the loop variable then counts in that type"),
+                );
+                Type::Error
+            }
+        };
+        if unified != Type::Error {
+            force_type(&mut lo, &unified);
+            force_type(&mut hi, &unified);
+        }
+        default_inference(&mut lo);
+        default_inference(&mut hi);
+        let item = if unified == Type::Error {
+            Type::Error
+        } else {
+            unified.clone()
+        };
+        TypedExpr {
+            kind: TypedExprKind::Range {
+                lo: Box::new(lo),
+                hi: Box::new(hi),
+            },
+            ty: Type::Range(Box::new(item)),
+            span: expression.span,
+        }
     }
 
     fn check_swap(&mut self, expression: &Expr, args: &[Expr], env: &mut Env) -> TypedExpr {
@@ -6801,6 +6852,7 @@ fn vector_element_type(ty: &Type) -> Option<Type> {
 fn iteration_item_type(ty: &Type) -> Option<Type> {
     match ty {
         Type::Vec(inner) => Some((**inner).clone()),
+        Type::Range(inner) => Some((**inner).clone()),
         Type::Ref { mutable, inner } => match &**inner {
             Type::Vec(element) => Some(Type::Ref {
                 mutable: *mutable,
@@ -7020,6 +7072,10 @@ fn default_inference(expression: &mut TypedExpr) {
             default_inference(vector);
             default_inference(first);
             default_inference(second);
+        }
+        TypedExprKind::Range { lo, hi } => {
+            default_inference(lo);
+            default_inference(hi);
         }
         TypedExprKind::IndexCoerce { expr } => {
             default_inference(expr);

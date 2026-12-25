@@ -868,6 +868,13 @@ impl Emitter {
                 self.write(").pop().expect(\"pop! on empty vector\")");
             }
             TypedExprKind::Builtin { op, args } => self.emit_builtin(*op, args),
+            TypedExprKind::Range { lo, hi } => {
+                self.write("(");
+                self.emit_expr(lo);
+                self.write("..");
+                self.emit_expr(hi);
+                self.write(")");
+            }
             TypedExprKind::Swap {
                 vector,
                 first,

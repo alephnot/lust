@@ -2427,3 +2427,127 @@ fn string_op_type_errors_are_precise() {
         serde_json::to_string_pretty(&json).unwrap()
     );
 }
+
+#[test]
+fn range_loops_cover_the_iteration_matrix() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("range.pth");
+    write(
+        &source,
+        r#"(defn main () unit
+  ;; literal bounds count in i64 by default
+  (for ((i i64) (range 0 3))
+    (println i))
+  ;; usize loop variables index directly — no conversion ceremony
+  (let ((words (vec string) (vector string "a" "b")))
+    (for ((i usize) (range 0 (len words)))
+      (println (at-ref words i))))
+  ;; negative bounds count upward through zero
+  (for ((i i64) (range -2 1))
+    (println i))
+  ;; empty and descending ranges yield nothing — Rust semantics
+  (for ((i i64) (range 5 0))
+    (println "unreached"))
+  ;; break and continue work inside range loops
+  (for ((i i64) (range 0 10))
+    (when (= i 1) (continue))
+    (when (= i 3) (break))
+    (println i)))
+"#,
+    );
+    let output = run_pth(&["run", source.to_str().unwrap(), "--json"], temp.path());
+    let json = json_stdout(&output);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(json["stdout"], "0\n1\n2\na\nb\n-2\n-1\n0\n0\n2\n");
+}
+
+#[test]
+fn range_rejects_non_integer_bounds() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("badrange.pth");
+    write(
+        &source,
+        "(defn main () unit
+  (for ((i i64) (range 0 \"five\"))
+    (println i)))
+",
+    );
+    let output = run_pth(&["check", source.to_str().unwrap(), "--json"], temp.path());
+    let json = json_stdout(&output);
+    let diagnostics = json["diagnostics"].as_array().unwrap();
+    assert!(
+        diagnostics.iter().any(|d| d["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("range requires integer bounds")),
+        "non-integer bounds refused: {}",
+        serde_json::to_string_pretty(&json).unwrap()
+    );
+}
+
+#[test]
+fn range_loops_are_zero_cost_counting() {
+    // The partition loop shape from wordfreq: mutation of state separate
+    // from the counter, dynamic bounds from parameters.
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("counting.pth");
+    write(
+        &source,
+        r#"(defn count-evens ((lo i64) (hi i64)) i64
+  (let ((mut n i64 0))
+    (for ((i i64) (range lo hi))
+      (when (= (% i 2) 0)
+        (set! n (+ n 1))))
+    n))
+
+(defn main () unit
+  (println (count-evens 0 10))
+  (println (count-evens -5 5)))
+"#,
+    );
+    let output = run_pth(&["run", source.to_str().unwrap(), "--json"], temp.path());
+    let json = json_stdout(&output);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(json["stdout"], "5\n5\n");
+}
+
+#[test]
+fn float_ranges_are_refused_in_the_frontend() {
+    // Rust ranges iterate only over Step types; floats must not leak to a
+    // backend trait error.
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("floatrange.pth");
+    write(
+        &source,
+        "(defn main () unit
+  (for ((x f64) (range 0.0 3.0))
+    (println x)))
+",
+    );
+    let output = run_pth(&["check", source.to_str().unwrap(), "--json"], temp.path());
+    let json = json_stdout(&output);
+    let diagnostics = json["diagnostics"].as_array().unwrap();
+    assert!(
+        diagnostics.iter().any(|d| d["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("range requires integer bounds")),
+        "float bounds refused in the frontend: {}",
+        serde_json::to_string_pretty(&json).unwrap()
+    );
+    assert!(
+        !diagnostics
+            .iter()
+            .any(|d| d["code"].as_str().unwrap_or("") == "PTH5001"),
+        "no backend leak: {}",
+        serde_json::to_string_pretty(&json).unwrap()
+    );
+}

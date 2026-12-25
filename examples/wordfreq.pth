@@ -7,27 +7,23 @@
 ;; quicksort over a mutable string vector, inclusive range [lo, hi]
 (defn sort-words ((words (mutref (vec string))) (lo i64) (hi i64)) unit
   (when (< lo hi)
-    (let ((pivot string (clone (at-ref words hi))) (mut store i64 lo) (mut i i64 lo))
-      (while (< i hi)
-        (when (< (at-ref words i) pivot) (swap! words i store) (set! store (+ store 1)))
-        (set! i (+ i 1)))
+    (let ((pivot string (clone (at-ref words hi))) (mut store i64 lo))
+      (for ((i i64) (range lo hi))
+        (when (< (at-ref words i) pivot) (swap! words i store) (set! store (+ store 1))))
       (swap! words store hi)
       (sort-words words lo (- store 1))
       (sort-words words (+ store 1) hi))))
 
 ;; quicksort over Count structs by frequency, descending
 (defn sort-counts ((counts (mutref (vec Count))) (lo i64) (hi i64)) unit
-  (if (< lo hi)
-    (do
-      (let ((pivot i64 (field (at-ref counts hi) n)) (mut store i64 lo) (mut i i64 lo))
-        (while (< i hi)
-          (when (> (field (at-ref counts i) n) pivot) (swap! counts i store)
-            (set! store (+ store 1)))
-          (set! i (+ i 1)))
-        (swap! counts store hi)
-        (sort-counts counts lo (- store 1))
-        (sort-counts counts (+ store 1) hi)))
-    pass))
+  (when (< lo hi)
+    (let ((pivot i64 (field (at-ref counts hi) n)) (mut store i64 lo))
+      (for ((i i64) (range lo hi))
+        (when (> (field (at-ref counts i) n) pivot) (swap! counts i store)
+          (set! store (+ store 1))))
+      (swap! counts store hi)
+      (sort-counts counts lo (- store 1))
+      (sort-counts counts (+ store 1) hi))))
 
 ;; split a line into whitespace-separated words, appended to out
 (defn collect-words ((line string) (out (mutref (vec string)))) unit

@@ -384,6 +384,13 @@ pub enum TypedExprKind {
         op: BuiltinOp,
         args: Vec<TypedExpr>,
     },
+    /// A half-open integer range `[lo, hi)` — the numeric iteration value.
+    /// Emission is the Rust range expression directly; `for` loops consume
+    /// it because Rust ranges are iterators.
+    Range {
+        lo: Box<TypedExpr>,
+        hi: Box<TypedExpr>,
+    },
     /// Exchange two elements of a vector place in place. This is the only
     /// way to reorder non-copy elements — reading them out is refused
     /// because they cannot move out of the vector — and it mirrors

@@ -610,6 +610,10 @@ fn inspect_expr(
             inspect_expr(first, owner, file, scopes, inspection);
             inspect_expr(second, owner, file, scopes, inspection);
         }
+        TypedExprKind::Range { lo, hi } => {
+            inspect_expr(lo, owner, file, scopes, inspection);
+            inspect_expr(hi, owner, file, scopes, inspection);
+        }
         TypedExprKind::UnaryMinus(inner)
         | TypedExprKind::Not(inner)
         | TypedExprKind::Len(inner)
