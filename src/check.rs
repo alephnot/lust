@@ -3631,7 +3631,20 @@ impl Checker {
             _ => unreachable!(),
         };
         let result = self.check_expr(&args[0], env, None);
-        let operand = self.check_expr(&args[1], env, None);
+        let operand_expected = (combinator == crate::typed::Combinator::UnwrapOr)
+            .then(|| {
+                result.ty.named_parts().and_then(|(name, type_args)| {
+                    if (name == "Maybe" && type_args.len() == 1)
+                        || (name == "Result" && type_args.len() == 2)
+                    {
+                        Some(type_args[0].clone())
+                    } else {
+                        None
+                    }
+                })
+            })
+            .flatten();
+        let operand = self.check_expr(&args[1], env, operand_expected.as_ref());
         let maybe_inner = result.ty.named_parts().and_then(|(name, type_args)| {
             (name == "Maybe" && type_args.len() == 1).then(|| type_args[0].clone())
         });

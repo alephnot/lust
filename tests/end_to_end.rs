@@ -4934,9 +4934,9 @@ fn maybe_combinators_transform_chain_and_recover() {
     (None)))
 
 (defn main () unit
-  ;; map-some
-  (println (unwrap-or (map-some (index-of "abc" "b") (fn ((i usize)) (+ i 10))) (as 0 usize)))
-  (println (unwrap-or (map-some (index-of "abc" "z") (fn ((i usize)) (+ i 10))) (as 0 usize)))
+  ;; map-some (fallback literal infers usize from Maybe usize)
+  (println (unwrap-or (map-some (index-of "abc" "b") (fn ((i usize)) (+ i 10))) 0))
+  (println (unwrap-or (map-some (index-of "abc" "z") (fn ((i usize)) (+ i 10))) 0))
   ;; and-then
   (println (unwrap-or (and-then (make (Maybe i64) (Some 8)) (fn ((n i64)) (half n))) -1))
   (println (unwrap-or (and-then (make (Maybe i64) (Some 7)) (fn ((n i64)) (half n))) -1))
