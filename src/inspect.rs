@@ -551,6 +551,76 @@ fn inspect_expr(
             inspect_expr(body, owner, file, scopes, inspection);
             scopes.pop();
         }
+        TypedExprKind::Letrec { bindings, body, .. } => {
+            scopes.push();
+            for binding in bindings {
+                let id = format!(
+                    "{}/letrec/{}@{}",
+                    owner, binding.name, binding.name_span.start
+                );
+                let signature = format!(
+                    "({}) -> {}",
+                    binding
+                        .params
+                        .iter()
+                        .map(|param| param.ty.to_string())
+                        .collect::<Vec<_>>()
+                        .join(" "),
+                    binding.return_type
+                );
+                inspection.definitions.push(DefinitionInfo {
+                    id: id.clone(),
+                    kind: "letrec-function",
+                    name: binding.name.clone(),
+                    owner: Some(owner.to_owned()),
+                    signature: Some(signature),
+                    span: binding.span,
+                    name_span: Some(binding.name_span),
+                    file: file.to_owned(),
+                });
+                scopes.insert(binding.name.clone(), id);
+            }
+            for binding in bindings {
+                scopes.push();
+                for param in &binding.params {
+                    let id = format!("{}/param/{}@{}", owner, param.name, param.name_span.start);
+                    inspection.definitions.push(DefinitionInfo {
+                        id: id.clone(),
+                        kind: "parameter",
+                        name: param.name.clone(),
+                        owner: Some(owner.to_owned()),
+                        signature: Some(param.ty.to_string()),
+                        span: param.span,
+                        name_span: Some(param.name_span),
+                        file: file.to_owned(),
+                    });
+                    scopes.insert(param.name.clone(), id);
+                }
+                inspect_expr(&binding.body, owner, file, scopes, inspection);
+                scopes.pop();
+            }
+            inspect_expr(body, owner, file, scopes, inspection);
+            scopes.pop();
+        }
+        TypedExprKind::LetrecCall {
+            name,
+            name_span,
+            args,
+            ..
+        } => {
+            inspection.references.push(ReferenceInfo {
+                kind: "call",
+                name: name.clone(),
+                target: scopes.resolve(name),
+                owner: owner.to_owned(),
+                ty: expression.ty.to_string(),
+                span: *name_span,
+                file: file.to_owned(),
+            });
+            for argument in args {
+                inspect_expr(argument, owner, file, scopes, inspection);
+            }
+        }
         TypedExprKind::Assign { target, value } => {
             inspect_assignment_target(target, owner, file, scopes, inspection);
             inspect_expr(value, owner, file, scopes, inspection);
@@ -577,6 +647,7 @@ fn inspect_expr(
             binding_span,
             iterable,
             body,
+            ..
         } => {
             inspect_expr(iterable, owner, file, scopes, inspection);
             scopes.push();

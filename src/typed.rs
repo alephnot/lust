@@ -182,6 +182,7 @@ pub struct CheckedFunction {
 #[derive(Clone, Debug)]
 pub struct CheckedParam {
     pub name: String,
+    pub var_id: usize,
     pub ty: Type,
     pub span: Span,
     pub name_span: Span,
@@ -195,6 +196,7 @@ pub struct CheckedParam {
 #[derive(Clone, Debug)]
 pub struct TypedBinding {
     pub name: String,
+    pub var_id: usize,
     pub mutable: bool,
     pub ty: Type,
     pub value: TypedExpr,
@@ -203,9 +205,54 @@ pub struct TypedBinding {
     pub type_span: Span,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CaptureMode {
+    /// Captured `str`, shared `ref`, or scalar `Copy` primitive passed by value.
+    ByValue,
+    /// Captured immutable non-`Copy` value passed as `&T`.
+    SharedRef,
+    /// Captured value mutated inside the `letrec` passed as `&mut T`.
+    MutRef,
+    /// Captured immutable `(mutref T)` reborrowed as `&mut T`.
+    ReborrowMut,
+    /// Captured unboxed function/closure value passed as `&LustLrFnN`.
+    FnRef,
+}
+
+#[derive(Clone, Debug)]
+pub struct LetrecCapture {
+    pub var_id: usize,
+    pub name: String,
+    pub ty: Type,
+    pub mode: CaptureMode,
+    /// Index of the synthetic generic type parameter when `mode == CaptureMode::FnRef`.
+    pub fn_type_param: Option<usize>,
+}
+
+#[derive(Clone, Debug)]
+pub struct TypedLetrecBinding {
+    pub name: String,
+    pub name_span: Span,
+    pub params: Vec<CheckedParam>,
+    pub return_type: Type,
+    pub return_type_span: Span,
+    pub body: TypedExpr,
+    /// Outer local variables captured by this binding (directly or transitively
+    /// through calls to sibling bindings in the same `letrec`).
+    pub captures: Vec<LetrecCapture>,
+    /// Outer explicit lifetimes referenced by this binding's signature, captures,
+    /// or body, re-declared on the emitted inner `fn`.
+    pub outer_lifetimes: Vec<String>,
+    /// Outer enclosing generic type parameters (with bounds) referenced by this
+    /// binding's signature, captures, or body, re-declared on the emitted inner `fn`.
+    pub outer_type_params: Vec<CheckedTypeParam>,
+    pub span: Span,
+}
+
 #[derive(Clone, Debug)]
 pub struct TypedPatternBinding {
     pub name: String,
+    pub var_id: usize,
     pub ty: Type,
     pub span: Span,
 }
@@ -503,6 +550,18 @@ pub enum TypedExprKind {
         bindings: Vec<TypedBinding>,
         body: Box<TypedExpr>,
     },
+    Letrec {
+        letrec_id: usize,
+        bindings: Vec<TypedLetrecBinding>,
+        body: Box<TypedExpr>,
+    },
+    LetrecCall {
+        letrec_id: usize,
+        binding_index: usize,
+        name: String,
+        name_span: Span,
+        args: Vec<TypedExpr>,
+    },
     Assign {
         target: Box<TypedExpr>,
         value: Box<TypedExpr>,
@@ -518,6 +577,7 @@ pub enum TypedExprKind {
     },
     For {
         binding: String,
+        binding_var_id: usize,
         mutable: bool,
         binding_type: Type,
         binding_span: Span,

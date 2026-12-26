@@ -892,6 +892,7 @@ fn resolve_rename(
     let renameable = matches!(
         definition.kind,
         "function"
+            | "letrec-function"
             | "parameter"
             | "local"
             | "mutable-local"
@@ -915,7 +916,7 @@ fn resolve_rename(
                     definition.kind
                 ),
             )
-            .help("rename supports functions, parameters, locals, match/for bindings, structs, enums, fields, enum variants, trait methods, and trait associated types"),
+            .help("rename supports functions, letrec functions, parameters, locals, match/for bindings, structs, enums, fields, enum variants, trait methods, and trait associated types"),
         );
         return;
     }

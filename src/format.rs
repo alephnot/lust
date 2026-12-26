@@ -376,7 +376,7 @@ fn special_shape(items: &[Expr]) -> Option<usize> {
         "defstruct" | "defenum" if items.len() >= 2 => Some(2),
         "defmacro" if items.len() == 4 => Some(3),
         "if" if items.len() == 4 => Some(2),
-        "match" | "while" | "for" | "let" if items.len() >= 3 => Some(2),
+        "match" | "while" | "for" | "let" | "letrec" if items.len() >= 3 => Some(2),
         "do" if items.len() > 2 => Some(1),
         _ => None,
     }
@@ -529,6 +529,33 @@ fn format_special(items: &[Expr], indent: usize) -> Option<String> {
                 return Some(output);
             }
             None
+        }
+        "letrec" if items.len() >= 3 => {
+            let mut output = "(letrec (".to_owned();
+            if let Some(binding_items) = items[1].as_list() {
+                for (index, binding) in binding_items.iter().enumerate() {
+                    if index > 0 {
+                        output.push('\n');
+                        output.push_str(&"  ".repeat(indent + 1));
+                        output.push(' ');
+                    }
+                    output.push_str(&format_expr(binding, indent + 2));
+                }
+                output.push(')');
+            } else {
+                let bindings = format_expr(&items[1], indent + 1);
+                if bindings.contains('\n') {
+                    return None;
+                }
+                output = format!("(letrec {}", bindings);
+            }
+            for body in &items[2..] {
+                output.push('\n');
+                output.push_str(&"  ".repeat(indent + 1));
+                output.push_str(&format_expr(body, indent + 1));
+            }
+            output.push(')');
+            Some(output)
         }
         "quasiquote" if items.len() == 2 => {
             let inner = format_expr(&items[1], indent + 1);

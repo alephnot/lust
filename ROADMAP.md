@@ -65,7 +65,8 @@ Post-1.0 priorities keep Lust's core invariants intact: Rust owns safety and cod
 - [ ] Quasiquote as a value-level s-expression builder (for scripts and code-generating tools outside `defmacro`)
 - [ ] Generators / lazy iterators (`yield` lowered to explicit state machines with zero heap allocation)
 - [ ] `dynamic-wind`-style scoped unwind/cleanup guards and structured condition/restart conventions layered over `Result`
-- [ ] Ergonomic Lisp forms: `let*` / `letrec`-style local helper functions, `case` shorthand over literal `match`, and `define`-style local bindings
+- [x] `letrec` local recursive and mutually-recursive helper functions (zero-allocation inner `fn` lowering, binding-id-exact capture forwarding, hygiene, formatting, `inspect`, and graph `rename`)
+- [ ] Other ergonomic Lisp forms: `let*`, `case` shorthand over literal `match`, and `define`-style local bindings
 - [ ] Interactive REPL (`lust repl`) evaluating forms incrementally against a warm compilation session
 
 ### Tooling & Ecosystem

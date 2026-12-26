@@ -130,6 +130,7 @@ pub fn guide_json() -> Value {
         "forms": {
             "do": "(do expr ...) evaluates in order and returns the final expression",
             "let": "(let ((name Type init) (mut name Type init) ...) body ...); bindings are sequential",
+            "letrec": "(letrec ((name ((param Type) ...) ReturnType body ...) ...) body ...); local recursive and mutually-recursive helper functions lowered to zero-allocation Rust inner fn items with explicit capture forwarding (keyed by binding id so shadowing stays exact), per-binding return/try boundaries, hygienic macro support, formatting, inspect (letrec-function), and graph rename",
             "set!": "(set! place expr); place may be a mutable variable, (field place name), (at place index), or (deref mutable-reference)",
             "if": "(if condition then-expr else-expr); both branches required",
             "while": "(while condition body ...)",
@@ -191,7 +192,7 @@ pub fn guide_json() -> Value {
                 "templates are data substitution, not arbitrary compile-time programs",
                 "recursive macros are capped at 128 expansion levels"
             ],
-            "hygiene": "template-introduced let/for/fn/match bindings are alpha-renamed to fresh identifiers before unquote substitution, preventing accidental capture across nested, recursive, and cross-module expansions",
+            "hygiene": "template-introduced let/letrec/for/fn/match bindings are alpha-renamed to fresh identifiers before unquote substitution, preventing accidental capture across nested, recursive, and cross-module expansions",
             "provenance": "expansion keeps natural spans and records a full provenance stack: diagnostics expose expansion (innermost frame) and expansionStack (innermost to outermost) in JSON and one note line per frame in human output"
         },
         "ownership": {
@@ -216,7 +217,7 @@ pub fn guide_json() -> Value {
             },
             "rules": [
                 "spans are UTF-8 byte offsets into the original file; overlapping edits are rejected atomically",
-                "rename supports functions, parameters, local/match/for bindings, structs, enums, struct fields, and enum variants; member resolution is type-directed so same-named members of different types rename independently",
+                "rename supports functions, letrec functions, parameters, local/match/for bindings, structs, enums, struct fields, enum variants, trait methods, and trait associated types; member resolution is type-directed so same-named members of different types rename independently",
                 "type references cover parameter/return/let/for annotations, struct fields, variant payloads, make type arguments, as casts, and vector element types",
                 "new names are validated per kind: UpperCamelCase for types/variants, value identifiers otherwise",
                 "rename is refused when any reference span does not slice exactly to the symbol (rare since expansion keeps natural spans; prelude-template references cannot occur in practice)",
@@ -271,7 +272,7 @@ pub fn guide_human() -> String {
     format!(
         "Lust v{} — Rust-native agentic Lisp\n\
          \n\
-         Core forms: defn, defextern, defstruct, defenum, deftrait, impl, match, defmacro, let, if, while, for, vector, hashmap, hashset, make, field, ref, mutref, deref, clone, fmt.\n\
+         Core forms: defn, defextern, defstruct, defenum, deftrait, impl, match, defmacro, let, letrec, if, while, for, vector, hashmap, hashset, make, field, ref, mutref, deref, clone, fmt.\n\
          Agent contract: frozen schemaVersion=1 JSON envelopes, MCP stdio (2025-06-18), canonical formatting, explicit types, hygienic macros, inspectable provenance stacks.\n\
          Run `lust guide --json` for the complete versioned machine-readable grammar and diagnostic registry.\n",
         env!("CARGO_PKG_VERSION")

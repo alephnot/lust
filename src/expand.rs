@@ -540,6 +540,90 @@ fn hygienize_template(template: &Expr, hygiene_id: usize) -> Expr {
                         // must never be alpha-renamed by this macro's binders.
                         return expr.clone();
                     }
+                    if head == "letrec"
+                        && items.len() >= 3
+                        && let Some(bindings) = items[1].as_list()
+                    {
+                        let mut letrec_env = env.clone();
+                        let mut renamed_names = Vec::with_capacity(bindings.len());
+                        for binding in bindings {
+                            let renamed = if let Some(parts) = binding.as_list()
+                                && parts.len() >= 4
+                                && let Some(name) = parts[0].as_symbol()
+                                && is_bindable_local(name)
+                            {
+                                let fresh = fresh_name(hygiene_id, name);
+                                letrec_env.insert(name.to_owned(), fresh.clone());
+                                Some(fresh)
+                            } else {
+                                None
+                            };
+                            renamed_names.push(renamed);
+                        }
+                        let mut new_bindings = Vec::with_capacity(bindings.len());
+                        for (binding, renamed_name) in bindings.iter().zip(renamed_names) {
+                            if let Some(parts) = binding.as_list()
+                                && parts.len() >= 4
+                                && let Some(params) = parts[1].as_list()
+                            {
+                                let mut fn_env = letrec_env.clone();
+                                let mut new_params = Vec::with_capacity(params.len());
+                                for param in params {
+                                    if let Some(param_parts) = param.as_list()
+                                        && param_parts.len() == 2
+                                        && let Some(name) = param_parts[0].as_symbol()
+                                    {
+                                        let new_param_name = if is_bindable_local(name) {
+                                            let fresh = fresh_name(hygiene_id, name);
+                                            fn_env.insert(name.to_owned(), fresh.clone());
+                                            Expr::symbol(fresh, param_parts[0].span)
+                                        } else {
+                                            param_parts[0].clone()
+                                        };
+                                        let mut rebuilt_param = Expr::new(
+                                            ExprKind::List(vec![
+                                                new_param_name,
+                                                param_parts[1].clone(),
+                                            ]),
+                                            param.span,
+                                        );
+                                        rebuilt_param.provenance = param.provenance.clone();
+                                        new_params.push(rebuilt_param);
+                                    } else {
+                                        new_params.push(param.clone());
+                                    }
+                                }
+                                let fn_name = match renamed_name {
+                                    Some(fresh) => Expr::symbol(fresh, parts[0].span),
+                                    None => parts[0].clone(),
+                                };
+                                let mut param_list =
+                                    Expr::new(ExprKind::List(new_params), parts[1].span);
+                                param_list.provenance = parts[1].provenance.clone();
+                                let mut rebuilt_binding =
+                                    vec![fn_name, param_list, parts[2].clone()];
+                                for body in &parts[3..] {
+                                    rebuilt_binding.push(walk(body, hygiene_id, &fn_env));
+                                }
+                                let mut b =
+                                    Expr::new(ExprKind::List(rebuilt_binding), binding.span);
+                                b.provenance = binding.provenance.clone();
+                                new_bindings.push(b);
+                                continue;
+                            }
+                            new_bindings.push(walk(binding, hygiene_id, &letrec_env));
+                        }
+                        let mut bindings_list =
+                            Expr::new(ExprKind::List(new_bindings), items[1].span);
+                        bindings_list.provenance = items[1].provenance.clone();
+                        let mut out = vec![items[0].clone(), bindings_list];
+                        for body in &items[2..] {
+                            out.push(walk(body, hygiene_id, &letrec_env));
+                        }
+                        let mut res = Expr::new(ExprKind::List(out), expr.span);
+                        res.provenance = expr.provenance.clone();
+                        return res;
+                    }
                     if head == "let"
                         && items.len() >= 3
                         && let Some(bindings) = items[1].as_list()
@@ -946,6 +1030,7 @@ fn is_reserved_form(name: &str) -> bool {
             | "defmacro"
             | "do"
             | "let"
+            | "letrec"
             | "set!"
             | "if"
             | "while"

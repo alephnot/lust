@@ -332,6 +332,7 @@ The parser is deliberately minimal (no external TOML dependency): sections, stri
 
 - `(do expr ...)` — sequence; value of final expression
 - `(let ((name Type init) (mut name Type init) ...) body ...)` — sequential bindings
+- `(letrec ((name ((param Type) ...) ReturnType body ...) ...) body ...)` — local recursive and mutually-recursive helper functions lowered to Rust inner `fn` items with zero heap allocation; all binding names are in scope across every binding body and the `letrec` body. Outer locals captured by a binding are passed explicitly (by value for scalars/`str`/shared refs, `&T` for non-Copy reads, `&mut T` for mutated places, `&mut *T` reborrow for immutable `(mutref T)`, and `&LustLrFnN` for unboxed closures/function params), closed transitively across sibling calls and keyed by unique binding id so arbitrary lexical shadowing stays exact. Each binding introduces its own `return`/`try` boundary and resets loop depth (`break`/`continue` cannot cross it). Local `letrec` names are call-position only in v2.0 (`LST3001` in value position)
 - `(set! place expr)` where place is a mutable variable, `(field place name)`, `(at place index)`, or `(deref mutable-reference)`
 - `(if condition then else)` — both branches required
 - `(while condition body ...)`
@@ -839,7 +840,7 @@ The single-clause form `(defmacro name (params) template)` is exactly the one-cl
 
 Expansion keeps **natural spans**: substituted argument copies point at the actual argument text in the invocation, and template skeleton nodes point at the defmacro body. Every expanded node carries a **provenance stack** recording the full chain of macros that produced it. Diagnostics expose `expansion` (innermost frame, for compatibility) and `expansionStack` (innermost to outermost) in JSON, and emit one `in expansion of macro 'name' invoked at ...` line per frame in human output.
 
-Template macros are **hygienic** over lexical bindings: before `unquote`/`unquote-splicing` substitution, every template-introduced binder (`let`, `for`, `fn`, and `match` pattern bindings) is alpha-renamed to a unique fresh identifier (`__hyg_<id>_<name>`). Caller arguments are never renamed, so nested expansions, recursive macros, and cross-module `pub` macros cannot accidentally capture caller variables or collide with each other (for example, `(let ((err string "ctx")) (expect res err))` works without capturing `err`).
+Template macros are **hygienic** over lexical bindings: before `unquote`/`unquote-splicing` substitution, every template-introduced binder (`let`, `letrec`, `for`, `fn`, and `match` pattern bindings) is alpha-renamed to a unique fresh identifier (`__hyg_<id>_<name>`). Caller arguments are never renamed, so nested expansions, recursive macros, and cross-module `pub` macros cannot accidentally capture caller variables or collide with each other (for example, `(let ((err string "ctx")) (expect res err))` works without capturing `err`).
 
 Current limitations:
 
@@ -973,7 +974,7 @@ Graph-aware operations:
 - definition ids follow inspect's scheme: `function/<name>`, `struct/<Name>`, `enum/<Name>`, `macro/<name>`, resolved against the parsed surface syntax so they work even when the program does not type-check
 - `insert-definition` adds blank-line separation automatically; position defaults to end of file, or use `before`/`after` with a definition id
 - `delete-definition` consumes separation whitespace so the result stays conventionally formatted
-- `rename` rewrites the definition token and every reference whose resolved inspect target is the id — shadowing is respected because resolution is scope-aware. Renameable kinds: functions, parameters, local/match/for bindings, structs, enums, struct fields, and enum variants. New names are validated per kind: UpperCamelCase for types/variants, value identifiers otherwise. Type-level rename is **type-directed** — field and variant references resolve against the receiver/scrutinee type, so two structs sharing a field name (or two enums sharing a variant name) rename independently. Type references cover every position where type syntax appears: parameter/return/let/for annotations, struct fields, variant payloads, `make` type arguments, `as` casts, and `vector` element types, including inside macro arguments and user macro templates.
+- `rename` rewrites the definition token and every reference whose resolved inspect target is the id — shadowing is respected because resolution is scope-aware. Renameable kinds: functions, `letrec` functions, parameters, local/match/for bindings, structs, enums, struct fields, enum variants, trait methods, and trait associated types. New names are validated per kind: UpperCamelCase for types/variants, value identifiers otherwise. Type-level rename is **type-directed** — field and variant references resolve against the receiver/scrutinee type, so two structs sharing a field name (or two enums sharing a variant name) rename independently. Type references cover every position where type syntax appears: parameter/return/let/for annotations, struct fields, variant payloads, `make` type arguments, `as` casts, and `vector` element types, including inside macro arguments and user macro templates.
 - rename is **self-verifying**: every rewrite target must slice exactly to the old symbol text. Expansion keeps natural spans, so references inside macro arguments rewrite the invocation and references inside user templates rewrite the defmacro; references inside *prelude* template expansions are retargeted to invocation spans and therefore fail the slice check, refusing the rename with `LST8008` rather than corrupting source
 - rename requires a frontend-clean original (`LST8011` otherwise); definition operations require only a parse-clean original; raw span operations tolerate any content
 
@@ -1033,7 +1034,7 @@ Tool-level failures (compile errors, invalid patches, missing files) arrive as `
 
 ## Canonical formatting
 
-The formatter emits one canonical parentheses-only layout. It currently understands common special forms (`defn`, `defstruct`, `defenum`, `defmacro`, `let`, `if`, `while`, `for`, `do`, `match`). `fmt --write` preserves comments in every position:
+The formatter emits one canonical parentheses-only layout. It currently understands common special forms (`defn`, `defstruct`, `defenum`, `defmacro`, `let`, `letrec`, `if`, `while`, `for`, `do`, `match`). `fmt --write` preserves comments in every position:
 
 - whole-line comments take their own line at the indentation of the position they precede
 - trailing comments append to the line they follow, and force the next item onto a fresh line

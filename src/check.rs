@@ -2,14 +2,16 @@ use crate::ast::{Expr, ExprKind};
 use crate::diagnostic::{Diagnostic, Severity};
 use crate::source::Span;
 use crate::typed::{
-    BinaryOp, CheckedEnum, CheckedField, CheckedFunction, CheckedImpl, CheckedParam,
+    BinaryOp, CaptureMode, CheckedEnum, CheckedField, CheckedFunction, CheckedImpl, CheckedParam,
     CheckedProgram, CheckedStruct, CheckedTrait, CheckedTraitMethod, CheckedTypeParam,
-    CheckedVariant, CheckedVariantField, LiteralPatternValue, MemberReference, MemberReferenceKind,
-    TypedBinding, TypedExpr, TypedExprKind, TypedMatchArm, TypedPattern, TypedPatternBinding,
+    CheckedVariant, CheckedVariantField, LetrecCapture, LiteralPatternValue, MemberReference,
+    MemberReferenceKind, TypedBinding, TypedExpr, TypedExprKind, TypedLetrecBinding, TypedMatchArm,
+    TypedPattern, TypedPatternBinding,
 };
 use crate::types::{
-    Type, TypeNameRef, is_type_name, is_value_ident, parse_type_with_refs, qualify_type_params,
-    substitute_type, type_param_names as collect_type_param_names, unify,
+    Type, TypeNameRef, is_type_name, is_value_ident, lifetime_names as collect_lifetime_names,
+    parse_type_with_refs, qualify_type_params, substitute_type,
+    type_param_names as collect_type_param_names, unify,
 };
 use std::collections::{HashMap, HashSet};
 
@@ -211,7 +213,16 @@ struct FunctionSig {
 }
 
 #[derive(Clone)]
+struct LocalFnInfo {
+    letrec_id: usize,
+    binding_index: usize,
+    params: Vec<CheckedParam>,
+    return_type: Type,
+}
+
+#[derive(Clone)]
 struct VarInfo {
+    var_id: usize,
     ty: Type,
     mutable: bool,
     /// Span of the binding name when introduced by a mutable-eligible `let`
@@ -227,6 +238,8 @@ struct VarInfo {
     /// boxed storage, that parameter receives `+ 'static` (and call-graph
     /// propagation forwards the requirement to callers).
     fn_generic_param: Option<usize>,
+    /// Populated when this lexical binding names a local `letrec` helper function.
+    local_fn: Option<LocalFnInfo>,
 }
 
 #[derive(Default)]
@@ -258,6 +271,22 @@ impl Env {
             .iter()
             .rev()
             .find_map(|scope| scope.get(name).cloned())
+    }
+
+    fn snapshot_outer_locals(&self) -> (HashMap<usize, (String, VarInfo)>, HashMap<String, usize>) {
+        let mut by_id = HashMap::new();
+        let mut by_name = HashMap::new();
+        for scope in &self.scopes {
+            for (name, info) in scope {
+                if info.local_fn.is_some() {
+                    by_name.remove(name);
+                } else {
+                    by_id.insert(info.var_id, (name.clone(), info.clone()));
+                    by_name.insert(name.clone(), info.var_id);
+                }
+            }
+        }
+        (by_id, by_name)
     }
 }
 
@@ -309,9 +338,13 @@ struct Checker {
     /// Nonzero inside closure bodies, where `return` is unsupported because
     /// the closure return type is inferred from the final expression.
     closure_depth: usize,
+    current_lifetimes: Vec<String>,
     current_type_params: Vec<String>,
     /// Bounds of the in-scope type parameters, for capability checking.
     current_type_bounds: HashMap<String, Vec<String>>,
+    next_letrec_id: usize,
+    next_var_id: usize,
+    letrec_captures: HashMap<(usize, usize), Vec<LetrecCapture>>,
     loop_depth: usize,
     type_references: Vec<TypeNameRef>,
     member_references: Vec<MemberReference>,
@@ -343,8 +376,12 @@ impl Checker {
             stored_fn_params: Vec::new(),
             fn_param_edges: Vec::new(),
             closure_depth: 0,
+            current_lifetimes: Vec::new(),
             current_type_params: Vec::new(),
             current_type_bounds: HashMap::new(),
+            next_letrec_id: 0,
+            next_var_id: 0,
+            letrec_captures: HashMap::new(),
             loop_depth: 0,
             type_references: Vec::new(),
             member_references: Vec::new(),
@@ -356,6 +393,12 @@ impl Checker {
             module_imports: HashMap::new(),
             multi_file: false,
         }
+    }
+
+    fn alloc_var_id(&mut self) -> usize {
+        let id = self.next_var_id;
+        self.next_var_id += 1;
+        id
     }
 
     /// Directly declared imports of a module, for deferred validation passes
@@ -2601,14 +2644,17 @@ impl Checker {
         let mut env = Env::default();
         env.push_scope();
         for param in &method.params {
+            let var_id = self.alloc_var_id();
             env.insert(
                 param.name.clone(),
                 VarInfo {
+                    var_id,
                     ty: param.ty.clone(),
                     mutable: false,
                     decl_name_span: None,
                     fn_boxed: false,
                     fn_generic_param: None,
+                    local_fn: None,
                 },
             );
         }
@@ -2926,6 +2972,7 @@ impl Checker {
                     let module = self.current_module.clone();
                     params.push(CheckedParam {
                         name: param_name,
+                        var_id: 0,
                         name_span: parts[0].span,
                         type_span: parts[1].span,
                         ty: canonicalize_type(&qualified, &root, &module),
@@ -3087,6 +3134,7 @@ impl Checker {
             match parse_type_with_refs(&parts[1], &mut self.type_references) {
                 Ok(ty) => params.push(CheckedParam {
                     name: param_name,
+                    var_id: 0,
                     ty: {
                         self.canonicalize_refs(ref_start, &type_param_names);
                         let qualified = qualify_type_params(&ty, &type_param_names);
@@ -3266,6 +3314,7 @@ impl Checker {
                     let module = self.current_module.clone();
                     params.push(CheckedParam {
                         name: param_name,
+                        var_id: 0,
                         ty: canonicalize_type(&ty, &root, &module),
                         span: param_expr.span,
                         name_span: parts[0].span,
@@ -3611,10 +3660,14 @@ impl Checker {
         }
         let mut env = Env::default();
         env.push_scope();
-        for (index, param) in signature.params.iter().enumerate() {
+        let mut params = signature.params.clone();
+        for (index, param) in params.iter_mut().enumerate() {
+            let var_id = self.alloc_var_id();
+            param.var_id = var_id;
             env.insert(
                 param.name.clone(),
                 VarInfo {
+                    var_id,
                     ty: param.ty.clone(),
                     mutable: false,
                     decl_name_span: None,
@@ -3622,6 +3675,7 @@ impl Checker {
                     // parameter index so storing them adds `+ 'static`.
                     fn_boxed: false,
                     fn_generic_param: matches!(param.ty, Type::Fn { .. }).then_some(index),
+                    local_fn: None,
                 },
             );
         }
@@ -3629,6 +3683,7 @@ impl Checker {
         self.current_fn_key = (!self.in_impl_method)
             .then(|| canonical_key(&self.root_module, &signature.module, &signature.name));
         self.stored_fn_params = vec![false; signature.params.len()];
+        self.current_lifetimes = signature.lifetimes.clone();
         self.current_type_params = signature
             .type_params
             .iter()
@@ -3667,9 +3722,9 @@ impl Checker {
         self.current_return = None;
         self.current_fn_key = None;
         let stored_flags = std::mem::take(&mut self.stored_fn_params);
+        self.current_lifetimes.clear();
         self.current_type_params.clear();
         self.current_type_bounds.clear();
-        let mut params = signature.params.clone();
         for (param, stored) in params.iter_mut().zip(stored_flags) {
             if stored {
                 param.static_fn = true;
@@ -3834,6 +3889,23 @@ impl Checker {
                     };
                 }
                 if let Some(info) = env.lookup(name) {
+                    if info.local_fn.is_some() {
+                        self.diagnostics.push(
+                            Diagnostic::error(
+                                "LST3001",
+                                format!(
+                                    "local letrec function '{}' cannot be used as a value",
+                                    name
+                                ),
+                                Some(expression.span),
+                            )
+                            .help(format!(
+                                "call ({} ...) directly or wrap it in (fn ...)",
+                                name
+                            )),
+                        );
+                        return TypedExpr::error(expression.span);
+                    }
                     return TypedExpr {
                         kind: TypedExprKind::Variable(name.clone()),
                         ty: info.ty,
@@ -3894,6 +3966,7 @@ impl Checker {
         match head {
             "do" => self.check_sequence(args, env, expected, expression.span),
             "let" => self.check_let(expression, args, env, expected),
+            "letrec" => self.check_letrec(expression, args, env, expected),
             "set!" => self.check_assign(expression, args, env),
             "if" => self.check_if(expression, args, env, expected),
             "while" => self.check_while(expression, args, env),
@@ -3987,18 +4060,28 @@ impl Checker {
                 TypedExpr::error(expression.span)
             }
             _ => {
-                // A callable local variable (a closure or a shared reference
-                // to one) shadows the function namespace in callee position:
-                // lexical scoping wins.
-                if let Some(info) = env.lookup(head)
-                    && callable_type(&info.ty).is_some()
-                {
-                    let callee = TypedExpr {
-                        kind: TypedExprKind::Variable(head.to_owned()),
-                        ty: info.ty,
-                        span: items[0].span,
-                    };
-                    return self.check_closure_call(expression, callee, args, env);
+                // Local letrec functions and callable local variables shadow
+                // the top-level function namespace in callee position: lexical
+                // scoping wins.
+                if let Some(info) = env.lookup(head) {
+                    if let Some(local_fn) = info.local_fn {
+                        return self.check_letrec_call(
+                            expression,
+                            local_fn,
+                            head,
+                            items[0].span,
+                            args,
+                            env,
+                        );
+                    }
+                    if callable_type(&info.ty).is_some() {
+                        let callee = TypedExpr {
+                            kind: TypedExprKind::Variable(head.to_owned()),
+                            ty: info.ty,
+                            span: items[0].span,
+                        };
+                        return self.check_closure_call(expression, callee, args, env);
+                    }
                 }
                 self.check_call(expression, args, env, head, items[0].span, expected)
             }
@@ -4086,6 +4169,7 @@ impl Checker {
             let ty = self.parse_scoped_type(&parts[1]).unwrap_or(Type::Error);
             params.push(crate::typed::CheckedParam {
                 name,
+                var_id: self.alloc_var_id(),
                 ty,
                 span: param_expr.span,
                 name_span: parts[0].span,
@@ -4135,6 +4219,7 @@ impl Checker {
             env.insert(
                 param.name.clone(),
                 VarInfo {
+                    var_id: param.var_id,
                     ty: param.ty.clone(),
                     mutable: false,
                     decl_name_span: None,
@@ -4143,6 +4228,7 @@ impl Checker {
                     // closure parameters valid Rust at all.
                     fn_boxed: matches!(param.ty, Type::Fn { .. }),
                     fn_generic_param: None,
+                    local_fn: None,
                 },
             );
         }
@@ -4371,18 +4457,22 @@ impl Checker {
             } else {
                 None
             };
+            let var_id = self.alloc_var_id();
             env.insert(
                 name.clone(),
                 VarInfo {
+                    var_id,
                     ty: declared.clone(),
                     mutable,
                     decl_name_span: Some(parts[offset].span),
                     fn_boxed,
                     fn_generic_param,
+                    local_fn: None,
                 },
             );
             bindings.push(TypedBinding {
                 name,
+                var_id,
                 mutable,
                 ty: declared,
                 value,
@@ -4400,6 +4490,472 @@ impl Checker {
                 body: Box::new(body),
             },
             ty,
+            span: expression.span,
+        }
+    }
+
+    fn check_letrec(
+        &mut self,
+        expression: &Expr,
+        args: &[Expr],
+        env: &mut Env,
+        expected: Option<&Type>,
+    ) -> TypedExpr {
+        if args.len() < 2 {
+            self.diagnostics.push(
+                Diagnostic::error(
+                    "LST3003",
+                    "letrec requires bindings and at least one body expression",
+                    Some(expression.span),
+                )
+                .expected("(letrec ((name ((param Type) ...) ReturnType body ...) ...) body ...)"),
+            );
+            return TypedExpr::error(expression.span);
+        }
+        let Some(binding_exprs) = args[0].as_list() else {
+            self.diagnostics.push(
+                Diagnostic::error(
+                    "LST3003",
+                    "letrec bindings must form a list",
+                    Some(args[0].span),
+                )
+                .expected("((name ((param Type) ...) ReturnType body ...) ...)"),
+            );
+            return TypedExpr::error(expression.span);
+        };
+
+        struct PendingLetrec<'a> {
+            name: String,
+            name_span: Span,
+            params: Vec<CheckedParam>,
+            return_type: Type,
+            return_type_span: Span,
+            body_exprs: &'a [Expr],
+            span: Span,
+        }
+
+        let letrec_id = self.next_letrec_id;
+        self.next_letrec_id += 1;
+        let (outer_locals_by_id, outer_locals_by_name) = env.snapshot_outer_locals();
+
+        let mut pending = Vec::new();
+        let mut seen_names = HashSet::new();
+        for binding_expr in binding_exprs {
+            let Some(parts) = binding_expr.as_list() else {
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        "LST3003",
+                        "letrec binding must be (name ((param Type) ...) ReturnType body ...)",
+                        Some(binding_expr.span),
+                    )
+                    .expected("(name ((param Type) ...) ReturnType body ...)"),
+                );
+                continue;
+            };
+            if parts.len() < 4 {
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        "LST3003",
+                        "malformed letrec binding",
+                        Some(binding_expr.span),
+                    )
+                    .expected("(name ((param Type) ...) ReturnType body ...)"),
+                );
+                continue;
+            }
+            let Some(name) = parts[0].as_symbol().map(str::to_owned) else {
+                self.diagnostics.push(Diagnostic::error(
+                    "LST3003",
+                    "letrec function name must be a symbol",
+                    Some(parts[0].span),
+                ));
+                continue;
+            };
+            if !is_value_ident(&name) {
+                self.diagnostics.push(Diagnostic::error(
+                    "LST2008",
+                    format!("invalid function identifier '{}'", name),
+                    Some(parts[0].span),
+                ));
+            }
+            if !seen_names.insert(name.clone()) {
+                self.diagnostics.push(Diagnostic::error(
+                    "LST2005",
+                    format!("duplicate letrec binding '{}'", name),
+                    Some(parts[0].span),
+                ));
+                continue;
+            }
+            let Some(param_exprs) = parts[1].as_list() else {
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        "LST3003",
+                        "letrec parameters must form a list",
+                        Some(parts[1].span),
+                    )
+                    .expected("((param Type) ...)"),
+                );
+                continue;
+            };
+            let mut params = Vec::new();
+            let mut seen_params = HashSet::new();
+            for param_expr in param_exprs {
+                let Some(param_parts) = param_expr.as_list() else {
+                    self.diagnostics.push(Diagnostic::error(
+                        "LST3003",
+                        "letrec parameter must be a (name Type) list",
+                        Some(param_expr.span),
+                    ));
+                    continue;
+                };
+                if param_parts.len() != 2 {
+                    self.diagnostics.push(
+                        Diagnostic::error(
+                            "LST3003",
+                            "letrec parameter must be a (name Type) list",
+                            Some(param_expr.span),
+                        )
+                        .expected("(name Type)"),
+                    );
+                    continue;
+                }
+                let Some(param_name) = param_parts[0].as_symbol().map(str::to_owned) else {
+                    self.diagnostics.push(Diagnostic::error(
+                        "LST3003",
+                        "letrec parameter name must be a symbol",
+                        Some(param_parts[0].span),
+                    ));
+                    continue;
+                };
+                if !is_value_ident(&param_name) {
+                    self.diagnostics.push(Diagnostic::error(
+                        "LST2008",
+                        format!("invalid parameter identifier '{}'", param_name),
+                        Some(param_parts[0].span),
+                    ));
+                }
+                if !seen_params.insert(param_name.clone()) {
+                    self.diagnostics.push(Diagnostic::error(
+                        "LST2010",
+                        format!("duplicate parameter '{}'", param_name),
+                        Some(param_parts[0].span),
+                    ));
+                }
+                let ty = match self.parse_scoped_type(&param_parts[1]) {
+                    Ok(ty) => ty,
+                    Err(diagnostic) => {
+                        self.diagnostics.push(diagnostic);
+                        Type::Error
+                    }
+                };
+                params.push(CheckedParam {
+                    name: param_name,
+                    var_id: self.alloc_var_id(),
+                    ty,
+                    span: param_expr.span,
+                    name_span: param_parts[0].span,
+                    type_span: param_parts[1].span,
+                    static_fn: false,
+                });
+            }
+            let return_type = match self.parse_scoped_type(&parts[2]) {
+                Ok(ty) => ty,
+                Err(diagnostic) => {
+                    self.diagnostics.push(diagnostic);
+                    Type::Error
+                }
+            };
+            pending.push(PendingLetrec {
+                name,
+                name_span: parts[0].span,
+                params,
+                return_type,
+                return_type_span: parts[2].span,
+                body_exprs: &parts[3..],
+                span: binding_expr.span,
+            });
+        }
+
+        // Register every binding before checking any body so self- and
+        // mutual-recursion work regardless of declaration order.
+        env.push_scope();
+        for (binding_index, item) in pending.iter().enumerate() {
+            env.insert(
+                item.name.clone(),
+                VarInfo {
+                    var_id: 0,
+                    ty: Type::Fn {
+                        params: item.params.iter().map(|p| p.ty.clone()).collect(),
+                        ret: Box::new(item.return_type.clone()),
+                    },
+                    mutable: false,
+                    decl_name_span: None,
+                    fn_boxed: false,
+                    fn_generic_param: None,
+                    local_fn: Some(LocalFnInfo {
+                        letrec_id,
+                        binding_index,
+                        params: item.params.clone(),
+                        return_type: item.return_type.clone(),
+                    }),
+                },
+            );
+        }
+
+        let mut checked_bindings = Vec::with_capacity(pending.len());
+        for item in &pending {
+            env.push_scope();
+            for param in &item.params {
+                env.insert(
+                    param.name.clone(),
+                    VarInfo {
+                        var_id: param.var_id,
+                        ty: param.ty.clone(),
+                        mutable: false,
+                        decl_name_span: None,
+                        fn_boxed: false,
+                        fn_generic_param: None,
+                        local_fn: None,
+                    },
+                );
+            }
+            let saved_return = self.current_return.replace(item.return_type.clone());
+            let saved_fn_key = self.current_fn_key.take();
+            let saved_stored = std::mem::take(&mut self.stored_fn_params);
+            let saved_loop = std::mem::replace(&mut self.loop_depth, 0);
+            let saved_closure = std::mem::replace(&mut self.closure_depth, 0);
+
+            let mut fn_body =
+                self.check_sequence(item.body_exprs, env, Some(&item.return_type), item.span);
+            unify_or_report(
+                &mut self.diagnostics,
+                &fn_body.ty,
+                &item.return_type,
+                fn_body.span,
+                "letrec function result",
+            );
+            force_type(&mut fn_body, &item.return_type);
+            default_inference(&mut fn_body);
+
+            self.current_return = saved_return;
+            self.current_fn_key = saved_fn_key;
+            self.stored_fn_params = saved_stored;
+            self.loop_depth = saved_loop;
+            self.closure_depth = saved_closure;
+            env.pop_scope();
+
+            checked_bindings.push(TypedLetrecBinding {
+                name: item.name.clone(),
+                name_span: item.name_span,
+                params: item.params.clone(),
+                return_type: item.return_type.clone(),
+                return_type_span: item.return_type_span,
+                body: fn_body,
+                captures: Vec::new(),
+                outer_lifetimes: Vec::new(),
+                outer_type_params: Vec::new(),
+                span: item.span,
+            });
+        }
+
+        // Compute per-binding capture sets keyed by unique binding id and close
+        // them over direct sibling calls.
+        let mut raw_captures: Vec<HashMap<usize, bool>> =
+            vec![HashMap::new(); checked_bindings.len()];
+        let mut sibling_deps: Vec<HashSet<usize>> = vec![HashSet::new(); checked_bindings.len()];
+        for (index, binding) in checked_bindings.iter().enumerate() {
+            let local_scope: HashSet<String> =
+                binding.params.iter().map(|p| p.name.clone()).collect();
+            let mut ctx = CaptureCtx {
+                current_letrec_id: letrec_id,
+                outer_locals_by_id: &outer_locals_by_id,
+                outer_locals_by_name: &outer_locals_by_name,
+                outer_letrec_captures: &self.letrec_captures,
+                captures: &mut raw_captures[index],
+                sibling_deps: &mut sibling_deps[index],
+            };
+            walk_expr_captures(&binding.body, &local_scope, &mut ctx);
+        }
+        loop {
+            let mut changed = false;
+            for index in 0..checked_bindings.len() {
+                let deps: Vec<usize> = sibling_deps[index].iter().copied().collect();
+                for dep in deps {
+                    if dep == index {
+                        continue;
+                    }
+                    let dep_entries: Vec<(usize, bool)> =
+                        raw_captures[dep].iter().map(|(&k, &v)| (k, v)).collect();
+                    for (var_id, mutated) in dep_entries {
+                        let entry = raw_captures[index].entry(var_id).or_insert_with(|| {
+                            changed = true;
+                            false
+                        });
+                        if mutated && !*entry {
+                            *entry = true;
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+
+        for (index, binding) in checked_bindings.iter_mut().enumerate() {
+            let mut entries: Vec<(String, usize)> = raw_captures[index]
+                .keys()
+                .filter_map(|var_id| {
+                    outer_locals_by_id
+                        .get(var_id)
+                        .map(|(name, _)| (name.clone(), *var_id))
+                })
+                .collect();
+            // Sort by (name, var_id) so that when multiple shadowed bindings
+            // share a name, the innermost (highest var_id) comes last and wins
+            // in codegen's name map.
+            entries.sort();
+            let mut next_fn_param = 0usize;
+            for (name, var_id) in entries {
+                let Some((_, var_info)) = outer_locals_by_id.get(&var_id) else {
+                    continue;
+                };
+                let mutated = raw_captures[index].get(&var_id).copied().unwrap_or(false);
+                let mode = determine_capture_mode(var_info, mutated);
+                let fn_type_param = if mode == CaptureMode::FnRef {
+                    let id = next_fn_param;
+                    next_fn_param += 1;
+                    Some(id)
+                } else {
+                    None
+                };
+                binding.captures.push(LetrecCapture {
+                    var_id,
+                    name,
+                    ty: var_info.ty.clone(),
+                    mode,
+                    fn_type_param,
+                });
+            }
+
+            let mut used_type_params = Vec::new();
+            let mut used_lifetimes = Vec::new();
+            for param in &binding.params {
+                collect_type_param_names(&param.ty, &mut used_type_params);
+                collect_lifetime_names(&param.ty, &mut used_lifetimes);
+            }
+            collect_type_param_names(&binding.return_type, &mut used_type_params);
+            collect_lifetime_names(&binding.return_type, &mut used_lifetimes);
+            for capture in &binding.captures {
+                collect_type_param_names(&capture.ty, &mut used_type_params);
+                collect_lifetime_names(&capture.ty, &mut used_lifetimes);
+            }
+            collect_expr_type_and_lifetime_refs(
+                &binding.body,
+                &mut used_type_params,
+                &mut used_lifetimes,
+            );
+
+            binding.outer_lifetimes = self
+                .current_lifetimes
+                .iter()
+                .filter(|lt| used_lifetimes.iter().any(|u| u == *lt))
+                .cloned()
+                .collect();
+            binding.outer_type_params = self
+                .current_type_params
+                .iter()
+                .filter(|param| *param != "Self" && used_type_params.iter().any(|u| u == *param))
+                .map(|param| CheckedTypeParam {
+                    name: param.clone(),
+                    span: binding.span,
+                    bounds: self
+                        .current_type_bounds
+                        .get(param)
+                        .cloned()
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|name| crate::typed::CheckedBound {
+                            name,
+                            span: binding.span,
+                        })
+                        .collect(),
+                })
+                .collect();
+
+            self.letrec_captures
+                .insert((letrec_id, index), binding.captures.clone());
+        }
+
+        let body = self.check_sequence(&args[1..], env, expected, expression.span);
+        env.pop_scope();
+        let ty = body.ty.clone();
+        TypedExpr {
+            kind: TypedExprKind::Letrec {
+                letrec_id,
+                bindings: checked_bindings,
+                body: Box::new(body),
+            },
+            ty,
+            span: expression.span,
+        }
+    }
+
+    fn check_letrec_call(
+        &mut self,
+        expression: &Expr,
+        local_fn: LocalFnInfo,
+        name: &str,
+        name_span: Span,
+        args: &[Expr],
+        env: &mut Env,
+    ) -> TypedExpr {
+        if args.len() != local_fn.params.len() {
+            self.diagnostics.push(
+                Diagnostic::error(
+                    "LST3003",
+                    format!(
+                        "function '{}' expects {} arguments but received {}",
+                        name,
+                        local_fn.params.len(),
+                        args.len()
+                    ),
+                    Some(expression.span),
+                )
+                .expected(local_fn.params.len().to_string())
+                .actual(args.len().to_string()),
+            );
+        }
+        let mut typed_args = Vec::new();
+        for (index, argument) in args.iter().enumerate() {
+            if let Some(param) = local_fn.params.get(index) {
+                let mut typed = self.check_expr(argument, env, Some(&param.ty));
+                unify_or_report(
+                    &mut self.diagnostics,
+                    &typed.ty,
+                    &param.ty,
+                    argument.span,
+                    "letrec argument",
+                );
+                force_type(&mut typed, &param.ty);
+                default_inference(&mut typed);
+                typed_args.push(typed);
+            } else {
+                let mut typed = self.check_expr(argument, env, None);
+                default_inference(&mut typed);
+                typed_args.push(typed);
+            }
+        }
+        TypedExpr {
+            kind: TypedExprKind::LetrecCall {
+                letrec_id: local_fn.letrec_id,
+                binding_index: local_fn.binding_index,
+                name: name.to_owned(),
+                name_span,
+                args: typed_args,
+            },
+            ty: local_fn.return_type,
             span: expression.span,
         }
     }
@@ -4942,15 +5498,18 @@ impl Checker {
             "for binding",
         );
         env.push_scope();
+        let binding_var_id = self.alloc_var_id();
         env.insert(
             name.clone(),
             VarInfo {
+                var_id: binding_var_id,
                 ty: declared.clone(),
                 mutable,
                 decl_name_span: Some(binding[offset].span),
                 // iterating a vector of closures yields boxed storage values
                 fn_boxed: matches!(declared, Type::Fn { .. }),
                 fn_generic_param: None,
+                local_fn: None,
             },
         );
         self.loop_depth += 1;
@@ -4960,6 +5519,7 @@ impl Checker {
         TypedExpr {
             kind: TypedExprKind::For {
                 binding: name,
+                binding_var_id,
                 mutable,
                 binding_type: declared,
                 binding_span: binding[offset].span,
@@ -7200,19 +7760,23 @@ impl Checker {
                 },
                 _ => expected_type.clone(),
             };
+            let var_id = self.alloc_var_id();
             env.insert(
                 name.clone(),
                 VarInfo {
+                    var_id,
                     ty: ty.clone(),
                     mutable: false,
                     decl_name_span: None,
                     // variant fields live in storage representation
                     fn_boxed: matches!(ty, Type::Fn { .. }),
                     fn_generic_param: None,
+                    local_fn: None,
                 },
             );
             return Some(TypedPattern::Binding(TypedPatternBinding {
                 name,
+                var_id,
                 ty,
                 span: pattern_expr.span,
             }));
@@ -10359,7 +10923,10 @@ fn fn_value_is_boxed(expression: &TypedExpr, env: &Env) -> bool {
         TypedExprKind::Do(items) => items
             .last()
             .is_some_and(|last| fn_value_is_boxed(last, env)),
-        TypedExprKind::Let { body, .. } => fn_value_is_boxed(body, env),
+        TypedExprKind::Let { body, .. } | TypedExprKind::Letrec { body, .. } => {
+            fn_value_is_boxed(body, env)
+        }
+        TypedExprKind::LetrecCall { .. } => false,
         _ => false,
     }
 }
@@ -10417,7 +10984,7 @@ fn box_coerce(
                 box_coerce(last, env, stored_fn_params, in_impl_method, diagnostics);
             }
         }
-        TypedExprKind::Let { body, .. } => {
+        TypedExprKind::Let { body, .. } | TypedExprKind::Letrec { body, .. } => {
             box_coerce(body, env, stored_fn_params, in_impl_method, diagnostics);
         }
         _ => {
@@ -11619,7 +12186,9 @@ fn force_type(expression: &mut TypedExpr, target: &Type) {
                 force_type(last, target);
             }
         }
-        TypedExprKind::Let { body, .. } => force_type(body, target),
+        TypedExprKind::Let { body, .. } | TypedExprKind::Letrec { body, .. } => {
+            force_type(body, target)
+        }
         TypedExprKind::Match { arms, .. } => {
             for arm in arms {
                 force_type(&mut arm.body, target);
@@ -11660,6 +12229,17 @@ fn default_inference(expression: &mut TypedExpr) {
                 default_inference(&mut binding.value);
             }
             default_inference(body);
+        }
+        TypedExprKind::Letrec { bindings, body, .. } => {
+            for binding in bindings {
+                default_inference(&mut binding.body);
+            }
+            default_inference(body);
+        }
+        TypedExprKind::LetrecCall { args, .. } => {
+            for argument in args {
+                default_inference(argument);
+            }
         }
         TypedExprKind::Assign { target, value } => {
             default_inference(target);
@@ -11848,6 +12428,641 @@ fn default_inference(expression: &mut TypedExpr) {
             default_inference(callee);
             for argument in args {
                 default_inference(argument);
+            }
+        }
+    }
+}
+
+fn determine_capture_mode(var_info: &VarInfo, mutated: bool) -> CaptureMode {
+    let stripped = var_info.ty.strip_lifetimes();
+    if matches!(stripped, Type::Ref { mutable: true, .. }) && !var_info.mutable {
+        return CaptureMode::ReborrowMut;
+    }
+    if mutated {
+        return CaptureMode::MutRef;
+    }
+    if matches!(stripped, Type::Fn { .. }) && !var_info.fn_boxed {
+        return CaptureMode::FnRef;
+    }
+    if matches!(
+        stripped,
+        Type::Bool
+            | Type::Char
+            | Type::I8
+            | Type::I16
+            | Type::I32
+            | Type::I64
+            | Type::I128
+            | Type::Isize
+            | Type::U8
+            | Type::U16
+            | Type::U32
+            | Type::U64
+            | Type::U128
+            | Type::Usize
+            | Type::F32
+            | Type::F64
+            | Type::Unit
+            | Type::Str
+            | Type::Ref { mutable: false, .. }
+    ) {
+        CaptureMode::ByValue
+    } else {
+        CaptureMode::SharedRef
+    }
+}
+
+struct CaptureCtx<'a> {
+    current_letrec_id: usize,
+    outer_locals_by_id: &'a HashMap<usize, (String, VarInfo)>,
+    outer_locals_by_name: &'a HashMap<String, usize>,
+    outer_letrec_captures: &'a HashMap<(usize, usize), Vec<LetrecCapture>>,
+    captures: &'a mut HashMap<usize, bool>,
+    sibling_deps: &'a mut HashSet<usize>,
+}
+
+fn record_capture(var_id: usize, mutated: bool, ctx: &mut CaptureCtx<'_>) {
+    if !ctx.outer_locals_by_id.contains_key(&var_id) {
+        return;
+    }
+    let entry = ctx.captures.entry(var_id).or_insert(false);
+    if mutated {
+        *entry = true;
+    }
+}
+
+fn mark_place_mut(expr: &TypedExpr, local_scope: &HashSet<String>, ctx: &mut CaptureCtx<'_>) {
+    match &expr.kind {
+        TypedExprKind::Variable(name) => {
+            if !local_scope.contains(name)
+                && let Some(&var_id) = ctx.outer_locals_by_name.get(name)
+            {
+                record_capture(var_id, true, ctx);
+            }
+        }
+        TypedExprKind::Field { base, .. } | TypedExprKind::Deref(base) => {
+            mark_place_mut(base, local_scope, ctx);
+        }
+        TypedExprKind::Index { vector, index } | TypedExprKind::IndexRef { vector, index } => {
+            mark_place_mut(vector, local_scope, ctx);
+            walk_expr_captures(index, local_scope, ctx);
+        }
+        _ => walk_expr_captures(expr, local_scope, ctx),
+    }
+}
+
+fn collect_pattern_binding_names(pattern: &TypedPattern, out: &mut Vec<String>) {
+    match pattern {
+        TypedPattern::Binding(binding) => out.push(binding.name.clone()),
+        TypedPattern::Variant { fields, .. } => {
+            for field in fields {
+                collect_pattern_binding_names(field, out);
+            }
+        }
+        TypedPattern::Or { patterns, .. } => {
+            for alt in patterns {
+                collect_pattern_binding_names(alt, out);
+            }
+        }
+        TypedPattern::Wildcard { .. } | TypedPattern::Literal { .. } => {}
+    }
+}
+
+fn walk_expr_captures(expr: &TypedExpr, local_scope: &HashSet<String>, ctx: &mut CaptureCtx<'_>) {
+    match &expr.kind {
+        TypedExprKind::Integer(_)
+        | TypedExprKind::Float(_)
+        | TypedExprKind::Bool(_)
+        | TypedExprKind::Char(_)
+        | TypedExprKind::String(_)
+        | TypedExprKind::Pass
+        | TypedExprKind::Break
+        | TypedExprKind::Continue
+        | TypedExprKind::HashMapNew
+        | TypedExprKind::HashSetNew => {}
+        TypedExprKind::Variable(name) => {
+            if !local_scope.contains(name)
+                && let Some(&var_id) = ctx.outer_locals_by_name.get(name)
+            {
+                record_capture(var_id, false, ctx);
+            }
+        }
+        TypedExprKind::Do(items) => {
+            for item in items {
+                walk_expr_captures(item, local_scope, ctx);
+            }
+        }
+        TypedExprKind::Let { bindings, body } => {
+            let mut inner = local_scope.clone();
+            for binding in bindings {
+                walk_expr_captures(&binding.value, &inner, ctx);
+                inner.insert(binding.name.clone());
+            }
+            walk_expr_captures(body, &inner, ctx);
+        }
+        TypedExprKind::Letrec { bindings, body, .. } => {
+            for binding in bindings {
+                for cap in &binding.captures {
+                    record_capture(cap.var_id, matches!(cap.mode, CaptureMode::MutRef), ctx);
+                }
+            }
+            walk_expr_captures(body, local_scope, ctx);
+        }
+        TypedExprKind::LetrecCall {
+            letrec_id,
+            binding_index,
+            args,
+            ..
+        } => {
+            for arg in args {
+                walk_expr_captures(arg, local_scope, ctx);
+            }
+            if *letrec_id == ctx.current_letrec_id {
+                ctx.sibling_deps.insert(*binding_index);
+            } else if let Some(outer_caps) =
+                ctx.outer_letrec_captures.get(&(*letrec_id, *binding_index))
+            {
+                for cap in outer_caps {
+                    record_capture(cap.var_id, matches!(cap.mode, CaptureMode::MutRef), ctx);
+                }
+            }
+        }
+        TypedExprKind::Assign { target, value } => {
+            mark_place_mut(target, local_scope, ctx);
+            walk_expr_captures(value, local_scope, ctx);
+        }
+        TypedExprKind::If {
+            condition,
+            then_branch,
+            else_branch,
+        } => {
+            walk_expr_captures(condition, local_scope, ctx);
+            walk_expr_captures(then_branch, local_scope, ctx);
+            walk_expr_captures(else_branch, local_scope, ctx);
+        }
+        TypedExprKind::While { condition, body } => {
+            walk_expr_captures(condition, local_scope, ctx);
+            walk_expr_captures(body, local_scope, ctx);
+        }
+        TypedExprKind::For {
+            binding,
+            iterable,
+            body,
+            ..
+        } => {
+            walk_expr_captures(iterable, local_scope, ctx);
+            let mut inner = local_scope.clone();
+            inner.insert(binding.clone());
+            walk_expr_captures(body, &inner, ctx);
+        }
+        TypedExprKind::Return(value) => {
+            if let Some(value) = value {
+                walk_expr_captures(value, local_scope, ctx);
+            }
+        }
+        TypedExprKind::Try { operand, .. } => walk_expr_captures(operand, local_scope, ctx),
+        TypedExprKind::ResultCombinator {
+            result, operand, ..
+        } => {
+            walk_expr_captures(result, local_scope, ctx);
+            if let Some(operand) = operand {
+                walk_expr_captures(operand, local_scope, ctx);
+            }
+        }
+        TypedExprKind::Call { args, .. }
+        | TypedExprKind::Builtin { args, .. }
+        | TypedExprKind::Format { args, .. }
+        | TypedExprKind::MakeEnum { args, .. } => {
+            for arg in args {
+                walk_expr_captures(arg, local_scope, ctx);
+            }
+        }
+        TypedExprKind::Binary { left, right, .. }
+        | TypedExprKind::Index {
+            vector: left,
+            index: right,
+        }
+        | TypedExprKind::IndexRef {
+            vector: left,
+            index: right,
+        }
+        | TypedExprKind::Cmp { left, right }
+        | TypedExprKind::Range {
+            lo: left,
+            hi: right,
+        }
+        | TypedExprKind::RcMutSet {
+            cell: left,
+            value: right,
+        }
+        | TypedExprKind::RcMutWith {
+            cell: left,
+            callback: right,
+            ..
+        }
+        | TypedExprKind::ArcMutSet {
+            cell: left,
+            value: right,
+        }
+        | TypedExprKind::ArcMutWith {
+            cell: left,
+            callback: right,
+        } => {
+            walk_expr_captures(left, local_scope, ctx);
+            walk_expr_captures(right, local_scope, ctx);
+        }
+        TypedExprKind::UnaryMinus(inner)
+        | TypedExprKind::Not(inner)
+        | TypedExprKind::Len(inner)
+        | TypedExprKind::Deref(inner)
+        | TypedExprKind::Clone(inner)
+        | TypedExprKind::ToString(inner)
+        | TypedExprKind::Assert(inner)
+        | TypedExprKind::Panic(inner)
+        | TypedExprKind::Sqrt(inner)
+        | TypedExprKind::IndexCoerce { expr: inner }
+        | TypedExprKind::StringCoerce { expr: inner }
+        | TypedExprKind::StrBorrowCoerce { expr: inner }
+        | TypedExprKind::RcNew(inner)
+        | TypedExprKind::RcMutNew(inner)
+        | TypedExprKind::ArcNew(inner)
+        | TypedExprKind::ArcMutNew(inner)
+        | TypedExprKind::ThreadSpawn(inner)
+        | TypedExprKind::ThreadJoin(inner)
+        | TypedExprKind::Field { base: inner, .. }
+        | TypedExprKind::Cast { base: inner, .. }
+        | TypedExprKind::Print { expr: inner, .. }
+        | TypedExprKind::BoxClosure(inner) => walk_expr_captures(inner, local_scope, ctx),
+        TypedExprKind::Ref { mutable, base } => {
+            if *mutable {
+                mark_place_mut(base, local_scope, ctx);
+            } else {
+                walk_expr_captures(base, local_scope, ctx);
+            }
+        }
+        TypedExprKind::Vector { elements, .. } => {
+            for elem in elements {
+                walk_expr_captures(elem, local_scope, ctx);
+            }
+        }
+        TypedExprKind::Push { vector, value } => {
+            mark_place_mut(vector, local_scope, ctx);
+            walk_expr_captures(value, local_scope, ctx);
+        }
+        TypedExprKind::Pop { vector } | TypedExprKind::Sort { vector } => {
+            mark_place_mut(vector, local_scope, ctx);
+        }
+        TypedExprKind::Swap {
+            vector,
+            first,
+            second,
+        } => {
+            mark_place_mut(vector, local_scope, ctx);
+            walk_expr_captures(first, local_scope, ctx);
+            walk_expr_captures(second, local_scope, ctx);
+        }
+        TypedExprKind::SortBy { vector, comparator } => {
+            mark_place_mut(vector, local_scope, ctx);
+            walk_expr_captures(comparator, local_scope, ctx);
+        }
+        TypedExprKind::Stream {
+            handle, operand, ..
+        } => {
+            mark_place_mut(handle, local_scope, ctx);
+            if let Some(operand) = operand {
+                walk_expr_captures(operand, local_scope, ctx);
+            }
+        }
+        TypedExprKind::MapInsert { map, key, value } => {
+            mark_place_mut(map, local_scope, ctx);
+            walk_expr_captures(key, local_scope, ctx);
+            walk_expr_captures(value, local_scope, ctx);
+        }
+        TypedExprKind::MapGet { mode, map, key } => {
+            if matches!(mode, crate::typed::MapGetMode::Mut) {
+                mark_place_mut(map, local_scope, ctx);
+            } else {
+                walk_expr_captures(map, local_scope, ctx);
+            }
+            walk_expr_captures(key, local_scope, ctx);
+        }
+        TypedExprKind::MapRemove { map, key } => {
+            mark_place_mut(map, local_scope, ctx);
+            walk_expr_captures(key, local_scope, ctx);
+        }
+        TypedExprKind::MapContains { map, key } => {
+            walk_expr_captures(map, local_scope, ctx);
+            walk_expr_captures(key, local_scope, ctx);
+        }
+        TypedExprKind::SetInsert { set, element } | TypedExprKind::SetRemove { set, element } => {
+            mark_place_mut(set, local_scope, ctx);
+            walk_expr_captures(element, local_scope, ctx);
+        }
+        TypedExprKind::Make { fields, .. } => {
+            for (_, value) in fields {
+                walk_expr_captures(value, local_scope, ctx);
+            }
+        }
+        TypedExprKind::Match { scrutinee, arms } => {
+            walk_expr_captures(scrutinee, local_scope, ctx);
+            for arm in arms {
+                let mut inner = local_scope.clone();
+                let mut names = Vec::new();
+                collect_pattern_binding_names(&arm.pattern, &mut names);
+                inner.extend(names);
+                if let Some(guard) = &arm.guard {
+                    walk_expr_captures(guard, &inner, ctx);
+                }
+                walk_expr_captures(&arm.body, &inner, ctx);
+            }
+        }
+        TypedExprKind::Closure { params, body, .. } => {
+            let mut inner = local_scope.clone();
+            for param in params {
+                inner.insert(param.name.clone());
+            }
+            walk_expr_captures(body, &inner, ctx);
+        }
+        TypedExprKind::ClosureCall { callee, args } => {
+            walk_expr_captures(callee, local_scope, ctx);
+            for arg in args {
+                walk_expr_captures(arg, local_scope, ctx);
+            }
+        }
+    }
+}
+
+fn collect_pattern_type_and_lifetime_refs(
+    pattern: &TypedPattern,
+    type_params: &mut Vec<String>,
+    lifetimes: &mut Vec<String>,
+) {
+    match pattern {
+        TypedPattern::Binding(binding) => {
+            collect_type_param_names(&binding.ty, type_params);
+            collect_lifetime_names(&binding.ty, lifetimes);
+        }
+        TypedPattern::Literal { ty, .. } => {
+            collect_type_param_names(ty, type_params);
+            collect_lifetime_names(ty, lifetimes);
+        }
+        TypedPattern::Variant { fields, .. } => {
+            for field in fields {
+                collect_pattern_type_and_lifetime_refs(field, type_params, lifetimes);
+            }
+        }
+        TypedPattern::Or { patterns, .. } => {
+            for alt in patterns {
+                collect_pattern_type_and_lifetime_refs(alt, type_params, lifetimes);
+            }
+        }
+        TypedPattern::Wildcard { .. } => {}
+    }
+}
+
+fn collect_expr_type_and_lifetime_refs(
+    expr: &TypedExpr,
+    type_params: &mut Vec<String>,
+    lifetimes: &mut Vec<String>,
+) {
+    collect_type_param_names(&expr.ty, type_params);
+    collect_lifetime_names(&expr.ty, lifetimes);
+    match &expr.kind {
+        TypedExprKind::Integer(_)
+        | TypedExprKind::Float(_)
+        | TypedExprKind::Bool(_)
+        | TypedExprKind::Char(_)
+        | TypedExprKind::String(_)
+        | TypedExprKind::Pass
+        | TypedExprKind::Variable(_)
+        | TypedExprKind::Break
+        | TypedExprKind::Continue
+        | TypedExprKind::HashMapNew
+        | TypedExprKind::HashSetNew => {}
+        TypedExprKind::Do(items) => {
+            for item in items {
+                collect_expr_type_and_lifetime_refs(item, type_params, lifetimes);
+            }
+        }
+        TypedExprKind::Let { bindings, body } => {
+            for binding in bindings {
+                collect_type_param_names(&binding.ty, type_params);
+                collect_lifetime_names(&binding.ty, lifetimes);
+                collect_expr_type_and_lifetime_refs(&binding.value, type_params, lifetimes);
+            }
+            collect_expr_type_and_lifetime_refs(body, type_params, lifetimes);
+        }
+        TypedExprKind::Letrec { bindings, body, .. } => {
+            for binding in bindings {
+                for param in &binding.params {
+                    collect_type_param_names(&param.ty, type_params);
+                    collect_lifetime_names(&param.ty, lifetimes);
+                }
+                collect_type_param_names(&binding.return_type, type_params);
+                collect_lifetime_names(&binding.return_type, lifetimes);
+                for cap in &binding.captures {
+                    collect_type_param_names(&cap.ty, type_params);
+                    collect_lifetime_names(&cap.ty, lifetimes);
+                }
+                collect_expr_type_and_lifetime_refs(&binding.body, type_params, lifetimes);
+            }
+            collect_expr_type_and_lifetime_refs(body, type_params, lifetimes);
+        }
+        TypedExprKind::LetrecCall { args, .. }
+        | TypedExprKind::Call { args, .. }
+        | TypedExprKind::Builtin { args, .. }
+        | TypedExprKind::Format { args, .. } => {
+            for arg in args {
+                collect_expr_type_and_lifetime_refs(arg, type_params, lifetimes);
+            }
+        }
+        TypedExprKind::MakeEnum {
+            type_args, args, ..
+        } => {
+            for arg in type_args {
+                collect_type_param_names(arg, type_params);
+                collect_lifetime_names(arg, lifetimes);
+            }
+            for arg in args {
+                collect_expr_type_and_lifetime_refs(arg, type_params, lifetimes);
+            }
+        }
+        TypedExprKind::Make {
+            type_args, fields, ..
+        } => {
+            for arg in type_args {
+                collect_type_param_names(arg, type_params);
+                collect_lifetime_names(arg, lifetimes);
+            }
+            for (_, value) in fields {
+                collect_expr_type_and_lifetime_refs(value, type_params, lifetimes);
+            }
+        }
+        TypedExprKind::Vector {
+            element_type,
+            elements,
+        } => {
+            collect_type_param_names(element_type, type_params);
+            collect_lifetime_names(element_type, lifetimes);
+            for elem in elements {
+                collect_expr_type_and_lifetime_refs(elem, type_params, lifetimes);
+            }
+        }
+        TypedExprKind::For {
+            binding_type,
+            iterable,
+            body,
+            ..
+        } => {
+            collect_type_param_names(binding_type, type_params);
+            collect_lifetime_names(binding_type, lifetimes);
+            collect_expr_type_and_lifetime_refs(iterable, type_params, lifetimes);
+            collect_expr_type_and_lifetime_refs(body, type_params, lifetimes);
+        }
+        TypedExprKind::Cast { base, target } => {
+            collect_type_param_names(target, type_params);
+            collect_lifetime_names(target, lifetimes);
+            collect_expr_type_and_lifetime_refs(base, type_params, lifetimes);
+        }
+        TypedExprKind::Assign {
+            target: a,
+            value: b,
+        }
+        | TypedExprKind::If {
+            condition: a,
+            then_branch: b,
+            else_branch: _,
+        }
+        | TypedExprKind::While {
+            condition: a,
+            body: b,
+        }
+        | TypedExprKind::Binary {
+            left: a, right: b, ..
+        }
+        | TypedExprKind::Index {
+            vector: a,
+            index: b,
+        }
+        | TypedExprKind::IndexRef {
+            vector: a,
+            index: b,
+        }
+        | TypedExprKind::Cmp { left: a, right: b }
+        | TypedExprKind::SortBy {
+            vector: a,
+            comparator: b,
+        }
+        | TypedExprKind::Range { lo: a, hi: b }
+        | TypedExprKind::Push {
+            vector: a,
+            value: b,
+        }
+        | TypedExprKind::RcMutSet { cell: a, value: b }
+        | TypedExprKind::RcMutWith {
+            cell: a,
+            callback: b,
+            ..
+        }
+        | TypedExprKind::ArcMutSet { cell: a, value: b }
+        | TypedExprKind::ArcMutWith {
+            cell: a,
+            callback: b,
+        }
+        | TypedExprKind::MapGet { map: a, key: b, .. }
+        | TypedExprKind::MapRemove { map: a, key: b }
+        | TypedExprKind::MapContains { map: a, key: b }
+        | TypedExprKind::SetInsert { set: a, element: b }
+        | TypedExprKind::SetRemove { set: a, element: b } => {
+            collect_expr_type_and_lifetime_refs(a, type_params, lifetimes);
+            collect_expr_type_and_lifetime_refs(b, type_params, lifetimes);
+            if let TypedExprKind::If { else_branch, .. } = &expr.kind {
+                collect_expr_type_and_lifetime_refs(else_branch, type_params, lifetimes);
+            }
+        }
+        TypedExprKind::Swap {
+            vector,
+            first,
+            second,
+        }
+        | TypedExprKind::MapInsert {
+            map: vector,
+            key: first,
+            value: second,
+        } => {
+            collect_expr_type_and_lifetime_refs(vector, type_params, lifetimes);
+            collect_expr_type_and_lifetime_refs(first, type_params, lifetimes);
+            collect_expr_type_and_lifetime_refs(second, type_params, lifetimes);
+        }
+        TypedExprKind::Return(value) => {
+            if let Some(value) = value {
+                collect_expr_type_and_lifetime_refs(value, type_params, lifetimes);
+            }
+        }
+        TypedExprKind::Try { operand, .. }
+        | TypedExprKind::UnaryMinus(operand)
+        | TypedExprKind::Not(operand)
+        | TypedExprKind::Len(operand)
+        | TypedExprKind::Pop { vector: operand }
+        | TypedExprKind::Sort { vector: operand }
+        | TypedExprKind::Deref(operand)
+        | TypedExprKind::Clone(operand)
+        | TypedExprKind::ToString(operand)
+        | TypedExprKind::Assert(operand)
+        | TypedExprKind::Panic(operand)
+        | TypedExprKind::Sqrt(operand)
+        | TypedExprKind::IndexCoerce { expr: operand }
+        | TypedExprKind::StringCoerce { expr: operand }
+        | TypedExprKind::StrBorrowCoerce { expr: operand }
+        | TypedExprKind::RcNew(operand)
+        | TypedExprKind::RcMutNew(operand)
+        | TypedExprKind::ArcNew(operand)
+        | TypedExprKind::ArcMutNew(operand)
+        | TypedExprKind::ThreadSpawn(operand)
+        | TypedExprKind::ThreadJoin(operand)
+        | TypedExprKind::Field { base: operand, .. }
+        | TypedExprKind::Ref { base: operand, .. }
+        | TypedExprKind::Print { expr: operand, .. }
+        | TypedExprKind::BoxClosure(operand) => {
+            collect_expr_type_and_lifetime_refs(operand, type_params, lifetimes);
+        }
+        TypedExprKind::ResultCombinator {
+            result, operand, ..
+        } => {
+            collect_expr_type_and_lifetime_refs(result, type_params, lifetimes);
+            if let Some(operand) = operand {
+                collect_expr_type_and_lifetime_refs(operand, type_params, lifetimes);
+            }
+        }
+        TypedExprKind::Stream {
+            handle, operand, ..
+        } => {
+            collect_expr_type_and_lifetime_refs(handle, type_params, lifetimes);
+            if let Some(operand) = operand {
+                collect_expr_type_and_lifetime_refs(operand, type_params, lifetimes);
+            }
+        }
+        TypedExprKind::Match { scrutinee, arms } => {
+            collect_expr_type_and_lifetime_refs(scrutinee, type_params, lifetimes);
+            for arm in arms {
+                collect_pattern_type_and_lifetime_refs(&arm.pattern, type_params, lifetimes);
+                if let Some(guard) = &arm.guard {
+                    collect_expr_type_and_lifetime_refs(guard, type_params, lifetimes);
+                }
+                collect_expr_type_and_lifetime_refs(&arm.body, type_params, lifetimes);
+            }
+        }
+        TypedExprKind::Closure { params, body, .. } => {
+            for param in params {
+                collect_type_param_names(&param.ty, type_params);
+                collect_lifetime_names(&param.ty, lifetimes);
+            }
+            collect_expr_type_and_lifetime_refs(body, type_params, lifetimes);
+        }
+        TypedExprKind::ClosureCall { callee, args } => {
+            collect_expr_type_and_lifetime_refs(callee, type_params, lifetimes);
+            for arg in args {
+                collect_expr_type_and_lifetime_refs(arg, type_params, lifetimes);
             }
         }
     }

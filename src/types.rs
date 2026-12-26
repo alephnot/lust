@@ -1232,6 +1232,61 @@ pub fn substitute_type(ty: &Type, substitutions: &HashMap<String, Type>) -> Type
     }
 }
 
+pub fn lifetime_names(ty: &Type, output: &mut Vec<String>) {
+    match ty {
+        Type::Lifetime { lifetime, inner } => {
+            if lifetime != "'static"
+                && lifetime != "'_"
+                && !output.iter().any(|existing| existing == lifetime)
+            {
+                output.push(lifetime.clone());
+            }
+            lifetime_names(inner, output);
+        }
+        Type::LifetimeApp {
+            lifetimes, args, ..
+        } => {
+            for lifetime in lifetimes {
+                if lifetime != "'static"
+                    && lifetime != "'_"
+                    && !output.iter().any(|existing| existing == lifetime)
+                {
+                    output.push(lifetime.clone());
+                }
+            }
+            for argument in args {
+                lifetime_names(argument, output);
+            }
+        }
+        Type::Vec(inner)
+        | Type::Range(inner)
+        | Type::Rc(inner)
+        | Type::RcMut(inner)
+        | Type::Arc(inner)
+        | Type::ArcMut(inner)
+        | Type::Thread(inner)
+        | Type::HashSet(inner) => lifetime_names(inner, output),
+        Type::HashMap(key, value) => {
+            lifetime_names(key, output);
+            lifetime_names(value, output);
+        }
+        Type::Ref { inner, .. } => lifetime_names(inner, output),
+        Type::Generic { args, .. } => {
+            for argument in args {
+                lifetime_names(argument, output);
+            }
+        }
+        Type::Assoc { base, .. } => lifetime_names(base, output),
+        Type::Fn { params, ret } => {
+            for param in params {
+                lifetime_names(param, output);
+            }
+            lifetime_names(ret, output);
+        }
+        _ => {}
+    }
+}
+
 pub fn type_param_names(ty: &Type, output: &mut Vec<String>) {
     match ty {
         Type::Param(name) => {
