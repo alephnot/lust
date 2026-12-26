@@ -55,7 +55,7 @@ Post-1.0 priorities keep Lust's core invariants intact: Rust owns safety and cod
 
 ### Scheme Nice-to-Haves (Rust-native, explicit-cost)
 
-- [ ] Proper tail-call lowering for self-recursive and mutually recursive functions (loop/trampoline emission, since `rustc` does not guarantee arbitrary PTC)
+- [x] Proper tail-call lowering for self-recursive and mutually recursive `defn` and `letrec` functions (zero-allocation `loop`/`continue` and enum state-machine dispatchers)
 - [ ] Opt-in numeric tower stdlib (`BigInt`, `Rational`, `Complex`) with explicit constructors and conversions — no implicit promotion or silent boxing
 - [ ] Procedural / compile-time macro hooks and richer `syntax-rules`-style pattern matching (beyond arity-discriminated quasiquote templates)
 - [ ] First-class `defn` values (auto-wrapping named functions in higher-order positions without manual `(fn ...)` eta-expansion)

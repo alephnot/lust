@@ -9363,3 +9363,182 @@ fn letrec_diagnostics_fmt_inspect_and_rename() {
         String::from_utf8_lossy(&run_out.stderr)
     );
 }
+
+#[test]
+fn proper_tail_call_lowering_runs_self_and_mutual_recursion_in_constant_stack() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("tco_suite.lust");
+    write(
+        &source,
+        r#"(defn sum-to ((n i64) (acc i64)) i64
+  (if (<= n 0) acc (sum-to (- n 1) (+ acc n))))
+
+(defn top-even? ((n i64)) bool
+  (if (= n 0) true (top-odd? (- n 1))))
+
+(defn top-odd? ((n i64)) bool
+  (if (= n 0) false (top-even? (- n 1))))
+
+(defn skip-spaces ((s str)) str
+  (if (starts-with s " ")
+    (skip-spaces (slice s 1))
+    s))
+
+(defn swap-step ((a i64) (b i64) (n i64)) i64
+  (if (<= n 0) a (swap-step b a (- n 1))))
+
+(defn shadow-param ((n i64)) i64
+  (if (<= n 0)
+    0
+    (let ((n i64 (- n 1)))
+      (shadow-param n))))
+
+(defn generic-tco (T) ((x T) (n i64)) T
+  (if (<= n 0) x (generic-tco x (- n 1))))
+
+(defn generic-mutual-a (T) ((x T) (n i64)) T
+  (if (<= n 0) x (generic-mutual-b x (- n 1))))
+
+(defn generic-mutual-b (T) ((x T) (n i64)) T
+  (if (<= n 0) x (generic-mutual-a x (- n 1))))
+
+(defn mutual-lt-a ('a) ((s (str 'a)) (n i64)) (str 'a)
+  (if (<= n 0) s (mutual-lt-b s (- n 1))))
+
+(defn mutual-lt-b ('a) ((s (str 'a)) (n i64)) (str 'a)
+  (if (<= n 0) s (mutual-lt-a s (- n 1))))
+
+(defn top-return-tail ((n i64)) i64
+  (if (<= n 0) 7 (return (top-return-tail (- n 1)))))
+
+(defn borrow-temp ((x (ref i64)) (n i64)) i64
+  (if (<= n 0) (deref x) (borrow-temp (ref n) (- n 1))))
+
+(defn count-mut ((n i64)) i64
+  (let ((mut acc i64 0))
+    (letrec ((even-m ((k i64)) unit
+               (if (<= k 0) pass (do (set! acc (+ acc 1)) (odd-m (- k 1)))))
+             (odd-m ((k i64)) unit
+               (if (<= k 0) pass (even-m (- k 1)))))
+      (even-m n)
+      acc)))
+
+(defn count-fn ((f (fn (i64) i64)) (n i64)) i64
+  (letrec ((go ((k i64) (acc i64)) i64
+             (if (<= k 0) acc (go (- k 1) (+ acc (f k))))))
+    (go n 0)))
+
+(defn mutual-str ((s str)) bool
+  (letrec ((even-s ((t str)) bool
+             (if (= (len t) 0) true (odd-s (slice t 1))))
+           (odd-s ((t str)) bool
+             (if (= (len t) 0) false (even-s (slice t 1)))))
+    (even-s s)))
+
+(defn mutual-fn-and-generic ((T Clone)) ((f (fn (i64) i64)) (x T) (n i64)) i64
+  (let ((mut total i64 0))
+    (letrec ((a ((k i64)) i64
+               (if (<= k 0)
+                 (let ((_c T (clone x))) total)
+                 (do (set! total (+ total (f k))) (b (- k 1)))))
+             (b ((k i64)) i64
+               (if (<= k 0)
+                 total
+                 (a (- k 1)))))
+      (a n))))
+
+(defn mutual-zero-and-shadow ((n i64)) i64
+  (let ((mut acc i64 n))
+    (letrec ((step () i64
+               (if (<= acc 0) 0 (do (set! acc (- acc 1)) (hop))))
+             (hop () i64
+               (let ((acc i64 999))
+                 (if (= acc 999) (step) acc))))
+      (step))))
+
+(defn main () unit
+  (assert (= (sum-to 500000 0) 125000250000))
+  (assert (top-even? 500000))
+  (assert (not (top-even? 500001)))
+  (assert (top-odd? 500001))
+  (let ((mut big string (string "")))
+    (for ((_i i64) (range 0 2000))
+      (push! big ' '))
+    (push! big 'x')
+    (assert (= (skip-spaces (ref big)) "x")))
+  (assert (= (swap-step 10 20 500001) 20))
+  (assert (= (swap-step 10 20 500000) 10))
+  (assert (= (shadow-param 500000) 0))
+  (assert (= (generic-tco 99 400000) 99))
+  (assert (= (generic-mutual-a 42 400000) 42))
+  (let ((res str (mutual-lt-a "ok" 400000)))
+    (assert (= res "ok")))
+  (assert (= (top-return-tail 400000) 7))
+  (let ((seed i64 42))
+    (assert (= (borrow-temp (ref seed) 5) 1)))
+  (assert (= (count-mut 400000) 200000))
+  (assert (= (count-fn (fn ((_x i64)) -> i64 1) 400000) 400000))
+  (let ((mut s string (string "")))
+    (for ((_i i64) (range 0 2000))
+      (push! s 'a'))
+    (assert (mutual-str (ref s))))
+  (assert (= (mutual-fn-and-generic (fn ((_k i64)) -> i64 1) "hi" 400000) 200000))
+  (assert (= (mutual-zero-and-shadow 200000) 0))
+  (let ((step i64 1))
+    (letrec ((lr-sum ((n i64) (acc i64)) i64
+               (if (<= n 0) acc (lr-sum (- n step) (+ acc n))))
+             (lr-even? ((n i64)) bool
+               (if (= n 0) true (lr-odd? (- n step))))
+             (lr-odd? ((n i64)) bool
+               (if (= n 0) false (lr-even? (- n step)))))
+      (assert (= (lr-sum 500000 0) 125000250000))
+      (assert (lr-even? 500000))
+      (assert (not (lr-even? 500001)))))
+  (letrec ((ev ((n i64)) bool
+             (if (= n 0) true (od (- n 1))))
+           (od ((n i64)) bool
+             (if (= n 0)
+               false
+               (if (= n 3)
+                 (not (ev (- n 1)))
+                 (ev (- n 1))))))
+    (assert (not (ev 400000)))
+    (assert (not (od 400000)))
+    (assert (not (ev 3)))
+    (assert (ev 2)))
+  (println "tco-ok"))
+"#,
+    );
+    let emit_out = run_lust(&["emit", source.to_str().unwrap()], temp.path());
+    assert!(emit_out.status.success());
+    let emitted = String::from_utf8_lossy(&emit_out.stdout);
+    assert!(emitted.contains("loop {"), "expected loop lowering");
+    assert!(
+        emitted.contains("LustTcoState"),
+        "expected mutual TCO state enum"
+    );
+    assert!(
+        emitted.contains("let (__lust_tco_0, __lust_tco_1) ="),
+        "expected simultaneous temp evaluation for multi-param tail calls"
+    );
+    assert!(
+        emitted.contains("let __lust_sh_0_n: i64 ="),
+        "expected shadowed param alpha-renaming inside TCO loop"
+    );
+
+    let output = run_lust(&["run", source.to_str().unwrap(), "--json"], temp.path());
+    let json = json_stdout(&output);
+    assert!(
+        output.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(json["exitCode"], 0, "stderr: {}", json["stderr"]);
+    assert_eq!(json["stdout"], "tco-ok\n");
+    assert!(
+        json["diagnostics"].as_array().unwrap().is_empty(),
+        "unexpected diagnostics: {}",
+        json["diagnostics"]
+    );
+}

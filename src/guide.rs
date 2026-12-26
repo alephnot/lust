@@ -130,7 +130,7 @@ pub fn guide_json() -> Value {
         "forms": {
             "do": "(do expr ...) evaluates in order and returns the final expression",
             "let": "(let ((name Type init) (mut name Type init) ...) body ...); bindings are sequential",
-            "letrec": "(letrec ((name ((param Type) ...) ReturnType body ...) ...) body ...); local recursive and mutually-recursive helper functions lowered to zero-allocation Rust inner fn items with explicit capture forwarding (keyed by binding id so shadowing stays exact), per-binding return/try boundaries, hygienic macro support, formatting, inspect (letrec-function), and graph rename",
+            "letrec": "(letrec ((name ((param Type) ...) ReturnType body ...) ...) body ...); local recursive and mutually-recursive helper functions lowered to zero-allocation Rust inner fn items with explicit capture forwarding (keyed by binding id so shadowing stays exact), proper tail-call lowering (loop/continue and enum state-machine dispatchers for mutual SCCs), per-binding return/try boundaries, hygienic macro support, formatting, inspect (letrec-function), and graph rename",
             "set!": "(set! place expr); place may be a mutable variable, (field place name), (at place index), or (deref mutable-reference)",
             "if": "(if condition then-expr else-expr); both branches required",
             "while": "(while condition body ...)",
@@ -262,7 +262,7 @@ pub fn guide_json() -> Value {
         "diagnosticRegistry": registry,
         "roadmap": [
             "v2.0 compiler: separate/incremental compilation database, ownership inference hints, effect/capability annotations, generic traits/supertraits/trait objects, bidirectional inference, package registry + lockfile, structured concurrency",
-            "v2.0 Scheme nice-to-haves: tail-call lowering, opt-in numeric tower (BigInt/Rational/Complex), procedural/pattern macros, first-class defn values, multi-arity/rest params, persistent collections, destructuring, value-level quasiquote, generators, dynamic-wind guards, lust repl",
+            "v2.0 Scheme nice-to-haves: opt-in numeric tower (BigInt/Rational/Complex), procedural/pattern macros, first-class defn values, multi-arity/rest params, persistent collections, destructuring, value-level quasiquote, generators, dynamic-wind guards, let*/case/define, lust repl (shipped: letrec, proper tail-call lowering)",
             "v2.0 tooling: LSP server, lust test runner, assoc-type projection rename, DWARF/PDB source mapping, header-comment special-form formatting, cache CLI"
         ]
     })
