@@ -573,6 +573,19 @@ pub enum TypedExprKind {
     String(String),
     Pass,
     Variable(String),
+    /// `(dynamic-wind before thunk after)` — Scheme-style scoped guard using
+    /// a zero-allocation stack RAII `Drop` helper.
+    DynamicWind {
+        before: Box<TypedExpr>,
+        thunk: Box<TypedExpr>,
+        after: Box<TypedExpr>,
+    },
+    /// `(unwind-protect body cleanup ...)` — runs `cleanup` unconditionally
+    /// on normal return, `return`, `try`, `break`, `continue`, or panic unwind.
+    UnwindProtect {
+        body: Box<TypedExpr>,
+        cleanup: Box<TypedExpr>,
+    },
     /// A top-level `defn` (or `defextern`) referenced in value position.
     FnValue {
         function: String,

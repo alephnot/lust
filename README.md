@@ -6,7 +6,7 @@
   <a href="Cargo.toml"><img alt="Version" src="https://img.shields.io/badge/version-v1.0.0-f97316?style=flat-square"></a>
   <img alt="Status" src="https://img.shields.io/badge/status-v1.0.0-38bdf8?style=flat-square">
   <img alt="Backend" src="https://img.shields.io/badge/backend-rustc%20(native)-1e293b?style=flat-square">
-  <img alt="Tests" src="https://img.shields.io/badge/tests-124%20unit%20%2B%20222%20e2e-22c55e?style=flat-square">
+  <img alt="Tests" src="https://img.shields.io/badge/tests-124%20unit%20%2B%20223%20e2e-22c55e?style=flat-square">
 </p>
 
 <p align="center">

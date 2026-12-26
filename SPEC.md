@@ -330,6 +330,8 @@ The parser is deliberately minimal (no external TOML dependency): sections, stri
 
 ## Expression forms
 
+- `(dynamic-wind before thunk after)` — Scheme-style scoped guard taking `before: (fn () unit)`, `thunk: (fn () T)`, and `after: (fn () unit)` (including bare `defn` values); lowers to a zero-allocation stack `Drop` guard (`__LustWindGuard`) so `after` runs unconditionally on normal return or panic unwind once `before` returns
+- `(unwind-protect body cleanup ...)` — runs `cleanup ...` unconditionally via the same stack `Drop` guard when `body` exits normally or via `return`, `try`, `break`, `continue`, or panic unwind (`cleanup` resets `return`/`try`/loop context so it cannot abort itself)
 - `(do expr ...)` — sequence; value of final expression
 - `(let ((name Type init) (mut name Type init) ...) body ...)` / `(let* ...)` — sequential bindings. Binding names may also be irrefutable destructuring patterns: `(pair first second)` for `(Pair A B)` or `(Struct field (mut field) (field pat) ...)` for structs (including through `ref`/`mutref`/`rc`), with `_` wildcards and arbitrary nesting; the same patterns work in internal `define` and `for` headers (`(for (((pair i x) (Pair usize string)) (enumerate xs)) ...)`). Struct field accesses record `member_references` for graph `rename`
 - Multi-arity `defn`: `(defn pub? name (((param Type) ...) ReturnType body ...) ...)` compiles each arity clause as a dedicated Rust function (zero runtime dispatch, full TCO and cross-module `pub` privacy). Duplicate arities report `LST2005`, arity mismatches list available arities (`LST3003`), unannotated multi-arity names in value position require a function type annotation (`LST3003`), and `inspect`/`rename` unify all clauses under `function/<name>`

@@ -786,6 +786,19 @@ fn inspect_expr(
             span: expression.span,
             file: file.to_owned(),
         }),
+        TypedExprKind::DynamicWind {
+            before,
+            thunk,
+            after,
+        } => {
+            inspect_expr(before, owner, file, scopes, inspection);
+            inspect_expr(thunk, owner, file, scopes, inspection);
+            inspect_expr(after, owner, file, scopes, inspection);
+        }
+        TypedExprKind::UnwindProtect { body, cleanup } => {
+            inspect_expr(body, owner, file, scopes, inspection);
+            inspect_expr(cleanup, owner, file, scopes, inspection);
+        }
         TypedExprKind::FnValue { function, .. } => inspection.references.push(ReferenceInfo {
             kind: "fn-value",
             name: function.rsplit('/').next().unwrap_or(function).to_owned(),

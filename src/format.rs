@@ -448,7 +448,9 @@ fn special_shape(items: &[Expr]) -> Option<usize> {
         "defstruct" | "defenum" | "deftest" if items.len() >= 2 => Some(2),
         "defmacro" if items.len() == 4 => Some(3),
         "if" if items.len() == 4 => Some(2),
-        "match" | "case" | "while" | "for" | "let" | "let*" | "letrec" if items.len() >= 3 => {
+        "match" | "case" | "while" | "for" | "let" | "let*" | "letrec" | "unwind-protect"
+            if items.len() >= 3 =>
+        {
             Some(2)
         }
         "define" if items.len() >= 4 && items[1].as_list().is_some() => Some(3),
@@ -590,10 +592,10 @@ fn format_special(items: &[Expr], indent: usize) -> Option<String> {
             }
             None
         }
-        "while" if items.len() >= 3 => {
+        "while" | "unwind-protect" if items.len() >= 3 => {
             let condition = format_expr(&items[1], indent + 1);
             if !condition.contains('\n') {
-                let mut output = format!("(while {}", condition);
+                let mut output = format!("({} {}", head, condition);
                 for body in &items[2..] {
                     output.push('\n');
                     output.push_str(&"  ".repeat(indent + 1));

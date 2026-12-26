@@ -1071,6 +1071,13 @@ fn hygienize_template(template: &Expr, hygiene_id: usize) -> Expr {
                         res.provenance = expr.provenance.clone();
                         return res;
                     }
+                    if head == "unwind-protect" && items.len() >= 3 {
+                        let mut out = vec![items[0].clone(), walk(&items[1], hygiene_id, env)];
+                        out.extend(walk_sequence(&items[2..], hygiene_id, env));
+                        let mut res = Expr::new(ExprKind::List(out), expr.span);
+                        res.provenance = expr.provenance.clone();
+                        return res;
+                    }
                     if head == "while" && items.len() >= 3 {
                         let mut out = vec![items[0].clone(), walk(&items[1], hygiene_id, env)];
                         out.extend(walk_sequence(&items[2..], hygiene_id, env));
@@ -1315,6 +1322,8 @@ fn is_reserved_form(name: &str) -> bool {
             | "letrec"
             | "define"
             | "case"
+            | "dynamic-wind"
+            | "unwind-protect"
             | "set!"
             | "if"
             | "while"

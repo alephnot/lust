@@ -129,6 +129,8 @@ pub fn guide_json() -> Value {
         },
         "forms": {
             "do": "(do expr ...) evaluates in order and returns the final expression",
+            "dynamic-wind": "(dynamic-wind before-thunk body-thunk after-thunk); runs before, arms zero-allocation stack Drop guard for after, runs body-thunk, and guarantees after runs on exit or panic unwind",
+            "unwind-protect": "(unwind-protect body cleanup ...); runs cleanup unconditionally on normal exit, return, try, break, continue, or panic unwind via the same stack Drop guard",
             "let": "(let ((name Type init) (mut name Type init) ...) body ...); bindings are sequential and support irrefutable destructuring patterns (pair a b) and (Struct field (mut f) (f pat) _) including nested patterns",
             "let*": "alias of let with sequential bindings",
             "define": "(define name Type init), (define mut name Type init), or (define (name (param Type) ...) ReturnType body ...); valid inside block sequences and must precede at least one expression; consecutive value defines lower to let and consecutive function defines lower to letrec (with mutual recursion and TCO)",
@@ -265,7 +267,7 @@ pub fn guide_json() -> Value {
         "diagnosticRegistry": registry,
         "roadmap": [
             "v2.0 compiler: separate/incremental compilation database, ownership inference hints, effect/capability annotations, generic traits/supertraits/trait objects, bidirectional inference, package registry + lockfile, structured concurrency",
-            "v2.0 Scheme nice-to-haves: opt-in numeric tower (BigInt/Rational/Complex), procedural/pattern macros, persistent collections, value-level quasiquote, generators, dynamic-wind guards, lust repl (shipped: letrec, proper tail-call lowering, let*, case, internal define, first-class defn values, destructuring, multi-arity defn, optional/default/rest params)",
+            "v2.0 Scheme nice-to-haves: opt-in numeric tower (BigInt/Rational/Complex), procedural/pattern macros, persistent collections, value-level quasiquote, generators, condition/restart conventions, lust repl (shipped: letrec, proper tail-call lowering, let*, case, internal define, first-class defn values, destructuring, multi-arity defn, optional/default/rest params, dynamic-wind/unwind-protect)",
             "v2.0 tooling: LSP server, property-based/doc-test helpers, DWARF/PDB source mapping (shipped: header-comment special-form formatting, lust cache CLI, assoc-type projection / defextern / lifetime rename, lust test runner)"
         ]
     })

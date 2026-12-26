@@ -244,6 +244,7 @@ fn emit_rust_internal(
         box_helpers: Vec::new(),
         slice_helper_used: false,
         index_of_helper_used: false,
+        wind_guard_helper_used: false,
         mono_time_helper_used: false,
         stream_helpers_used: false,
         run_program_helper_used: false,
@@ -591,6 +592,11 @@ fn emit_rust_internal(
         // the input exactly as Rust's own slicing does.
         emitter.writeln(
             "#[allow(dead_code)]\nfn __lust_slice(s: &str, lo: usize, hi: Option<usize>) -> &str {\n    let mut lo_byte = None;\n    let mut hi_byte = None;\n    let mut char_len = 0usize;\n    for (byte, _) in s.char_indices() {\n        if char_len == lo {\n            lo_byte = Some(byte);\n        }\n        if hi == Some(char_len) {\n            hi_byte = Some(byte);\n        }\n        char_len += 1;\n    }\n    let hi = hi.unwrap_or(char_len);\n    if lo > hi || hi > char_len {\n        panic!(\"slice: invalid range {}..{} for string of {} characters\", lo, hi, char_len);\n    }\n    let start = lo_byte.unwrap_or(s.len());\n    let end = hi_byte.unwrap_or(s.len());\n    &s[start..end]\n}\n",
+        );
+    }
+    if emitter.wind_guard_helper_used {
+        emitter.writeln(
+            "#[allow(dead_code)]\nstruct __LustWindGuard<F: FnOnce()>(Option<F>);\n#[allow(dead_code)]\nimpl<F: FnOnce()> Drop for __LustWindGuard<F> {\n    fn drop(&mut self) {\n        if let Some(after) = self.0.take() {\n            after();\n        }\n    }\n}\n",
         );
     }
     if emitter.index_of_helper_used {
@@ -2097,6 +2103,7 @@ struct Emitter {
     box_helpers: Vec<Type>,
     slice_helper_used: bool,
     index_of_helper_used: bool,
+    wind_guard_helper_used: bool,
     mono_time_helper_used: bool,
     stream_helpers_used: bool,
     run_program_helper_used: bool,
@@ -2616,6 +2623,34 @@ impl Emitter {
             TypedExprKind::String(value) => self.write(&escape_string(value)),
             TypedExprKind::Pass => self.write("()"),
             TypedExprKind::Variable(name) => self.emit_variable(name),
+            TypedExprKind::DynamicWind {
+                before,
+                thunk,
+                after,
+            } => {
+                self.wind_guard_helper_used = true;
+                self.write("{ (");
+                self.emit_expr(before);
+                self.write(")(); let __lust_wind = crate::__LustWindGuard(Some(");
+                self.emit_expr(after);
+                self.write(")); let __lust_wind_val = (");
+                self.emit_expr(thunk);
+                self.write(")(); drop(__lust_wind); __lust_wind_val }");
+            }
+            TypedExprKind::UnwindProtect { body, cleanup } => {
+                self.wind_guard_helper_used = true;
+                self.write("{ let __lust_wind = crate::__LustWindGuard(Some(|| { ");
+                self.emit_expr(cleanup);
+                if matches!(body.ty, crate::types::Type::Never) {
+                    self.write(" })); ");
+                    self.emit_expr(body);
+                    self.write(" }");
+                } else {
+                    self.write(" })); let __lust_wind_val = ");
+                    self.emit_expr(body);
+                    self.write("; drop(__lust_wind); __lust_wind_val }");
+                }
+            }
             TypedExprKind::FnValue {
                 function,
                 type_args,

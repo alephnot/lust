@@ -4591,6 +4591,8 @@ impl Checker {
             "do" => self.check_sequence(args, env, expected, expression.span),
             "let" | "let*" => self.check_let(expression, args, env, expected),
             "letrec" => self.check_letrec(expression, args, env, expected),
+            "dynamic-wind" => self.check_dynamic_wind(expression, args, env, expected),
+            "unwind-protect" => self.check_unwind_protect(expression, args, env, expected),
             "case" => self.check_case(expression, args, env, expected),
             "define" => {
                 self.diagnostics.push(
@@ -5549,6 +5551,140 @@ impl Checker {
             },
             ty,
             span: full_span,
+        }
+    }
+
+    fn check_dynamic_wind(
+        &mut self,
+        expression: &Expr,
+        args: &[Expr],
+        env: &mut Env,
+        expected: Option<&Type>,
+    ) -> TypedExpr {
+        if args.len() != 3 {
+            self.diagnostics.push(
+                Diagnostic::error(
+                    "LST3003",
+                    format!(
+                        "dynamic-wind expects 3 argument(s) but received {}",
+                        args.len()
+                    ),
+                    Some(expression.span),
+                )
+                .expected("(dynamic-wind before-thunk body-thunk after-thunk)"),
+            );
+            return TypedExpr::error(expression.span);
+        }
+        let unit_thunk = Type::Fn {
+            params: Vec::new(),
+            ret: Box::new(Type::Unit),
+        };
+        let before = self.check_expr(&args[0], env, Some(&unit_thunk));
+        unify_or_report(
+            &mut self.diagnostics,
+            &before.ty,
+            &unit_thunk,
+            args[0].span,
+            "dynamic-wind before thunk",
+        );
+        let expected_thunk = expected.map(|ret| Type::Fn {
+            params: Vec::new(),
+            ret: Box::new(ret.clone()),
+        });
+        let thunk = self.check_expr(&args[1], env, expected_thunk.as_ref());
+        let result_ty = match callable_type(&thunk.ty) {
+            Some((params, ret)) => {
+                if !params.is_empty() {
+                    self.diagnostics.push(
+                        Diagnostic::error(
+                            "LST3003",
+                            format!(
+                                "dynamic-wind body thunk must take 0 parameters, found {}",
+                                params.len()
+                            ),
+                            Some(args[1].span),
+                        )
+                        .expected("(fn () T)"),
+                    );
+                }
+                *ret
+            }
+            None => {
+                if !matches!(thunk.ty, Type::Error) {
+                    self.diagnostics.push(
+                        Diagnostic::error(
+                            "LST3041",
+                            format!(
+                                "dynamic-wind body thunk must be a function (fn () T), found {}",
+                                thunk.ty
+                            ),
+                            Some(args[1].span),
+                        )
+                        .expected("(fn () T)"),
+                    );
+                }
+                Type::Error
+            }
+        };
+        let after = self.check_expr(&args[2], env, Some(&unit_thunk));
+        unify_or_report(
+            &mut self.diagnostics,
+            &after.ty,
+            &unit_thunk,
+            args[2].span,
+            "dynamic-wind after thunk",
+        );
+        TypedExpr {
+            kind: TypedExprKind::DynamicWind {
+                before: Box::new(before),
+                thunk: Box::new(thunk),
+                after: Box::new(after),
+            },
+            ty: result_ty,
+            span: expression.span,
+        }
+    }
+
+    fn check_unwind_protect(
+        &mut self,
+        expression: &Expr,
+        args: &[Expr],
+        env: &mut Env,
+        expected: Option<&Type>,
+    ) -> TypedExpr {
+        if args.len() < 2 {
+            self.diagnostics.push(
+                Diagnostic::error(
+                    "LST3003",
+                    "unwind-protect requires a body expression and at least one cleanup expression",
+                    Some(expression.span),
+                )
+                .expected("(unwind-protect body cleanup ...)"),
+            );
+            return TypedExpr::error(expression.span);
+        }
+        let body = self.check_expr(&args[0], env, expected);
+        let result_ty = body.ty.clone();
+        let saved_return = self.current_return.take();
+        let saved_loop = self.loop_depth;
+        self.loop_depth = 0;
+        let cleanup = self.check_sequence(&args[1..], env, Some(&Type::Unit), expression.span);
+        self.current_return = saved_return;
+        self.loop_depth = saved_loop;
+        unify_or_report(
+            &mut self.diagnostics,
+            &cleanup.ty,
+            &Type::Unit,
+            cleanup.span,
+            "unwind-protect cleanup",
+        );
+        TypedExpr {
+            kind: TypedExprKind::UnwindProtect {
+                body: Box::new(body),
+                cleanup: Box::new(cleanup),
+            },
+            ty: result_ty,
+            span: expression.span,
         }
     }
 
@@ -13899,6 +14035,19 @@ fn default_inference(expression: &mut TypedExpr) {
         | TypedExprKind::FnValue { .. }
         | TypedExprKind::Break
         | TypedExprKind::Continue => {}
+        TypedExprKind::DynamicWind {
+            before,
+            thunk,
+            after,
+        } => {
+            default_inference(before);
+            default_inference(thunk);
+            default_inference(after);
+        }
+        TypedExprKind::UnwindProtect { body, cleanup } => {
+            default_inference(body);
+            default_inference(cleanup);
+        }
         TypedExprKind::Do(items) => {
             for item in items {
                 default_inference(item);
@@ -14221,6 +14370,19 @@ fn walk_expr_captures(expr: &TypedExpr, local_scope: &HashSet<String>, ctx: &mut
         | TypedExprKind::HashMapNew
         | TypedExprKind::HashSetNew
         | TypedExprKind::FnValue { .. } => {}
+        TypedExprKind::DynamicWind {
+            before,
+            thunk,
+            after,
+        } => {
+            walk_expr_captures(before, local_scope, ctx);
+            walk_expr_captures(thunk, local_scope, ctx);
+            walk_expr_captures(after, local_scope, ctx);
+        }
+        TypedExprKind::UnwindProtect { body, cleanup } => {
+            walk_expr_captures(body, local_scope, ctx);
+            walk_expr_captures(cleanup, local_scope, ctx);
+        }
         TypedExprKind::Variable(name) => {
             if !local_scope.contains(name)
                 && let Some(&var_id) = ctx.outer_locals_by_name.get(name)
@@ -14525,6 +14687,19 @@ fn collect_expr_type_and_lifetime_refs(
                 collect_type_param_names(arg, type_params);
                 collect_lifetime_names(arg, lifetimes);
             }
+        }
+        TypedExprKind::DynamicWind {
+            before,
+            thunk,
+            after,
+        } => {
+            collect_expr_type_and_lifetime_refs(before, type_params, lifetimes);
+            collect_expr_type_and_lifetime_refs(thunk, type_params, lifetimes);
+            collect_expr_type_and_lifetime_refs(after, type_params, lifetimes);
+        }
+        TypedExprKind::UnwindProtect { body, cleanup } => {
+            collect_expr_type_and_lifetime_refs(body, type_params, lifetimes);
+            collect_expr_type_and_lifetime_refs(cleanup, type_params, lifetimes);
         }
         TypedExprKind::Do(items) => {
             for item in items {

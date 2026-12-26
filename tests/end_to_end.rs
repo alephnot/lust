@@ -10908,3 +10908,166 @@ fn lifetime_peeling_ops_and_lust_test_runner() {
     assert!(!sh_out.status.success());
     assert_eq!(json_stdout(&sh_out)["diagnostics"][0]["code"], "LST4006");
 }
+
+#[test]
+fn dynamic_wind_and_unwind_protect_run_guards_on_every_exit_path() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("wind.lust");
+    write(
+        &source,
+        r#"(defmacro with-tag (log tag expr)
+  (quasiquote
+    (let ((log-ref (rc-mut (vec string)) (unquote log)))
+      (unwind-protect (unquote expr)
+        (define entry string (string (unquote tag)))
+        (with-mut log-ref (fn ((xs (mutref (vec string)))) (push! (deref xs) (clone entry))))))))
+
+(defn push-event ((log (rc-mut (vec string))) (msg str)) unit
+  (with-mut log (fn ((xs (mutref (vec string)))) (push! (deref xs) (string msg)))))
+
+(defn early-return ((log (rc-mut (vec string))) (early bool)) i64
+  (unwind-protect
+    (if early (return 7) 99)
+    (push-event (clone log) "ret-after")))
+
+(defn early-try ((log (rc-mut (vec string))) (r (Result i64 string))) (Result i64 string)
+  (unwind-protect
+    (let ((v i64 (try r)))
+      (Ok (+ v 1)))
+    (push-event (clone log) "try-after")))
+
+(defn loop-break ((log (rc-mut (vec string)))) i64
+  (let ((mut i i64 0))
+    (while (< i 3)
+      (unwind-protect
+        (do
+          (set! i (+ i 1))
+          (if (= i 2) (break) pass))
+        (push-event (clone log) "iter-after")))
+    i))
+
+(defn no-op () unit pass)
+
+(defn main () unit
+  (let ((log (rc-mut (vec string)) (rc-mut (vector string))))
+    (let ((v i64 (dynamic-wind
+                   (fn () (push-event (clone log) "before"))
+                   (fn () (push-event (clone log) "body") 42)
+                   (fn () (push-event (clone log) "after")))))
+      (assert (= v 42)))
+    (assert (= (early-return (clone log) true) 7))
+    (assert (= (early-return (clone log) false) 99))
+    (assert (= (unwrap-or (early-try (clone log) (make (Result i64 string) (Err "boom"))) 0) 0))
+    (assert (= (unwrap-or (early-try (clone log) (make (Result i64 string) (Ok 10))) 0) 11))
+    (assert (= (loop-break (clone log)) 2))
+    (let ((entry i64 123))
+      (assert (= (with-tag (clone log) "macro" entry) 123)))
+    (assert (= (dynamic-wind no-op (fn () 5) no-op) 5))
+    (with-ref log
+      (fn ((xs (ref (vec string))))
+        (assert (= (at-ref xs 0) "before"))
+        (assert (= (at-ref xs 1) "body"))
+        (assert (= (at-ref xs 2) "after"))
+        (assert (= (at-ref xs 3) "ret-after"))
+        (assert (= (at-ref xs 4) "ret-after"))
+        (assert (= (at-ref xs 5) "try-after"))
+        (assert (= (at-ref xs 6) "try-after"))
+        (assert (= (at-ref xs 7) "iter-after"))
+        (assert (= (at-ref xs 8) "iter-after"))
+        (assert (= (at-ref xs 9) "macro")))))
+  (println "wind-ok"))
+"#,
+    );
+    let output = run_lust(&["run", source.to_str().unwrap(), "--json"], temp.path());
+    let json = json_stdout(&output);
+    assert!(
+        output.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(json["exitCode"], 0, "stderr: {}", json["stderr"]);
+    assert_eq!(json["stdout"], "wind-ok\n");
+    assert!(
+        json["diagnostics"].as_array().unwrap().is_empty(),
+        "unexpected diagnostics: {}",
+        json["diagnostics"]
+    );
+
+    // Panic unwind: verify `after` executes even when `thunk` panics!
+    let unwind_path = temp.path().join("wind_panic.lust");
+    let marker = temp.path().join("after_ran.txt");
+    write(
+        &unwind_path,
+        &format!(
+            r#"(deftest panic-runs-after
+  (dynamic-wind
+    (fn () pass)
+    (fn () (panic "boom"))
+    (fn () (let ((_r (Result unit string) (write-file "{}" "ran"))) pass))))
+"#,
+            marker.display()
+        ),
+    );
+    let t_out = run_lust(
+        &["test", unwind_path.to_str().unwrap(), "--json"],
+        temp.path(),
+    );
+    assert!(!t_out.status.success());
+    let tj = json_stdout(&t_out);
+    assert_eq!(tj["failed"], 1, "{tj}");
+    assert_eq!(
+        std::fs::read_to_string(&marker).unwrap_or_default(),
+        "ran",
+        "after thunk did not run on panic unwind"
+    );
+
+    // Diagnostics & formatting checks
+    let check_code = |name: &str, src: &str, expected: &str| {
+        let p = temp.path().join(name);
+        write(&p, src);
+        let out = run_lust(&["check", p.to_str().unwrap(), "--json"], temp.path());
+        assert!(!out.status.success(), "expected failure for {name}");
+        let j = json_stdout(&out);
+        let codes: Vec<&str> = j["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|d| d["code"].as_str())
+            .collect();
+        assert!(
+            codes.contains(&expected),
+            "expected {expected} for {name}, got {codes:?}: {j}"
+        );
+    };
+    check_code(
+        "wind_arity.lust",
+        "(defn main () unit (dynamic-wind (fn () pass) (fn () pass)))",
+        "LST3003",
+    );
+    check_code(
+        "wind_non_fn.lust",
+        "(defn main () unit (dynamic-wind (fn () pass) 42 (fn () pass)))",
+        "LST3041",
+    );
+    check_code(
+        "wind_after_type.lust",
+        "(defn main () unit (dynamic-wind (fn () pass) (fn () 1) (fn () 2)))",
+        "LST3004",
+    );
+    check_code(
+        "up_break_in_cleanup.lust",
+        "(defn main () unit (while true (unwind-protect pass (break))))",
+        "LST3018",
+    );
+    check_code(
+        "shadow_dw.lust",
+        "(defmacro dynamic-wind (a b c) (quasiquote (unquote b))) (defn main () unit pass)",
+        "LST4006",
+    );
+    check_code(
+        "shadow_up.lust",
+        "(defmacro unwind-protect (a b) (quasiquote (unquote a))) (defn main () unit pass)",
+        "LST4006",
+    );
+}
