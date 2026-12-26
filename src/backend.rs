@@ -2,6 +2,7 @@ use crate::codegen::RustOutput;
 use crate::diagnostic::{Diagnostic, FixSafety, Severity, TextEdit, fix};
 use crate::ident::rust_value_ident;
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 use std::path::Path;
 use std::process::{Command, Output};
 
@@ -13,6 +14,15 @@ pub struct RustcResult {
     pub stderr: String,
 }
 
+fn cache_key(rust_code: &str, is_build: bool, release: bool, library: bool) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(env!("CARGO_PKG_VERSION").as_bytes());
+    hasher.update([is_build as u8, release as u8, library as u8]);
+    hasher.update(rust_code.as_bytes());
+    let digest = hasher.finalize();
+    digest.iter().map(|b| format!("{b:02x}")).collect()
+}
+
 pub fn rustc_check_or_build(
     generated_path: &Path,
     rust: &RustOutput,
@@ -21,6 +31,27 @@ pub fn rustc_check_or_build(
     release: bool,
     library: bool,
 ) -> std::io::Result<RustcResult> {
+    let key = cache_key(&rust.code, output_binary.is_some(), release, library);
+    let cache_dir = out_dir.join(".lust-cache");
+    if let Some(output_binary) = output_binary {
+        let stamp_path = cache_dir.join(format!("{}.bin", key));
+        if output_binary.exists() && stamp_path.exists() {
+            return Ok(RustcResult {
+                success: true,
+                diagnostics: Vec::new(),
+                stdout: String::new(),
+                stderr: String::new(),
+            });
+        }
+    } else if cache_dir.join(format!("{}.ok", key)).exists() {
+        return Ok(RustcResult {
+            success: true,
+            diagnostics: Vec::new(),
+            stdout: String::new(),
+            stderr: String::new(),
+        });
+    }
+
     let mut command = Command::new("rustc");
     command
         .arg("--edition=2024")
@@ -51,7 +82,17 @@ pub fn rustc_check_or_build(
     }
     command.arg(generated_path);
     let output = command.output()?;
-    Ok(rustc_result_from_output(output, rust, generated_path))
+    let result = rustc_result_from_output(output, rust, generated_path);
+
+    if result.success && std::fs::create_dir_all(&cache_dir).is_ok() {
+        if output_binary.is_some() {
+            let _ = std::fs::write(cache_dir.join(format!("{}.bin", key)), b"");
+        } else if result.diagnostics.is_empty() {
+            let _ = std::fs::write(cache_dir.join(format!("{}.ok", key)), b"");
+        }
+    }
+
+    Ok(result)
 }
 
 fn rustc_result_from_output(

@@ -5,7 +5,9 @@
 //!   file; nested paths and explicit extensions are rejected
 //! - loading is transitive, deduplicated by module name, and cycle-tolerant —
 //!   circular imports are legal because everything compiles as one crate
-//! - macros remain file-local; expansion runs independently per file
+//! - `pub` macros cross module boundaries: `expand_project` registers every
+//!   module's public macros before expanding, so importers can invoke them
+//!   qualified (`module/macro`) even across circular imports
 //! - a file may only reference modules it directly declares
 
 use crate::diagnostic::Diagnostic;
