@@ -1210,6 +1210,7 @@ impl Checker {
                 capability,
                 "Clone" | "Copy" | "PartialEq" | "Display" | "Debug"
             ),
+            Type::SExpr => matches!(capability, "Clone" | "PartialEq" | "Display" | "Debug"),
             Type::Reader | Type::Writer => {
                 // Stream handles are opaque move-only resources inside trait
                 // objects — no capability reaches through the erasure.
@@ -4707,13 +4708,22 @@ impl Checker {
                 self.check_comparison(expression, args, env, head)
             }
             "fn" => self.check_closure(expression, args, env),
-            "quasiquote" | "unquote" | "unquote-splicing" => {
+            "quote" => self.check_sexpr_quote(expression, args, env, false),
+            "quasiquote" => self.check_sexpr_quote(expression, args, env, true),
+            "unquote" | "unquote-splicing" => {
                 self.diagnostics.push(Diagnostic::error(
                     "LST4005",
-                    format!("{} is only valid inside a macro template", head),
+                    format!(
+                        "{} is only valid inside a macro template or quasiquote",
+                        head
+                    ),
                     Some(expression.span),
                 ));
                 TypedExpr::error(expression.span)
+            }
+            "sexpr-sym" | "sexpr-int" | "sexpr-float" | "sexpr-str" | "sexpr-bool"
+            | "sexpr-char" | "sexpr-list" | "sexpr-to-string" | "sexpr-tag" | "sexpr-items" => {
+                self.check_sexpr_op(expression, head, args, env)
             }
             _ => {
                 // Local letrec functions and callable local variables shadow
@@ -5567,6 +5577,303 @@ impl Checker {
             },
             ty,
             span: full_span,
+        }
+    }
+
+    fn check_sexpr_quote(
+        &mut self,
+        expression: &Expr,
+        args: &[Expr],
+        env: &mut Env,
+        is_quasi: bool,
+    ) -> TypedExpr {
+        if args.len() != 1 {
+            return self.arity_error(
+                expression,
+                if is_quasi { "quasiquote" } else { "quote" },
+                1,
+                args.len(),
+            );
+        }
+        let template = self.build_sexpr_template(&args[0], env, is_quasi, usize::from(is_quasi));
+        TypedExpr {
+            kind: TypedExprKind::SExprQuote(template),
+            ty: Type::SExpr,
+            span: expression.span,
+        }
+    }
+
+    fn build_sexpr_template(
+        &mut self,
+        expr: &Expr,
+        env: &mut Env,
+        is_quasi: bool,
+        depth: usize,
+    ) -> crate::typed::SExprTemplate {
+        use crate::typed::{SExprTemplate as T, SExprTemplateItem as I};
+        match &expr.kind {
+            ExprKind::Symbol(s) => T::Sym(s.clone()),
+            ExprKind::Integer(raw) => {
+                let parsed = raw.replace('_', "").parse::<i64>().unwrap_or_else(|_| {
+                    self.diagnostics.push(Diagnostic::error(
+                        "LST3004",
+                        format!("quoted integer '{}' does not fit in i64", raw),
+                        Some(expr.span),
+                    ));
+                    0
+                });
+                T::Int(parsed)
+            }
+            ExprKind::Float(raw) => {
+                let parsed = raw.replace('_', "").parse::<f64>().unwrap_or(0.0);
+                T::Float(parsed)
+            }
+            ExprKind::String(s) => T::Str(s.clone()),
+            ExprKind::Bool(b) => T::Bool(*b),
+            ExprKind::Char(c) => T::Char(*c),
+            ExprKind::List(items) => {
+                if is_quasi
+                    && depth == 1
+                    && items
+                        .first()
+                        .is_some_and(|h| h.is_symbol("unquote-splicing"))
+                {
+                    self.diagnostics.push(Diagnostic::error(
+                        "LST3003",
+                        "unquote-splicing is only valid inside a quasiquote list",
+                        Some(expr.span),
+                    ));
+                    return T::List(Vec::new());
+                }
+                if is_quasi
+                    && depth == 1
+                    && items.first().is_some_and(|h| h.is_symbol("unquote"))
+                    && items.len() == 2
+                {
+                    let inner = self.check_expr(&items[1], env, Some(&Type::SExpr));
+                    if !matches!(peel_references(&inner.ty), Type::SExpr | Type::Error) {
+                        self.diagnostics.push(
+                            Diagnostic::error(
+                                "LST3004",
+                                format!("unquote expects sexpr or (ref sexpr), found {}", inner.ty),
+                                Some(items[1].span),
+                            )
+                            .expected("sexpr")
+                            .actual(inner.ty.to_string())
+                            .help(
+                                "wrap values explicitly with sexpr-sym, sexpr-int, sexpr-str, etc.",
+                            ),
+                        );
+                    }
+                    return T::List(vec![I::Unquote(inner)]);
+                }
+                let next_depth = if is_quasi {
+                    if items.first().is_some_and(|h| h.is_symbol("quasiquote")) {
+                        depth + 1
+                    } else if items
+                        .first()
+                        .is_some_and(|h| h.is_symbol("unquote") || h.is_symbol("unquote-splicing"))
+                        && depth > 1
+                    {
+                        depth - 1
+                    } else {
+                        depth
+                    }
+                } else {
+                    0
+                };
+                let mut out = Vec::with_capacity(items.len());
+                for item in items {
+                    if is_quasi
+                        && next_depth == 1
+                        && let Some(sub) = item.as_list()
+                        && sub.len() == 2
+                    {
+                        if sub[0].is_symbol("unquote") {
+                            let val = self.check_expr(&sub[1], env, Some(&Type::SExpr));
+                            if !matches!(peel_references(&val.ty), Type::SExpr | Type::Error) {
+                                self.diagnostics.push(
+                                    Diagnostic::error(
+                                        "LST3004",
+                                        format!(
+                                            "unquote expects sexpr or (ref sexpr), found {}",
+                                            val.ty
+                                        ),
+                                        Some(sub[1].span),
+                                    )
+                                    .expected("sexpr")
+                                    .actual(val.ty.to_string())
+                                    .help("wrap values explicitly with sexpr-sym, sexpr-int, sexpr-str, etc."),
+                                );
+                            }
+                            out.push(I::Unquote(val));
+                            continue;
+                        }
+                        if sub[0].is_symbol("unquote-splicing") {
+                            let expected_vec = Type::Vec(Box::new(Type::SExpr));
+                            let val = self.check_expr(&sub[1], env, Some(&expected_vec));
+                            let ok = matches!(
+                                peel_references(&val.ty),
+                                Type::Vec(inner) if matches!(inner.as_ref(), Type::SExpr | Type::Error)
+                            ) || matches!(val.ty, Type::Error);
+                            if !ok {
+                                self.diagnostics.push(
+                                    Diagnostic::error(
+                                        "LST3004",
+                                        format!(
+                                            "unquote-splicing expects (vec sexpr) or (ref (vec sexpr)), found {}",
+                                            val.ty
+                                        ),
+                                        Some(sub[1].span),
+                                    )
+                                    .expected("(vec sexpr)")
+                                    .actual(val.ty.to_string()),
+                                );
+                            }
+                            out.push(I::Splice(val));
+                            continue;
+                        }
+                    }
+                    out.push(I::Item(
+                        self.build_sexpr_template(item, env, is_quasi, next_depth),
+                    ));
+                }
+                T::List(out)
+            }
+        }
+    }
+
+    fn check_sexpr_op(
+        &mut self,
+        expression: &Expr,
+        head: &str,
+        args: &[Expr],
+        env: &mut Env,
+    ) -> TypedExpr {
+        use crate::typed::SExprOp;
+        if args.len() != 1 {
+            return self.arity_error(expression, head, 1, args.len());
+        }
+        let is_str_like = |ty: &Type| {
+            let s = ty.strip_lifetimes();
+            matches!(s, Type::Str | Type::String | Type::Error)
+                || matches!(&s, Type::Ref { inner, .. } if matches!(inner.as_ref(), Type::Str | Type::String))
+        };
+        let (op, mut arg, ty) = match head {
+            "sexpr-sym" | "sexpr-str" => {
+                let a = self.check_expr(&args[0], env, Some(&Type::Str));
+                if !is_str_like(&a.ty) {
+                    self.diagnostics.push(
+                        Diagnostic::error(
+                            "LST3004",
+                            format!("{} expects str or string, found {}", head, a.ty),
+                            Some(args[0].span),
+                        )
+                        .expected("str")
+                        .actual(a.ty.to_string()),
+                    );
+                }
+                let op = if head == "sexpr-sym" {
+                    SExprOp::Sym
+                } else {
+                    SExprOp::Str
+                };
+                (op, a, Type::SExpr)
+            }
+            "sexpr-int" => {
+                let mut a = self.check_expr(&args[0], env, Some(&Type::I64));
+                unify_or_report(
+                    &mut self.diagnostics,
+                    &a.ty,
+                    &Type::I64,
+                    args[0].span,
+                    "sexpr-int argument",
+                );
+                force_type(&mut a, &Type::I64);
+                (SExprOp::Int, a, Type::SExpr)
+            }
+            "sexpr-float" => {
+                let mut a = self.check_expr(&args[0], env, Some(&Type::F64));
+                unify_or_report(
+                    &mut self.diagnostics,
+                    &a.ty,
+                    &Type::F64,
+                    args[0].span,
+                    "sexpr-float argument",
+                );
+                force_type(&mut a, &Type::F64);
+                (SExprOp::Float, a, Type::SExpr)
+            }
+            "sexpr-bool" => {
+                let a = self.check_expr(&args[0], env, Some(&Type::Bool));
+                unify_or_report(
+                    &mut self.diagnostics,
+                    &a.ty,
+                    &Type::Bool,
+                    args[0].span,
+                    "sexpr-bool argument",
+                );
+                (SExprOp::Bool, a, Type::SExpr)
+            }
+            "sexpr-char" => {
+                let a = self.check_expr(&args[0], env, Some(&Type::Char));
+                unify_or_report(
+                    &mut self.diagnostics,
+                    &a.ty,
+                    &Type::Char,
+                    args[0].span,
+                    "sexpr-char argument",
+                );
+                (SExprOp::Char, a, Type::SExpr)
+            }
+            "sexpr-list" => {
+                let expected_vec = Type::Vec(Box::new(Type::SExpr));
+                let a = self.check_expr(&args[0], env, Some(&expected_vec));
+                unify_or_report(
+                    &mut self.diagnostics,
+                    &a.ty,
+                    &expected_vec,
+                    args[0].span,
+                    "sexpr-list argument",
+                );
+                (SExprOp::List, a, Type::SExpr)
+            }
+            "sexpr-to-string" | "sexpr-tag" | "sexpr-items" => {
+                let a = self.check_expr(&args[0], env, Some(&Type::SExpr));
+                if !matches!(peel_references(&a.ty), Type::SExpr | Type::Error) {
+                    self.diagnostics.push(
+                        Diagnostic::error(
+                            "LST3004",
+                            format!("{} expects sexpr or (ref sexpr), found {}", head, a.ty),
+                            Some(args[0].span),
+                        )
+                        .expected("sexpr")
+                        .actual(a.ty.to_string()),
+                    );
+                }
+                let (op, ty) = match head {
+                    "sexpr-to-string" => (SExprOp::ToString, Type::String),
+                    "sexpr-tag" => (SExprOp::Tag, Type::String),
+                    _ => (
+                        SExprOp::Items,
+                        Type::Generic {
+                            name: "Maybe".to_owned(),
+                            args: vec![Type::Vec(Box::new(Type::SExpr))],
+                        },
+                    ),
+                };
+                (op, a, ty)
+            }
+            _ => unreachable!(),
+        };
+        default_inference(&mut arg);
+        TypedExpr {
+            kind: TypedExprKind::SExprOp {
+                op,
+                args: vec![arg],
+            },
+            ty,
+            span: expression.span,
         }
     }
 
@@ -13016,6 +13323,58 @@ impl Checker {
     }
 }
 
+fn default_sexpr_template(tmpl: &mut crate::typed::SExprTemplate) {
+    if let crate::typed::SExprTemplate::List(items) = tmpl {
+        for item in items {
+            match item {
+                crate::typed::SExprTemplateItem::Item(sub) => default_sexpr_template(sub),
+                crate::typed::SExprTemplateItem::Unquote(e)
+                | crate::typed::SExprTemplateItem::Splice(e) => default_inference(e),
+            }
+        }
+    }
+}
+
+fn walk_sexpr_template_captures(
+    tmpl: &crate::typed::SExprTemplate,
+    local_scope: &HashSet<String>,
+    ctx: &mut CaptureCtx<'_>,
+) {
+    if let crate::typed::SExprTemplate::List(items) = tmpl {
+        for item in items {
+            match item {
+                crate::typed::SExprTemplateItem::Item(sub) => {
+                    walk_sexpr_template_captures(sub, local_scope, ctx)
+                }
+                crate::typed::SExprTemplateItem::Unquote(e)
+                | crate::typed::SExprTemplateItem::Splice(e) => {
+                    walk_expr_captures(e, local_scope, ctx)
+                }
+            }
+        }
+    }
+}
+
+fn collect_sexpr_template_refs(
+    tmpl: &crate::typed::SExprTemplate,
+    type_params: &mut Vec<String>,
+    lifetimes: &mut Vec<String>,
+) {
+    if let crate::typed::SExprTemplate::List(items) = tmpl {
+        for item in items {
+            match item {
+                crate::typed::SExprTemplateItem::Item(sub) => {
+                    collect_sexpr_template_refs(sub, type_params, lifetimes)
+                }
+                crate::typed::SExprTemplateItem::Unquote(e)
+                | crate::typed::SExprTemplateItem::Splice(e) => {
+                    collect_expr_type_and_lifetime_refs(e, type_params, lifetimes)
+                }
+            }
+        }
+    }
+}
+
 fn default_type_inference(ty: &Type) -> Type {
     match ty {
         Type::InferInt => Type::I64,
@@ -14413,11 +14772,12 @@ fn default_inference(expression: &mut TypedExpr) {
         | TypedExprKind::FnValue { .. }
         | TypedExprKind::Break
         | TypedExprKind::Continue => {}
-        TypedExprKind::NumericTower { args, .. } => {
+        TypedExprKind::NumericTower { args, .. } | TypedExprKind::SExprOp { args, .. } => {
             for arg in args {
                 default_inference(arg);
             }
         }
+        TypedExprKind::SExprQuote(tmpl) => default_sexpr_template(tmpl),
         TypedExprKind::DynamicWind {
             before,
             thunk,
@@ -14753,11 +15113,12 @@ fn walk_expr_captures(expr: &TypedExpr, local_scope: &HashSet<String>, ctx: &mut
         | TypedExprKind::HashMapNew
         | TypedExprKind::HashSetNew
         | TypedExprKind::FnValue { .. } => {}
-        TypedExprKind::NumericTower { args, .. } => {
+        TypedExprKind::NumericTower { args, .. } | TypedExprKind::SExprOp { args, .. } => {
             for arg in args {
                 walk_expr_captures(arg, local_scope, ctx);
             }
         }
+        TypedExprKind::SExprQuote(tmpl) => walk_sexpr_template_captures(tmpl, local_scope, ctx),
         TypedExprKind::DynamicWind {
             before,
             thunk,
@@ -15076,10 +15437,13 @@ fn collect_expr_type_and_lifetime_refs(
                 collect_lifetime_names(arg, lifetimes);
             }
         }
-        TypedExprKind::NumericTower { args, .. } => {
+        TypedExprKind::NumericTower { args, .. } | TypedExprKind::SExprOp { args, .. } => {
             for arg in args {
                 collect_expr_type_and_lifetime_refs(arg, type_params, lifetimes);
             }
+        }
+        TypedExprKind::SExprQuote(tmpl) => {
+            collect_sexpr_template_refs(tmpl, type_params, lifetimes)
         }
         TypedExprKind::DynamicWind {
             before,

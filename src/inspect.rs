@@ -786,10 +786,34 @@ fn inspect_expr(
             span: expression.span,
             file: file.to_owned(),
         }),
-        TypedExprKind::NumericTower { args, .. } => {
+        TypedExprKind::NumericTower { args, .. } | TypedExprKind::SExprOp { args, .. } => {
             for arg in args {
                 inspect_expr(arg, owner, file, scopes, inspection);
             }
+        }
+        TypedExprKind::SExprQuote(tmpl) => {
+            fn walk_tmpl(
+                tmpl: &crate::typed::SExprTemplate,
+                owner: &str,
+                file: &str,
+                scopes: &mut ScopeStack,
+                inspection: &mut Inspection,
+            ) {
+                if let crate::typed::SExprTemplate::List(items) = tmpl {
+                    for item in items {
+                        match item {
+                            crate::typed::SExprTemplateItem::Item(sub) => {
+                                walk_tmpl(sub, owner, file, scopes, inspection)
+                            }
+                            crate::typed::SExprTemplateItem::Unquote(e)
+                            | crate::typed::SExprTemplateItem::Splice(e) => {
+                                inspect_expr(e, owner, file, scopes, inspection)
+                            }
+                        }
+                    }
+                }
+            }
+            walk_tmpl(tmpl, owner, file, scopes, inspection);
         }
         TypedExprKind::DynamicWind {
             before,

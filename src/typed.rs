@@ -519,6 +519,38 @@ pub enum BuiltinOp {
     StdinReader,
 }
 
+#[derive(Clone, Debug)]
+pub enum SExprTemplate {
+    Sym(String),
+    Int(i64),
+    Float(f64),
+    Str(String),
+    Bool(bool),
+    Char(char),
+    List(Vec<SExprTemplateItem>),
+}
+
+#[derive(Clone, Debug)]
+pub enum SExprTemplateItem {
+    Item(SExprTemplate),
+    Unquote(TypedExpr),
+    Splice(TypedExpr),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SExprOp {
+    Sym,
+    Int,
+    Float,
+    Str,
+    Bool,
+    Char,
+    List,
+    ToString,
+    Tag,
+    Items,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NumericTowerOp {
     BigIntFromInt,
@@ -617,6 +649,13 @@ pub enum TypedExprKind {
     /// Opt-in numeric tower operations (`bigint`, `rational`, `complex`).
     NumericTower {
         op: NumericTowerOp,
+        args: Vec<TypedExpr>,
+    },
+    /// Value-level `(quote ...)` or `(quasiquote ...)` building a `sexpr`.
+    SExprQuote(SExprTemplate),
+    /// Constructors and accessors on runtime `sexpr` values.
+    SExprOp {
+        op: SExprOp,
         args: Vec<TypedExpr>,
     },
     /// `(dynamic-wind before thunk after)` — Scheme-style scoped guard using

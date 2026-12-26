@@ -225,15 +225,17 @@ pub fn emit_test_runner_rust(
     (output, skipped, selected)
 }
 
-fn scan_program_tower_usage(program: &CheckedProgram) -> (bool, bool, bool) {
+fn scan_program_tower_usage(program: &CheckedProgram) -> (bool, bool, bool, bool) {
     let mut big = false;
     let mut rat = false;
     let mut cx = false;
-    fn scan_ty(ty: &Type, big: &mut bool, rat: &mut bool, cx: &mut bool) {
+    let mut sx = false;
+    fn scan_ty(ty: &Type, big: &mut bool, rat: &mut bool, cx: &mut bool, sx: &mut bool) {
         match ty {
             Type::BigInt => *big = true,
             Type::Rational => *rat = true,
             Type::Complex => *cx = true,
+            Type::SExpr => *sx = true,
             Type::Vec(inner)
             | Type::Rc(inner)
             | Type::RcMut(inner)
@@ -243,41 +245,42 @@ fn scan_program_tower_usage(program: &CheckedProgram) -> (bool, bool, bool) {
             | Type::HashSet(inner)
             | Type::Range(inner)
             | Type::Ref { inner, .. }
-            | Type::Lifetime { inner, .. } => scan_ty(inner, big, rat, cx),
+            | Type::Lifetime { inner, .. } => scan_ty(inner, big, rat, cx, sx),
             Type::HashMap(k, v) => {
-                scan_ty(k, big, rat, cx);
-                scan_ty(v, big, rat, cx);
+                scan_ty(k, big, rat, cx, sx);
+                scan_ty(v, big, rat, cx, sx);
             }
             Type::Generic { args, .. } | Type::LifetimeApp { args, .. } => {
                 for a in args {
-                    scan_ty(a, big, rat, cx);
+                    scan_ty(a, big, rat, cx, sx);
                 }
             }
             Type::Fn { params, ret } => {
                 for p in params {
-                    scan_ty(p, big, rat, cx);
+                    scan_ty(p, big, rat, cx, sx);
                 }
-                scan_ty(ret, big, rat, cx);
+                scan_ty(ret, big, rat, cx, sx);
             }
-            Type::Assoc { base, .. } => scan_ty(base, big, rat, cx),
+            Type::Assoc { base, .. } => scan_ty(base, big, rat, cx, sx),
             _ => {}
         }
     }
     for s in &program.structs {
         for f in &s.fields {
-            scan_ty(&f.ty, &mut big, &mut rat, &mut cx);
+            scan_ty(&f.ty, &mut big, &mut rat, &mut cx, &mut sx);
         }
     }
     for e in &program.enums {
         for v in &e.variants {
             for f in &v.fields {
-                scan_ty(&f.ty, &mut big, &mut rat, &mut cx);
+                scan_ty(&f.ty, &mut big, &mut rat, &mut cx, &mut sx);
             }
         }
     }
-    fn scan_expr(expr: &TypedExpr, big: &mut bool, rat: &mut bool, cx: &mut bool) {
-        scan_ty(&expr.ty, big, rat, cx);
+    fn scan_expr(expr: &TypedExpr, big: &mut bool, rat: &mut bool, cx: &mut bool, sx: &mut bool) {
+        scan_ty(&expr.ty, big, rat, cx, sx);
         match &expr.kind {
+            TypedExprKind::SExprQuote(_) | TypedExprKind::SExprOp { .. } => *sx = true,
             TypedExprKind::NumericTower { op, .. } => {
                 use crate::typed::NumericTowerOp as N;
                 match op {
@@ -314,38 +317,38 @@ fn scan_program_tower_usage(program: &CheckedProgram) -> (bool, bool, bool) {
             }
             TypedExprKind::Do(items) => {
                 for item in items {
-                    scan_expr(item, big, rat, cx);
+                    scan_expr(item, big, rat, cx, sx);
                 }
             }
             TypedExprKind::Let { bindings, body } => {
                 for b in bindings {
-                    scan_ty(&b.ty, big, rat, cx);
-                    scan_expr(&b.value, big, rat, cx);
+                    scan_ty(&b.ty, big, rat, cx, sx);
+                    scan_expr(&b.value, big, rat, cx, sx);
                 }
-                scan_expr(body, big, rat, cx);
+                scan_expr(body, big, rat, cx, sx);
             }
             TypedExprKind::Letrec { bindings, body, .. } => {
                 for b in bindings {
                     for p in &b.params {
-                        scan_ty(&p.ty, big, rat, cx);
+                        scan_ty(&p.ty, big, rat, cx, sx);
                     }
-                    scan_ty(&b.return_type, big, rat, cx);
-                    scan_expr(&b.body, big, rat, cx);
+                    scan_ty(&b.return_type, big, rat, cx, sx);
+                    scan_expr(&b.body, big, rat, cx, sx);
                 }
-                scan_expr(body, big, rat, cx);
+                scan_expr(body, big, rat, cx, sx);
             }
             TypedExprKind::If {
                 condition,
                 then_branch,
                 else_branch,
             } => {
-                scan_expr(condition, big, rat, cx);
-                scan_expr(then_branch, big, rat, cx);
-                scan_expr(else_branch, big, rat, cx);
+                scan_expr(condition, big, rat, cx, sx);
+                scan_expr(then_branch, big, rat, cx, sx);
+                scan_expr(else_branch, big, rat, cx, sx);
             }
             TypedExprKind::While { condition, body } => {
-                scan_expr(condition, big, rat, cx);
-                scan_expr(body, big, rat, cx);
+                scan_expr(condition, big, rat, cx, sx);
+                scan_expr(body, big, rat, cx, sx);
             }
             TypedExprKind::For {
                 binding_type,
@@ -353,50 +356,50 @@ fn scan_program_tower_usage(program: &CheckedProgram) -> (bool, bool, bool) {
                 body,
                 ..
             } => {
-                scan_ty(binding_type, big, rat, cx);
-                scan_expr(iterable, big, rat, cx);
-                scan_expr(body, big, rat, cx);
+                scan_ty(binding_type, big, rat, cx, sx);
+                scan_expr(iterable, big, rat, cx, sx);
+                scan_expr(body, big, rat, cx, sx);
             }
             TypedExprKind::Match { scrutinee, arms } => {
-                scan_expr(scrutinee, big, rat, cx);
+                scan_expr(scrutinee, big, rat, cx, sx);
                 for arm in arms {
                     if let Some(g) = &arm.guard {
-                        scan_expr(g, big, rat, cx);
+                        scan_expr(g, big, rat, cx, sx);
                     }
-                    scan_expr(&arm.body, big, rat, cx);
+                    scan_expr(&arm.body, big, rat, cx, sx);
                 }
             }
             TypedExprKind::Closure { params, body, .. } => {
                 for p in params {
-                    scan_ty(&p.ty, big, rat, cx);
+                    scan_ty(&p.ty, big, rat, cx, sx);
                 }
-                scan_expr(body, big, rat, cx);
+                scan_expr(body, big, rat, cx, sx);
             }
             TypedExprKind::DynamicWind {
                 before,
                 thunk,
                 after,
             } => {
-                scan_expr(before, big, rat, cx);
-                scan_expr(thunk, big, rat, cx);
-                scan_expr(after, big, rat, cx);
+                scan_expr(before, big, rat, cx, sx);
+                scan_expr(thunk, big, rat, cx, sx);
+                scan_expr(after, big, rat, cx, sx);
             }
             TypedExprKind::UnwindProtect { body, cleanup } => {
-                scan_expr(body, big, rat, cx);
-                scan_expr(cleanup, big, rat, cx);
+                scan_expr(body, big, rat, cx, sx);
+                scan_expr(cleanup, big, rat, cx, sx);
             }
             TypedExprKind::Call { args, .. } | TypedExprKind::LetrecCall { args, .. } => {
                 for a in args {
-                    scan_expr(a, big, rat, cx);
+                    scan_expr(a, big, rat, cx, sx);
                 }
             }
             TypedExprKind::Vector {
                 element_type,
                 elements,
             } => {
-                scan_ty(element_type, big, rat, cx);
+                scan_ty(element_type, big, rat, cx, sx);
                 for e in elements {
-                    scan_expr(e, big, rat, cx);
+                    scan_expr(e, big, rat, cx, sx);
                 }
             }
             _ => {}
@@ -404,13 +407,76 @@ fn scan_program_tower_usage(program: &CheckedProgram) -> (bool, bool, bool) {
     }
     for f in &program.functions {
         for p in &f.params {
-            scan_ty(&p.ty, &mut big, &mut rat, &mut cx);
+            scan_ty(&p.ty, &mut big, &mut rat, &mut cx, &mut sx);
         }
-        scan_ty(&f.return_type, &mut big, &mut rat, &mut cx);
-        scan_expr(&f.body, &mut big, &mut rat, &mut cx);
+        scan_ty(&f.return_type, &mut big, &mut rat, &mut cx, &mut sx);
+        scan_expr(&f.body, &mut big, &mut rat, &mut cx, &mut sx);
     }
-    (big, rat, cx)
+    (big, rat, cx, sx)
 }
+
+const LUST_SEXPR_RUNTIME: &str = r#"#[allow(dead_code)]
+#[derive(Clone, PartialEq, Debug)]
+pub(crate) enum LustSExpr {
+    Sym(String),
+    Int(i64),
+    Float(f64),
+    Str(String),
+    Bool(bool),
+    Char(char),
+    List(Vec<LustSExpr>),
+}
+
+#[allow(dead_code)]
+impl LustSExpr {
+    fn tag(&self) -> String {
+        match self {
+            Self::Sym(_) => "sym",
+            Self::Int(_) => "int",
+            Self::Float(_) => "float",
+            Self::Str(_) => "str",
+            Self::Bool(_) => "bool",
+            Self::Char(_) => "char",
+            Self::List(_) => "list",
+        }
+        .to_owned()
+    }
+
+    fn items(&self) -> crate::Maybe<Vec<Self>> {
+        match self {
+            Self::List(items) => crate::Maybe::Some(items.clone()),
+            _ => crate::Maybe::None,
+        }
+    }
+
+    fn to_string(&self) -> String {
+        format!("{}", self)
+    }
+}
+
+impl std::fmt::Display for LustSExpr {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Sym(s) => f.write_str(s),
+            Self::Int(n) => write!(f, "{}", n),
+            Self::Float(v) => write!(f, "{}", v),
+            Self::Bool(b) => write!(f, "{}", b),
+            Self::Char(c) => write!(f, "{:?}", c),
+            Self::Str(s) => write!(f, "{:?}", s),
+            Self::List(items) => {
+                f.write_str("(")?;
+                for (i, item) in items.iter().enumerate() {
+                    if i > 0 {
+                        f.write_str(" ")?;
+                    }
+                    write!(f, "{}", item)?;
+                }
+                f.write_str(")")
+            }
+        }
+    }
+}
+"#;
 
 const LUST_BIGINT_RUNTIME: &str = r#"#[allow(dead_code)]
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -1351,7 +1417,7 @@ fn emit_rust_internal(
             "#[allow(dead_code)]\nstruct __LustWindGuard<F: FnOnce()>(Option<F>);\n#[allow(dead_code)]\nimpl<F: FnOnce()> Drop for __LustWindGuard<F> {\n    fn drop(&mut self) {\n        if let Some(after) = self.0.take() {\n            after();\n        }\n    }\n}\n",
         );
     }
-    let (sig_big, sig_rat, sig_cx) = scan_program_tower_usage(program);
+    let (sig_big, sig_rat, sig_cx, sig_sx) = scan_program_tower_usage(program);
     let need_rat = emitter.rational_helper_used || sig_rat;
     let need_big = emitter.bigint_helper_used || sig_big || need_rat;
     let need_cx = emitter.complex_helper_used || sig_cx;
@@ -1363,6 +1429,9 @@ fn emit_rust_internal(
     }
     if need_cx {
         emitter.writeln(LUST_COMPLEX_RUNTIME);
+    }
+    if sig_sx {
+        emitter.writeln(LUST_SEXPR_RUNTIME);
     }
     if emitter.index_of_helper_used {
         // The byte index Rust's find returns is converted to a character
@@ -1552,6 +1621,7 @@ fn derive_blockers() -> (
             Type::F32
                 | Type::F64
                 | Type::Complex
+                | Type::SExpr
                 | Type::ArcMut(_)
                 | Type::Thread(_)
                 | Type::Reader
@@ -3399,6 +3469,8 @@ impl Emitter {
             TypedExprKind::Pass => self.write("()"),
             TypedExprKind::Variable(name) => self.emit_variable(name),
             TypedExprKind::NumericTower { op, args } => self.emit_numeric_tower(*op, args),
+            TypedExprKind::SExprQuote(tmpl) => self.emit_sexpr_template(tmpl),
+            TypedExprKind::SExprOp { op, args } => self.emit_sexpr_op(*op, args),
             TypedExprKind::DynamicWind {
                 before,
                 thunk,
@@ -4452,6 +4524,192 @@ impl Emitter {
             fresh
         } else {
             rust_value_ident(name)
+        }
+    }
+
+    fn emit_sexpr_template(&mut self, tmpl: &crate::typed::SExprTemplate) {
+        use crate::typed::{SExprTemplate as T, SExprTemplateItem as I};
+        match tmpl {
+            T::Sym(s) => {
+                self.write("crate::LustSExpr::Sym(");
+                self.write(&escape_string(s));
+                self.write(".to_owned())");
+            }
+            T::Int(n) => self.write(&format!("crate::LustSExpr::Int({}i64)", n)),
+            T::Float(v) => {
+                let mut lit = format!("{}", v);
+                if !lit.contains(['.', 'e', 'E']) {
+                    lit.push_str(".0");
+                }
+                self.write(&format!("crate::LustSExpr::Float({}f64)", lit));
+            }
+            T::Str(s) => {
+                self.write("crate::LustSExpr::Str(");
+                self.write(&escape_string(s));
+                self.write(".to_owned())");
+            }
+            T::Bool(b) => self.write(&format!("crate::LustSExpr::Bool({})", b)),
+            T::Char(c) => {
+                self.write("crate::LustSExpr::Char(");
+                self.write(&emit_char_literal(*c));
+                self.write(")");
+            }
+            T::List(items) => {
+                if items.is_empty() {
+                    self.write("crate::LustSExpr::List(Vec::new())");
+                    return;
+                }
+                let has_splice = items.iter().any(|i| matches!(i, I::Splice(_)));
+                if !has_splice {
+                    self.write("crate::LustSExpr::List(vec![");
+                    for (idx, item) in items.iter().enumerate() {
+                        if idx > 0 {
+                            self.write(", ");
+                        }
+                        match item {
+                            I::Item(sub) => self.emit_sexpr_template(sub),
+                            I::Unquote(expr) => {
+                                if matches!(
+                                    expr.ty.strip_lifetimes(),
+                                    crate::types::Type::Ref { .. }
+                                ) {
+                                    self.write("(");
+                                    self.emit_expr(expr);
+                                    self.write(").clone()");
+                                } else {
+                                    self.emit_expr(expr);
+                                }
+                            }
+                            I::Splice(_) => unreachable!(),
+                        }
+                    }
+                    self.write("])");
+                } else {
+                    self.write("{ let mut __lust_sx: Vec<crate::LustSExpr> = Vec::new(); ");
+                    for item in items {
+                        match item {
+                            I::Item(sub) => {
+                                self.write("__lust_sx.push(");
+                                self.emit_sexpr_template(sub);
+                                self.write("); ");
+                            }
+                            I::Unquote(expr) => {
+                                self.write("__lust_sx.push(");
+                                if matches!(
+                                    expr.ty.strip_lifetimes(),
+                                    crate::types::Type::Ref { .. }
+                                ) {
+                                    self.write("(");
+                                    self.emit_expr(expr);
+                                    self.write(").clone()");
+                                } else {
+                                    self.emit_expr(expr);
+                                }
+                                self.write("); ");
+                            }
+                            I::Splice(expr) => {
+                                if matches!(
+                                    expr.ty.strip_lifetimes(),
+                                    crate::types::Type::Ref { .. }
+                                ) {
+                                    self.write("__lust_sx.extend((");
+                                    self.emit_expr(expr);
+                                    self.write(").iter().cloned()); ");
+                                } else {
+                                    self.write("__lust_sx.extend(");
+                                    self.emit_expr(expr);
+                                    self.write("); ");
+                                }
+                            }
+                        }
+                    }
+                    self.write("crate::LustSExpr::List(__lust_sx) }");
+                }
+            }
+        }
+    }
+
+    fn emit_sexpr_op(&mut self, op: crate::typed::SExprOp, args: &[TypedExpr]) {
+        use crate::typed::SExprOp as S;
+        let emit_str_owned = |this: &mut Self, expr: &TypedExpr| {
+            let s = expr.ty.strip_lifetimes();
+            if matches!(s, crate::types::Type::String) {
+                this.emit_expr(expr);
+            } else if matches!(s, crate::types::Type::Str) {
+                this.write("(");
+                this.emit_expr(expr);
+                this.write(").to_owned()");
+            } else if let crate::types::Type::Ref { inner, .. } = &s
+                && matches!(inner.as_ref(), crate::types::Type::Str)
+            {
+                this.write("(*");
+                this.emit_expr(expr);
+                this.write(").to_owned()");
+            } else {
+                this.write("(");
+                this.emit_expr(expr);
+                this.write(").to_owned()");
+            }
+        };
+        let emit_sx_ref = |this: &mut Self, expr: &TypedExpr| {
+            if matches!(expr.ty.strip_lifetimes(), crate::types::Type::Ref { .. }) {
+                this.emit_expr(expr);
+            } else {
+                this.write("&");
+                this.emit_expr(expr);
+            }
+        };
+        match op {
+            S::Sym => {
+                self.write("crate::LustSExpr::Sym(");
+                emit_str_owned(self, &args[0]);
+                self.write(")");
+            }
+            S::Str => {
+                self.write("crate::LustSExpr::Str(");
+                emit_str_owned(self, &args[0]);
+                self.write(")");
+            }
+            S::Int => {
+                self.write("crate::LustSExpr::Int(");
+                self.emit_expr(&args[0]);
+                self.write(")");
+            }
+            S::Float => {
+                self.write("crate::LustSExpr::Float(");
+                self.emit_expr(&args[0]);
+                self.write(")");
+            }
+            S::Bool => {
+                self.write("crate::LustSExpr::Bool(");
+                self.emit_expr(&args[0]);
+                self.write(")");
+            }
+            S::Char => {
+                self.write("crate::LustSExpr::Char(");
+                self.emit_expr(&args[0]);
+                self.write(")");
+            }
+            S::List => {
+                self.write("crate::LustSExpr::List(");
+                self.emit_expr(&args[0]);
+                self.write(")");
+            }
+            S::ToString => {
+                self.write("crate::LustSExpr::to_string(");
+                emit_sx_ref(self, &args[0]);
+                self.write(")");
+            }
+            S::Tag => {
+                self.write("crate::LustSExpr::tag(");
+                emit_sx_ref(self, &args[0]);
+                self.write(")");
+            }
+            S::Items => {
+                self.write("crate::LustSExpr::items(");
+                emit_sx_ref(self, &args[0]);
+                self.write(")");
+            }
         }
     }
 

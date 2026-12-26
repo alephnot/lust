@@ -11604,3 +11604,119 @@ fn lust_lsp_serves_diagnostics_hover_definition_refs_symbols_rename_and_fmt() {
     let status = child.wait().unwrap();
     assert!(status.success(), "lsp exit status: {status}");
 }
+
+#[test]
+fn value_level_quote_quasiquote_and_sexpr_builders() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("sexpr_demo.lust");
+    write(
+        &source,
+        r#"(defn make-adder-form ((name str) (k i64)) sexpr
+  (let ((sym sexpr (sexpr-sym name))
+        (val sexpr (sexpr-int k))
+        (extra (vec sexpr) (vector sexpr (sexpr-int 1) (sexpr-int 2))))
+    (quasiquote (defn (unquote sym) ((x i64)) i64 (+ x (unquote val) (unquote-splicing extra))))))
+
+(defn main () unit
+  (let ((q sexpr (quote (hello 42 3.5 true 'z' "ok" (nested sym)))))
+    (assert (= (sexpr-tag q) "list"))
+    (assert (= (sexpr-to-string q) "(hello 42 3.5 true 'z' \"ok\" (nested sym))"))
+    (match (sexpr-items q)
+      ((Some xs)
+        (assert (= (len xs) 7))
+        (assert (= (sexpr-tag (at-ref xs 0)) "sym"))
+        (assert (= (sexpr-tag (at-ref xs 1)) "int"))
+        (assert (= (sexpr-tag (at-ref xs 2)) "float"))
+        (assert (= (sexpr-tag (at-ref xs 3)) "bool"))
+        (assert (= (sexpr-tag (at-ref xs 4)) "char"))
+        (assert (= (sexpr-tag (at-ref xs 5)) "str"))
+        (assert (= (sexpr-tag (at-ref xs 6)) "list")))
+      ((None) (assert false))))
+  (assert (= (sexpr-to-string (quote foo)) "foo"))
+  (assert (= (sexpr-to-string (make-adder-form "add-ten" 10))
+             "(defn add-ten ((x i64)) i64 (+ x 10 1 2))"))
+  ;; Nested quasiquote leaves inner unquote intact until inner layer evaluates
+  (let ((x sexpr (sexpr-int 9)))
+    (assert (= (sexpr-to-string (quasiquote (outer (quasiquote (inner (unquote y))) (unquote x))))
+               "(outer (quasiquote (inner (unquote y))) 9)")))
+  ;; Explicit list builder + ref unquote (non-consuming)
+  (let ((a sexpr (sexpr-sym "alpha")))
+    (assert (= (sexpr-to-string (quasiquote ((unquote (ref a)) (unquote a))))
+               "(alpha alpha)")))
+  (assert (= (sexpr-to-string (sexpr-list (vector sexpr (sexpr-bool true) (sexpr-float 1.25) (sexpr-str "hi") (sexpr-char 'x'))))
+             "(true 1.25 \"hi\" 'x')"))
+  ;; Works inside letrec capture
+  (let ((tag sexpr (sexpr-sym "wrapped")))
+    (letrec ((wrap ((v sexpr)) sexpr
+               (quasiquote ((unquote (ref tag)) (unquote v)))))
+      (assert (= (sexpr-to-string (wrap (sexpr-int 7))) "(wrapped 7)"))))
+  (println "sexpr-ok"))
+"#,
+    );
+    let output = run_lust(&["run", source.to_str().unwrap(), "--json"], temp.path());
+    let json = json_stdout(&output);
+    assert!(
+        output.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(json["exitCode"], 0, "stderr: {}", json["stderr"]);
+    assert_eq!(json["stdout"], "sexpr-ok\n");
+    assert!(
+        json["diagnostics"].as_array().unwrap().is_empty(),
+        "unexpected diagnostics: {}",
+        json["diagnostics"]
+    );
+
+    // Zero bloat: plain programs emit no LustSExpr enum
+    let plain = temp.path().join("plain_sx.lust");
+    write(&plain, "(defn main () unit (println \"hi\"))\n");
+    let emitted = run_lust(&["emit", plain.to_str().unwrap()], temp.path());
+    assert!(emitted.status.success());
+    assert!(!String::from_utf8_lossy(&emitted.stdout).contains("LustSExpr"));
+
+    // Diagnostics
+    let check_code = |name: &str, src: &str, expected: &str| {
+        let p = temp.path().join(name);
+        write(&p, src);
+        let out = run_lust(&["check", p.to_str().unwrap(), "--json"], temp.path());
+        assert!(!out.status.success(), "expected failure for {name}");
+        let j = json_stdout(&out);
+        let codes: Vec<&str> = j["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|d| d["code"].as_str())
+            .collect();
+        assert!(
+            codes.contains(&expected),
+            "expected {expected} for {name}, got {codes:?}: {j}"
+        );
+    };
+    check_code(
+        "bare_unquote.lust",
+        "(defn main () unit (let ((s sexpr (unquote (sexpr-int 1)))) pass))",
+        "LST4005",
+    );
+    check_code(
+        "unquote_non_sexpr.lust",
+        "(defn main () unit (let ((s sexpr (quasiquote (a (unquote 42))))) pass))",
+        "LST3004",
+    );
+    check_code(
+        "splice_non_vec.lust",
+        "(defn main () unit (let ((s sexpr (quasiquote (a (unquote-splicing (sexpr-int 1)))))) pass))",
+        "LST3004",
+    );
+    check_code(
+        "top_splice.lust",
+        "(defn main () unit (let ((s sexpr (quasiquote (unquote-splicing (vector sexpr))))) pass))",
+        "LST3003",
+    );
+    check_code(
+        "shadow_quote.lust",
+        "(defmacro quote (x) (quasiquote (unquote x))) (defn main () unit pass)",
+        "LST4006",
+    );
+}
