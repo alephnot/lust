@@ -406,6 +406,38 @@ pub enum BuiltinOp {
     /// `(remove-file path)` — `(Result unit string)`, mirroring
     /// fs::remove_file: files and symlinks only, never directories.
     RemoveFile,
+    /// `(open-reader path)` — `(Result reader string)`; a buffered reader
+    /// over the file, move-only and closed by dropping (RAII).
+    OpenReader,
+    /// `(open-writer path)` — `(Result writer string)`; a buffered writer
+    /// creating or truncating the file, mirroring File::create.
+    OpenWriter,
+    /// `(open-appender path)` — `(Result writer string)`; append mode,
+    /// creating the file when missing — the shell `>>` shape.
+    OpenAppender,
+    /// `(stdin-reader)` — the process's standard input as a reader, the
+    /// same opaque type as file readers because both are BufRead + Send.
+    StdinReader,
+}
+
+/// How a stream mutation form accesses its handle, for the shared
+/// place-discipline checking of read-line!/write-string! and friends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StreamOp {
+    /// `(read-line! reader)` — `(Result (Maybe string) string)`; Some line
+    /// without the newline, None at end of input.
+    ReadLine,
+    /// `(read-rest! reader)` — `(Result string string)`; everything
+    /// remaining, the streaming counterpart of read-file's slurp.
+    ReadRest,
+    /// `(write-string! writer s)` — `(Result unit string)`.
+    WriteString,
+    /// `(write-line! writer s)` — `(Result unit string)`; the string plus
+    /// exactly one newline, like println's discipline.
+    WriteLine,
+    /// `(flush! writer)` — `(Result unit string)`; the error-checked flush,
+    /// since dropping only flushes best-effort.
+    Flush,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -522,6 +554,16 @@ pub enum TypedExprKind {
     /// empty, mirroring `at` out-of-bounds semantics.
     Pop {
         vector: Box<TypedExpr>,
+    },
+    /// A streaming I/O mutation on a reader or writer handle place. The
+    /// handle is a place in the `push!` discipline — mutating the stream
+    /// position or buffer is operand mutation, hence the bangs.
+    Stream {
+        op: StreamOp,
+        handle: Box<TypedExpr>,
+        /// The string operand of write-string!/write-line!, absent for the
+        /// reader forms and flush!.
+        operand: Option<Box<TypedExpr>>,
     },
     /// A standard-library operation with no user-level equivalent: string
     /// manipulation or file/process I/O. These operations cannot be
@@ -710,6 +752,8 @@ pub enum TypedExprKind {
     },
     Print {
         newline: bool,
+        /// stderr for eprint/eprintln; stdout otherwise.
+        stderr: bool,
         expr: Box<TypedExpr>,
     },
     Assert(Box<TypedExpr>),

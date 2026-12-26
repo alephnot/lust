@@ -11,6 +11,26 @@ fn run_lust(args: &[&str], cwd: &Path) -> Output {
         .expect("lust executable runs")
 }
 
+fn run_lust_with_stdin(args: &[&str], cwd: &Path, stdin_text: &str) -> Output {
+    use std::io::Write;
+    use std::process::Stdio;
+    let mut child = Command::new(env!("CARGO_BIN_EXE_lust"))
+        .args(args)
+        .current_dir(cwd)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("lust executable spawns");
+    child
+        .stdin
+        .as_mut()
+        .expect("stdin is piped")
+        .write_all(stdin_text.as_bytes())
+        .expect("stdin writes");
+    child.wait_with_output().expect("lust executable runs")
+}
+
 fn write(path: &Path, text: &str) {
     fs::write(path, text).expect("test source writes");
 }
@@ -5291,6 +5311,300 @@ fn threads_derive_lattice_and_cross_module_fanout() {
         "5
 "
     );
+}
+
+#[test]
+fn streaming_io_roundtrips_lines_and_composes_stdin() {
+    let temp = tempfile::tempdir().unwrap();
+    let input = temp.path().join("input.txt");
+    write(&input, "alpha\nbeta\ngamma\n");
+    let source = temp.path().join("stream.lust");
+    write(
+        &source,
+        r#"(defn copy-uppercase ((r reader) (w writer)) (Result unit string)
+  (let ((mut r reader r)
+        (mut w writer w))
+    (do
+      (let ((mut done bool false))
+        (while (not done)
+          (match (try (read-line! r))
+            ((Some line) (try (write-line! w (uppercase line))))
+            ((None) (set! done true)))))
+      (try (flush! w))
+      (Ok pass))))
+
+(defn run ((input-path string) (output-path string)) (Result unit string)
+  (let ((rdr reader (try (open-reader input-path)))
+        (wtr writer (try (open-writer output-path))))
+    (do
+      (try (copy-uppercase rdr wtr))
+      (println (try (read-file output-path)))
+      (Ok pass))))
+
+(defn main () unit
+  (match (run "INPUT_PATH" "OUTPUT_PATH")
+    ((Err e) (println e))
+    ((Ok x) pass)))
+"#
+        .replace("INPUT_PATH", input.to_str().unwrap())
+        .replace(
+            "OUTPUT_PATH",
+            temp.path().join("output.txt").to_str().unwrap(),
+        )
+        .as_str(),
+    );
+    let output = run_lust(&["run", source.to_str().unwrap(), "--json"], temp.path());
+    let json = json_stdout(&output);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(json["stdout"], "ALPHA\nBETA\nGAMMA\n\n");
+
+    // stdin composes through the same reader type — pipe processing.
+    let stdin_source = temp.path().join("stdin_test.lust");
+    write(
+        &stdin_source,
+        r#"(defn run () (Result unit string)
+  (let ((r reader (stdin-reader))
+        (mut r reader r))
+    (do
+      (match (try (read-line! r))
+        ((Some line) (println (fmt "first: {}" line)))
+        ((None) (println "empty")))
+      (println (fmt "rest: [{}]" (try (read-rest! r))))
+      (Ok pass))))
+
+(defn main () unit
+  (match (run)
+    ((Err e) (println e))
+    ((Ok x) pass)))
+"#,
+    );
+    let output = run_lust_with_stdin(
+        &["run", stdin_source.to_str().unwrap(), "--json"],
+        temp.path(),
+        "one\ntwo\n",
+    );
+    let json = json_stdout(&output);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(json["stdout"], "first: one\nrest: [two\n]\n");
+}
+
+#[test]
+fn streaming_io_error_paths_and_diagnostics_are_honest() {
+    let temp = tempfile::tempdir().unwrap();
+
+    // Invalid UTF-8 surfaces as an honest Err, not a panic or corruption.
+    let binary = temp.path().join("binary.txt");
+    std::fs::write(&binary, b"valid\n\xff\xfe bad\n").unwrap();
+    let source = temp.path().join("utf8.lust");
+    write(
+        &source,
+        r#"(defn run ((path string)) (Result unit string)
+  (let ((r reader (try (open-reader path)))
+        (mut r reader r))
+    (do
+      (match (try (read-line! r))
+        ((Some line) (println line))
+        ((None) pass))
+      (println (read-line! r))
+      (Ok pass))))
+
+(defn main () unit
+  (match (run "BINARY_PATH")
+    ((Err e) (println e))
+    ((Ok x) pass)))
+"#
+        .replace("BINARY_PATH", binary.to_str().unwrap())
+        .as_str(),
+    );
+    let output = run_lust(&["run", source.to_str().unwrap(), "--json"], temp.path());
+    let json = json_stdout(&output);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = json["stdout"].as_str().unwrap();
+    assert!(stdout.starts_with("valid\n"), "{}", stdout);
+    assert!(
+        stdout.contains("Err(\"read-line!: stream did not contain valid UTF-8\")"),
+        "{}",
+        stdout
+    );
+
+    // Opening a missing file carries operation, path, and OS error.
+    let missing = temp.path().join("missing_test.lust");
+    write(
+        &missing,
+        r#"(defn main () unit
+  (match (open-reader "/definitely-missing-dir/file.txt")
+    ((Err e) (println e))
+    ((Ok x) pass)))
+"#,
+    );
+    let output = run_lust(&["run", missing.to_str().unwrap(), "--json"], temp.path());
+    let json = json_stdout(&output);
+    assert!(
+        json["stdout"]
+            .as_str()
+            .unwrap()
+            .contains("open-reader '/definitely-missing-dir/file.txt':"),
+        "{:?}",
+        json["stdout"]
+    );
+
+    // Frontend validation: wrong handle types, immutable places, non-string
+    // write operands.
+    let bad = temp.path().join("bad_stream.lust");
+    write(
+        &bad,
+        r#"(defn main () unit
+  (let ((mut x i64 5))
+    (read-line! x)
+    (write-string! x "text")
+    (flush! x)))
+"#,
+    );
+    let output = run_lust(&["check", bad.to_str().unwrap(), "--json"], temp.path());
+    assert!(!output.status.success());
+    let json = json_stdout(&output);
+    let text = json["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|diagnostic| diagnostic["message"].as_str().unwrap().to_owned())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        text.contains("read-line! requires a reader place"),
+        "{}",
+        text
+    );
+    assert!(
+        text.contains("write-string! requires a writer place"),
+        "{}",
+        text
+    );
+    assert!(text.contains("flush! requires a writer place"), "{}", text);
+
+    // Shared references cannot mutate streams, mirroring vector discipline.
+    let shared = temp.path().join("shared_ref.lust");
+    write(
+        &shared,
+        r#"(defn try-read ((r (ref reader))) unit
+  (read-line! (deref r)))
+(defn main () unit pass)
+"#,
+    );
+    let output = run_lust(&["check", shared.to_str().unwrap(), "--json"], temp.path());
+    assert!(!output.status.success());
+    let json = json_stdout(&output);
+    let diagnostics = json["diagnostics"].as_array().unwrap();
+    assert!(
+        diagnostics.iter().any(|diagnostic| {
+            diagnostic["message"]
+                .as_str()
+                .unwrap()
+                .contains("shared reference")
+        }),
+        "{:?}",
+        diagnostics
+    );
+}
+
+#[test]
+fn streaming_io_handles_are_send_and_derive_blocked() {
+    let temp = tempfile::tempdir().unwrap();
+
+    // Readers cross thread boundaries: the trait objects are Send.
+    let input = temp.path().join("input.txt");
+    write(&input, "x\ny\nz\n");
+    let source = temp.path().join("threaded.lust");
+    write(
+        &source,
+        r#"(defn main () unit
+  (match (open-reader "INPUT_PATH")
+    ((Err e) (println e))
+    ((Ok rdr)
+      (let ((h (thread i64) (thread-spawn (fn move ()
+        (let ((mut r reader rdr)
+              (mut count i64 0)
+              (mut done bool false))
+          (do
+            (while (not done)
+              (match (read-line! r)
+                ((Err e) (set! done true))
+                ((Ok (None)) (set! done true))
+                ((Ok (Some line)) (set! count (+ count 1)))))
+            count))))))
+        (println (thread-join h))))))
+"#
+        .replace("INPUT_PATH", input.to_str().unwrap())
+        .as_str(),
+    );
+    let output = run_lust(&["run", source.to_str().unwrap(), "--json"], temp.path());
+    let json = json_stdout(&output);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(json["stdout"], "Ok(3)\n");
+
+    // Stream handles in structs drop the whole derive group, like threads.
+    let derives = temp.path().join("derive_io.lust");
+    write(
+        &derives,
+        r#"(defstruct Logger
+  (out writer))
+(defstruct Source
+  (input reader))
+(defn main () unit pass)
+"#,
+    );
+    let output = run_lust(&["emit", derives.to_str().unwrap()], temp.path());
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let emitted = String::from_utf8_lossy(&output.stdout);
+    for name in ["Logger", "Source"] {
+        let position = emitted
+            .find(&format!("pub(crate) struct {}", name))
+            .unwrap();
+        let before = &emitted[..position];
+        assert!(
+            !before.trim_end().ends_with(']'),
+            "{} must not derive anything: {}",
+            name,
+            emitted
+        );
+    }
+
+    // eprint/eprintln write to stderr, not stdout.
+    let eprint_source = temp.path().join("eprint_test.lust");
+    write(
+        &eprint_source,
+        r#"(defn main () unit
+  (println "out")
+  (eprintln "err"))
+"#,
+    );
+    let output = run_lust(
+        &["run", eprint_source.to_str().unwrap(), "--json"],
+        temp.path(),
+    );
+    let json = json_stdout(&output);
+    assert_eq!(json["stdout"], "out\n");
+    assert_eq!(json["stderr"], "err\n");
 }
 
 #[test]

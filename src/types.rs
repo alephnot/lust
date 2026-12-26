@@ -72,6 +72,15 @@ pub enum Type {
     /// ownership — never Clone — because joining consumes the handle and
     /// a thread's result can be claimed exactly once.
     Thread(Box<Type>),
+    /// A buffered input stream (`Box<dyn std::io::BufRead + Send>`) —
+    /// files and stdin compose in one move-only opaque type because both
+    /// satisfy the same trait object, and `Send` keeps readers mobile
+    /// across threads.
+    Reader,
+    /// A buffered output stream (`Box<dyn std::io::Write + Send>`). Like
+    /// readers, move-only and opaque; dropping flushes best-effort, so
+    /// `flush!` is the error-checked path.
+    Writer,
     /// A hash map (`std::collections::HashMap<K, V>`). Keys must satisfy
     /// `Eq + Hash` in the emitted Rust — floats never can, and user types
     /// derive both only when their contents admit them.
@@ -253,6 +262,8 @@ impl Type {
                 "std::thread::JoinHandle<{}>",
                 inner.rust_name_at_lifetime_depth(lifetime.clone(), depth)
             ),
+            Type::Reader => "Box<dyn std::io::BufRead + Send>".to_owned(),
+            Type::Writer => "Box<dyn std::io::Write + Send>".to_owned(),
             Type::HashMap(key, value) => format!(
                 "std::collections::HashMap<{}, {}>",
                 key.rust_name_at_lifetime_depth(lifetime.clone(), depth),
@@ -389,6 +400,8 @@ impl Type {
             Type::Arc(inner) => format!("(arc {})", inner.language_name()),
             Type::ArcMut(inner) => format!("(arc-mut {})", inner.language_name()),
             Type::Thread(inner) => format!("(thread {})", inner.language_name()),
+            Type::Reader => "reader".to_owned(),
+            Type::Writer => "writer".to_owned(),
             Type::HashMap(key, value) => format!(
                 "(hashmap {} {})",
                 key.language_name(),
@@ -747,6 +760,8 @@ pub fn parse_type_with_refs(expr: &Expr, refs: &mut Vec<TypeNameRef>) -> Result<
             "str" => Ok(Type::Str),
             "string" => Ok(Type::String),
             "never" => Ok(Type::Never),
+            "reader" => Ok(Type::Reader),
+            "writer" => Ok(Type::Writer),
             _ if is_type_reference_name(name) => {
                 refs.push(TypeNameRef {
                     name: name.clone(),

@@ -24,7 +24,7 @@ Grounded path from **`v0.1.0`** to a production-ready **`v1.0.0`**.
 - [x] `HashMap`/`HashSet` with `Hash` capability, derivation lattice, and ownership-shaped iteration
 - [x] Vector sorting: `cmp`/`sort!`/`sort-by!` with the prelude `Ordering` enum and honest float semantics
 - [x] env/time/path primitives: `env-var`, `unix-time-ms`/`mono-time-ms`/`sleep-ms`, textual `std::path` decomposition, `create-dir-all`/`remove-file`
-- [ ] Expanded stdlib: buffered streaming I/O
+- [x] Expanded stdlib: buffered streaming I/O (`reader`/`writer` handles, `open-reader`/`open-writer`/`open-appender`/`stdin-reader`, `read-line!`/`read-rest!`/`write-string!`/`write-line!`/`flush!`, `eprint`/`eprintln`)
 
 ## `v0.4.x` — Macro Hygiene & Diagnostics
 

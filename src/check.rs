@@ -850,12 +850,25 @@ impl Checker {
             Type::Thread(_) => {
                 // JoinHandle is unique ownership — never Clone or Copy —
                 // because joining consumes the handle and a thread's result
-                // can be claimed exactly once. No ordering, equality, or
-                // hashing exists for handles at all.
+                // can be claimed exactly once. No ordering, equality,
+                // hashing, or Display exists for handles at all; Debug is
+                // the one trait it does implement.
                 !matches!(
                     capability,
-                    "Clone" | "Copy" | "PartialEq" | "Eq" | "PartialOrd" | "Ord" | "Hash"
+                    "Clone"
+                        | "Copy"
+                        | "PartialEq"
+                        | "Eq"
+                        | "PartialOrd"
+                        | "Ord"
+                        | "Hash"
+                        | "Display"
                 )
+            }
+            Type::Reader | Type::Writer => {
+                // Stream handles are opaque move-only resources inside trait
+                // objects — no capability reaches through the erasure.
+                false
             }
             Type::HashMap(key, value) => {
                 if matches!(capability, "Copy" | "Display" | "Hash") {
@@ -2888,8 +2901,10 @@ impl Checker {
             "set-contains?" => self.check_map_contains(expression, args, env),
             "as" => self.check_cast(expression, args, env),
             "fmt" => self.check_format(expression, args, env),
-            "print" => self.check_print(expression, args, env, false),
-            "println" => self.check_print(expression, args, env, true),
+            "print" => self.check_print(expression, args, env, false, false),
+            "println" => self.check_print(expression, args, env, true, false),
+            "eprint" => self.check_print(expression, args, env, false, true),
+            "eprintln" => self.check_print(expression, args, env, true, true),
             "lines" | "split" | "split-whitespace" | "join" | "trim" | "replace" | "contains"
             | "slice" | "char-len" | "index-of" | "starts-with" | "ends-with" | "uppercase"
             | "lowercase" | "read-file" | "read-dir" | "run-program" | "zip" | "enumerate"
@@ -2897,7 +2912,12 @@ impl Checker {
             | "chars" | "digit?" | "alphabetic?" | "whitespace?" | "env-var" | "unix-time-ms"
             | "mono-time-ms" | "sleep-ms" | "path-join" | "path-parent" | "path-file-name"
             | "path-stem" | "path-extension" | "is-dir?" | "is-file?" | "create-dir-all"
-            | "remove-file" => self.check_builtin(expression, head, args, env),
+            | "remove-file" | "open-reader" | "open-writer" | "open-appender" | "stdin-reader" => {
+                self.check_builtin(expression, head, args, env)
+            }
+            "read-line!" | "read-rest!" | "write-string!" | "write-line!" | "flush!" => {
+                self.check_stream_op(expression, head, args, env)
+            }
             "assert" => self.check_assert(expression, args, env),
             "panic" => self.check_panic(expression, args, env),
             "sqrt" => self.check_sqrt(expression, args, env, expected),
@@ -7450,6 +7470,123 @@ impl Checker {
         }
     }
 
+    /// `(read-line! rdr)` / `(read-rest! rdr)` / `(write-string! wtr s)` /
+    /// `(write-line! wtr s)` / `(flush! wtr)` — streaming mutations in the
+    /// `push!` place discipline: the handle is an operand place because
+    /// advancing the stream position or filling the buffer is mutation.
+    fn check_stream_op(
+        &mut self,
+        expression: &Expr,
+        form: &str,
+        args: &[Expr],
+        env: &mut Env,
+    ) -> TypedExpr {
+        use crate::typed::StreamOp;
+        let op = match form {
+            "read-line!" => StreamOp::ReadLine,
+            "read-rest!" => StreamOp::ReadRest,
+            "write-string!" => StreamOp::WriteString,
+            "write-line!" => StreamOp::WriteLine,
+            "flush!" => StreamOp::Flush,
+            _ => unreachable!("dispatch guarantees a stream form"),
+        };
+        let takes_string = matches!(op, StreamOp::WriteString | StreamOp::WriteLine);
+        let arity = if takes_string { 2 } else { 1 };
+        if args.len() != arity {
+            return self.arity_error(expression, form, arity, args.len());
+        }
+        let Some(handle) = self.check_place(&args[0], env) else {
+            return TypedExpr::error(expression.span);
+        };
+        let wants_reader = matches!(op, StreamOp::ReadLine | StreamOp::ReadRest);
+        let expected_handle = if wants_reader { "reader" } else { "writer" };
+        let handle_matches = |ty: &Type| {
+            let base = match ty {
+                Type::Ref { inner, .. } => inner.as_ref(),
+                other => other,
+            };
+            if wants_reader {
+                matches!(base, Type::Reader)
+            } else {
+                matches!(base, Type::Writer)
+            }
+        };
+        if !matches!(handle.ty, Type::Error) && !handle_matches(&handle.ty) {
+            self.diagnostics.push(
+                Diagnostic::error(
+                    "LST3004",
+                    format!("{} requires a {} place", form, expected_handle),
+                    Some(args[0].span),
+                )
+                .actual(handle.ty.to_string()),
+            );
+            return TypedExpr::error(expression.span);
+        }
+        let mutable_access = match &handle.ty {
+            Type::Ref { mutable: true, .. } => true,
+            Type::Ref { mutable: false, .. } => {
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        "LST3005",
+                        format!(
+                            "cannot mutate a stream through a shared reference in {}",
+                            form
+                        ),
+                        Some(args[0].span),
+                    )
+                    .help("use mutref at the original call site when mutation is intentional"),
+                );
+                false
+            }
+            _ => self.validate_mutable_place(&handle, env),
+        };
+        if !mutable_access {
+            return TypedExpr::error(expression.span);
+        }
+        let operand = if takes_string {
+            let operand = self.check_expr(&args[1], env, None);
+            let base = match &operand.ty {
+                Type::Ref { inner, .. } => inner.as_ref(),
+                other => other,
+            };
+            if !matches!(operand.ty, Type::Error) && !matches!(base, Type::Str | Type::String) {
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        "LST3004",
+                        format!("{} requires a string operand", form),
+                        Some(args[1].span),
+                    )
+                    .actual(operand.ty.to_string()),
+                );
+            }
+            Some(Box::new(operand))
+        } else {
+            None
+        };
+        let ty = match op {
+            StreamOp::ReadLine => result_type(
+                Type::Generic {
+                    name: "Maybe".to_owned(),
+                    args: vec![Type::String],
+                },
+                Type::String,
+            ),
+            StreamOp::ReadRest => result_type(Type::String, Type::String),
+            StreamOp::WriteString | StreamOp::WriteLine | StreamOp::Flush => {
+                result_type(Type::Unit, Type::String)
+            }
+        };
+        TypedExpr {
+            kind: TypedExprKind::Stream {
+                op,
+                handle: Box::new(handle),
+                operand,
+            },
+            ty,
+            span: expression.span,
+        }
+    }
+
     fn check_rc_with(
         &mut self,
         expression: &Expr,
@@ -7695,6 +7832,10 @@ impl Checker {
             "is-file?" => (IsFile, 1),
             "create-dir-all" => (CreateDirAll, 1),
             "remove-file" => (RemoveFile, 1),
+            "open-reader" => (OpenReader, 1),
+            "open-writer" => (OpenWriter, 1),
+            "open-appender" => (OpenAppender, 1),
+            "stdin-reader" => (StdinReader, 0),
             _ => unreachable!("dispatch guarantees a builtin form"),
         };
         // slice and run-program accept an optional 3rd argument:
@@ -7963,6 +8104,9 @@ impl Checker {
             crate::typed::BuiltinOp::RunProgram => {
                 result_type(Type::Struct("ProcessOutput".to_owned()), Type::String)
             }
+            OpenReader => result_type(Type::Reader, Type::String),
+            OpenWriter | OpenAppender => result_type(Type::Writer, Type::String),
+            StdinReader => Type::Reader,
             Contains | StartsWith | EndsWith | FileExists | IntParses | Digit | Alphabetic
             | Whitespace => Type::Bool,
             ParseInt => result_type(Type::I64, Type::String),
@@ -8043,8 +8187,14 @@ impl Checker {
         args: &[Expr],
         env: &mut Env,
         newline: bool,
+        stderr: bool,
     ) -> TypedExpr {
-        let form = if newline { "println" } else { "print" };
+        let form = match (newline, stderr) {
+            (true, true) => "eprintln",
+            (false, true) => "eprint",
+            (true, false) => "println",
+            (false, false) => "print",
+        };
         if args.len() != 1 {
             return self.arity_error(expression, form, 1, args.len());
         }
@@ -8069,6 +8219,7 @@ impl Checker {
         TypedExpr {
             kind: TypedExprKind::Print {
                 newline,
+                stderr,
                 expr: Box::new(value),
             },
             ty: Type::Unit,
@@ -10369,6 +10520,14 @@ fn default_inference(expression: &mut TypedExpr) {
         }
         TypedExprKind::ThreadJoin(handle) => {
             default_inference(handle);
+        }
+        TypedExprKind::Stream {
+            handle, operand, ..
+        } => {
+            default_inference(handle);
+            if let Some(operand) = operand {
+                default_inference(operand);
+            }
         }
         TypedExprKind::Range { lo, hi } => {
             default_inference(lo);

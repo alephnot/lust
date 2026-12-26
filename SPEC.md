@@ -369,6 +369,36 @@ I/O failures are values rather than panics. Error payloads are owned strings car
 - `(args)` — command-line arguments as `(vec string)`, program name at index 0, mirroring Rust's `env::args`. `lust run file.lust -- arg ...` forwards trailing arguments to the program
 - `(exit code)` — terminate the process with an integer status
 
+### Streaming I/O: `reader` and `writer`
+
+Whole-file `read-file`/`write-file` slurp; the streaming half is two opaque move-only handle types. `reader` is a buffered input stream (`Box<dyn BufRead + Send>` in emission — one type because files and stdin both satisfy the trait object, and `Send` keeps handles mobile across threads), `writer` the buffered output counterpart. Both close by dropping (RAII) — there is no `close` form because there is nothing to leak.
+
+```lisp
+(defn copy-uppercase ((r reader) (w writer)) (Result unit string)
+  (let ((mut r reader r)
+        (mut w writer w))
+    (do
+      (let ((mut done bool false))
+        (while (not done)
+          (match (try (read-line! r))
+            ((Some line) (try (write-line! w (uppercase line))))
+            ((None) (set! done true)))))
+      (try (flush! w))
+      (Ok pass))))
+```
+
+- `(open-reader path)` → `(Result reader string)` — a buffered reader over the file.
+- `(open-writer path)` → `(Result writer string)` — create-or-truncate, mirroring `File::create`; `(open-appender path)` — append mode creating when missing, the shell `>>` shape.
+- `(stdin-reader)` → `reader` — the process's standard input in the same type, so pipe filters compose with file processing unchanged. (`Stdin` itself implements no `BufRead` — only the lifetime-bound lock does — so emission wraps it in a `BufReader` like every file.)
+- `(read-line! rdr)` → `(Result (Maybe string) string)` — `Some` line without the newline at the hit (stripping `
+` exactly like `std::io::Lines`), `None` at end of input. Invalid UTF-8 is an honest `Err`, never a panic and never lossy.
+- `(read-rest! rdr)` → `(Result string string)` — everything remaining, the streaming slurp.
+- `(write-string! wtr s)` / `(write-line! wtr s)` / `(flush! wtr)` → `(Result unit string)`. Dropping a writer flushes best-effort like Rust's own `BufWriter` — `flush!` is the error-checked path, and the last-write-then-flush pairing above is the idiom.
+- The bang forms mutate the handle in the `push!` place discipline: advancing the stream position is operand mutation, so the handle must be a mutable place or `(mutref reader)`/`(mutref writer)` parameter, and shared references are rejected with `LST3005`. Errors are nested-honest — `(Result (Maybe string) string)` composes with `try` exactly once, yielding the `Maybe` inside.
+- `(eprint s)` / `(eprintln s)` write to standard error, completing the print family; `lust run` forwards stdin to the program in both output modes, so pipelines compose identically under `--json`.
+
+Handles derive nothing — trait objects are not even `Debug` — so structs storing them drop the whole derive group, the same class as thread handles. Concrete-type honesty stays with rustc: printing a `reader`-carrying `Result` is the remapped missing-`Debug` error it should be.
+
 ### Paths, environment, and time
 
 Path manipulation is textual — it never touches the filesystem, so decomposition composes with the I/O forms above. Paths are plain strings; decomposition mirrors `std::path` exactly, including its edge cases (the parent of `/` is `None`, dotfiles have no extension and are their own stem). Components that are not valid Unicode yield `None` rather than lossy corruption, since such a path could never round-trip through Lust's UTF-8 strings.

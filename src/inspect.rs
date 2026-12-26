@@ -690,6 +690,14 @@ fn inspect_expr(
         TypedExprKind::ThreadJoin(handle) => {
             inspect_expr(handle, owner, file, scopes, inspection);
         }
+        TypedExprKind::Stream {
+            handle, operand, ..
+        } => {
+            inspect_expr(handle, owner, file, scopes, inspection);
+            if let Some(operand) = operand {
+                inspect_expr(operand, owner, file, scopes, inspection);
+            }
+        }
         TypedExprKind::Range { lo, hi } => {
             inspect_expr(lo, owner, file, scopes, inspection);
             inspect_expr(hi, owner, file, scopes, inspection);

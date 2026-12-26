@@ -194,7 +194,14 @@ pub fn run_command(
         return finish("run", file, &result, json_output, extra);
     }
     if json_output {
-        match Command::new(&binary).args(program_args).output() {
+        // stdin inherits exactly like the non-json path: a compiled program
+        // in a pipeline reads what the pipeline feeds regardless of output
+        // format — output() would otherwise null it silently.
+        match Command::new(&binary)
+            .args(program_args)
+            .stdin(std::process::Stdio::inherit())
+            .output()
+        {
             Ok(output) => {
                 extra.insert("exitCode".to_owned(), json!(output.status.code()));
                 extra.insert(
