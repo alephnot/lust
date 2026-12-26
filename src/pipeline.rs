@@ -121,14 +121,14 @@ pub fn compile_project_with_overlays(
     let mut checked = None;
     let mut rust = None;
     if !has_errors(&diagnostics) {
-        let inputs: Vec<crate::check::ModuleInput> = project
+        let inputs: Vec<crate::check::ModuleInput<'_>> = project
             .modules
             .iter()
             .map(|module| crate::check::ModuleInput {
                 name: module.name.clone(),
                 path: module.path.clone(),
                 imports: module.imports.clone(),
-                expressions: module.expressions.clone(),
+                expressions: &module.expressions,
             })
             .collect();
         let check_output = crate::check::check_modules(&inputs);

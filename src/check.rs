@@ -25,14 +25,14 @@ pub fn check_program(expressions: &[Expr]) -> CheckOutput {
 /// One module's expanded forms as checker input. The crate root must be at
 /// index 0; its definitions keep bare keys while every other module's
 /// definitions are keyed `module/name`.
-pub struct ModuleInput {
+pub struct ModuleInput<'a> {
     pub name: String,
     pub path: String,
     pub imports: Vec<String>,
-    pub expressions: Vec<Expr>,
+    pub expressions: &'a [Expr],
 }
 
-pub fn check_modules(modules: &[ModuleInput]) -> CheckOutput {
+pub fn check_modules(modules: &[ModuleInput<'_>]) -> CheckOutput {
     Checker::new().check_modules(modules)
 }
 
@@ -399,11 +399,11 @@ impl Checker {
             name: "main".to_owned(),
             path: String::new(),
             imports: Vec::new(),
-            expressions: expressions.to_vec(),
+            expressions,
         }])
     }
 
-    fn check_modules(mut self, modules: &[ModuleInput]) -> CheckOutput {
+    fn check_modules(mut self, modules: &[ModuleInput<'_>]) -> CheckOutput {
         let multi_file = modules.len() > 1;
         self.multi_file = multi_file;
         self.root_module = modules
@@ -432,7 +432,7 @@ impl Checker {
             self.current_imports = module.imports.clone();
             self.current_path = module.path.clone();
             self.current_type_params = Vec::new();
-            for expression in &module.expressions {
+            for expression in module.expressions {
                 match expression.head_symbol() {
                     Some("mod") | Some("defmacro") => {}
                     Some("deftrait") => {
@@ -593,7 +593,7 @@ impl Checker {
             self.current_module = module.name.clone();
             self.current_imports = module.imports.clone();
             self.current_path = module.path.clone();
-            for expression in &module.expressions {
+            for expression in module.expressions {
                 if expression.head_symbol() == Some("impl") {
                     self.validate_impl_form(expression);
                 }
