@@ -1,0 +1,35 @@
+# Lust Roadmap
+
+Grounded path from **`v0.1.0`** to a production-ready **`v1.0.0`**.
+
+## `v0.2.x` — Compiler & Tooling Foundation
+
+- [x] Content-hash check/build cache (including warning-bearing checks, ~7.9× warm speedup on 500 functions)
+- [x] Include `rustc --version` in backend cache key so toolchain upgrades invalidate stale stamps
+- [ ] GitHub Actions CI running `./verify` on push/PR and tagged release builds
+- [ ] Modularize `src/main.rs` into focused CLI/orchestration modules
+- [ ] Per-module emitted `.rs` files (`mod geometry;`) instead of a single monolithic `main.rs`
+- [ ] Subdirectory modules (`(mod foo/bar)`) and a minimal `lust.toml` manifest (dependencies, reproducible builds)
+- [ ] Closure return-type annotations on `(fn ...)` literals
+
+## `v0.3.x` — Language Expressiveness & Ownership
+
+- [ ] Explicit lifetimes / scoped borrow syntax (unblock reference-typed struct/enum fields, `LST2017`)
+- [ ] Mutable shared ownership (`RefCell` / `Arc` / `Mutex` equivalents)
+- [ ] Stored function-typed parameters (`defn` params entering storage via automatic boxing)
+- [ ] Trait completeness (associated types, default methods)
+- [ ] `Result` / `Maybe` bridge helpers (`ok-or`, `ok`) and `try` on `(Maybe T)`
+- [ ] Expanded stdlib: `HashMap`/`HashSet`, env/time/path primitives, threads, buffered streaming I/O
+
+## `v0.4.x` — Macro Hygiene & Diagnostics
+
+- [ ] Hygienic macros preventing accidental capture across module boundaries and nested expansions
+- [ ] Multi-span macro provenance stacks for recursive/nested macro diagnostics
+- [ ] More verified, behavior-preserving machine-applicable repairs in `lust fix`
+
+## `v1.0.0` — Production Readiness
+
+- [ ] Freeze `schemaVersion`, JSON/MCP protocol contract, and diagnostic code registry (`LST1xxx`–`LST8xxx`)
+- [ ] Documented Rust interop (calling arbitrary Cargo crates and exporting Lust libraries)
+- [ ] Hardened `run-program`, path handling, and reproducible build/cache guarantees
+- [ ] Real-world multi-file dogfood services/CLIs with CI benchmark regression tracking

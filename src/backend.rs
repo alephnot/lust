@@ -20,9 +20,22 @@ struct CachedCheckResult {
     diagnostics: Vec<Diagnostic>,
 }
 
+fn rustc_version() -> &'static str {
+    static VERSION: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    VERSION.get_or_init(|| {
+        Command::new("rustc")
+            .arg("--version")
+            .output()
+            .ok()
+            .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_owned())
+            .unwrap_or_default()
+    })
+}
+
 fn cache_key(rust_code: &str, is_build: bool, release: bool, library: bool) -> String {
     let mut hasher = Sha256::new();
     hasher.update(env!("CARGO_PKG_VERSION").as_bytes());
+    hasher.update(rustc_version().as_bytes());
     hasher.update([is_build as u8, release as u8, library as u8]);
     hasher.update(rust_code.as_bytes());
     let digest = hasher.finalize();
