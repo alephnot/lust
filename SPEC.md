@@ -1023,7 +1023,7 @@ Pass `--lib` to `lust build` or `lust emit`:
 
 `lust mcp` runs a Model Context Protocol server over the stdio binding: newline-delimited JSON-RPC 2.0, one message per line, no embedded newlines, nothing but protocol messages on stdout. Protocol version `2025-06-18`. EOF on stdin shuts the server down; the server is sequential.
 
-Tools: `check`, `inspect`, `expand`, `run`, `patch`, `fmt`, `guide`. Every tool returns the same versioned envelope as the corresponding CLI command, both as serialized text content and as `structuredContent`. Tool-level failures (compile errors, invalid patches) are reported inside results with `isError: true` — never as JSON-RPC protocol errors — so calling agents can read diagnostics and self-correct. The `patch` tool takes `operations` and `baseSha256` directly as arguments rather than a document file.
+Tools: `check`, `inspect`, `expand`, `emit`, `build`, `fix`, `run`, `patch`, `fmt`, `guide`. Every tool returns the same versioned envelope as the corresponding CLI command, both as serialized text content and as `structuredContent`. Tool-level failures (compile errors, invalid patches) are reported inside results with `isError: true` — never as JSON-RPC protocol errors — so calling agents can read diagnostics and self-correct. The `patch` tool takes `operations` and `baseSha256` directly as arguments rather than a document file.
 
 `run`/`build` artifacts are written under `target/lust` of the server's working directory, matching CLI behavior.
 

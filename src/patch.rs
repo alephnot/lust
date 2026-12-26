@@ -903,6 +903,7 @@ fn resolve_rename(
             | "field"
             | "enum-variant"
             | "trait-method"
+            | "trait-assoc-type"
     );
     if !renameable {
         diagnostics.push(
@@ -914,17 +915,19 @@ fn resolve_rename(
                     definition.kind
                 ),
             )
-            .help("rename supports functions, parameters, locals, match/for bindings, structs, enums, fields, enum variants, and trait methods"),
+            .help("rename supports functions, parameters, locals, match/for bindings, structs, enums, fields, enum variants, trait methods, and trait associated types"),
         );
         return;
     }
     let valid_name = match definition.kind {
-        "struct" | "enum" | "enum-variant" => crate::types::is_type_name(new_name),
+        "struct" | "enum" | "enum-variant" | "trait-assoc-type" => {
+            crate::types::is_type_name(new_name)
+        }
         _ => is_value_ident(new_name),
     };
     if !valid_name {
         let (what, hint) = match definition.kind {
-            "struct" | "enum" | "enum-variant" => (
+            "struct" | "enum" | "enum-variant" | "trait-assoc-type" => (
                 "type identifier",
                 "use ASCII UpperCamelCase names such as ParseTree or TokenKind",
             ),

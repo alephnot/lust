@@ -69,7 +69,11 @@ pub fn attach_backend_diagnostics(result: &mut CompileResult) {
 }
 
 pub fn verify_source_text(path: &Path, text: &str) -> Vec<Diagnostic> {
-    let mut result = compile_source(path.display().to_string(), text.to_owned());
+    let mut result = if path.exists() {
+        lust::pipeline::compile_project_path_with_overlay(path, Some((path, text)))
+    } else {
+        compile_source(path.display().to_string(), text.to_owned())
+    };
     attach_backend_diagnostics(&mut result);
     result.diagnostics
 }

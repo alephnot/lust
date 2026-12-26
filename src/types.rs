@@ -761,79 +761,15 @@ pub fn unify(left: &Type, right: &Type) -> Option<Type> {
         // but the value-level coercions above do not apply inside a
         // container — Vec<String> is not a supertype of Vec<&str>, so
         // widening there would miscompile.
-        (Type::Vec(left_inner), Type::Vec(right_inner)) => {
-            Some(Type::Vec(Box::new(unify_strict(left_inner, right_inner)?)))
-        }
-        (Type::Rc(left_inner), Type::Rc(right_inner)) => {
-            Some(Type::Rc(Box::new(unify_strict(left_inner, right_inner)?)))
-        }
-        (Type::RcMut(left_inner), Type::RcMut(right_inner)) => Some(Type::RcMut(Box::new(
-            unify_strict(left_inner, right_inner)?,
-        ))),
-        (Type::Arc(left_inner), Type::Arc(right_inner)) => {
-            Some(Type::Arc(Box::new(unify_strict(left_inner, right_inner)?)))
-        }
-        (Type::ArcMut(left_inner), Type::ArcMut(right_inner)) => Some(Type::ArcMut(Box::new(
-            unify_strict(left_inner, right_inner)?,
-        ))),
-        (Type::Thread(left_inner), Type::Thread(right_inner)) => Some(Type::Thread(Box::new(
-            unify_strict(left_inner, right_inner)?,
-        ))),
-        (Type::HashSet(left_inner), Type::HashSet(right_inner)) => Some(Type::HashSet(Box::new(
-            unify_strict(left_inner, right_inner)?,
-        ))),
-        (Type::Range(left_inner), Type::Range(right_inner)) => Some(Type::Range(Box::new(
-            unify_strict(left_inner, right_inner)?,
-        ))),
-        (Type::HashMap(left_key, left_value), Type::HashMap(right_key, right_value)) => {
-            Some(Type::HashMap(
-                Box::new(unify_strict(left_key, right_key)?),
-                Box::new(unify_strict(left_value, right_value)?),
-            ))
-        }
-        (
-            Type::Generic {
-                name: left_name,
-                args: left_args,
-            },
-            Type::Generic {
-                name: right_name,
-                args: right_args,
-            },
-        ) if left_name == right_name && left_args.len() == right_args.len() => {
-            let mut args = Vec::new();
-            for (left_arg, right_arg) in left_args.iter().zip(right_args) {
-                args.push(unify_strict(left_arg, right_arg)?);
-            }
-            Some(Type::Generic {
-                name: left_name.clone(),
-                args,
-            })
-        }
-        (
-            Type::Assoc {
-                base: left_base,
-                trait_key: left_trait,
-                name: left_name,
-            },
-            Type::Assoc {
-                base: right_base,
-                trait_key: right_trait,
-                name: right_name,
-            },
-        ) if left_trait == right_trait && left_name == right_name => Some(Type::Assoc {
-            base: Box::new(unify_strict(left_base, right_base)?),
-            trait_key: left_trait.clone(),
-            name: left_name.clone(),
-        }),
-        _ => None,
+        _ => unify_strict_composite(left, right),
     }
 }
 
 /// Strict structural join used inside composite containers: inference atoms
-/// (never, error, infer-int/float) resolve, but value-level coercions like
-/// str-to-string do not — container element types are invariant in Rust,
-/// so a coercion valid at the top level is unsound one level down.
+/// (never, error, infer-int/float) and lifetime wrappers resolve, but
+/// value-level coercions like str-to-string do not — container element types
+/// are invariant in Rust, so a coercion valid at the top level is unsound
+/// one level down.
 pub fn unify_strict(left: &Type, right: &Type) -> Option<Type> {
     if left == right {
         return Some(left.clone());
@@ -847,6 +783,42 @@ pub fn unify_strict(left: &Type, right: &Type) -> Option<Type> {
         (other, Type::InferFloat) if other.is_float() => Some(other.clone()),
         (Type::InferInt, Type::InferInt) => Some(Type::InferInt),
         (Type::InferFloat, Type::InferFloat) => Some(Type::InferFloat),
+        (Type::Lifetime { inner, .. }, other) => unify_strict(inner, other),
+        (other, Type::Lifetime { lifetime, inner }) => {
+            let joined = unify_strict(other, inner)?;
+            Some(Type::Lifetime {
+                lifetime: lifetime.clone(),
+                inner: Box::new(joined),
+            })
+        }
+        (
+            Type::LifetimeApp {
+                name: left_name,
+                args: left_args,
+                ..
+            },
+            Type::LifetimeApp {
+                name: right_name,
+                lifetimes: right_lifetimes,
+                args: right_args,
+            },
+        ) if left_name == right_name && left_args.len() == right_args.len() => {
+            let mut args = Vec::new();
+            for (left_arg, right_arg) in left_args.iter().zip(right_args) {
+                args.push(unify_strict(left_arg, right_arg)?);
+            }
+            Some(Type::LifetimeApp {
+                name: right_name.clone(),
+                lifetimes: right_lifetimes.clone(),
+                args,
+            })
+        }
+        (left, right) => unify_strict_composite(left, right),
+    }
+}
+
+fn unify_strict_composite(left: &Type, right: &Type) -> Option<Type> {
+    match (left, right) {
         (Type::Vec(left_inner), Type::Vec(right_inner)) => {
             Some(Type::Vec(Box::new(unify_strict(left_inner, right_inner)?)))
         }

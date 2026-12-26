@@ -33,9 +33,17 @@ pub(crate) fn rustc_version() -> &'static str {
 }
 
 fn file_sha256(path: &Path) -> Option<String> {
-    let bytes = std::fs::read(path).ok()?;
+    use std::io::Read;
+    let mut file = std::fs::File::open(path).ok()?;
     let mut hasher = Sha256::new();
-    hasher.update(&bytes);
+    let mut buffer = [0u8; 65_536];
+    loop {
+        let count = file.read(&mut buffer).ok()?;
+        if count == 0 {
+            break;
+        }
+        hasher.update(&buffer[..count]);
+    }
     Some(
         hasher
             .finalize()
@@ -43,6 +51,35 @@ fn file_sha256(path: &Path) -> Option<String> {
             .map(|b| format!("{b:02x}"))
             .collect(),
     )
+}
+
+const MAX_CACHE_ENTRIES: usize = 256;
+
+fn prune_cache(cache_dir: &Path, max_entries: usize) {
+    let Ok(read_dir) = std::fs::read_dir(cache_dir) else {
+        return;
+    };
+    let mut entries: Vec<(std::time::SystemTime, std::path::PathBuf)> = Vec::new();
+    for entry in read_dir.flatten() {
+        let path = entry.path();
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if name.starts_with(".tmp.") || !(name.ends_with(".ok") || name.ends_with(".bin")) {
+            continue;
+        }
+        let modified = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .unwrap_or(std::time::UNIX_EPOCH);
+        entries.push((modified, path));
+    }
+    if entries.len() <= max_entries {
+        return;
+    }
+    entries.sort_by_key(|(modified, _)| *modified);
+    let remove_count = entries.len() - max_entries;
+    for (_, path) in entries.into_iter().take(remove_count) {
+        let _ = std::fs::remove_file(path);
+    }
 }
 
 fn write_file_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
@@ -66,11 +103,22 @@ fn write_file_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     Ok(())
 }
 
+fn resolve_crate_name(output_binary: Option<&Path>, library: bool) -> String {
+    output_binary
+        .and_then(|p| p.file_stem())
+        .and_then(|s| s.to_str())
+        .map(|stem| stem.strip_prefix("lib").unwrap_or(stem))
+        .filter(|stem| library && !stem.is_empty())
+        .map(crate::ident::rust_value_ident)
+        .unwrap_or_else(|| "lust_program".to_owned())
+}
+
 fn cache_key(
     rust: &RustOutput,
     is_build: bool,
     release: bool,
     library: bool,
+    crate_name: &str,
     extern_crates: &[(String, std::path::PathBuf)],
 ) -> String {
     let mut hasher = Sha256::new();
@@ -78,6 +126,8 @@ fn cache_key(
     hasher.update(rustc_version().as_bytes());
     hasher.update((rust.edition.len() as u64).to_le_bytes());
     hasher.update(rust.edition.as_bytes());
+    hasher.update((crate_name.len() as u64).to_le_bytes());
+    hasher.update(crate_name.as_bytes());
     hasher.update([is_build as u8, release as u8, library as u8]);
     hasher.update((rust.code.len() as u64).to_le_bytes());
     hasher.update(rust.code.as_bytes());
@@ -132,11 +182,13 @@ pub fn rustc_check_or_build_with_externs(
     library: bool,
     extern_crates: &[(String, std::path::PathBuf)],
 ) -> std::io::Result<RustcResult> {
+    let crate_name = resolve_crate_name(output_binary, library);
     let key = cache_key(
         rust,
         output_binary.is_some(),
         release,
         library,
+        &crate_name,
         extern_crates,
     );
     let cache_dir = if let Ok(dir) = std::env::var("LUST_CACHE_DIR")
@@ -181,15 +233,7 @@ pub fn rustc_check_or_build_with_externs(
         .arg(format!("--edition={}", rust.edition))
         .arg("--error-format=json")
         .arg("--crate-name")
-        .arg(
-            output_binary
-                .and_then(|p| p.file_stem())
-                .and_then(|s| s.to_str())
-                .map(|stem| stem.strip_prefix("lib").unwrap_or(stem))
-                .filter(|stem| library && !stem.is_empty())
-                .map(crate::ident::rust_value_ident)
-                .unwrap_or_else(|| "lust_program".to_owned()),
-        );
+        .arg(&crate_name);
     for (name, path) in extern_crates {
         command
             .arg("--extern")
@@ -239,6 +283,7 @@ pub fn rustc_check_or_build_with_externs(
                 let _ = write_file_atomic(&cache_dir.join(format!("{}.ok", key)), &json);
             }
         }
+        prune_cache(&cache_dir, MAX_CACHE_ENTRIES);
     }
 
     Ok(result)
@@ -352,24 +397,23 @@ fn convert_diagnostic(
         }
     }
     for (index, child) in rustc.children.iter().enumerate() {
-        let edits = child
+        let matched: Vec<(String, Vec<TextEdit>)> = child
             .spans
             .iter()
             .filter(|span| span.is_primary)
             .filter(|span| span.suggestion_applicability.as_deref() == Some("MachineApplicable"))
-            .flat_map(|span| {
-                let Some(replacement) = span.suggested_replacement.clone() else {
-                    return Vec::new();
-                };
+            .filter_map(|span| {
+                let replacement = span.suggested_replacement.clone()?;
                 // Rust suggests `.clone()` as a postfix insertion, but that is
                 // not valid Lust surface syntax. Translate it into the
                 // explicit surface form `(clone expr)` using the source-map
                 // segment that contains the insertion point.
                 if replacement == ".clone()" && span.byte_start == span.byte_end {
-                    if let Some(expression_span) =
-                        rust.map_byte_in(&span.file_name, generated_path, span.byte_start)
-                    {
-                        return vec![
+                    let expression_span =
+                        rust.map_byte_in(&span.file_name, generated_path, span.byte_start)?;
+                    return Some((
+                        span.file_name.clone(),
+                        vec![
                             TextEdit {
                                 start: expression_span.start,
                                 end: expression_span.start,
@@ -380,16 +424,17 @@ fn convert_diagnostic(
                                 end: expression_span.end,
                                 replacement: ")".to_owned(),
                             },
-                        ];
-                    }
-                    return Vec::new();
+                        ],
+                    ));
                 }
-                if let Some((start, end)) = rust.map_edit_range_in(
+                let (start, end) = rust.map_edit_range_in(
                     &span.file_name,
                     generated_path,
                     span.byte_start,
                     span.byte_end,
-                ) {
+                )?;
+                Some((
+                    span.file_name.clone(),
                     vec![TextEdit {
                         start,
                         end,
@@ -399,13 +444,16 @@ fn convert_diagnostic(
                             end,
                             replacement,
                         ),
-                    }]
-                } else {
-                    Vec::new()
-                }
+                    }],
+                ))
             })
-            .collect::<Vec<_>>();
-        if !edits.is_empty() {
+            .collect();
+        let edit_file = matched.first().map(|(file_name, _)| file_name.clone());
+        let mut final_edits: Vec<TextEdit> = matched
+            .into_iter()
+            .flat_map(|(_, span_edits)| span_edits)
+            .collect();
+        if !final_edits.is_empty() {
             // Backend suggestions are syntactically exact after remapping, but
             // ownership-related repairs such as `.clone()` can have real cost
             // and semantic implications and stay manual-review even when rustc
@@ -413,12 +461,14 @@ fn convert_diagnostic(
             // (prefixing an unused binding with `_`, removing a redundant `mut`)
             // are behavior-preserving and verified by re-running the compiler.
             let backend_code = rustc.code.as_ref().map(|code| code.code.as_str());
-            let mut final_edits = edits;
+            let matched_source = edit_file
+                .as_deref()
+                .map(|file_name| rust.source_text_for_file(file_name, generated_path))
+                .unwrap_or(rust.source_text.as_str());
             let (id, safety) = if severity == Severity::Warning
                 && backend_code == Some("unused_variables")
                 && final_edits.len() == 1
-                && rust
-                    .source_text_for_file(&child.spans[0].file_name, generated_path)
+                && matched_source
                     .get(final_edits[0].start..final_edits[0].end)
                     .is_some_and(|original| final_edits[0].replacement == format!("_{original}"))
             {
@@ -430,9 +480,7 @@ fn convert_diagnostic(
                 && backend_code == Some("unused_mut")
                 && final_edits.len() == 1
                 && final_edits[0].replacement.is_empty()
-                && let Some(original) = rust
-                    .source_text_for_file(&child.spans[0].file_name, generated_path)
-                    .get(final_edits[0].start..final_edits[0].end)
+                && let Some(original) = matched_source.get(final_edits[0].start..final_edits[0].end)
                 && let Some(mut_offset) = original.find("mut")
                 && original[mut_offset..]
                     .trim_start_matches("mut")

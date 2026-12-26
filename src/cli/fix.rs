@@ -1,21 +1,19 @@
 use super::driver::verify_source_text;
-use super::output::{
-    exit_for, io_diagnostic, print_command_json, print_human_diagnostics, read_source,
-};
+use super::output::{exit_for, io_diagnostic, print_human_diagnostics, read_source};
 use lust::diagnostic::{Diagnostic, FixSafety, Severity, TextEdit};
 use lust::parser::parse_source;
-use serde_json::{Map, json};
+use lust::source::SourceFile;
+use serde_json::{Map, Value, json};
 use std::fs;
 use std::path::Path;
 use std::process::ExitCode;
 
-pub fn fix_command(
+pub fn fix_execute(
     file: &Path,
     dry_run: bool,
     apply_reviewed: bool,
     fix_id: Option<&str>,
-    json_output: bool,
-) -> ExitCode {
+) -> (Value, bool, SourceFile, Vec<Diagnostic>, usize) {
     let (source, diagnostics) = match read_source(file) {
         Ok(source) => {
             let parsed = parse_source(&source);
@@ -150,8 +148,25 @@ pub fn fix_command(
         && !output_diagnostics.iter().any(|diagnostic| {
             matches!(diagnostic.code.as_str(), "LST7001" | "LST7002" | "LST0001")
         });
+    let envelope =
+        super::output::command_json_value("fix", file, &source, &output_diagnostics, ok, extra);
+    (envelope, ok, source, output_diagnostics, applied)
+}
+
+pub fn fix_command(
+    file: &Path,
+    dry_run: bool,
+    apply_reviewed: bool,
+    fix_id: Option<&str>,
+    json_output: bool,
+) -> ExitCode {
+    let (envelope, ok, source, output_diagnostics, applied) =
+        fix_execute(file, dry_run, apply_reviewed, fix_id);
     if json_output {
-        print_command_json("fix", file, &source, &output_diagnostics, ok, extra);
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&envelope).expect("json serializes")
+        );
     } else {
         print_human_diagnostics(&source, &output_diagnostics);
         if applied > 0 {

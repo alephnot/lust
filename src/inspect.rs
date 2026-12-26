@@ -288,6 +288,17 @@ pub fn inspect_program(program: &CheckedProgram) -> Inspection {
 
     for impl_def in &program.impls {
         let impl_id = format!("impl/{}/{}", impl_def.trait_name, impl_def.type_name);
+        for assoc in &impl_def.assoc_types {
+            inspection.references.push(ReferenceInfo {
+                kind: "impl-assoc-type",
+                name: assoc.name.clone(),
+                target: Some(format!("trait/{}/type/{}", impl_def.trait_name, assoc.name)),
+                owner: impl_id.clone(),
+                ty: assoc.ty.to_string(),
+                span: assoc.name_span,
+                file: file_of(&impl_def.module),
+            });
+        }
         for method in &impl_def.methods {
             let method_id = format!("{}/{}", impl_id, method.name);
             inspection.definitions.push(DefinitionInfo {

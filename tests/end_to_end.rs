@@ -2629,6 +2629,204 @@ fn user_traits_cross_module_dispatch() {
 }
 
 #[test]
+fn audit_fixes_cover_lifetimes_macros_fix_assoc_and_mcp() {
+    let temp = tempfile::tempdir().unwrap();
+
+    // 1. match on explicitly-lifetime-annotated (str 'a) and (ref 'a Borrowed).
+    let match_lt = temp.path().join("match_lt.lust");
+    write(
+        &match_lt,
+        r#"(defenum (Borrowed 'a)
+  (Text (str 'a))
+  (Num (ref 'a i64)))
+
+(defn classify ('a) ((s (str 'a)) (b (ref 'a (Borrowed 'a)))) i64
+  (let ((a i64 (match s ("hi" 10) (_ 0)))
+        (c i64 (match b ((Text t) (as (len (deref t)) i64)) ((Num n) (deref (deref n))))))
+    (+ a c)))
+
+(defn main () unit
+  (let ((n i64 32)
+        (b (Borrowed '_) (make (Borrowed '_) (Num (ref n)))))
+    (println (classify "hi" (ref b)))))
+"#,
+    );
+    let out = run_lust(&["run", match_lt.to_str().unwrap(), "--json"], temp.path());
+    let json = json_stdout(&out);
+    assert!(out.status.success(), "{json}");
+    assert_eq!(json["stdout"], "42\n");
+
+    // 2. Ambiguous associated-type diagnostic argument order is corrected.
+    let ambig = temp.path().join("ambig.lust");
+    write(
+        &ambig,
+        r#"(deftrait A (type Item) (ga ((x (ref Self))) (assoc Self Item)))
+(deftrait B (type Item) (gb ((x (ref Self))) (assoc Self Item)))
+(defn f ((T A B)) ((x (ref T))) (assoc T Item) (ga x))
+(defn main () unit pass)
+"#,
+    );
+    let out = run_lust(&["check", ambig.to_str().unwrap(), "--json"], temp.path());
+    assert!(!out.status.success());
+    let json = json_stdout(&out);
+    let diags = json["diagnostics"].as_array().unwrap();
+    assert!(
+        diags.iter().any(|d| d["code"] == "LST2043"
+            && d["message"]
+                .as_str()
+                .unwrap_or("")
+                .contains("ambiguous associated type 'Item' on type parameter 'T'")),
+        "{diags:?}"
+    );
+
+    // 3. Invalid impl associated type is caught in the frontend (LST2011).
+    let bad_assoc_impl = temp.path().join("bad_assoc_impl.lust");
+    write(
+        &bad_assoc_impl,
+        r#"(deftrait Holder (type Item) (get-item ((x (ref Self))) (assoc Self Item)))
+(defstruct Boxed (v i64))
+(impl Holder for Boxed
+  (type Item NonExistent)
+  (get-item ((x (ref Boxed))) NonExistent (field (deref x) v)))
+(defn main () unit pass)
+"#,
+    );
+    let out = run_lust(
+        &[
+            "check",
+            bad_assoc_impl.to_str().unwrap(),
+            "--frontend-only",
+            "--json",
+        ],
+        temp.path(),
+    );
+    assert!(!out.status.success());
+    let json = json_stdout(&out);
+    assert!(
+        json["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["code"] == "LST2011"),
+        "{json}"
+    );
+
+    // 4. is_reserved_form blocks shadowing newer core/language forms.
+    let shadow = temp.path().join("shadow.lust");
+    write(
+        &shadow,
+        r#"(defmacro deftrait (x) (quasiquote (unquote x)))
+(defmacro try (x) (quasiquote (unquote x)))
+(defmacro thread-spawn (x) (quasiquote (unquote x)))
+(defn main () unit pass)
+"#,
+    );
+    let out = run_lust(&["check", shadow.to_str().unwrap(), "--json"], temp.path());
+    assert!(!out.status.success());
+    let json = json_stdout(&out);
+    let lst4006_count = json["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|d| d["code"] == "LST4006")
+        .count();
+    assert_eq!(lst4006_count, 3, "{json}");
+
+    // 5. lust fix works on multi-file projects (resolves imports during verification).
+    let proj = temp.path().join("fixproj");
+    std::fs::create_dir_all(&proj).unwrap();
+    write(
+        &proj.join("helper.lust"),
+        "(defn pub inc ((n i64)) i64 (+ n 1))\n",
+    );
+    let main_path = proj.join("main.lust");
+    write(
+        &main_path,
+        "(mod helper)\n(defn main () unit\n  (let ((x i64 (helper/inc 1)))\n    (set! x 5)\n    (println x)))\n",
+    );
+    let fix_out = run_lust(&["fix", main_path.to_str().unwrap(), "--json"], temp.path());
+    let fix_json = json_stdout(&fix_out);
+    assert!(fix_out.status.success(), "{fix_json}");
+    assert_eq!(fix_json["verificationOk"], true);
+    assert!(
+        std::fs::read_to_string(&main_path)
+            .unwrap()
+            .contains("(mut x i64 (helper/inc 1))")
+    );
+
+    // 6. inspect records impl-assoc-type reference targeting trait assoc type.
+    let assoc_ref = temp.path().join("assoc_ref.lust");
+    write(
+        &assoc_ref,
+        r#"(deftrait Container (type Item) (item ((x (ref Self))) (assoc Self Item)))
+(defstruct IntBox (v i64))
+(impl Container for IntBox (type Item i64) (item ((x (ref IntBox))) i64 (field (deref x) v)))
+(defn main () unit pass)
+"#,
+    );
+    let inspect_out = run_lust(
+        &["inspect", assoc_ref.to_str().unwrap(), "--json"],
+        temp.path(),
+    );
+    let inspect_json = json_stdout(&inspect_out);
+    assert!(inspect_out.status.success(), "{inspect_json}");
+    assert!(
+        inspect_json["references"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["kind"] == "impl-assoc-type" && r["target"] == "trait/Container/type/Item"),
+        "{inspect_json}"
+    );
+
+    // 7. MCP exposes emit, build, and fix tools.
+    let mut child = Command::new(env!("CARGO_BIN_EXE_lust"))
+        .arg("mcp")
+        .current_dir(temp.path())
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let emit_target = temp.path().join("mcp_fix.lust");
+    write(&emit_target, "(defn main () unit\n  ())\n");
+    let session = format!(
+        "{}\n{{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{{\"name\":\"fix\",\"arguments\":{{\"path\":\"{}\",\"dryRun\":true}}}}}}\n{{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{{\"name\":\"emit\",\"arguments\":{{\"path\":\"{}\"}}}}}}\n",
+        r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#,
+        emit_target.display(),
+        match_lt.display(),
+    );
+    use std::io::Write as _;
+    child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(session.as_bytes())
+        .unwrap();
+    drop(child.stdin.take());
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success());
+    let responses: Vec<Value> = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let names: Vec<&str> = responses[0]["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    for expected in ["emit", "build", "fix"] {
+        assert!(names.contains(&expected), "missing {expected} in {names:?}");
+    }
+    assert_eq!(responses[1]["result"]["structuredContent"]["ok"], true);
+    assert_eq!(
+        responses[1]["result"]["structuredContent"]["repairedSource"],
+        "(defn main () unit\n  pass)\n"
+    );
+    assert_eq!(responses[2]["result"]["structuredContent"]["ok"], true);
+}
+
+#[test]
 fn frozen_protocol_contract_and_diagnostic_registry_hold() {
     let temp = tempfile::tempdir().unwrap();
     let guide_out = run_lust(&["guide", "--json"], temp.path());

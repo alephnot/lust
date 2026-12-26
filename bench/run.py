@@ -126,7 +126,9 @@ def compile_latency(lust, workdir):
         })
     return results
 
-def check_regressions(parity, latency, baseline_path, max_ratio, max_ratio_delta):
+def check_regressions(
+    parity, latency, baseline_path, max_ratio, max_ratio_delta, max_latency_delta_ms
+):
     failures = []
     for row in parity:
         if not row["outputsAgree"]:
@@ -144,6 +146,14 @@ def check_regressions(parity, latency, baseline_path, max_ratio, max_ratio_delta
                 if row["ratio"] > prev["ratio"] + max_ratio_delta:
                     failures.append(
                         f"{row['kernel']}: parity ratio regressed from {prev['ratio']:.3f} to {row['ratio']:.3f} (allowed +{max_ratio_delta:.3f})"
+                    )
+        base_latency = {row["functions"]: row for row in baseline.get("compileLatency", [])}
+        for row in latency:
+            prev = base_latency.get(row["functions"])
+            if prev and prev.get("pipelineOverheadMs") is not None:
+                if row["pipelineOverheadMs"] > prev["pipelineOverheadMs"] + max_latency_delta_ms:
+                    failures.append(
+                        f"compile-latency({row['functions']}): pipeline overhead regressed from {prev['pipelineOverheadMs']:.1f}ms to {row['pipelineOverheadMs']:.1f}ms (allowed +{max_latency_delta_ms:.1f}ms)"
                     )
     return failures
 
@@ -171,6 +181,12 @@ def main():
         type=float,
         default=0.75,
         help="maximum allowed parity ratio increase over bench/results.json in --check mode",
+    )
+    parser.add_argument(
+        "--max-latency-delta-ms",
+        type=float,
+        default=75.0,
+        help="maximum allowed compile-latency pipeline overhead increase (ms) over bench/results.json in --check mode",
     )
     args = parser.parse_args()
 
@@ -200,7 +216,12 @@ def main():
         }
         if args.check:
             failures = check_regressions(
-                parity, latency, baseline_path, args.max_ratio, args.max_ratio_delta
+                parity,
+                latency,
+                baseline_path,
+                args.max_ratio,
+                args.max_ratio_delta,
+                args.max_latency_delta_ms,
             )
             if len(parity) != len(list(KERNELS.glob("*.lust"))):
                 failures.append("one or more benchmark kernels failed to build")

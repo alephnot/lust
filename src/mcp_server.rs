@@ -9,7 +9,10 @@
 //! text content and as structuredContent, so MCP clients and shell-driving
 //! agents share one contract.
 
-use crate::cli::driver::{attach_backend_diagnostics, build_internal, compile_file};
+use crate::cli::driver::{
+    attach_backend_diagnostics, build_internal, build_internal_with_options, compile_file,
+};
+use crate::cli::fix::fix_execute;
 use crate::cli::output::command_json_value;
 use crate::cli::patch::patch_execute;
 use lust::diagnostic::{MCP_PROTOCOL_VERSION, Severity};
@@ -156,6 +159,46 @@ fn tool_definitions() -> Value {
             },
         },
         {
+            "name": "emit",
+            "description": "Emit generated Rust source for a Lust file or project (--lib exports pub items as pub Rust).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "path to the .lust source file or project directory" },
+                    "lib": { "type": "boolean", "description": "export pub Lust items as pub Rust items" }
+                },
+                "required": ["path"],
+            },
+        },
+        {
+            "name": "build",
+            "description": "Build a native binary or linkable Rust library (.rlib when lib=true) through rustc.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "path to the .lust source file or project directory" },
+                    "output": { "type": "string", "description": "optional output artifact path" },
+                    "release": { "type": "boolean", "description": "build with optimizations" },
+                    "lib": { "type": "boolean", "description": "build a linkable Rust .rlib exporting pub items" }
+                },
+                "required": ["path"],
+            },
+        },
+        {
+            "name": "fix",
+            "description": "Apply mechanical and behavior-preserving repairs (or a selected fixId / manual-review fixes) and verify the repaired source.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "path to the .lust source file" },
+                    "dryRun": { "type": "boolean", "description": "validate without writing; response includes repairedSource" },
+                    "applyReviewed": { "type": "boolean", "description": "also apply manual-review suggestions such as clone insertion" },
+                    "fixId": { "type": "string", "description": "apply only the specified fix id" }
+                },
+                "required": ["path"],
+            },
+        },
+        {
             "name": "run",
             "description": "Build and execute a Lust program in a temporary directory; returns exit code and captured stdout/stderr.",
             "inputSchema": {
@@ -233,6 +276,9 @@ fn call_tool(params: &Value) -> Result<Value, (i64, String)> {
         "check" => envelope_result(check_tool(arguments)),
         "inspect" => envelope_result(inspect_tool(arguments)),
         "expand" => envelope_result(expand_tool(arguments)),
+        "emit" => envelope_result(emit_tool(arguments)),
+        "build" => envelope_result(build_tool(arguments)),
+        "fix" => envelope_result(fix_tool(arguments)),
         "run" => envelope_result(run_tool(arguments)),
         "patch" => envelope_result(patch_tool(arguments)),
         "fmt" => envelope_result(fmt_tool(arguments)),
@@ -362,6 +408,105 @@ fn expand_tool(arguments: &Map<String, Value>) -> Result<(Value, bool), String> 
         command_json_value("expand", &file, &source, &diagnostics, ok, extra),
         ok,
     ))
+}
+
+fn emit_tool(arguments: &Map<String, Value>) -> Result<(Value, bool), String> {
+    let file = required_path(arguments).map_err(|(_, message)| message)?;
+    let library = bool_arg(arguments, "lib");
+    let mut result = compile_file(&file);
+    if library
+        && !result.has_errors()
+        && let Some(checked) = &result.checked
+    {
+        let module_sources: std::collections::HashMap<String, String> = result
+            .files
+            .iter()
+            .map(|(path, source)| (path.clone(), source.text.clone()))
+            .collect();
+        let mut emitted = lust::codegen::emit_rust_with_options(
+            &checked.program,
+            &result.source.text,
+            &module_sources,
+            true,
+        );
+        if let Some(manifest) = &result.manifest {
+            emitted.edition = manifest.build.edition.clone();
+        }
+        result.rust = Some(emitted);
+    }
+    let ok = !result.has_errors();
+    let mut extra = Map::new();
+    extra.insert("library".to_owned(), json!(library));
+    if ok && let Some(rust) = &result.rust {
+        extra.insert("rust".to_owned(), json!(rust.code));
+        if !rust.modules.is_empty() {
+            extra.insert(
+                "modules".to_owned(),
+                json!(
+                    rust.modules
+                        .iter()
+                        .map(|module| json!({
+                            "name": module.name,
+                            "file": module.file_name,
+                            "code": module.code,
+                        }))
+                        .collect::<Vec<_>>()
+                ),
+            );
+        }
+    }
+    Ok((
+        command_json_value(
+            "emit",
+            &file,
+            &result.source,
+            &result.diagnostics,
+            ok,
+            extra,
+        ),
+        ok,
+    ))
+}
+
+fn build_tool(arguments: &Map<String, Value>) -> Result<(Value, bool), String> {
+    let file = required_path(arguments).map_err(|(_, message)| message)?;
+    let output = arguments
+        .get("output")
+        .and_then(Value::as_str)
+        .map(PathBuf::from);
+    let release = bool_arg(arguments, "release");
+    let library = bool_arg(arguments, "lib");
+    let (result, binary, generated) =
+        build_internal_with_options(&file, output.as_deref(), release, library);
+    let ok = !result.has_errors();
+    let mut extra = Map::new();
+    extra.insert("binary".to_owned(), json!(binary.display().to_string()));
+    extra.insert(
+        "generatedRust".to_owned(),
+        json!(generated.display().to_string()),
+    );
+    extra.insert("release".to_owned(), json!(release));
+    extra.insert("library".to_owned(), json!(library));
+    Ok((
+        command_json_value(
+            "build",
+            &file,
+            &result.source,
+            &result.diagnostics,
+            ok,
+            extra,
+        ),
+        ok,
+    ))
+}
+
+fn fix_tool(arguments: &Map<String, Value>) -> Result<(Value, bool), String> {
+    let file = required_path(arguments).map_err(|(_, message)| message)?;
+    let dry_run = bool_arg(arguments, "dryRun");
+    let apply_reviewed = bool_arg(arguments, "applyReviewed");
+    let fix_id = arguments.get("fixId").and_then(Value::as_str);
+    let (envelope, ok, _, _, _) = fix_execute(&file, dry_run, apply_reviewed, fix_id);
+    Ok((envelope, ok))
 }
 
 fn run_tool(arguments: &Map<String, Value>) -> Result<(Value, bool), String> {

@@ -1742,13 +1742,27 @@ impl Checker {
             self.functions.insert(fn_key, updated);
         }
 
-        // Normalize associated type values inside impls too (e.g. an impl
-        // whose associated type references another impl's associated type).
+        // Normalize associated type values inside impls using each entry's
+        // own span so nested/missing projection diagnostics point accurately.
+        let mut pending_spans: HashMap<(String, String, String), Span> = HashMap::new();
+        for pending in &self.pending_impls {
+            for assoc in &pending.assoc_types {
+                pending_spans.insert(
+                    (
+                        pending.trait_key.clone(),
+                        pending.type_key.clone(),
+                        assoc.name.clone(),
+                    ),
+                    assoc.type_span,
+                );
+            }
+        }
         let assoc_keys: Vec<(String, String, String)> =
             self.impl_assoc_types.keys().cloned().collect();
         for key in assoc_keys {
             if let Some(ty) = self.impl_assoc_types.get(&key).cloned() {
-                let resolved = self.resolve_assoc_type(&ty, Span::default());
+                let span = pending_spans.get(&key).copied().unwrap_or_default();
+                let resolved = self.resolve_assoc_type(&ty, span);
                 self.impl_assoc_types.insert(key, resolved);
             }
         }
@@ -1909,7 +1923,7 @@ impl Checker {
                                         "LST2043",
                                         format!(
                                             "ambiguous associated type '{}' on type parameter '{}': declared by {}",
-                                            param_name, name, many.join(", ")
+                                            name, param_name, many.join(", ")
                                         ),
                                         Some(span),
                                     )
@@ -3518,6 +3532,25 @@ impl Checker {
                 );
             }
             self.stamp_batch(&trait_def.module, &mut batch);
+            diagnostics.extend(batch);
+        }
+        for pending in &self.pending_impls {
+            let local_type_params: HashSet<String> = HashSet::new();
+            let mut batch = Vec::new();
+            for assoc in &pending.assoc_types {
+                validate_named_type_usage_in(
+                    &assoc.ty,
+                    assoc.type_span,
+                    &self.structs,
+                    &self.enums,
+                    &local_type_params,
+                    &mut batch,
+                    &pending.module,
+                    &self.module_imports(&pending.module),
+                    &self.root_module.clone(),
+                );
+            }
+            self.stamp_batch(&pending.module, &mut batch);
             diagnostics.extend(batch);
         }
         self.diagnostics.extend(diagnostics);
@@ -6883,7 +6916,10 @@ impl Checker {
                     | Type::InferFloat
             )
         }
-        let (scrutinee_pattern_type, match_reference_mutability) = match scrutinee.ty.clone() {
+        let (scrutinee_pattern_type, match_reference_mutability) = match scrutinee
+            .ty
+            .strip_lifetimes()
+        {
             ty if ty.named_parts().is_some() => (ty, None),
             ty if is_scalar_matchable(&ty) => (ty, None),
             Type::Ref { mutable, inner } if inner.named_parts().is_some() => {

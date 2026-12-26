@@ -504,13 +504,13 @@ mod tests {
                         if bytes[i] == b'"'
                             && &bytes[i + 1..i + 4] == b"LST"
                             && bytes[i + 4..i + 8].iter().all(u8::is_ascii_digit)
-                            && bytes[i + 8] == b'"'
+                            && !bytes[i + 8].is_ascii_alphanumeric()
                         {
                             let code = std::str::from_utf8(&bytes[i + 1..i + 8]).unwrap();
                             if !registry.contains(code) {
                                 missing.push(format!("{}: {}", path.display(), code));
                             }
-                            i += 9;
+                            i += 8;
                         } else {
                             i += 1;
                         }
