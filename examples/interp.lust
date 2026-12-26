@@ -1,0 +1,349 @@
+;; interp — a small lexically-scoped Lisp interpreter written in Lust.
+;;
+;; The fourth dogfood program: environments, first-class functions, and
+;; closures over the same s-expression frontend as sx.lust. The design is
+;; shaped deliberately by ownership rather than fighting it:
+;;
+;;   - globals thread through evaluation as a mutable environment, so
+;;     recursion needs no cyclic data: a closure looks its own name up in
+;;     the globals at call time rather than capturing itself
+;;   - lexical environments are immutable snapshots: capturing clones the
+;;     local env, applying a closure re-enters the captured copy with the
+;;     parameters bound. No reference counting exists in the language, so
+;;     sharing is impossible and copying is the honest cost
+;;   - builtins are named values rather than stored closures, because
+;;     stored closures are not Clone and lookup must clone values out
+;;
+;; Target-language semantics: define always extends the global environment
+;; (even inside a function body), parameters shadow outer bindings, and
+;; closures capture locals at creation time. Redefinition is visible to
+;; previously-created closures through the shared globals — the classic
+;; interactive top-level.
+(defenum Tok
+  (Open)
+  (Close)
+  (Atom string)
+  (Str string))
+
+;; the AST — the s-expression tree is the syntax tree, no lowering step
+(defenum Sx
+  (Num i64)
+  (Sym string)
+  (Str string)
+  (List (vec Sx)))
+
+;; interpreted values. Closure payloads are the parameter names, the body
+;; syntax tree, and the captured lexical environment — recursion crosses
+;; vector indirection inside Env, which is what makes the shape finite
+(defenum Value
+  (Int i64)
+  (Bool bool)
+  (Txt string)
+  (Builtin string)
+  (Closure (vec string) Sx Env))
+
+(defstruct Binding
+  (name string)
+  (value Value))
+
+(defstruct Env
+  (bindings (vec Binding)))
+
+(defstruct Parser
+  (tokens (vec Tok))
+  (pos i64))
+
+;; char-accurate lexing: whitespace separates, parens are singleton tokens,
+;; double quotes enter string mode where everything accumulates literally
+(defn lex ((text str)) (Result (vec Tok) string)
+  (let
+    ((mut tokens (vec Tok) (vector Tok)) (mut current string (string ""))
+      (mut in-string bool false) (mut in-atom bool false) (mut escaped bool false))
+    (for ((c char) (chars text))
+      (if in-string
+        (cond
+          (escaped
+            (do
+              (push! current (match c ('n' '\n') ('t' '\t') ('0' '\0') (_ c)))
+              (set! escaped false))) ((= c '\\') (set! escaped true))
+          ((= c '"')
+            (do
+              (push! tokens (make Tok (Str current)))
+              (set! current (string ""))
+              (set! in-string false))) (true (push! current c)))
+        (cond
+          ((= c '"')
+            (do
+              (when in-atom (push! tokens (make Tok (Atom current))) (set! current (string ""))
+                (set! in-atom false))
+              (set! in-string true)))
+          ((= c '(')
+            (do
+              (when in-atom (push! tokens (make Tok (Atom current))) (set! current (string ""))
+                (set! in-atom false))
+              (push! tokens (make Tok (Open)))))
+          ((= c ')')
+            (do
+              (when in-atom (push! tokens (make Tok (Atom current))) (set! current (string ""))
+                (set! in-atom false))
+              (push! tokens (make Tok (Close)))))
+          ((whitespace? c)
+            (when in-atom (push! tokens (make Tok (Atom current))) (set! current (string ""))
+              (set! in-atom false))) (true (do (push! current c) (set! in-atom true))))))
+    (if in-string
+      (Err (string "unclosed string literal"))
+      (do
+        (when in-atom (push! tokens (make Tok (Atom current))))
+        (Ok tokens)))))
+
+;; the current token as an owned copy, or a parse error at end of input
+(defn peek ((p (ref Parser))) (Result Tok string)
+  (if (>= (field p pos) (as (len (field p tokens)) i64))
+    (Err (string "unexpected end of input while parsing"))
+    (Ok (clone (at-ref (field p tokens) (field p pos))))))
+
+;; parse one s-expression starting at the cursor
+(defn parse-sx ((p (mutref Parser))) (Result Sx string)
+  (let ((tok Tok (try (peek p))))
+    (match tok
+      ((Open) (do (set! (field p pos) (+ (field p pos) 1)) (parse-list p)))
+      ((Close) (Err (string "unexpected closing paren")))
+      ((Atom text)
+        (do
+          (set! (field p pos) (+ (field p pos) 1))
+          (if (int-parses? text)
+            (Ok (make Sx (Num (try (parse-int text)))))
+            (Ok (make Sx (Sym text))))))
+      ((Str text)
+        (do
+          (set! (field p pos) (+ (field p pos) 1))
+          (Ok (make Sx (Str text))))))))
+
+;; accumulate list children until the closing paren
+(defn parse-list ((p (mutref Parser))) (Result Sx string)
+  (let ((mut children (vec Sx) (vector Sx)))
+    (while (not (match (try (peek p)) ((Close) true) (_ false)))
+      (push! children (try (parse-sx p))))
+    (set! (field p pos) (+ (field p pos) 1))
+    (Ok (make Sx (List children)))))
+
+;; ---------------------------------------------------------------------------
+;; environments
+;; scan bindings from the back so shadowing is natural, cloning the value
+;; out — lookup through a shared reference cannot move, and returning a
+;; reference into a vector that callers keep extending would borrow-conflict
+(defn env-lookup ((env (ref Env)) (name str)) (Result Value string)
+  (let ((mut i i64 (as (len (field env bindings)) i64)))
+    (while (> i 0)
+      (do
+        (set! i (- i 1))
+        (let ((b (ref Binding) (at-ref (field env bindings) (as i usize))))
+          (when (= (field b name) name) (return (Ok (clone (field b value))))))))
+    (Err (fmt "unbound variable: {}" name))))
+
+(defn env-define! ((env (mutref Env)) (name string) (value Value)) unit
+  (push! (field env bindings) (make Binding (name name) (value value))))
+
+;; locals first, then the globals — parameters shadow outer definitions
+(defn lookup ((env (ref Env)) (globals (ref Env)) (name str)) (Result Value string)
+  (match (env-lookup env name)
+    ((Ok value) (Ok value))
+    ((Err _) (env-lookup globals name))))
+
+;; ---------------------------------------------------------------------------
+;; evaluation
+(defn eval-sx ((e (ref Sx)) (env (ref Env)) (globals (mutref Env)))
+  (Result Value string)
+  (match e
+    ((Num n) (Ok (Int (deref n))))
+    ((Str s) (Ok (Txt (clone s))))
+    ((Sym name)
+      (cond ((= name "true") (Ok (Bool true))) ((= name "false") (Ok (Bool false)))
+        (true (lookup env globals name))))
+    ((List children)
+      (if (= (len children) 0)
+        (Err (string "empty list is not callable"))
+        (match (at-ref children 0)
+          ((Sym op)
+            (cond ((= op "define") (eval-define children env globals))
+              ((= op "lambda") (eval-lambda children env))
+              ((= op "if") (eval-if children env globals))
+              (true (eval-call children env globals))))
+          (_ (eval-call children env globals)))))))
+
+;; (define name value-expr) — always extends the globals, even inside a
+;; function body; the classic interactive top-level. Returns the value.
+(defn eval-define ((children (ref (vec Sx))) (env (ref Env)) (globals (mutref Env)))
+  (Result Value string)
+  (if (not (= (len children) 3))
+    (Err (string "define expects exactly a name and a value expression"))
+    (match (at-ref children 1)
+      ((Sym name)
+        (let ((value Value (try (eval-sx (at-ref children 2) env globals))))
+          (env-define! globals (clone name) (clone value))
+          (Ok value)))
+      (_ (Err (string "define expects a symbol as its first argument"))))))
+
+;; (lambda (param ...) body) — capture the local env as an immutable
+;; snapshot. The globals are deliberately not captured: recursion and later
+;; redefinition both resolve through the shared globals at call time
+(defn eval-lambda ((children (ref (vec Sx))) (env (ref Env))) (Result Value string)
+  (if (not (= (len children) 3))
+    (Err (string "lambda expects a parameter list and a body"))
+    (match (at-ref children 1)
+      ((List params)
+        (let ((mut names (vec string) (vector string)))
+          (for ((param (ref Sx)) params)
+            (match param
+              ((Sym name) (push! names (clone name)))
+              (_ (return (Err (string "lambda parameters must be symbols"))))))
+          (Ok (Closure names (clone (at-ref children 2)) (clone env)))))
+      (_ (Err (string "lambda expects a parameter list"))))))
+
+;; (if cond-expr then-expr else-expr) — lazy branches, so it cannot be a
+;; builtin: only the taken branch evaluates
+(defn eval-if ((children (ref (vec Sx))) (env (ref Env)) (globals (mutref Env)))
+  (Result Value string)
+  (if (not (= (len children) 4))
+    (Err (string "if expects a condition and two branches"))
+    (match (try (eval-sx (at-ref children 1) env globals))
+      ((Bool b)
+        (if b
+          (eval-sx (at-ref children 2) env globals)
+          (eval-sx (at-ref children 3) env globals)))
+      (_ (Err (string "if condition must evaluate to a boolean"))))))
+
+;; function application: evaluate the operator and every operand, then apply
+(defn eval-call ((children (ref (vec Sx))) (env (ref Env)) (globals (mutref Env)))
+  (Result Value string)
+  (let
+    ((f Value (try (eval-sx (at-ref children 0) env globals)))
+      (mut args (vec Value) (vector Value)))
+    (for ((i usize) (range 1 (len children)))
+      (push! args (try (eval-sx (at-ref children i) env globals))))
+    (apply-value f args globals)))
+
+;; applying consumes the operator value: the captured env inside it is a
+;; per-application snapshot, so binding parameters directly into it is both
+;; safe and copy-free — ownership working for the design rather than
+;; against it
+(defn apply-value ((f Value) (args (vec Value)) (globals (mutref Env)))
+  (Result Value string)
+  (match f
+    ((Builtin name) (apply-builtin (ref name) args))
+    ((Closure params body captured)
+      (if (not (= (len params) (len args)))
+        (Err (fmt "arity mismatch: expected {} arguments, received {}" (len params) (len args)))
+        (let ((mut local-env Env captured))
+          (do
+            (for ((i usize) (range 0 (len args)))
+              (env-define! (mutref local-env) (clone (at-ref params i)) (clone (at-ref args i))))
+            (eval-sx (ref body) (ref local-env) globals)))))
+    (_ (Err (string "value is not callable")))))
+
+;; ---------------------------------------------------------------------------
+;; builtins — primitive operations over already-evaluated arguments,
+;; dispatched by name. Installing them as values in the initial globals
+;; makes them shadowable like any other binding
+(defn expect-int ((v (ref Value))) (Result i64 string)
+  (match v
+    ((Int n) (Ok (deref n)))
+    (_ (Err (string "arithmetic requires integer values")))))
+
+(defn fold-ints ((args (ref (vec Value))) (init i64) (op (fn (i64 i64) i64)))
+  (Result Value string)
+  (let ((mut acc i64 init))
+    (for ((arg (ref Value)) args)
+      (set! acc (op acc (try (expect-int arg)))))
+    (Ok (Int acc))))
+
+(defn apply-builtin ((name str) (args (vec Value))) (Result Value string)
+  (cond ((= name "+") (fold-ints (ref args) 0 (fn ((a i64) (b i64)) (+ a b))))
+    ((= name "*") (fold-ints (ref args) 1 (fn ((a i64) (b i64)) (* a b))))
+    ((= name "-") (builtin-sub (ref args))) ((= name "/") (builtin-div (ref args)))
+    ((= name "<") (builtin-cmp (ref args) (fn ((a i64) (b i64)) (< a b))))
+    ((= name "=") (builtin-cmp (ref args) (fn ((a i64) (b i64)) (= a b))))
+    ((= name "print") (builtin-print (ref args)))
+    (true (Err (fmt "unknown builtin: {}" name)))))
+
+(defn builtin-sub ((args (ref (vec Value)))) (Result Value string)
+  (if (= (len args) 0)
+    (Err (string "- requires at least one operand"))
+    (let ((mut acc i64 (try (expect-int (at-ref args 0)))))
+      (for ((i usize) (range 1 (len args)))
+        (set! acc (- acc (try (expect-int (at-ref args i))))))
+      (Ok (Int acc)))))
+
+;; division errors rather than panicking on zero divisors
+(defn builtin-div ((args (ref (vec Value)))) (Result Value string)
+  (if (= (len args) 0)
+    (Err (string "/ requires at least one operand"))
+    (let ((mut acc i64 (try (expect-int (at-ref args 0)))))
+      (for ((i usize) (range 1 (len args)))
+        (let ((divisor i64 (try (expect-int (at-ref args i)))))
+          (when (= divisor 0) (return (Err (string "division by zero"))))
+          (set! acc (/ acc divisor))))
+      (Ok (Int acc)))))
+
+(defn builtin-cmp ((args (ref (vec Value))) (op (fn (i64 i64) bool)))
+  (Result Value string)
+  (if (not (= (len args) 2))
+    (Err (fmt "comparison expects exactly 2 arguments, received {}" (len args)))
+    (let ((a i64 (try (expect-int (at-ref args 0)))) (b i64 (try (expect-int (at-ref args 1)))))
+      (Ok (Bool (op a b))))))
+
+(defn print-value ((v (ref Value))) unit
+  (match v
+    ((Int n) (println n))
+    ((Bool b) (println b))
+    ((Txt s) (println s))
+    ((Builtin name) (println (fmt "<builtin {}>" name)))
+    ((Closure params _ _) (println (fmt "<closure of {} parameters>" (len params))))))
+
+(defn builtin-print ((args (ref (vec Value)))) (Result Value string)
+  (if (= (len args) 0)
+    (Err (string "print requires at least one argument"))
+    (do
+      (for ((arg (ref Value)) args)
+        (print-value arg))
+      (Ok (clone (at-ref args (- (len args) 1)))))))
+
+;; ---------------------------------------------------------------------------
+;; driver
+;; the initial global environment carries the builtins as ordinary values
+(defn make-globals () Env
+  (let ((mut globals Env (make Env (bindings (vector Binding)))))
+    (for ((name str) (vector str "+" "-" "*" "/" "<" "=" "print"))
+      (env-define! (mutref globals) (string name) (Builtin (string name))))
+    globals))
+
+(defn eval-program ((text str)) (Result unit string)
+  (let
+    ((mut parser Parser (make Parser (tokens (try (lex text))) (pos 0)))
+      (mut globals Env (make-globals))
+      (empty-env Env (make Env (bindings (vector Binding)))))
+    (while (< (field parser pos) (as (len (field parser tokens)) i64))
+      (let ((sx Sx (try (parse-sx (mutref parser)))))
+        (let ((_ Value (try (eval-sx (ref sx) (ref empty-env) (mutref globals)))))
+          pass))) (Ok pass)))
+
+(defn report-error ((message string)) unit
+  (do
+    (println message)
+    (exit 1)))
+
+(defn run-or-report ((text str)) unit
+  (match (eval-program text)
+    ((Ok _) pass)
+    ((Err message) (report-error message))))
+
+(defn main () unit
+  (let ((argv (vec string) (args)))
+    (if (< (len argv) 2)
+      (let
+        ((demo string
+            "(define fact (lambda (n) (if (< n 2) 1 (* n (fact (- n 1))))))\n(print \"fact 10:\" (fact 10))\n(define make-adder (lambda (x) (lambda (y) (+ x y))))\n(define add5 (make-adder 5))\n(print \"add5 3:\" (add5 3))\n(print \"shadowing:\" ((lambda (x) ((lambda (x) (+ x 1)) (* x 2))) 21))\n(print \"strings:\" \"hello world\")\n(define compose (lambda (f g) (lambda (x) (f (g x)))))\n(define inc (lambda (n) (+ n 1)))\n(define double (lambda (n) (* n 2)))\n(print \"compose:\" ((compose inc double) 21))"))
+        (run-or-report (ref demo)))
+      (match (read-file (at-ref argv 1))
+        ((Ok text) (run-or-report (ref text)))
+        ((Err message) (report-error message))))))

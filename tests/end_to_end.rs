@@ -4128,3 +4128,321 @@ fn arity_mismatch_lists_every_clause_shape() {
     assert!(diags.contains("LST4003"), "unexpected: {diags}");
     assert!(diags.contains(" or "), "expected alternatives: {diags}");
 }
+
+#[test]
+fn variant_constructor_shorthand_constructs_and_infers() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("shorthand.lust");
+    write(
+        &source,
+        r#"(defenum Wrap (W i64) (Nothing))
+(defenum Value
+  (Int i64)
+  (Txt string))
+(defn use-result ((r (Result i64 string))) unit
+  (match r
+    ((Ok n) (println n))
+    ((Err e) (println e))))
+(defn make-result ((flag bool)) (Result i64 string)
+  (if flag (Ok 5) (Err (string "nope"))))
+(defn main () unit
+  (println (W 42))
+  (println (Nothing))
+  (use-result (Ok 9))
+  (use-result (make-result false))
+  (println (Int 7))
+  (println (Txt (string "hi"))))
+"#,
+    );
+    let output = run_lust(&["run", source.to_str().unwrap(), "--json"], temp.path());
+    let json = json_stdout(&output);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(json["diagnostics"].as_array().unwrap().is_empty());
+    assert_eq!(
+        json["stdout"],
+        "W(42)\nNothing\n9\nnope\nInt(7)\nTxt(\"hi\")\n"
+    );
+}
+
+#[test]
+fn constructor_shorthand_unsolved_parameter_points_to_make() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("noinfer.lust");
+    write(
+        &source,
+        r#"(defn main () unit
+  (println (Err (string "no context"))))
+"#,
+    );
+    let output = run_lust(&["check", source.to_str().unwrap(), "--json"], temp.path());
+    let json = json_stdout(&output);
+    let diagnostics = json["diagnostics"].as_array().unwrap();
+    let error = diagnostics
+        .iter()
+        .find(|diagnostic| diagnostic["code"] == "LST3039")
+        .expect("expected LST3039 for unsolvable constructor inference");
+    assert!(
+        error["message"]
+            .as_str()
+            .unwrap()
+            .contains("cannot infer type parameter"),
+        "{error}"
+    );
+    assert!(
+        error["help"].as_str().unwrap().contains("(make "),
+        "help must point at the explicit make form: {error}"
+    );
+}
+
+#[test]
+fn constructor_shorthand_ambiguity_lists_candidate_enums() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("ambiguous.lust");
+    write(
+        &source,
+        "(defenum Status (Ok i64) (Failed))\n(defn main () unit\n  (println (Ok 5)))\n",
+    );
+    let output = run_lust(&["check", source.to_str().unwrap(), "--json"], temp.path());
+    let json = json_stdout(&output);
+    let error = json["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|diagnostic| diagnostic["code"] == "LST3038")
+        .expect("expected LST3038 ambiguity error");
+    let message = error["message"].as_str().unwrap();
+    assert!(message.contains("Result"), "{message}");
+    assert!(message.contains("Status"), "{message}");
+}
+
+#[test]
+fn constructor_shorthand_disambiguates_through_expected_type() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("disambiguate.lust");
+    write(
+        &source,
+        "(defenum Status (Ok i64) (Failed))\n(defn make-status () Status (Ok 5))\n(defn use-status ((s Status)) unit (println s))\n(defn main () unit\n  (use-status (make-status))\n  (use-status (Ok 99)))\n",
+    );
+    let output = run_lust(&["run", source.to_str().unwrap(), "--json"], temp.path());
+    let json = json_stdout(&output);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let errors: Vec<_> = json["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|diagnostic| diagnostic["severity"] == "error")
+        .collect();
+    assert!(errors.is_empty(), "{errors:?}");
+    assert_eq!(json["stdout"], "Ok(5)\nOk(99)\n");
+}
+
+#[test]
+fn constructor_shorthand_composes_with_try_and_return() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("trycomp.lust");
+    write(
+        &source,
+        r#"(defn parse-or-err ((input str)) (Result i64 string)
+  (when (= (len input) 0) (return (Err (string "empty input"))))
+  (Ok (try (parse-int input))))
+(defn main () unit
+  (println (parse-or-err "42"))
+  (println (parse-or-err "")))
+"#,
+    );
+    let output = run_lust(&["run", source.to_str().unwrap(), "--json"], temp.path());
+    let json = json_stdout(&output);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(json["stdout"], "Ok(42)\nErr(\"empty input\")\n");
+}
+
+#[test]
+fn constructor_shorthand_invisible_variant_error_names_the_module_path() {
+    let temp = tempfile::tempdir().unwrap();
+    write(
+        &temp.path().join("helper.lust"),
+        "(defenum pub Shape (Circle i64) (Square i64))\n",
+    );
+    let main = temp.path().join("main.lust");
+    write(
+        &main,
+        "(mod helper)\n(defn main () unit\n  (println (Circle 9)))\n",
+    );
+    let output = run_lust(&["check", main.to_str().unwrap(), "--json"], temp.path());
+    let json = json_stdout(&output);
+    let error = json["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|diagnostic| diagnostic["code"] == "LST3040")
+        .expect("expected LST3040 for invisible variant constructor");
+    assert!(
+        error["help"].as_str().unwrap().contains("helper/Shape"),
+        "help must show the qualified make form: {error}"
+    );
+}
+
+#[test]
+fn constructor_shorthand_in_module_sees_own_and_prelude_variants() {
+    let temp = tempfile::tempdir().unwrap();
+    write(
+        &temp.path().join("helper.lust"),
+        "(defenum pub Shape (Circle i64) (Square i64))\n(defn pub make-circle ((r i64)) Shape\n  (Circle r))\n(defn pub try-result ((x i64)) (Result i64 string)\n  (Ok x))\n",
+    );
+    let main = temp.path().join("main.lust");
+    write(
+        &main,
+        "(mod helper)\n(defn main () unit\n  (println (helper/make-circle 3))\n  (println (helper/try-result 5)))\n",
+    );
+    let output = run_lust(&["run", main.to_str().unwrap(), "--json"], temp.path());
+    let json = json_stdout(&output);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(json["stdout"], "Circle(3)\nOk(5)\n");
+}
+
+#[test]
+fn constructor_shorthand_sites_rename_through_the_graph() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("rename.lust");
+    write(
+        &source,
+        "(defenum Value\n  (Int i64)\n  (Txt string))\n(defn main () unit\n  (println (Int 42))\n  (match (Int 1)\n    ((Int n) (println n))\n    ((Txt _) pass)))\n",
+    );
+    let inspect = run_lust(
+        &["inspect", source.to_str().unwrap(), "--json"],
+        temp.path(),
+    );
+    let graph = json_stdout(&inspect);
+    let variant = graph["definitions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|definition| definition["kind"] == "enum-variant" && definition["name"] == "Int")
+        .expect("variant definition");
+    let patch = format!(
+        r#"{{"schemaVersion": 1, "operations": [{{"op": "rename", "id": "{}", "newName": "Num"}}]}}"#,
+        variant["id"].as_str().unwrap()
+    );
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_lust"))
+        .args(["patch", source.to_str().unwrap(), "--json"])
+        .current_dir(temp.path())
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    use std::io::Write as _;
+    child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(patch.as_bytes())
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    let json = json_stdout(&output);
+    assert_eq!(json["ok"], true, "{json}");
+    assert_eq!(json["verificationOk"], true, "{json}");
+    let rewritten = fs::read_to_string(&source).unwrap();
+    assert!(rewritten.contains("(Num 42)"), "{rewritten}");
+    assert!(rewritten.contains("(Num 1)"), "{rewritten}");
+    assert!(rewritten.contains("((Num n)"), "{rewritten}");
+    assert!(!rewritten.contains("(Int "), "{rewritten}");
+}
+
+#[test]
+fn interp_evaluates_closures_definitions_and_recursion() {
+    let temp = tempfile::tempdir().unwrap();
+    let example = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/interp.lust");
+    let output = run_lust(&["run", example.to_str().unwrap(), "--json"], temp.path());
+    let json = json_stdout(&output);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        json["stdout"],
+        "fact 10:\n3628800\nadd5 3:\n8\nshadowing:\n43\nstrings:\nhello world\ncompose:\n43\n"
+    );
+}
+
+#[test]
+fn interp_file_mode_and_runtime_errors() {
+    let temp = tempfile::tempdir().unwrap();
+    let program = temp.path().join("program.lisp");
+    write(
+        &program,
+        r#"(define fib (lambda (n) (if (< n 2) n (+ (fib (- n 1)) (fib (- n 2))))))
+(print "fib 15:" (fib 15))
+(define make-adder (lambda (x) (lambda (y) (+ x y))))
+(define add100 (make-adder 100))
+(print "capture:" (add100 1))
+"#,
+    );
+    let example = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/interp.lust");
+    let example = example.to_str().unwrap();
+    let output = run_lust(
+        &["run", example, "--", program.to_str().unwrap()],
+        temp.path(),
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("fib 15:\n610"), "{stdout}");
+    assert!(stdout.contains("capture:\n101"), "{stdout}");
+
+    // unbound variables are clean evaluator errors, never panics
+    let bad = temp.path().join("bad.lisp");
+    write(&bad, "(print undefined-variable)\n");
+    let output = run_lust(&["run", example, "--", bad.to_str().unwrap()], temp.path());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("unbound variable: undefined-variable"),
+        "{stdout}"
+    );
+    assert!(!stdout.contains("panicked"), "{stdout}");
+    assert!(!output.status.success());
+
+    // applying a non-closure value is a clean error
+    write(&bad, "(define f (lambda (x) (x 1)))\n(print (f 5))\n");
+    let output = run_lust(&["run", example, "--", bad.to_str().unwrap()], temp.path());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("value is not callable"), "{stdout}");
+    assert!(!output.status.success());
+
+    // captured environments are independent snapshots per closure
+    write(
+        &bad,
+        "(define counter-maker (lambda (n) (lambda () (+ n 1))))\n(define c1 (counter-maker 10))\n(define c2 (counter-maker 100))\n(print (c1) (c2))\n",
+    );
+    let output = run_lust(&["run", example, "--", bad.to_str().unwrap()], temp.path());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("11\n101"), "{stdout}");
+
+    // redefinition is visible through the shared globals (late binding)
+    write(
+        &bad,
+        "(define x 1)\n(define get-x (lambda () x))\n(define x 2)\n(print (get-x))\n",
+    );
+    let output = run_lust(&["run", example, "--", bad.to_str().unwrap()], temp.path());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.trim().ends_with('2'), "{stdout}");
+}

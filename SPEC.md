@@ -123,6 +123,11 @@ v0 generics are Rust-like parametric generics, not full type inference or trait 
 
 Generic construction, field access, mutable places, vector operations, enum construction, nested patterns, and reference matching all substitute the instantiated field/variant types.
 
+### Variant constructor shorthand
+
+`(Variant value ...)` in call position constructs an enum without the `make` wrapper: `(Ok x)` is `(make (Result ...) (Ok x))` with the type arguments inferred. Resolution is unqualified and mirrors type-name visibility — the current module's own enums plus bare-in-root types including the prelude `Result` — so cross-module construction still goes through the qualified make form. Inference mirrors generic function calls exactly: payloads check without an expected type, type parameters solve structurally from payload types, and anything unsolved is filled from the expected-type context (return positions, annotations, and function arguments all propagate). What remains unsolved is an error pointing at the explicit make form (`LST3039`), nested constructors inside generic payloads hit the same local-inference boundary as nested generic calls, and a variant name shared by several visible enums is ambiguous (`LST3038`) unless the expected type names one of them — listing every candidate in the error. The shorthand is purely additive: functions and closure variables resolve first, so existing program meaning never changes, and constructor sites register in the inspection graph so rename rewrites them like any other variant reference.
+
+
 ## Result and error handling
 
 The compiler injects one shared generic enum before user code:
@@ -296,7 +301,7 @@ Current module limitations:
 - `(pop! mutable-vector-place)` — remove and return the last element; panics on empty, mirroring `at` out-of-bounds semantics
 - `(swap! mutable-vector-place index index)` — exchange two elements in place; the only way to reorder non-copy elements, mirroring `Vec::swap`
 - `(make Type (field value) ...)` for structs
-- `(make Enum (Variant value ...))` for enum construction
+- `(make Enum (Variant value ...))` for enum construction, or the shorthand `(Variant value ...)` directly in call position
 - `(match enum-value-or-ref ((Variant pattern ...) body ...) ... (_ body ...))`
 - `(field struct-expr field-name)`
 - `(ref expr)`, `(mutref expr)`, `(deref expr)`, `(clone expr)`

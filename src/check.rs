@@ -4833,6 +4833,262 @@ impl Checker {
         }
     }
 
+    /// Variant constructor shorthand: `(Variant payload ...)` in callee
+    /// position constructs the enum without a make form. Resolution mirrors
+    /// unqualified type-name visibility — the current module's own enums
+    /// plus bare-in-root (including the prelude Result) — and inference
+    /// mirrors generic function calls: payloads are checked without an
+    /// expected type, type parameters are solved structurally from payload
+    /// types, remaining parameters are filled from the expected-type
+    /// context, and anything still unsolved is an error pointing at make.
+    /// Returns None when the head names no visible variant, so callers can
+    /// fall through to their own resolution errors.
+    fn check_variant_shorthand(
+        &mut self,
+        expression: &Expr,
+        payload_exprs: &[Expr],
+        env: &mut Env,
+        variant_name: &str,
+        name_span: Span,
+        expected: Option<&Type>,
+    ) -> Option<TypedExpr> {
+        if !is_type_name(variant_name) {
+            return None;
+        }
+        let current_module = self.current_module.clone();
+        let root_module = self.root_module.clone();
+        let visible = |key: &str| -> bool {
+            match key.split_once('/') {
+                Some((module, _)) => module == current_module,
+                None => {
+                    PRELUDE_TYPE_NAMES.contains(&key)
+                        || current_module.is_empty()
+                        || current_module == root_module
+                }
+            }
+        };
+        let mut candidates: Vec<(String, crate::typed::CheckedEnum)> = self
+            .enums
+            .iter()
+            .filter(|(key, _)| visible(key))
+            .filter(|(_, enum_def)| {
+                enum_def
+                    .variants
+                    .iter()
+                    .any(|variant| variant.name == variant_name)
+            })
+            .map(|(key, enum_def)| (key.clone(), enum_def.clone()))
+            .collect();
+        candidates.sort_by(|left, right| left.0.cmp(&right.0));
+        if candidates.is_empty() {
+            // A variant that exists but is not visible unqualified — owned
+            // by another module — deserves a precise error rather than the
+            // generic unknown-function fallback the caller would produce.
+            let hidden: Vec<String> = self
+                .enums
+                .iter()
+                .filter(|(_, enum_def)| {
+                    enum_def
+                        .variants
+                        .iter()
+                        .any(|variant| variant.name == variant_name)
+                })
+                .map(|(key, _)| key.clone())
+                .collect();
+            if hidden.is_empty() {
+                return None;
+            }
+            let qualified = hidden
+                .iter()
+                .map(|key| format!("(make {} ({} ...))", key, variant_name))
+                .collect::<Vec<_>>()
+                .join(" or ");
+            self.diagnostics.push(
+                Diagnostic::error(
+                    "LST3040",
+                    format!(
+                        "variant constructor '{}' is not visible unqualified here",
+                        variant_name
+                    ),
+                    Some(name_span),
+                )
+                .help(format!(
+                    "construct through the qualified type: {}",
+                    qualified
+                )),
+            );
+            return Some(TypedExpr::error(expression.span));
+        }
+        // When several visible enums carry the variant, an expected type
+        // naming one of them disambiguates — exactly how a human reader
+        // resolves the same constructor. Anything else is a honest error.
+        let (enum_key, enum_def) = if candidates.len() == 1 {
+            candidates.into_iter().next().unwrap()
+        } else {
+            let named = expected
+                .and_then(|expected_type| expected_type.named_parts())
+                .map(|(expected_name, _)| expected_name.to_owned());
+            let matching: Vec<_> = candidates
+                .iter()
+                .filter(|(key, _)| Some(key.clone()) == named)
+                .cloned()
+                .collect();
+            if matching.len() == 1 {
+                matching.into_iter().next().unwrap()
+            } else {
+                let names = candidates
+                    .iter()
+                    .map(|(key, _)| key.rsplit('/').next().unwrap_or(key).to_owned())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        "LST3038",
+                        format!(
+                            "variant constructor '{}' is ambiguous across enums: {}",
+                            variant_name, names
+                        ),
+                        Some(name_span),
+                    )
+                    .help("write the make form with an explicit enum type to disambiguate"),
+                );
+                return Some(TypedExpr::error(expression.span));
+            }
+        };
+        let variant = enum_def
+            .variants
+            .iter()
+            .find(|variant| variant.name == variant_name)
+            .cloned()?;
+        self.member_references.push(MemberReference {
+            kind: MemberReferenceKind::Variant,
+            name: variant_name.to_owned(),
+            owner_type: enum_key.clone(),
+            span: name_span,
+            module: self.current_module.clone(),
+        });
+        if payload_exprs.len() != variant.fields.len() {
+            self.diagnostics.push(
+                Diagnostic::error(
+                    "LST3003",
+                    format!(
+                        "variant '{}' expects {} value(s) but received {}",
+                        variant_name,
+                        variant.fields.len(),
+                        payload_exprs.len()
+                    ),
+                    Some(expression.span),
+                )
+                .expected(variant.fields.len().to_string())
+                .actual(payload_exprs.len().to_string()),
+            );
+        }
+        let mut typed_payloads = Vec::new();
+        for payload in payload_exprs {
+            typed_payloads.push(self.check_expr(payload, env, None));
+        }
+        let mut substitutions = HashMap::new();
+        for (index, typed) in typed_payloads.iter().enumerate() {
+            if let Some(field) = variant.fields.get(index) {
+                infer_type_arguments(&field.ty, &typed.ty, &mut substitutions);
+            }
+        }
+        // Unsolved parameters may still be pinned by the surrounding type
+        // context: inferring the enum's own parameter pattern against the
+        // expected type is the same backpropagation generic calls use.
+        let enum_pattern = if enum_def.type_params.is_empty() {
+            Type::Struct(enum_key.clone())
+        } else {
+            Type::Generic {
+                name: enum_key.clone(),
+                args: enum_def
+                    .type_params
+                    .iter()
+                    .map(|param| Type::Param(param.name.clone()))
+                    .collect(),
+            }
+        };
+        if let Some(expected_type) = expected {
+            let before = substitutions.clone();
+            if !infer_type_arguments(&enum_pattern, expected_type, &mut substitutions) {
+                substitutions = before;
+            }
+        }
+        for substitution in substitutions.values_mut() {
+            *substitution = default_type_inference(substitution);
+        }
+        let mut missing = Vec::new();
+        let type_args: Vec<Type> = enum_def
+            .type_params
+            .iter()
+            .map(|param| {
+                substitutions.get(&param.name).cloned().unwrap_or_else(|| {
+                    missing.push(param.name.clone());
+                    Type::Error
+                })
+            })
+            .collect();
+        if !missing.is_empty() {
+            self.diagnostics.push(
+                Diagnostic::error(
+                    "LST3039",
+                    format!(
+                        "cannot infer type parameter '{}' for variant constructor '{}'",
+                        missing.join("', '"),
+                        variant_name
+                    ),
+                    Some(expression.span),
+                )
+                .help(
+                    "write (make (Enum Type ...) (Variant ...)) to specify the type arguments explicitly",
+                ),
+            );
+        }
+        let instantiated: HashMap<String, Type> = enum_def
+            .type_params
+            .iter()
+            .map(|param| param.name.clone())
+            .zip(type_args.iter().cloned())
+            .collect();
+        let mut values = Vec::new();
+        for (index, typed) in typed_payloads.iter_mut().enumerate() {
+            if let Some(field) = variant.fields.get(index) {
+                let field_type = substitute_type(&field.ty, &instantiated);
+                unify_or_report(
+                    &mut self.diagnostics,
+                    &typed.ty,
+                    &field_type,
+                    payload_exprs[index].span,
+                    "enum variant field",
+                );
+                force_type(typed, &field_type);
+                default_inference(typed);
+                box_coerce(typed, env, &mut self.diagnostics);
+            } else {
+                default_inference(typed);
+            }
+            values.push(std::mem::replace(typed, TypedExpr::error(expression.span)));
+        }
+        let enum_type = if type_args.is_empty() {
+            Type::Struct(enum_key.clone())
+        } else {
+            Type::Generic {
+                name: enum_key.clone(),
+                args: type_args.clone(),
+            }
+        };
+        Some(TypedExpr {
+            kind: TypedExprKind::MakeEnum {
+                enum_name: enum_key,
+                type_args,
+                variant: variant_name.to_owned(),
+                args: values,
+            },
+            ty: enum_type,
+            span: expression.span,
+        })
+    }
+
     fn check_make_enum(
         &mut self,
         expression: &Expr,
@@ -6088,6 +6344,10 @@ impl Checker {
                     )
                     .help("only closure values of (fn ...) type are callable"),
                 );
+            } else if let Some(constructed) =
+                self.check_variant_shorthand(expression, args, env, name, name_span, expected)
+            {
+                return constructed;
             } else {
                 self.diagnostics.push(
                     Diagnostic::error(
