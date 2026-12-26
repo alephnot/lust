@@ -56,8 +56,13 @@ pub fn guide_json() -> Value {
             "resultCombinators": "(map-ok r f), (map-error r f), (and-then r f), (or-else r f), (unwrap-or r fallback), (unwrap-or-else r f), (map-some m f), (ok r), (ok-or m err) — Result/Maybe transformation and conversion without mirror matches (which local constructor inference cannot type). compiler forms: structural decomposition in the checker, rustc infers the emitted match. operands evaluate once, eagerly; error types must match exactly — convert with map-error at boundaries",
             "rc": "(rc value) moves into shared ownership (std::rc::Rc) — immutable sharing only: contents read-only, cycles unconstructable. clone is the refcount bump. valid directly in named-type fields; recursion through rc is finite-sized (linked structures). field access and match read through it transparently; match bindings are borrows like through a shared reference",
             "rcMut": "(rc-mut value) moves into single-threaded interior-mutable shared ownership (std::rc::Rc<std::cell::RefCell<T>>). clone aliases the same cell. Access via scoped closures (with-ref cell (fn ((x (ref T))) ...)), (with-mut cell (fn ((x (mutref T))) ...)), or (rc-set! cell value) (which evaluates value before borrow_mut). Conflicting active borrows panic at runtime via RefCell",
+            "hashMaps": "(hashmap K V) / (hashset T) construct empty tables. (map-insert! place key value) moves both in; (map-get m k) copies Copy values into (Maybe V) — non-copy values use (map-get-ref m k) / (map-get-mut m k) returning Maybe of (ref V) / (mutref V) and clone explicitly; (map-remove! place k) returns the owned (Maybe V); (map-contains? m k), (set-insert!/(set-remove! bool)/(set-contains?/len round out. Lookup keys are only ever borrowed — str operands search string-keyed tables zero-cost (Rust Borrow lookup), never allocating throwaway keys. Keys need Eq + Hash: generated types derive both exactly when contents admit them (floats block both; hashmaps/hashsets/rc-mut interiors block Hash only); generic keys declare a Hash bound. Iteration consumes or borrows like vectors: maps yield (Pair K V) / (Pair (ref K) (ref V)) / (Pair (ref K) (mutref V)) — keys are always shared since key mutation would corrupt the table — sets yield T/(ref T) and mutable set references are not iterable at all. Iteration order is nondeterministic; aggregate order-insensitively or collect-then-sort",
             "constructors": {
                 "(vec T)": "owned Vec<T>",
+                "(hashmap K V)": "owned std::collections::HashMap<K, V>",
+                "(hashset T)": "owned std::collections::HashSet<T>",
+                "(rc T)": "shared immutable Rc<T>",
+                "(rc-mut T)": "shared interior-mutable Rc<RefCell<T>>",
                 "(ref T)": "shared reference &T",
                 "(mutref T)": "mutable reference &mut T",
                 "(Name T ...)": "instantiated generic struct or enum type"
@@ -75,11 +80,11 @@ pub fn guide_json() -> Value {
             "inference": "call type arguments are inferred structurally from argument types and expected return context; inference is local, so nested generic numeric calls may need an intermediate annotation or cast",
             "traitBounds": {
                 "syntax": "(defn same ((T PartialEq)) ((x T) (y T)) bool (= x y)); multiple bounds share one entry: ((T Clone PartialEq))",
-                "supported": ["Clone", "Copy", "PartialEq", "Eq", "PartialOrd", "Ord", "Display", "Debug"],
-                "implication": "Copy implies Clone; Eq implies PartialEq; Ord implies PartialOrd and PartialEq",
+                "supported": ["Clone", "Copy", "PartialEq", "Eq", "PartialOrd", "Ord", "Display", "Debug", "Hash"],
+                "implication": "Copy implies Clone; Eq implies PartialEq; Ord implies PartialOrd and PartialEq; Hash implies Eq (emission expands Hash into Hash + Eq since Rust's Hash does not)",
                 "requirements": {
                     "clone": "Clone", "equality = / !=": "PartialEq", "ordering < <= > >=": "PartialOrd",
-                    "at implicit element copy": "Copy", "println/print/panic": "Debug", "string conversion": "Display"
+                    "at implicit element copy": "Copy", "println/print/panic": "Debug", "string conversion": "Display", "hashmap/hashset key operations": "Hash"
                 },
                 "propagation": "capabilities propagate through (vec T), references, and instantiated user types the way derived Rust implementations do; callers passing their own type parameters into bounded generics must declare at least the callee's bounds",
                 "dataTypes": "bounds belong on function type parameters only; generated structs/enums already derive every supported trait",

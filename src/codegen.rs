@@ -286,6 +286,55 @@ pub fn emit_rust_with_sources(
         }
     }
 
+    // Eq/Hash derive reachability, same fixpoint shape as the closure
+    // reachability above: a type is blocked when any field tree directly
+    // contains a blocker, or references a blocked user type. Generic type
+    // parameters never block — the derives bind them conditionally.
+    let (eq_block, hash_block) = derive_blockers();
+    let mut eq_blocked: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut hash_blocked: std::collections::HashSet<String> = std::collections::HashSet::new();
+    loop {
+        let mut changed = false;
+        let mut scan = |name: &str, field_types: &[crate::types::Type]| {
+            for ty in field_types {
+                let mut refs = Vec::new();
+                collect_user_type_refs(ty, &mut refs);
+                if !eq_blocked.contains(name)
+                    && (type_tree_any(ty, &eq_block) || refs.iter().any(|r| eq_blocked.contains(r)))
+                {
+                    eq_blocked.insert(name.to_owned());
+                    changed = true;
+                }
+                if !hash_blocked.contains(name)
+                    && (type_tree_any(ty, &hash_block)
+                        || refs.iter().any(|r| hash_blocked.contains(r)))
+                {
+                    hash_blocked.insert(name.to_owned());
+                    changed = true;
+                }
+            }
+        };
+        for struct_def in &program.structs {
+            let field_types: Vec<crate::types::Type> = struct_def
+                .fields
+                .iter()
+                .map(|field| field.ty.clone())
+                .collect();
+            scan(&struct_def.name.clone(), &field_types);
+        }
+        for enum_def in &program.enums {
+            let field_types: Vec<crate::types::Type> = enum_def
+                .variants
+                .iter()
+                .flat_map(|variant| variant.fields.iter().map(|field| field.ty.clone()))
+                .collect();
+            scan(&enum_def.name.clone(), &field_types);
+        }
+        if !changed {
+            break;
+        }
+    }
+
     let mut modules = Vec::new();
     for module_name in &module_order {
         let is_root = module_name == &program.root_module;
@@ -306,14 +355,26 @@ pub fn emit_rust_with_sources(
             .iter()
             .filter(|definition| &definition.module == module_name)
         {
-            emit_struct(&mut emitter, struct_def, &fn_types);
+            emit_struct(
+                &mut emitter,
+                struct_def,
+                &fn_types,
+                &eq_blocked,
+                &hash_blocked,
+            );
         }
         for enum_def in program
             .enums
             .iter()
             .filter(|definition| &definition.module == module_name)
         {
-            emit_enum(&mut emitter, enum_def, &fn_types);
+            emit_enum(
+                &mut emitter,
+                enum_def,
+                &fn_types,
+                &eq_blocked,
+                &hash_blocked,
+            );
         }
         for trait_def in program
             .traits
@@ -403,6 +464,10 @@ fn type_reaches_fn(ty: &crate::types::Type, fn_types: &std::collections::HashSet
         Type::Fn { .. } => true,
         Type::Vec(inner) => type_reaches_fn(inner, fn_types),
         Type::Rc(inner) | Type::RcMut(inner) => type_reaches_fn(inner, fn_types),
+        Type::HashSet(inner) => type_reaches_fn(inner, fn_types),
+        Type::HashMap(key, value) => {
+            type_reaches_fn(key, fn_types) || type_reaches_fn(value, fn_types)
+        }
         Type::Ref { inner, .. } => type_reaches_fn(inner, fn_types),
         Type::Struct(name) => fn_types.contains(name),
         Type::Generic { name, args } => {
@@ -412,10 +477,100 @@ fn type_reaches_fn(ty: &crate::types::Type, fn_types: &std::collections::HashSet
     }
 }
 
+/// Scan a field type tree for a predicate, treating user-defined types as
+/// opaque leaves: cross-type propagation is the fixpoint's job, not the
+/// scan's. Type parameters are opaque too — derives bound them conditionally,
+/// so they never block anything by themselves.
+fn type_tree_any(
+    ty: &crate::types::Type,
+    predicate: &impl Fn(&crate::types::Type) -> bool,
+) -> bool {
+    use crate::types::Type;
+    if predicate(ty) {
+        return true;
+    }
+    match ty {
+        Type::Vec(inner)
+        | Type::Rc(inner)
+        | Type::RcMut(inner)
+        | Type::HashSet(inner)
+        | Type::Range(inner) => type_tree_any(inner, predicate),
+        Type::HashMap(key, value) => {
+            type_tree_any(key, predicate) || type_tree_any(value, predicate)
+        }
+        Type::Ref { inner, .. } => type_tree_any(inner, predicate),
+        Type::Generic { args, .. } => args.iter().any(|arg| type_tree_any(arg, predicate)),
+        _ => false,
+    }
+}
+
+/// User-defined type names referenced anywhere in a field type tree, for
+/// fixpoint propagation of the derive blockers.
+fn collect_user_type_refs(ty: &crate::types::Type, output: &mut Vec<String>) {
+    use crate::types::Type;
+    match ty {
+        Type::Struct(name) => output.push(name.clone()),
+        Type::Generic { name, args } => {
+            output.push(name.clone());
+            for arg in args {
+                collect_user_type_refs(arg, output);
+            }
+        }
+        Type::Vec(inner)
+        | Type::Rc(inner)
+        | Type::RcMut(inner)
+        | Type::HashSet(inner)
+        | Type::Range(inner) => collect_user_type_refs(inner, output),
+        Type::HashMap(key, value) => {
+            collect_user_type_refs(key, output);
+            collect_user_type_refs(value, output);
+        }
+        Type::Ref { inner, .. } => collect_user_type_refs(inner, output),
+        _ => {}
+    }
+}
+
+/// Types that cannot derive `Eq`/`Hash` because of what they transitively
+/// store. `Eq` is blocked by floats (Rust refuses the derive: `f64` is not
+/// `Eq`); `Hash` is blocked by everything `Eq` is, plus hashmaps, hashsets,
+/// and `RefCell` interiors — none of which implement `Hash` because their
+/// contents or iteration order can change under the table, literally.
+fn derive_blockers() -> (
+    impl Fn(&crate::types::Type) -> bool,
+    impl Fn(&crate::types::Type) -> bool,
+) {
+    use crate::types::Type;
+    let eq_block = |ty: &Type| matches!(ty, Type::F32 | Type::F64);
+    let hash_block = |ty: &Type| {
+        matches!(
+            ty,
+            Type::F32 | Type::F64 | Type::HashMap(..) | Type::HashSet(_) | Type::RcMut(_)
+        )
+    };
+    (eq_block, hash_block)
+}
+
+fn derive_attribute(
+    name: &str,
+    eq_blocked: &std::collections::HashSet<String>,
+    hash_blocked: &std::collections::HashSet<String>,
+) -> String {
+    let mut derives = "Debug, Clone, PartialEq".to_owned();
+    if !eq_blocked.contains(name) {
+        derives.push_str(", Eq");
+    }
+    if !hash_blocked.contains(name) {
+        derives.push_str(", Hash");
+    }
+    format!("#[derive({})]", derives)
+}
+
 fn emit_struct(
     emitter: &mut Emitter,
     struct_def: &crate::typed::CheckedStruct,
     fn_types: &std::collections::HashSet<String>,
+    eq_blocked: &std::collections::HashSet<String>,
+    hash_blocked: &std::collections::HashSet<String>,
 ) {
     // Injected prelude types exist whether or not a program uses them;
     // compiler infrastructure must not surface as dead-code warnings.
@@ -423,7 +578,11 @@ fn emit_struct(
         emitter.writeln("#[allow(dead_code)]");
     }
     if !fn_types.contains(&struct_def.name) {
-        emitter.writeln("#[derive(Debug, Clone, PartialEq)]");
+        emitter.writeln(&derive_attribute(
+            &struct_def.name,
+            eq_blocked,
+            hash_blocked,
+        ));
     }
     emitter.writeln(&format!(
         "pub(crate) struct {}{} {{",
@@ -448,6 +607,8 @@ fn emit_enum(
     emitter: &mut Emitter,
     enum_def: &crate::typed::CheckedEnum,
     fn_types: &std::collections::HashSet<String>,
+    eq_blocked: &std::collections::HashSet<String>,
+    hash_blocked: &std::collections::HashSet<String>,
 ) {
     // The injected prelude type exists whether or not a program uses it;
     // compiler infrastructure must not surface as dead-code warnings.
@@ -455,7 +616,7 @@ fn emit_enum(
         emitter.writeln("#[allow(dead_code)]");
     }
     if !fn_types.contains(&enum_def.name) {
-        emitter.writeln("#[derive(Debug, Clone, PartialEq)]");
+        emitter.writeln(&derive_attribute(&enum_def.name, eq_blocked, hash_blocked));
     }
     emitter.writeln(&format!(
         "pub(crate) enum {}{} {{",
@@ -621,6 +782,9 @@ fn rust_trait_path(name: &str) -> String {
     match name {
         "Display" => "std::fmt::Display".to_string(),
         "Debug" => "std::fmt::Debug".to_string(),
+        // Hash lives in std::hash, not the prelude — same qualification
+        // reason as Display/Debug.
+        "Hash" => "std::hash::Hash".to_string(),
         "Clone" | "Copy" | "PartialEq" | "Eq" | "PartialOrd" | "Ord" => name.to_string(),
         // User-defined traits carry canonical module keys; emit as paths.
         other => rust_type_path(other),
@@ -643,16 +807,21 @@ fn generic_params_with_lifetime(
         if param.bounds.is_empty() {
             rust_type_ident(&param.name)
         } else {
-            format!(
-                "{}: {}",
-                rust_type_ident(&param.name),
-                param
-                    .bounds
-                    .iter()
-                    .map(|bound| rust_trait_path(&bound.name))
-                    .collect::<Vec<_>>()
-                    .join(" + ")
-            )
+            // Hash implies Eq in Lust's capability algebra, but not in
+            // Rust — expand it at emission so `K: Hash` alone satisfies the
+            // table's `Eq + Hash` requirement. A user-written explicit Eq
+            // bound alongside is deduplicated.
+            let mut paths: Vec<String> = param
+                .bounds
+                .iter()
+                .map(|bound| rust_trait_path(&bound.name))
+                .collect();
+            if param.bounds.iter().any(|bound| bound.name == "Hash")
+                && !param.bounds.iter().any(|bound| bound.name == "Eq")
+            {
+                paths.push("Eq".to_owned());
+            }
+            format!("{}: {}", rust_type_ident(&param.name), paths.join(" + "))
         }
     }));
     if parts.is_empty() {
@@ -1050,6 +1219,31 @@ impl Emitter {
         }
     }
 
+    /// A borrowed lookup key. Owned operands are borrowed in place; `str`
+    /// and reference operands already are references in the emitted Rust and
+    /// pass straight through — which is exactly what makes `str` lookups
+    /// against `string`-keyed tables zero-cost. References to `str` peel one
+    /// layer: `&&str` is not a borrow of `str` as far as `Borrow` lookup is
+    /// concerned.
+    fn emit_lookup_key(&mut self, key: &crate::typed::TypedExpr) {
+        match &key.ty {
+            crate::types::Type::Str => self.emit_expr(key),
+            crate::types::Type::Ref { inner, .. }
+                if matches!(inner.as_ref(), crate::types::Type::Str) =>
+            {
+                self.write("(*");
+                self.emit_expr(key);
+                self.write(")");
+            }
+            crate::types::Type::Ref { .. } => self.emit_expr(key),
+            _ => {
+                self.write("&(");
+                self.emit_expr(key);
+                self.write(")");
+            }
+        }
+    }
+
     fn emit_expr(&mut self, expression: &TypedExpr) {
         let start = self.position();
         match &expression.kind {
@@ -1117,7 +1311,30 @@ impl Emitter {
                 }
                 self.write_spanned(&rust_value_ident(binding), *binding_span);
                 self.write(" in ");
-                self.emit_expr(iterable);
+                // Hashmap iteration re-packs Rust's (K, V) tuples into
+                // prelude Pair values — the language-level iteration item.
+                // Keys are always shared borrows in Rust's iter/iter_mut,
+                // which is exactly why in-place key corruption is impossible.
+                // Sets iterate their elements directly and need no adapter.
+                let adapter = match &iterable.ty {
+                    crate::types::Type::HashMap(..) => Some(".into_iter()"),
+                    crate::types::Type::Ref { inner, mutable, .. } => match inner.as_ref() {
+                        crate::types::Type::HashMap(..) => {
+                            Some(if *mutable { ".iter_mut()" } else { ".iter()" })
+                        }
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                if let Some(adapter) = adapter {
+                    self.write("(");
+                    self.emit_expr(iterable);
+                    self.write(")");
+                    self.write(adapter);
+                    self.write(".map(|(__lust_k, __lust_v)| crate::Pair { first: __lust_k, second: __lust_v })");
+                } else {
+                    self.emit_expr(iterable);
+                }
                 self.write(" ");
                 self.emit_expression_block(body);
             }
@@ -1403,6 +1620,105 @@ impl Emitter {
                 self.write("(");
                 self.emit_expr(value);
                 self.write(").len()");
+            }
+            TypedExprKind::HashMapNew => {
+                if let crate::types::Type::HashMap(key, value) = &expression.ty {
+                    self.write(&format!(
+                        "std::collections::HashMap::<{}, {}>::new()",
+                        key.rust_name(),
+                        value.rust_name()
+                    ));
+                } else {
+                    self.write("std::collections::HashMap::new()");
+                }
+            }
+            TypedExprKind::HashSetNew => {
+                if let crate::types::Type::HashSet(inner) = &expression.ty {
+                    self.write(&format!(
+                        "std::collections::HashSet::<{}>::new()",
+                        inner.rust_name()
+                    ));
+                } else {
+                    self.write("std::collections::HashSet::new()");
+                }
+            }
+            TypedExprKind::MapInsert { map, key, value } => {
+                // HashMap::insert returns the evicted value as an Option;
+                // v0 discards it deliberately — statement-level replacement
+                // matches Rust's own default of ignoring the return.
+                self.write("{ let _ = (");
+                self.emit_expr(map);
+                self.write(").insert(");
+                self.emit_expr(key);
+                self.write(", ");
+                self.emit_expr(value);
+                self.write("); }");
+            }
+            TypedExprKind::MapGet { map, key, mode } => {
+                use crate::typed::MapGetMode;
+                self.write("match (");
+                self.emit_expr(map);
+                self.write(")");
+                self.write(match mode {
+                    MapGetMode::Mut => ".get_mut(",
+                    _ => ".get(",
+                });
+                self.emit_lookup_key(key);
+                self.write(")");
+                if matches!(mode, MapGetMode::Copy) {
+                    self.write(".copied()");
+                }
+                self.write(
+                    " { Some(__lust_v) => crate::Maybe::Some(__lust_v), None => crate::Maybe::None }",
+                );
+            }
+            TypedExprKind::MapRemove { map, key } => {
+                self.write("match (");
+                self.emit_expr(map);
+                self.write(").remove(");
+                self.emit_lookup_key(key);
+                self.write(
+                    ") { Some(__lust_v) => crate::Maybe::Some(__lust_v), None => crate::Maybe::None }",
+                );
+            }
+            TypedExprKind::MapContains { map, key } => {
+                // Sets and maps share the node; the container type picks the
+                // method — HashSet::contains vs HashMap::contains_key.
+                let mut layer = &map.ty;
+                let is_set = loop {
+                    match layer {
+                        crate::types::Type::HashSet(_) => break true,
+                        crate::types::Type::HashMap(..) => break false,
+                        crate::types::Type::Ref { inner, .. } => layer = inner,
+                        _ => break false,
+                    }
+                };
+                self.write("(");
+                self.emit_expr(map);
+                self.write(if is_set {
+                    ").contains("
+                } else {
+                    ").contains_key("
+                });
+                self.emit_lookup_key(key);
+                self.write(")");
+            }
+            TypedExprKind::SetInsert { set, element } => {
+                // HashSet::insert reports novelty as a bool; v0 discards it
+                // for symmetry with map insertion — test membership first
+                // when dedup detection is the point.
+                self.write("{ let _ = (");
+                self.emit_expr(set);
+                self.write(").insert(");
+                self.emit_expr(element);
+                self.write("); }");
+            }
+            TypedExprKind::SetRemove { set, element } => {
+                self.write("(");
+                self.emit_expr(set);
+                self.write(").remove(");
+                self.emit_lookup_key(element);
+                self.write(")");
             }
             TypedExprKind::Push { vector, value } => {
                 self.write("(");

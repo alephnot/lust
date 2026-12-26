@@ -690,6 +690,28 @@ fn inspect_expr(
             inspect_expr(cell, owner, file, scopes, inspection);
             inspect_expr(callback, owner, file, scopes, inspection);
         }
+        TypedExprKind::HashMapNew | TypedExprKind::HashSetNew => {}
+        TypedExprKind::MapInsert { map, key, value } => {
+            inspect_assignment_target(map, owner, file, scopes, inspection);
+            inspect_expr(key, owner, file, scopes, inspection);
+            inspect_expr(value, owner, file, scopes, inspection);
+        }
+        TypedExprKind::MapGet { map, key, .. } | TypedExprKind::MapContains { map, key } => {
+            inspect_expr(map, owner, file, scopes, inspection);
+            inspect_expr(key, owner, file, scopes, inspection);
+        }
+        TypedExprKind::MapRemove { map, key } => {
+            inspect_assignment_target(map, owner, file, scopes, inspection);
+            inspect_expr(key, owner, file, scopes, inspection);
+        }
+        TypedExprKind::SetInsert { set, element } => {
+            inspect_assignment_target(set, owner, file, scopes, inspection);
+            inspect_expr(element, owner, file, scopes, inspection);
+        }
+        TypedExprKind::SetRemove { set, element } => {
+            inspect_assignment_target(set, owner, file, scopes, inspection);
+            inspect_expr(element, owner, file, scopes, inspection);
+        }
         TypedExprKind::Index { vector, index } | TypedExprKind::IndexRef { vector, index } => {
             inspect_expr(vector, owner, file, scopes, inspection);
             inspect_expr(index, owner, file, scopes, inspection);

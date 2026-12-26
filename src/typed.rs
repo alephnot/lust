@@ -371,6 +371,17 @@ pub enum Combinator {
     OkOr,
 }
 
+/// How a hash map lookup accesses the value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MapGetMode {
+    /// `(map-get map key)` — copy the value out; copyable value types only.
+    Copy,
+    /// `(map-get-ref map key)` — shared borrow inside the `Maybe`.
+    Ref,
+    /// `(map-get-mut map key)` — mutable borrow inside the `Maybe`.
+    Mut,
+}
+
 #[derive(Clone, Debug)]
 pub enum TypedExprKind {
     Integer(String),
@@ -546,6 +557,49 @@ pub enum TypedExprKind {
         cell: Box<TypedExpr>,
         callback: Box<TypedExpr>,
         mutable: bool,
+    },
+    /// Empty hash map construction `(hashmap K V)` — the type arguments are
+    /// part of the form, so no inference is needed.
+    HashMapNew,
+    /// Empty hash set construction `(hashset T)`.
+    HashSetNew,
+    /// `(map-insert! place key value)` — moves both key and value into the
+    /// map, mirroring `HashMap::insert`.
+    MapInsert {
+        map: Box<TypedExpr>,
+        key: Box<TypedExpr>,
+        value: Box<TypedExpr>,
+    },
+    /// Key lookup. `Copy` mode (`map-get`) copies the value out and requires
+    /// a copyable value type; `Ref`/`Mut` modes (`map-get-ref`/`map-get-mut`)
+    /// borrow inside the returned `Maybe` without moving anything.
+    MapGet {
+        map: Box<TypedExpr>,
+        key: Box<TypedExpr>,
+        mode: MapGetMode,
+    },
+    /// `(map-remove! place key)` — removes and returns the owned value as a
+    /// `Maybe`, mirroring `HashMap::remove`.
+    MapRemove {
+        map: Box<TypedExpr>,
+        key: Box<TypedExpr>,
+    },
+    /// `(map-contains? map key)` / `(set-contains? set element)` — borrowed
+    /// membership test, never consuming the key.
+    MapContains {
+        map: Box<TypedExpr>,
+        key: Box<TypedExpr>,
+    },
+    /// `(set-insert! place element)` — moves the element into the set.
+    SetInsert {
+        set: Box<TypedExpr>,
+        element: Box<TypedExpr>,
+    },
+    /// `(set-remove! place element)` — borrowed removal test, mirroring
+    /// `HashSet::remove`'s bool.
+    SetRemove {
+        set: Box<TypedExpr>,
+        element: Box<TypedExpr>,
     },
     ToString(Box<TypedExpr>),
     Format {

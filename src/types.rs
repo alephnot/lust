@@ -59,6 +59,13 @@ pub enum Type {
     /// Single-threaded; borrows are scoped through `with-ref`/`with-mut` and
     /// checked dynamically by `RefCell`.
     RcMut(Box<Type>),
+    /// A hash map (`std::collections::HashMap<K, V>`). Keys must satisfy
+    /// `Eq + Hash` in the emitted Rust — floats never can, and user types
+    /// derive both only when their contents admit them.
+    HashMap(Box<Type>, Box<Type>),
+    /// A hash set (`std::collections::HashSet<T>`), the element-only
+    /// counterpart of a hash map.
+    HashSet(Box<Type>),
     /// A half-open integer range `[lo, hi)` — the numeric iteration value.
     /// The type is internal-only in v0: range values appear as `for`
     /// iterables but cannot be named in surface type annotations, since
@@ -148,6 +155,8 @@ impl Type {
             Type::Unit
             | Type::Vec(_)
             | Type::RcMut(_)
+            | Type::HashMap(..)
+            | Type::HashSet(_)
             | Type::Range(_)
             | Type::Struct(_)
             | Type::Generic { .. }
@@ -215,6 +224,15 @@ impl Type {
             ),
             Type::RcMut(inner) => format!(
                 "std::rc::Rc<std::cell::RefCell<{}>>",
+                inner.rust_name_at_lifetime_depth(lifetime.clone(), depth)
+            ),
+            Type::HashMap(key, value) => format!(
+                "std::collections::HashMap<{}, {}>",
+                key.rust_name_at_lifetime_depth(lifetime.clone(), depth),
+                value.rust_name_at_lifetime_depth(lifetime.clone(), depth)
+            ),
+            Type::HashSet(inner) => format!(
+                "std::collections::HashSet<{}>",
                 inner.rust_name_at_lifetime_depth(lifetime.clone(), depth)
             ),
             Type::Range(inner) => format!(
@@ -301,6 +319,8 @@ impl Type {
             Type::Vec(inner) | Type::Range(inner) | Type::Rc(inner) | Type::RcMut(inner) => {
                 inner.contains_borrow()
             }
+            Type::HashSet(inner) => inner.contains_borrow(),
+            Type::HashMap(key, value) => key.contains_borrow() || value.contains_borrow(),
             Type::Generic { args, .. } => args.iter().any(Type::contains_borrow),
             // A closure type's own parameter/return borrows belong to the
             // closure's calling convention, not to the outer value that
@@ -335,6 +355,12 @@ impl Type {
             Type::Vec(inner) => format!("(vec {})", inner.language_name()),
             Type::Rc(inner) => format!("(rc {})", inner.language_name()),
             Type::RcMut(inner) => format!("(rc-mut {})", inner.language_name()),
+            Type::HashMap(key, value) => format!(
+                "(hashmap {} {})",
+                key.language_name(),
+                value.language_name()
+            ),
+            Type::HashSet(inner) => format!("(hashset {})", inner.language_name()),
             Type::Range(inner) => format!("(range {})", inner.language_name()),
             Type::Ref { mutable, inner } => {
                 if *mutable {
@@ -581,7 +607,7 @@ pub fn parse_type_with_refs(expr: &Expr, refs: &mut Vec<TypeNameRef>) -> Result<
                     ret: Box::new(ret),
                 });
             }
-            if matches!(head, "vec" | "ref" | "mutref" | "rc" | "rc-mut") {
+            if matches!(head, "vec" | "ref" | "mutref" | "rc" | "rc-mut" | "hashset") {
                 if items.len() != 2 {
                     return Err(invalid_type(expr));
                 }
@@ -590,6 +616,7 @@ pub fn parse_type_with_refs(expr: &Expr, refs: &mut Vec<TypeNameRef>) -> Result<
                     "vec" => Ok(Type::Vec(Box::new(inner))),
                     "rc" => Ok(Type::Rc(Box::new(inner))),
                     "rc-mut" => Ok(Type::RcMut(Box::new(inner))),
+                    "hashset" => Ok(Type::HashSet(Box::new(inner))),
                     "ref" => Ok(Type::Ref {
                         mutable: false,
                         inner: Box::new(inner),
@@ -600,6 +627,14 @@ pub fn parse_type_with_refs(expr: &Expr, refs: &mut Vec<TypeNameRef>) -> Result<
                     }),
                     _ => unreachable!(),
                 };
+            }
+            if head == "hashmap" {
+                if items.len() != 3 {
+                    return Err(invalid_type(expr));
+                }
+                let key = parse_type_with_refs(&items[1], refs)?;
+                let value = parse_type_with_refs(&items[2], refs)?;
+                return Ok(Type::HashMap(Box::new(key), Box::new(value)));
             }
             if is_type_reference_name(head) && items.len() >= 2 {
                 refs.push(TypeNameRef {
@@ -630,6 +665,11 @@ pub fn qualify_type_params(ty: &Type, type_params: &[String]) -> Type {
         Type::Vec(inner) => Type::Vec(Box::new(qualify_type_params(inner, type_params))),
         Type::Rc(inner) => Type::Rc(Box::new(qualify_type_params(inner, type_params))),
         Type::RcMut(inner) => Type::RcMut(Box::new(qualify_type_params(inner, type_params))),
+        Type::HashMap(key, value) => Type::HashMap(
+            Box::new(qualify_type_params(key, type_params)),
+            Box::new(qualify_type_params(value, type_params)),
+        ),
+        Type::HashSet(inner) => Type::HashSet(Box::new(qualify_type_params(inner, type_params))),
         Type::Ref { mutable, inner } => Type::Ref {
             mutable: *mutable,
             inner: Box::new(qualify_type_params(inner, type_params)),
@@ -661,6 +701,11 @@ pub fn substitute_type(ty: &Type, substitutions: &HashMap<String, Type>) -> Type
         Type::Vec(inner) => Type::Vec(Box::new(substitute_type(inner, substitutions))),
         Type::Rc(inner) => Type::Rc(Box::new(substitute_type(inner, substitutions))),
         Type::RcMut(inner) => Type::RcMut(Box::new(substitute_type(inner, substitutions))),
+        Type::HashMap(key, value) => Type::HashMap(
+            Box::new(substitute_type(key, substitutions)),
+            Box::new(substitute_type(value, substitutions)),
+        ),
+        Type::HashSet(inner) => Type::HashSet(Box::new(substitute_type(inner, substitutions))),
         Type::Ref { mutable, inner } => Type::Ref {
             mutable: *mutable,
             inner: Box::new(substitute_type(inner, substitutions)),
@@ -693,6 +738,11 @@ pub fn type_param_names(ty: &Type, output: &mut Vec<String>) {
         Type::Vec(inner) => type_param_names(inner, output),
         Type::Rc(inner) => type_param_names(inner, output),
         Type::RcMut(inner) => type_param_names(inner, output),
+        Type::HashMap(key, value) => {
+            type_param_names(key, output);
+            type_param_names(value, output);
+        }
+        Type::HashSet(inner) => type_param_names(inner, output),
         Type::Ref { inner, .. } => type_param_names(inner, output),
         Type::Generic { args, .. } => {
             for argument in args {

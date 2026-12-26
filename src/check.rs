@@ -48,6 +48,7 @@ const KNOWN_TRAITS: &[&str] = &[
     "Ord",
     "Display",
     "Debug",
+    "Hash",
 ];
 
 fn is_known_trait(name: &str) -> bool {
@@ -61,6 +62,11 @@ fn supertraits(name: &str) -> &'static [&'static str] {
         "Copy" => &["Clone"],
         "Eq" => &["PartialEq"],
         "Ord" => &["PartialOrd", "Eq"],
+        // Hash implies Eq in Lust's derivation world: every type that can
+        // derive Hash also derives Eq, because the blockers (floats,
+        // hashmaps, hashsets, RefCell interiors) block Eq too or are
+        // stricter — never the reverse.
+        "Hash" => &["Eq"],
         _ => &[],
     }
 }
@@ -134,6 +140,11 @@ fn canonicalize_type(ty: &Type, root: &str, module: &str) -> Type {
         Type::Vec(inner) => Type::Vec(Box::new(canonicalize_type(inner, root, module))),
         Type::Rc(inner) => Type::Rc(Box::new(canonicalize_type(inner, root, module))),
         Type::RcMut(inner) => Type::RcMut(Box::new(canonicalize_type(inner, root, module))),
+        Type::HashMap(key, value) => Type::HashMap(
+            Box::new(canonicalize_type(key, root, module)),
+            Box::new(canonicalize_type(value, root, module)),
+        ),
+        Type::HashSet(inner) => Type::HashSet(Box::new(canonicalize_type(inner, root, module))),
         Type::Ref { mutable, inner } => Type::Ref {
             mutable: *mutable,
             inner: Box::new(canonicalize_type(inner, root, module)),
@@ -795,7 +806,26 @@ impl Checker {
             Type::RcMut(inner) => {
                 if capability == "Clone" {
                     true
-                } else if matches!(capability, "Copy" | "Display") {
+                } else if matches!(capability, "Copy" | "Display" | "Hash") {
+                    // RefCell never implements Hash: interior mutability
+                    // would let a key's hash change after insertion.
+                    false
+                } else {
+                    self.capability_satisfied(inner, capability)
+                }
+            }
+            Type::HashMap(key, value) => {
+                if matches!(capability, "Copy" | "Display" | "Hash") {
+                    // HashMap itself never implements Hash — iteration order
+                    // is nondeterministic, so hashing one would be unstable.
+                    false
+                } else {
+                    self.capability_satisfied(key, capability)
+                        && self.capability_satisfied(value, capability)
+                }
+            }
+            Type::HashSet(inner) => {
+                if matches!(capability, "Copy" | "Display" | "Hash") {
                     false
                 } else {
                     self.capability_satisfied(inner, capability)
@@ -2789,6 +2819,21 @@ impl Checker {
             "rc-set!" => self.check_rc_set(expression, args, env),
             "with-ref" => self.check_rc_with(expression, args, env, false),
             "with-mut" => self.check_rc_with(expression, args, env, true),
+            "hashmap" => self.check_hashmap_new(expression, args, env),
+            "hashset" => self.check_hashset_new(expression, args, env),
+            "map-insert!" => self.check_map_insert(expression, args, env),
+            "map-get" => self.check_map_get(expression, args, env, crate::typed::MapGetMode::Copy),
+            "map-get-ref" => {
+                self.check_map_get(expression, args, env, crate::typed::MapGetMode::Ref)
+            }
+            "map-get-mut" => {
+                self.check_map_get(expression, args, env, crate::typed::MapGetMode::Mut)
+            }
+            "map-remove!" => self.check_map_remove(expression, args, env),
+            "map-contains?" => self.check_map_contains(expression, args, env),
+            "set-insert!" => self.check_set_insert(expression, args, env),
+            "set-remove!" => self.check_set_remove(expression, args, env),
+            "set-contains?" => self.check_map_contains(expression, args, env),
             "as" => self.check_cast(expression, args, env),
             "fmt" => self.check_format(expression, args, env),
             "print" => self.check_print(expression, args, env, false),
@@ -3746,10 +3791,12 @@ impl Checker {
             self.diagnostics.push(
                 Diagnostic::error(
                     "LST3030",
-                    "for requires a vector, vector reference, or range",
+                    "for requires a vector, hashmap, hashset, or range",
                     Some(spec[1].span),
                 )
-                .expected("(vec T), (ref (vec T)), (mutref (vec T)), or (range lo hi)")
+                .expected(
+                    "(vec T), (hashmap K V), (hashset T), references to those, or (range lo hi)",
+                )
                 .actual(iterable.ty.to_string()),
             );
             return TypedExpr::error(expression.span);
@@ -4947,6 +4994,522 @@ impl Checker {
                 value: Box::new(value),
             },
             ty: Type::Unit,
+            span: expression.span,
+        }
+    }
+
+    fn check_hashmap_new(&mut self, expression: &Expr, args: &[Expr], _env: &mut Env) -> TypedExpr {
+        if args.len() != 2 {
+            self.diagnostics.push(
+                Diagnostic::error(
+                    "LST3003",
+                    "hashmap construction requires exactly a key and value type",
+                    Some(expression.span),
+                )
+                .expected("(hashmap KeyType ValueType)"),
+            );
+            return TypedExpr::error(expression.span);
+        }
+        let key_type = match self.parse_scoped_type(&args[0]) {
+            Ok(ty) => ty,
+            Err(diagnostic) => {
+                self.diagnostics.push(diagnostic);
+                Type::Error
+            }
+        };
+        let value_type = match self.parse_scoped_type(&args[1]) {
+            Ok(ty) => ty,
+            Err(diagnostic) => {
+                self.diagnostics.push(diagnostic);
+                Type::Error
+            }
+        };
+        TypedExpr {
+            kind: TypedExprKind::HashMapNew,
+            ty: Type::HashMap(Box::new(key_type), Box::new(value_type)),
+            span: expression.span,
+        }
+    }
+
+    fn check_hashset_new(&mut self, expression: &Expr, args: &[Expr], _env: &mut Env) -> TypedExpr {
+        if args.len() != 1 {
+            self.diagnostics.push(
+                Diagnostic::error(
+                    "LST3003",
+                    "hashset construction requires exactly an element type",
+                    Some(expression.span),
+                )
+                .expected("(hashset ElementType)"),
+            );
+            return TypedExpr::error(expression.span);
+        }
+        let element_type = match self.parse_scoped_type(&args[0]) {
+            Ok(ty) => ty,
+            Err(diagnostic) => {
+                self.diagnostics.push(diagnostic);
+                Type::Error
+            }
+        };
+        TypedExpr {
+            kind: TypedExprKind::HashSetNew,
+            ty: Type::HashSet(Box::new(element_type)),
+            span: expression.span,
+        }
+    }
+
+    /// Generic-key operations need `Eq + Hash` on the key in the emitted
+    /// Rust; when the key mentions a type parameter the bound must be
+    /// declared explicitly, exactly like Copy for implicit element copies.
+    /// Concrete keys stay with rustc, the instantiation authority.
+    fn gate_hash_key(&mut self, key_type: &Type, span: Span) {
+        if contains_type_param(key_type) && !self.capability_satisfied(key_type, "Hash") {
+            self.diagnostics.push(
+                Diagnostic::error(
+                    "LST3043",
+                    format!("hash key type {} requires a Hash bound", key_type),
+                    Some(span),
+                )
+                .help(
+                    "declare a Hash bound on the type parameter: (defn f (K) (bounds (Hash)) ...)",
+                ),
+            );
+        }
+    }
+
+    /// Check a lookup or removal key operand. Keys are only borrowed for the
+    /// lookup — never consumed, never allocated: a `str` operand searches a
+    /// `string`-keyed map zero-cost through Rust's Borrow-based lookup, and
+    /// reference operands pass straight through. Anything else must unify
+    /// with the stored key type exactly; coercion would allocate a throwaway
+    /// key, which is precisely the cost lookup must not hide.
+    fn check_lookup_key(
+        &mut self,
+        arg: &Expr,
+        env: &mut Env,
+        key_type: &Type,
+        context: &str,
+    ) -> TypedExpr {
+        let mut key = self.check_expr(arg, env, Some(key_type));
+        default_inference(&mut key);
+        let peeled = peel_references(&key.ty);
+        let zero_cost_str = matches!(key_type, Type::String) && matches!(peeled, Type::Str);
+        let compatible =
+            zero_cost_str || unify(&peeled, key_type).is_some_and(|joined| joined == *key_type);
+        if !compatible && !matches!(key.ty, Type::Error) && !matches!(key_type, Type::Error) {
+            self.diagnostics.push(
+                Diagnostic::error(
+                    "LST3004",
+                    format!("type mismatch in {}", context),
+                    Some(arg.span),
+                )
+                .expected(key_type.to_string())
+                .actual(key.ty.to_string()),
+            );
+        }
+        key
+    }
+
+    fn check_map_insert(&mut self, expression: &Expr, args: &[Expr], env: &mut Env) -> TypedExpr {
+        if args.len() != 3 {
+            return self.arity_error(expression, "map-insert!", 3, args.len());
+        }
+        let Some(map) = self.check_place(&args[0], env) else {
+            return TypedExpr::error(expression.span);
+        };
+        let Some((key_type, value_type)) = hashmap_parts(&map.ty) else {
+            self.diagnostics.push(
+                Diagnostic::error(
+                    "LST3004",
+                    "map-insert! requires a hashmap place or reference",
+                    Some(args[0].span),
+                )
+                .actual(map.ty.to_string()),
+            );
+            return TypedExpr::error(expression.span);
+        };
+        let mutable_access = match &map.ty {
+            Type::Ref { mutable: true, .. } => true,
+            Type::Ref { mutable: false, .. } => {
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        "LST3005",
+                        "cannot insert through a shared reference",
+                        Some(args[0].span),
+                    )
+                    .help("use mutref at the original call site when mutation is intentional"),
+                );
+                false
+            }
+            _ => self.validate_mutable_place(&map, env),
+        };
+        if !mutable_access {
+            return TypedExpr::error(expression.span);
+        }
+        self.gate_hash_key(&key_type, args[0].span);
+        // Keys and values move into the map, so insertion is a directional
+        // coercion boundary exactly like push!: str keys allocate into owned
+        // strings here — honestly, because the map stores them.
+        let mut key = self.check_expr(&args[1], env, Some(&key_type));
+        unify_or_report(
+            &mut self.diagnostics,
+            &key.ty,
+            &key_type,
+            args[1].span,
+            "inserted key",
+        );
+        force_type(&mut key, &key_type);
+        default_inference(&mut key);
+        box_coerce(
+            &mut key,
+            env,
+            &mut self.stored_fn_params,
+            self.in_impl_method,
+            &mut self.diagnostics,
+        );
+        let mut value = self.check_expr(&args[2], env, Some(&value_type));
+        unify_or_report(
+            &mut self.diagnostics,
+            &value.ty,
+            &value_type,
+            args[2].span,
+            "inserted value",
+        );
+        force_type(&mut value, &value_type);
+        default_inference(&mut value);
+        box_coerce(
+            &mut value,
+            env,
+            &mut self.stored_fn_params,
+            self.in_impl_method,
+            &mut self.diagnostics,
+        );
+        TypedExpr {
+            kind: TypedExprKind::MapInsert {
+                map: Box::new(map),
+                key: Box::new(key),
+                value: Box::new(value),
+            },
+            ty: Type::Unit,
+            span: expression.span,
+        }
+    }
+
+    fn check_map_get(
+        &mut self,
+        expression: &Expr,
+        args: &[Expr],
+        env: &mut Env,
+        mode: crate::typed::MapGetMode,
+    ) -> TypedExpr {
+        use crate::typed::MapGetMode;
+        let form = match mode {
+            MapGetMode::Copy => "map-get",
+            MapGetMode::Ref => "map-get-ref",
+            MapGetMode::Mut => "map-get-mut",
+        };
+        if args.len() != 2 {
+            return self.arity_error(expression, form, 2, args.len());
+        }
+        let map = self.check_expr(&args[0], env, None);
+        let Some((key_type, value_type)) = hashmap_parts(&map.ty) else {
+            self.diagnostics.push(
+                Diagnostic::error(
+                    "LST3004",
+                    format!("{} requires a hashmap", form),
+                    Some(args[0].span),
+                )
+                .expected("(hashmap K V) or a reference to one")
+                .actual(map.ty.to_string()),
+            );
+            return TypedExpr::error(expression.span);
+        };
+        if mode == MapGetMode::Mut {
+            // Method-call emission auto-reborrows owned receivers, so rustc
+            // remains the mutability authority for them; a shared reference
+            // in the type, though, is a hard frontend refusal — no mutref
+            // can ever be minted through it.
+            let mut layer = &map.ty;
+            loop {
+                match layer {
+                    Type::Ref {
+                        mutable: true,
+                        inner,
+                    } => layer = inner,
+                    Type::Ref { mutable: false, .. } => {
+                        self.diagnostics.push(
+                            Diagnostic::error(
+                                "LST3005",
+                                "cannot mutably access values through a shared reference",
+                                Some(args[0].span),
+                            )
+                            .help(
+                                "use mutref at the original call site when mutation is intentional",
+                            ),
+                        );
+                        break;
+                    }
+                    _ => break,
+                }
+            }
+        }
+        self.gate_hash_key(&key_type, args[0].span);
+        let key = self.check_lookup_key(&args[1], env, &key_type, &format!("{} key", form));
+        if mode == MapGetMode::Copy {
+            let copy_capable =
+                contains_type_param(&value_type) && self.capability_satisfied(&value_type, "Copy");
+            if !value_type.is_copy() && !copy_capable {
+                let diagnostic = Diagnostic::error(
+                    "LST3019",
+                    format!(
+                        "map-get cannot move or copy non-copy value type {}",
+                        value_type
+                    ),
+                    Some(expression.span),
+                );
+                let diagnostic = if contains_type_param(&value_type) {
+                    diagnostic.help("declare a Copy bound, or use map-get-ref and clone explicitly when copying is intentional")
+                } else {
+                    diagnostic
+                        .help("use map-get-ref and clone explicitly when copying is intentional")
+                };
+                self.diagnostics.push(diagnostic);
+            }
+        }
+        let payload = match mode {
+            MapGetMode::Copy => value_type,
+            MapGetMode::Ref => Type::Ref {
+                mutable: false,
+                inner: Box::new(value_type),
+            },
+            MapGetMode::Mut => Type::Ref {
+                mutable: true,
+                inner: Box::new(value_type),
+            },
+        };
+        TypedExpr {
+            kind: TypedExprKind::MapGet {
+                map: Box::new(map),
+                key: Box::new(key),
+                mode,
+            },
+            ty: Type::Generic {
+                name: "Maybe".to_owned(),
+                args: vec![payload],
+            },
+            span: expression.span,
+        }
+    }
+
+    fn check_map_remove(&mut self, expression: &Expr, args: &[Expr], env: &mut Env) -> TypedExpr {
+        if args.len() != 2 {
+            return self.arity_error(expression, "map-remove!", 2, args.len());
+        }
+        let Some(map) = self.check_place(&args[0], env) else {
+            return TypedExpr::error(expression.span);
+        };
+        let Some((key_type, value_type)) = hashmap_parts(&map.ty) else {
+            self.diagnostics.push(
+                Diagnostic::error(
+                    "LST3004",
+                    "map-remove! requires a hashmap place or reference",
+                    Some(args[0].span),
+                )
+                .actual(map.ty.to_string()),
+            );
+            return TypedExpr::error(expression.span);
+        };
+        let mutable_access = match &map.ty {
+            Type::Ref { mutable: true, .. } => true,
+            Type::Ref { mutable: false, .. } => {
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        "LST3005",
+                        "cannot remove through a shared reference",
+                        Some(args[0].span),
+                    )
+                    .help("use mutref at the original call site when mutation is intentional"),
+                );
+                false
+            }
+            _ => self.validate_mutable_place(&map, env),
+        };
+        if !mutable_access {
+            return TypedExpr::error(expression.span);
+        }
+        self.gate_hash_key(&key_type, args[0].span);
+        let key = self.check_lookup_key(&args[1], env, &key_type, "map-remove! key");
+        TypedExpr {
+            kind: TypedExprKind::MapRemove {
+                map: Box::new(map),
+                key: Box::new(key),
+            },
+            ty: Type::Generic {
+                name: "Maybe".to_owned(),
+                args: vec![value_type],
+            },
+            span: expression.span,
+        }
+    }
+
+    fn check_map_contains(&mut self, expression: &Expr, args: &[Expr], env: &mut Env) -> TypedExpr {
+        let form = expression.head_symbol().unwrap_or("map-contains?");
+        if args.len() != 2 {
+            return self.arity_error(expression, form, 2, args.len());
+        }
+        let container = self.check_expr(&args[0], env, None);
+        let key_type = if form == "set-contains?" {
+            match hashset_element(&container.ty) {
+                Some(element) => element,
+                None => {
+                    self.diagnostics.push(
+                        Diagnostic::error(
+                            "LST3004",
+                            "set-contains? requires a hashset",
+                            Some(args[0].span),
+                        )
+                        .expected("(hashset T) or a reference to one")
+                        .actual(container.ty.to_string()),
+                    );
+                    return TypedExpr::error(expression.span);
+                }
+            }
+        } else {
+            match hashmap_parts(&container.ty) {
+                Some((key, _)) => key,
+                None => {
+                    self.diagnostics.push(
+                        Diagnostic::error(
+                            "LST3004",
+                            "map-contains? requires a hashmap",
+                            Some(args[0].span),
+                        )
+                        .expected("(hashmap K V) or a reference to one")
+                        .actual(container.ty.to_string()),
+                    );
+                    return TypedExpr::error(expression.span);
+                }
+            }
+        };
+        self.gate_hash_key(&key_type, args[0].span);
+        let key = self.check_lookup_key(&args[1], env, &key_type, &format!("{} key", form));
+        TypedExpr {
+            kind: TypedExprKind::MapContains {
+                map: Box::new(container),
+                key: Box::new(key),
+            },
+            ty: Type::Bool,
+            span: expression.span,
+        }
+    }
+
+    fn check_set_insert(&mut self, expression: &Expr, args: &[Expr], env: &mut Env) -> TypedExpr {
+        if args.len() != 2 {
+            return self.arity_error(expression, "set-insert!", 2, args.len());
+        }
+        let Some(set) = self.check_place(&args[0], env) else {
+            return TypedExpr::error(expression.span);
+        };
+        let Some(element_type) = hashset_element(&set.ty) else {
+            self.diagnostics.push(
+                Diagnostic::error(
+                    "LST3004",
+                    "set-insert! requires a hashset place or reference",
+                    Some(args[0].span),
+                )
+                .actual(set.ty.to_string()),
+            );
+            return TypedExpr::error(expression.span);
+        };
+        let mutable_access = match &set.ty {
+            Type::Ref { mutable: true, .. } => true,
+            Type::Ref { mutable: false, .. } => {
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        "LST3005",
+                        "cannot insert through a shared reference",
+                        Some(args[0].span),
+                    )
+                    .help("use mutref at the original call site when mutation is intentional"),
+                );
+                false
+            }
+            _ => self.validate_mutable_place(&set, env),
+        };
+        if !mutable_access {
+            return TypedExpr::error(expression.span);
+        }
+        self.gate_hash_key(&element_type, args[0].span);
+        let mut element = self.check_expr(&args[1], env, Some(&element_type));
+        unify_or_report(
+            &mut self.diagnostics,
+            &element.ty,
+            &element_type,
+            args[1].span,
+            "inserted element",
+        );
+        force_type(&mut element, &element_type);
+        default_inference(&mut element);
+        box_coerce(
+            &mut element,
+            env,
+            &mut self.stored_fn_params,
+            self.in_impl_method,
+            &mut self.diagnostics,
+        );
+        TypedExpr {
+            kind: TypedExprKind::SetInsert {
+                set: Box::new(set),
+                element: Box::new(element),
+            },
+            ty: Type::Unit,
+            span: expression.span,
+        }
+    }
+
+    fn check_set_remove(&mut self, expression: &Expr, args: &[Expr], env: &mut Env) -> TypedExpr {
+        if args.len() != 2 {
+            return self.arity_error(expression, "set-remove!", 2, args.len());
+        }
+        let Some(set) = self.check_place(&args[0], env) else {
+            return TypedExpr::error(expression.span);
+        };
+        let Some(element_type) = hashset_element(&set.ty) else {
+            self.diagnostics.push(
+                Diagnostic::error(
+                    "LST3004",
+                    "set-remove! requires a hashset place or reference",
+                    Some(args[0].span),
+                )
+                .actual(set.ty.to_string()),
+            );
+            return TypedExpr::error(expression.span);
+        };
+        let mutable_access = match &set.ty {
+            Type::Ref { mutable: true, .. } => true,
+            Type::Ref { mutable: false, .. } => {
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        "LST3005",
+                        "cannot remove through a shared reference",
+                        Some(args[0].span),
+                    )
+                    .help("use mutref at the original call site when mutation is intentional"),
+                );
+                false
+            }
+            _ => self.validate_mutable_place(&set, env),
+        };
+        if !mutable_access {
+            return TypedExpr::error(expression.span);
+        }
+        self.gate_hash_key(&element_type, args[0].span);
+        let element = self.check_lookup_key(&args[1], env, &element_type, "set-remove! element");
+        TypedExpr {
+            kind: TypedExprKind::SetRemove {
+                set: Box::new(set),
+                element: Box::new(element),
+            },
+            ty: Type::Bool,
             span: expression.span,
         }
     }
@@ -7916,6 +8479,11 @@ fn default_type_inference(ty: &Type) -> Type {
         Type::Vec(inner) => Type::Vec(Box::new(default_type_inference(inner))),
         Type::Rc(inner) => Type::Rc(Box::new(default_type_inference(inner))),
         Type::RcMut(inner) => Type::RcMut(Box::new(default_type_inference(inner))),
+        Type::HashMap(key, value) => Type::HashMap(
+            Box::new(default_type_inference(key)),
+            Box::new(default_type_inference(value)),
+        ),
+        Type::HashSet(inner) => Type::HashSet(Box::new(default_type_inference(inner))),
         Type::Ref { mutable, inner } => Type::Ref {
             mutable: *mutable,
             inner: Box::new(default_type_inference(inner)),
@@ -8276,6 +8844,41 @@ fn validate_named_type_usage_in(
             referring_imports,
             root_module,
         ),
+        Type::HashMap(key, value) => {
+            validate_named_type_usage_in(
+                key,
+                span,
+                structs,
+                enums,
+                local_type_params,
+                diagnostics,
+                referring_module,
+                referring_imports,
+                root_module,
+            );
+            validate_named_type_usage_in(
+                value,
+                span,
+                structs,
+                enums,
+                local_type_params,
+                diagnostics,
+                referring_module,
+                referring_imports,
+                root_module,
+            );
+        }
+        Type::HashSet(inner) => validate_named_type_usage_in(
+            inner,
+            span,
+            structs,
+            enums,
+            local_type_params,
+            diagnostics,
+            referring_module,
+            referring_imports,
+            root_module,
+        ),
         Type::Vec(inner) => validate_named_type_usage_in(
             inner,
             span,
@@ -8335,6 +8938,19 @@ fn infer_type_arguments(
         },
         Type::RcMut(parameter_inner) => match actual_type {
             Type::RcMut(actual_inner) => {
+                infer_type_arguments(parameter_inner, actual_inner, substitutions)
+            }
+            _ => false,
+        },
+        Type::HashMap(parameter_key, parameter_value) => match actual_type {
+            Type::HashMap(actual_key, actual_value) => {
+                infer_type_arguments(parameter_key, actual_key, substitutions)
+                    && infer_type_arguments(parameter_value, actual_value, substitutions)
+            }
+            _ => false,
+        },
+        Type::HashSet(parameter_inner) => match actual_type {
+            Type::HashSet(actual_inner) => {
                 infer_type_arguments(parameter_inner, actual_inner, substitutions)
             }
             _ => false,
@@ -8765,13 +9381,60 @@ fn vector_element_type(ty: &Type) -> Option<Type> {
     }
 }
 
+/// Key and value types of a hashmap behind any reference layers. Method-call
+/// emission auto-derefs receivers, so lookup and mutation forms alike can
+/// peel uniformly; mutability validation happens separately at each form.
+fn hashmap_parts(ty: &Type) -> Option<(Type, Type)> {
+    match ty {
+        Type::HashMap(key, value) => Some(((**key).clone(), (**value).clone())),
+        Type::Ref { inner, .. } => hashmap_parts(inner),
+        _ => None,
+    }
+}
+
+fn hashset_element(ty: &Type) -> Option<Type> {
+    match ty {
+        Type::HashSet(inner) => Some((**inner).clone()),
+        Type::Ref { inner, .. } => hashset_element(inner),
+        _ => None,
+    }
+}
+
 fn iteration_item_type(ty: &Type) -> Option<Type> {
     match ty {
         Type::Vec(inner) => Some((**inner).clone()),
         Type::Range(inner) => Some((**inner).clone()),
+        Type::HashMap(key, value) => Some(Type::Generic {
+            name: "Pair".to_owned(),
+            args: vec![(**key).clone(), (**value).clone()],
+        }),
+        Type::HashSet(inner) => Some((**inner).clone()),
         Type::Ref { mutable, inner } => match &**inner {
             Type::Vec(element) => Some(Type::Ref {
                 mutable: *mutable,
+                inner: Box::new((**element).clone()),
+            }),
+            // Keys are always shared borrows — mutating a key in place
+            // would corrupt the table's hashing invariants, so even
+            // iter_mut yields &K. Values follow the iterable's mutability.
+            Type::HashMap(key, value) => Some(Type::Generic {
+                name: "Pair".to_owned(),
+                args: vec![
+                    Type::Ref {
+                        mutable: false,
+                        inner: Box::new((**key).clone()),
+                    },
+                    Type::Ref {
+                        mutable: *mutable,
+                        inner: Box::new((**value).clone()),
+                    },
+                ],
+            }),
+            // HashSet has no iter_mut in Rust for the same reason; a
+            // mutable set reference is deliberately not iterable rather
+            // than silently downgraded.
+            Type::HashSet(element) if !mutable => Some(Type::Ref {
+                mutable: false,
                 inner: Box::new((**element).clone()),
             }),
             _ => None,
@@ -8782,7 +9445,7 @@ fn iteration_item_type(ty: &Type) -> Option<Type> {
 
 fn is_sequence_like(ty: &Type) -> bool {
     match ty {
-        Type::Vec(_) | Type::Str | Type::String => true,
+        Type::Vec(_) | Type::Str | Type::String | Type::HashMap(..) | Type::HashSet(_) => true,
         Type::Ref { inner, .. } => is_sequence_like(inner),
         _ => false,
     }
@@ -8817,7 +9480,10 @@ fn rc_mut_inner(ty: &Type) -> Option<Type> {
 
 fn contains_reference(ty: &Type) -> bool {
     match ty {
-        Type::Vec(inner) | Type::Rc(inner) | Type::RcMut(inner) => contains_reference(inner),
+        Type::Vec(inner) | Type::Rc(inner) | Type::RcMut(inner) | Type::HashSet(inner) => {
+            contains_reference(inner)
+        }
+        Type::HashMap(key, value) => contains_reference(key) || contains_reference(value),
         Type::Ref { .. } => true,
         Type::Generic { args, .. } => args.iter().any(contains_reference),
         _ => false,
@@ -8832,6 +9498,11 @@ fn substitute_self(ty: &Type, concrete: &Type) -> Type {
         Type::Vec(inner) => Type::Vec(Box::new(substitute_self(inner, concrete))),
         Type::Rc(inner) => Type::Rc(Box::new(substitute_self(inner, concrete))),
         Type::RcMut(inner) => Type::RcMut(Box::new(substitute_self(inner, concrete))),
+        Type::HashMap(key, value) => Type::HashMap(
+            Box::new(substitute_self(key, concrete)),
+            Box::new(substitute_self(value, concrete)),
+        ),
+        Type::HashSet(inner) => Type::HashSet(Box::new(substitute_self(inner, concrete))),
         Type::Ref { mutable, inner } => Type::Ref {
             mutable: *mutable,
             inner: Box::new(substitute_self(inner, concrete)),
@@ -9057,6 +9728,22 @@ fn default_inference(expression: &mut TypedExpr) {
         TypedExprKind::RcMutWith { cell, callback, .. } => {
             default_inference(cell);
             default_inference(callback);
+        }
+        TypedExprKind::HashMapNew | TypedExprKind::HashSetNew => {}
+        TypedExprKind::MapInsert { map, key, value } => {
+            default_inference(map);
+            default_inference(key);
+            default_inference(value);
+        }
+        TypedExprKind::MapGet { map, key, .. }
+        | TypedExprKind::MapRemove { map, key }
+        | TypedExprKind::MapContains { map, key } => {
+            default_inference(map);
+            default_inference(key);
+        }
+        TypedExprKind::SetInsert { set, element } | TypedExprKind::SetRemove { set, element } => {
+            default_inference(set);
+            default_inference(element);
         }
         TypedExprKind::Push { vector, value } => {
             default_inference(vector);

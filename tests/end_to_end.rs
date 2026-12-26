@@ -6478,3 +6478,304 @@ util = { path = "../util" }
         "expected LST6020 pointing at lust.toml: {malformed_json}"
     );
 }
+
+#[test]
+fn hashmaps_count_lookup_iterate_and_compose() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("maps.lust");
+    write(
+        &source,
+        r#"(defstruct Key
+  (name string)
+  (id i64))
+
+(defenum Shade
+  (Red)
+  (Custom string))
+
+;; Insert-or-increment through map-get-mut: the canonical counting loop.
+(defn count-word ((counts (mutref (hashmap string i64))) (word string)) unit
+  (match (map-get-mut counts word)
+    ((Some v) (set! (deref v) (+ (deref v) 1)))
+    ((None) (map-insert! counts word 1))))
+
+;; Generic frequency table: the Hash bound enables every key operation.
+(defn freq-of ((K Hash)) ((xs (vec K)) (needle K)) i64
+  (let ((mut counts (hashmap K i64) (hashmap K i64)))
+    (for ((x K) xs)
+      (match (map-get-mut (mutref counts) x)
+        ((Some v) (set! (deref v) (+ (deref v) 1)))
+        ((None) (map-insert! counts x 1))))
+    (unwrap-or (map-get counts needle) 0)))
+
+(defn sum-values ((counts (ref (hashmap string i64)))) i64
+  (let ((mut total i64 0))
+    (for ((p (Pair (ref string) (ref i64))) counts)
+      (set! total (+ total (deref (field p second)))))
+    total))
+
+(defn bump-values ((counts (mutref (hashmap string i64)))) unit
+  (for ((p (Pair (ref string) (mutref i64))) counts)
+    (set! (deref (field p second)) (+ (deref (field p second)) 10))))
+
+(defn main () unit
+  (let ((mut counts (hashmap string i64) (hashmap string i64)))
+    (count-word (mutref counts) "hello")
+    (count-word (mutref counts) "world")
+    (count-word (mutref counts) "hello")
+    ;; str literals look up string keys zero-cost — no allocation.
+    (println (map-get counts "hello"))
+    (println (map-get counts "missing"))
+    (println (map-contains? counts "world"))
+    (println (len counts))
+    (println (map-remove! counts "world"))
+    (println (len counts))
+    ;; shared then mutable iteration through reference parameters
+    (println (sum-values (ref counts)))
+    (bump-values (mutref counts))
+    (println (sum-values (ref counts)))
+    ;; owned iteration consumes, order-independent aggregation
+    (let ((mut keys i64 0))
+      (for ((p (Pair string i64)) counts)
+        (set! keys (+ keys 1)))
+      (println keys)))
+  ;; generic frequency over strings and integers
+  (println (freq-of (vector string "a" "b" "a") "a"))
+  (println (freq-of (vector i64 1 2 2 2) 2))
+  ;; user struct keys: derives appear when contents admit them
+  (let ((mut m (hashmap Key i64) (hashmap Key i64)))
+    (map-insert! m (make Key (name "x") (id 1)) 100)
+    (println (map-get m (make Key (name "x") (id 1))))
+    (println (map-contains? m (make Key (name "y") (id 1)))))
+  ;; enum keys with payloads
+  (let ((mut m (hashmap Shade i64) (hashmap Shade i64)))
+    (map-insert! m (Custom "x") 10)
+    (map-insert! m (Red) 20)
+    (println (map-get m (Custom "x"))))
+  ;; sets: dedup, membership, removal truth, iteration
+  (let ((mut s (hashset i64) (hashset i64)))
+    (set-insert! s 10)
+    (set-insert! s 20)
+    (set-insert! s 10)
+    (println (len s))
+    (println (set-contains? s 10))
+    (println (set-remove! s 10))
+    (println (set-contains? s 10))
+    (let ((mut total i64 0))
+      (for ((x (ref i64)) (ref s))
+        (set! total (+ total (deref x))))
+      (println total)))
+  ;; integer-keyed maps infer literal keys to the key type
+  (let ((mut scores (hashmap u32 string) (hashmap u32 string)))
+    (map-insert! scores 42 "answer")
+    (println (map-contains? scores 42)))
+  ;; composite values mutate in place through map-get-mut
+  (let ((mut lists (hashmap string (vec i64)) (hashmap string (vec i64))))
+    (map-insert! lists "evens" (vector i64 2 4))
+    (match (map-get-mut (mutref lists) "evens")
+      ((Some v) (push! (deref v) 6))
+      ((None) pass))
+    (match (map-get-ref lists "evens")
+      ((Some v) (println (len (deref v))))
+      ((None) (println -1))))
+  ;; cloning and equality are structural
+  (let ((mut a (hashmap string i64) (hashmap string i64))
+        (mut b (hashmap string i64) (hashmap string i64)))
+    (map-insert! a "x" 1)
+    (map-insert! b "x" 1)
+    (println (= a b))
+    (println (len (clone a)))))
+"#,
+    );
+    let output = run_lust(&["run", source.to_str().unwrap(), "--json"], temp.path());
+    let json = json_stdout(&output);
+    assert_eq!(json["exitCode"], 0, "program failed: {}", json);
+    let stdout = json["stdout"].as_str().unwrap();
+    assert_eq!(
+        stdout,
+        concat!(
+            "Some(2)\n",   // map-get copy on hello
+            "None\n",      // missing key
+            "true\n",      // contains world
+            "2\n",         // len before remove
+            "Some(1)\n",   // remove world returns owned value
+            "1\n",         // len after remove
+            "2\n",         // sum-values shared iteration (hello=2)
+            "12\n",        // sum after bump (+10)
+            "1\n",         // owned iteration key count
+            "2\n",         // freq-of strings
+            "3\n",         // freq-of integers
+            "Some(100)\n", // struct key hit
+            "false\n",     // struct key miss
+            "Some(10)\n",  // enum key
+            "2\n",         // set dedup len
+            "true\n",      // set contains before remove
+            "true\n",      // set-remove! truth
+            "false\n",     // set contains after remove
+            "20\n",        // set iteration sum
+            "true\n",      // u32-keyed contains
+            "3\n",         // vector grown in place
+            "true\n",      // map equality
+            "1\n",         // cloned map len
+        ),
+        "unexpected stdout: {}",
+        stdout
+    );
+}
+
+#[test]
+fn hashmap_diagnostics_cover_bounds_mutability_and_shapes() {
+    let temp = tempfile::tempdir().unwrap();
+
+    // Missing Hash bound on a type parameter is a frontend error.
+    let nobound = temp.path().join("nobound.lust");
+    write(
+        &nobound,
+        r#"(defn freq-of (K) ((xs (vec K)) (needle K)) i64
+  (let ((mut counts (hashmap K i64) (hashmap K i64)))
+    (for ((x K) xs)
+      (map-insert! counts x 1))
+    (unwrap-or (map-get counts needle) 0)))
+"#,
+    );
+    let output = run_lust(&["check", nobound.to_str().unwrap()], temp.path());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("LST3043") && stderr.contains("Hash bound"),
+        "expected LST3043 hash bound guidance, got: {}",
+        stderr
+    );
+
+    // Non-Copy values refuse copy-mode lookup; shared references refuse mutation.
+    let shapes = temp.path().join("shapes.lust");
+    write(
+        &shapes,
+        r#"(defn main () unit
+  (let ((mut m (hashmap string (vec i64)) (hashmap string (vec i64))))
+    (println (map-get m "a"))))
+"#,
+    );
+    let output = run_lust(&["check", shapes.to_str().unwrap()], temp.path());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("LST3019") && stderr.contains("map-get-ref"),
+        "expected LST3019 copy refusal, got: {}",
+        stderr
+    );
+
+    let sharedmut = temp.path().join("sharedmut.lust");
+    write(
+        &sharedmut,
+        r#"(defn main () unit
+  (let ((mut m (hashmap string i64) (hashmap string i64)))
+    (map-insert! m "a" 1)
+    (let ((r (ref (hashmap string i64)) (ref m)))
+      (println (map-get-mut r "a")))))
+"#,
+    );
+    let output = run_lust(&["check", sharedmut.to_str().unwrap()], temp.path());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("LST3005") && stderr.contains("shared reference"),
+        "expected LST3005 shared-ref refusal, got: {}",
+        stderr
+    );
+
+    // Wrong operand shapes are frontend type errors.
+    let wrongshape = temp.path().join("wrongshape.lust");
+    write(
+        &wrongshape,
+        r#"(defn main () unit
+  (let ((v (vec i64) (vector i64 1)))
+    (println (map-get v 0))))
+"#,
+    );
+    let output = run_lust(&["check", wrongshape.to_str().unwrap()], temp.path());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("LST3004") && stderr.contains("requires a hashmap"),
+        "expected LST3004 shape error, got: {}",
+        stderr
+    );
+
+    // Mutable set iteration does not exist — HashSet has no iter_mut.
+    let mutset = temp.path().join("mutset.lust");
+    write(
+        &mutset,
+        r#"(defn main () unit
+  (let ((mut s (hashset i64) (hashset i64)))
+    (set-insert! s 1)
+    (for ((x (mutref i64)) (mutref s))
+      (set! (deref x) 5))))
+"#,
+    );
+    let output = run_lust(&["check", mutset.to_str().unwrap()], temp.path());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("LST3030"),
+        "expected LST3030 iteration refusal, got: {}",
+        stderr
+    );
+
+    // Float keys are rejected by rustc as the concrete-instantiation
+    // authority — the remapped error names the missing traits.
+    let floatkey = temp.path().join("floatkey.lust");
+    write(
+        &floatkey,
+        r#"(defn main () unit
+  (let ((mut m (hashmap f64 i64) (hashmap f64 i64)))
+    (map-insert! m 1.5 3)))
+"#,
+    );
+    let output = run_lust(&["check", floatkey.to_str().unwrap()], temp.path());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("LST5001") && stderr.contains("Hash"),
+        "expected remapped rustc Hash bound error, got: {}",
+        stderr
+    );
+}
+
+#[test]
+fn hashmap_derives_reach_through_user_types() {
+    let temp = tempfile::tempdir().unwrap();
+    // A struct holding a hashmap derives Eq (equality works) but not Hash
+    // (key use fails); the blocker reaches through nested user types.
+    let source = temp.path().join("uses.lust");
+    write(
+        &source,
+        r#"(defstruct Inventory
+  (name string)
+  (stock (hashmap string i64)))
+
+(defn main () unit
+  (let ((a Inventory (make Inventory (name "x") (stock (hashmap string i64))))
+        (b Inventory (make Inventory (name "x") (stock (hashmap string i64)))))
+    (println (= a b))))
+"#,
+    );
+    let output = run_lust(&["run", source.to_str().unwrap(), "--json"], temp.path());
+    let json = json_stdout(&output);
+    assert_eq!(json["stdout"], "true\n", "equality failed: {}", json);
+
+    let keyuse = temp.path().join("keyuse.lust");
+    write(
+        &keyuse,
+        r#"(defstruct Inventory
+  (name string)
+  (stock (hashmap string i64)))
+(defstruct Nested
+  (inv Inventory))
+(defn main () unit
+  (let ((mut m (hashmap Nested i64) (hashmap Nested i64)))
+    (map-insert! m (make Nested (inv (make Inventory (name "x") (stock (hashmap string i64))))) 1)))
+"#,
+    );
+    let output = run_lust(&["check", keyuse.to_str().unwrap()], temp.path());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("Hash") && !output.status.success(),
+        "expected transitive Hash blockage, got: {}",
+        stderr
+    );
+}

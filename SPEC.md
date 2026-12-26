@@ -30,6 +30,10 @@ Primitive types:
 Constructors:
 
 - `(vec T)` — owned vector
+- `(hashmap K V)` — owned hash map (`std::collections::HashMap`)
+- `(hashset T)` — owned hash set (`std::collections::HashSet`)
+- `(rc T)` — shared immutable ownership (`std::rc::Rc`)
+- `(rc-mut T)` — shared interior-mutable ownership (`Rc<RefCell<T>>`)
 - `(ref T)` — shared reference
 - `(mutref T)` — mutable reference
 - `(Name T ...)` — an instantiated generic struct or enum type
@@ -95,7 +99,7 @@ Function type parameters may declare trait bounds in `(Name Trait ...)` form:
   (clone (unwrap-or value fallback)))
 ```
 
-The supported builtin bounds are the marker traits generated data types derive: `Clone`, `Copy`, `PartialEq`, `Eq`, `PartialOrd`, `Ord`, `Display`, and `Debug`. User-defined traits (see below) are also valid bounds. Stronger traits imply weaker ones the way Rust does: `Copy` implies `Clone`, `Eq` implies `PartialEq`, and `Ord` implies `PartialOrd` and `PartialEq`.
+The supported builtin bounds are the marker traits generated data types derive: `Clone`, `Copy`, `PartialEq`, `Eq`, `PartialOrd`, `Ord`, `Display`, `Debug`, and `Hash`. User-defined traits (see below) are also valid bounds. Stronger traits imply weaker ones the way Rust does: `Copy` implies `Clone`, `Eq` implies `PartialEq`, `Ord` implies `PartialOrd` and `PartialEq`, and `Hash` implies `Eq` — in Lust's derivation world every hashable type is also equatable, because the blockers (floats, hashmaps, hashsets, `RefCell` interiors) block `Hash` at least as strictly. Since Rust's own `Hash` trait does not imply `Eq`, emission expands a declared `Hash` bound into `Hash + Eq` so table operations typecheck.
 
 Bounds enable operations that otherwise refuse type parameters:
 
@@ -107,6 +111,7 @@ Bounds enable operations that otherwise refuse type parameters:
 | `(at xs i)` implicit element copy | `Copy` |
 | `(println x)` / `(print x)` / `(panic x)` | `Debug` |
 | `(string x)` | `Display` |
+| hashmap/hashset key operations | `Hash` |
 
 Capabilities propagate through composite types the way Rust's derived implementations do: `(vec T)` is `Clone` when `T` is, and `(Maybe T)` is `PartialEq` when `T` is. Shared references are always `Clone`/`Copy` regardless of their target. Calls that pass the caller's own type parameters into a bounded generic are validated at the instantiation site — the caller must declare at least the callee's bounds — so bound errors surface as frontend `LST3034` diagnostics with the declaration syntax in the help text rather than as remapped rustc errors.
 
@@ -304,6 +309,9 @@ Current module limitations:
 - `(push! mutable-vector-place value)`
 - `(pop! mutable-vector-place)` — remove and return the last element; panics on empty, mirroring `at` out-of-bounds semantics
 - `(swap! mutable-vector-place index index)` — exchange two elements in place; the only way to reorder non-copy elements, mirroring `Vec::swap`
+- `(hashmap K V)` / `(hashset T)` — construct empty hash tables
+- `(map-insert! mutable-map-place key value)`, `(map-remove! mutable-map-place key)`, `(map-get map key)` / `(map-get-ref ...)` / `(map-get-mut ...)`, `(map-contains? map key)` — hash map operations; see hash maps and sets
+- `(set-insert! mutable-set-place element)`, `(set-remove! mutable-set-place element)`, `(set-contains? set element)` — hash set operations
 - `(make Type (field value) ...)` for structs
 - `(make Enum (Variant value ...))` for enum construction, or the shorthand `(Variant value ...)` directly in call position
 - `(match enum-value-or-ref ((Variant pattern ...) body ...) ... (_ body ...))`
@@ -478,6 +486,40 @@ Reading is transparent where Rust autoderef is: field access and match both read
 - `(rc-mut T)` is an owned `'static` type valid in struct/enum fields (enabling recursive mutable graphs/lists) and generics; `(rc-mut (ref T))` inside named types remains rejected (`LST2017`). Conflicting active borrows panic dynamically via `RefCell`.
 
 
+### Hash maps and sets: `(hashmap K V)` / `(hashset T)`
+
+`(hashmap K V)` and `(hashset T)` construct empty tables; both type arguments are part of the form, so no inference is involved. Keys must implement `Eq + Hash` in the emitted Rust — which is where the derivation lattice matters: generated structs/enums derive `Eq` and `Hash` exactly when their transitive contents admit them. Floats block both (`f64` implements neither), hashmaps/hashsets and `(rc-mut T)` interiors block `Hash` only (their contents or iteration order can change under the table), and closure-reaching types derive nothing, as before. Concrete keys are enforced by rustc with remapped `E0599` diagnostics; generic keys need a declared `Hash` bound (`LST3043` otherwise), which implies `Eq` as described in trait bounds.
+
+```lisp
+(let ((mut counts (hashmap string i64) (hashmap string i64)))
+  (map-insert! counts "hello" 1)      ;; key and value move in; str keys allocate honestly
+  (match (map-get-mut (mutref counts) "hello")
+    ((Some v) (set! (deref v) (+ (deref v) 1)))   ;; increment in place
+    ((None) pass))
+  (println (map-get counts "hello"))  ;; => Some(2), copied out
+  (println (map-remove! counts "hello"))) ;; => Some(2), owned
+```
+
+- `(map-insert! place key value)` — move key and value into the map, mirroring `push!` place discipline; the evicted value of a replacement is dropped like Rust's ignored return. Insertion is a directional coercion boundary: `str` keys allocate into owned `string` because the map stores them.
+- `(map-get map key)` → `(Maybe V)` — copies the value out, so value types must be `Copy` exactly like `(at xs i)`; non-copy values use `map-get-ref` and clone explicitly.
+- `(map-get-ref map key)` → `(Maybe (ref V))` and `(map-get-mut map key)` → `(Maybe (mutref V))` — borrow inside the `Maybe` without consuming anything. `map-get-mut` refuses shared-reference operands (`LST3005`); owned receivers are auto-reborrowed and rustc remains the mutability authority. The classic insert-or-increment loop above is valid precisely because the lookup borrow ends before the insertion moves the key.
+- `(map-remove! place key)` → `(Maybe V)` — remove and return the owned value, mirroring `pop!`.
+- `(map-contains? map key)` / `(set-contains? set element)` → `bool`; `(len map-or-set)` extends `len`.
+- Lookup and removal keys are only borrowed — never consumed, never allocated: a `str` operand searches a `string`-keyed table zero-cost through Rust's `Borrow` lookup, references pass straight through, and anything else must match the key type exactly. Coercion is deliberately absent here because a coerced key would allocate a throwaway `string` per lookup — exactly the cost lookup must not hide.
+- Sets mirror the value-free half: `(set-insert! place element)` moves in, `(set-remove! place element)` → `bool` reporting presence (Rust's own shape), plus `set-contains?` and `len`.
+
+Iteration consumes or borrows with the same ownership-shape rules as vectors. Hashmaps yield `(Pair K V)` — owned when consuming, `(Pair (ref K) (ref V))` over a shared reference, `(Pair (ref K) (mutref V))` over a mutable one; keys are always shared borrows because mutating a key in place would corrupt the table's hashing invariants:
+
+```lisp
+(defn total ((counts (ref (hashmap string i64)))) i64
+  (let ((mut sum i64 0))
+    (for ((p (Pair (ref string) (ref i64))) counts)
+      (set! sum (+ sum (deref (field p second)))))
+    sum))
+```
+
+Sets yield `T`/`(ref T)` elements directly. A mutable set reference is **not** iterable — `HashSet` has no `iter_mut` for the same key-invariant reason. Iteration order is nondeterministic in principle; aggregate order-insensitively or collect-then-sort. Recursive types may nest through hashmap fields (the table is heap indirection, like `vec`), and hashmaps/hashsets clone, compare structurally, and debug-print.
+
 `and`/`or` evaluate as Rust boolean operators; do not assume Scheme truthiness. Only `bool` is a condition.
 
 ## Closures
@@ -553,7 +595,7 @@ v0 limits, enforced as frontend `LST2031`/`LST3012` diagnostics or rustc remappi
   (set! (deref x) (+ (deref x) 1)))
 ```
 
-An owned `(vec T)` is consumed and yields `T`. A shared vector reference yields `(ref T)`; a mutable vector reference yields `(mutref T)`. The binding type is explicit so ownership/cost is visible at the binding boundary. `(mut name Type)` makes the loop variable itself assignable; mutation through a mutable reference does not require that marker.
+An owned `(vec T)` is consumed and yields `T`. A shared vector reference yields `(ref T)`; a mutable vector reference yields `(mutref T)`. Hashmaps yield prelude pairs — `(Pair K V)` owned, `(Pair (ref K) (ref V))` shared, `(Pair (ref K) (mutref V))` mutable — and hashsets yield elements like vectors, except that mutable set references are not iterable at all (see hash maps and sets). The binding type is explicit so ownership/cost is visible at the binding boundary. `(mut name Type)` makes the loop variable itself assignable; mutation through a mutable reference does not require that marker.
 
 ## Mutable places
 

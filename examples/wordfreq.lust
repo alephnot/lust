@@ -4,15 +4,22 @@
   (word string)
   (n i64))
 
-;; quicksort over a mutable string vector, inclusive range [lo, hi]
-(defn sort-words ((words (mutref (vec string))) (lo i64) (hi i64)) unit
-  (when (< lo hi)
-    (let ((pivot string (clone (at-ref words hi))) (mut store i64 lo))
-      (for ((i i64) (range lo hi))
-        (when (< (at-ref words i) pivot) (swap! words i store) (set! store (+ store 1))))
-      (swap! words store hi)
-      (sort-words words lo (- store 1))
-      (sort-words words (+ store 1) hi))))
+;; insert-or-increment: the canonical hashmap counting loop. The lookup
+;; borrow ends before the insertion moves the key — rustc's NLL accepts
+;; exactly the shapes that are actually exclusive.
+(defn count-word ((counts (mutref (hashmap string i64))) (word string)) unit
+  (match (map-get-mut counts word)
+    ((Some v) (set! (deref v) (+ (deref v) 1)))
+    ((None) (map-insert! counts word 1))))
+
+;; count every whitespace-separated word in the text
+(defn count-words ((text string)) (hashmap string i64)
+  (let ((mut counts (hashmap string i64) (hashmap string i64)))
+    (for ((line string) (lines text))
+      (for ((piece string) (split line " "))
+        (let ((word string (lowercase (trim piece))))
+          (when (> (len word) 0) (count-word (mutref counts) word)))))
+    counts))
 
 ;; quicksort over Count structs by frequency, descending
 (defn sort-counts ((counts (mutref (vec Count))) (lo i64) (hi i64)) unit
@@ -25,36 +32,22 @@
       (sort-counts counts lo (- store 1))
       (sort-counts counts (+ store 1) hi))))
 
-;; split a line into whitespace-separated words, appended to out
-(defn collect-words ((line string) (out (mutref (vec string)))) unit
-  (for ((piece string) (split line " "))
-    (let ((word string (lowercase (trim piece))))
-      (when (> (len word) 0) (push! out word)))))
-
 (defn main () unit
   (let ((argv (vec string) (args)))
     (when (< (len argv) 2) (panic "usage: wordfreq <path>"))
     (let ((path string (clone (at-ref argv 1))))
-      (let
-        ((text string (expect (read-file path) (fmt "cannot read {}" path)))
-          (mut words (vec string) (vector string)))
-        (for ((line string) (lines text))
-          (collect-words line (mutref words)))
-        (let ((word-count i64 (as (len words) i64)))
-          (sort-words (mutref words) 0 (- word-count 1)))
-        (let ((mut counts (vec Count) (vector Count)) (mut i i64 0))
-          (while (< i (as (len words) i64))
-            (let ((word string (clone (at-ref words i))) (mut n i64 1))
-              (set! i (+ i 1))
-              (while (and (< i (as (len words) i64)) (= (at-ref words i) word))
-                (set! n (+ n 1))
-                (set! i (+ i 1)))
-              (push! counts (make Count (word word) (n n)))))
-          (let ((entry-count i64 (as (len counts) i64)))
-            (sort-counts (mutref counts) 0 (- entry-count 1)))
+      (let ((text string (expect (read-file path) (fmt "cannot read {}" path))))
+        ;; counting is a hashmap reduction — no sort-then-scan gymnastics
+        (let ((counts (hashmap string i64) (count-words text))
+            (mut entries (vec Count) (vector Count)))
+          ;; owned iteration moves keys and values straight into the entries
+          (for ((p (Pair string i64)) counts)
+            (push! entries (make Count (word (field p first)) (n (field p second)))))
+          (let ((entry-count i64 (as (len entries) i64)))
+            (sort-counts (mutref entries) 0 (- entry-count 1)))
           (let ((mut shown i64 0) (mut j i64 0))
-            (while (and (< j (as (len counts) i64)) (< shown 10))
-              (let ((entry (ref Count) (at-ref counts j)))
+            (while (and (< j (as (len entries) i64)) (< shown 10))
+              (let ((entry (ref Count) (at-ref entries j)))
                 (println (fmt "{} {}" (field entry n) (field entry word)))
                 (set! j (+ j 1))
                 (set! shown (+ shown 1))))))))))
