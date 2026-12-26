@@ -688,7 +688,7 @@ Closure types are written `(fn (T ...) R)` and appear as parameter and return ty
   (fn move ((n i64)) (+ n k)))
 ```
 
-Function-typed values are callable wherever they appear in callee position — through let-bound variables, parameters, or inline literals — and closure arguments unify structurally with parameter types. Type parameters flow through closure signatures, so the classic higher-order functions are definable in the language:
+Function-typed values are callable wherever they appear in callee position — through let-bound variables, parameters, top-level `defn` names (and imported `pub` `module/name` functions, including generic `defn`s whose type parameters infer from expected `fn` type context), or inline literals — and closure arguments unify structurally with parameter types. Higher-order `defn`s with direct `impl Fn` parameter/return types cannot be used as bare values (`LST3001`), and `fn-value` references participate in `inspect` and graph-aware `rename`. Type parameters flow through closure signatures, so the classic higher-order functions are definable in the language:
 
 ```lisp
 (defn map (T U) ((f (fn (T) U)) (xs (vec T))) (vec U)

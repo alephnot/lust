@@ -3925,13 +3925,16 @@ impl Checker {
                         span: expression.span,
                     };
                 }
+                if let Some(fn_value) = self.try_resolve_fn_value(name, expression.span, expected) {
+                    return fn_value;
+                }
                 self.diagnostics.push(
                     Diagnostic::error(
                         "LST3001",
                         format!("unknown variable '{}'", name),
                         Some(expression.span),
                     )
-                    .expected("a visible local, parameter, or pass")
+                    .expected("a visible local, parameter, function, or pass")
                     .actual(name.clone()),
                 );
                 TypedExpr::error(expression.span)
@@ -6989,7 +6992,20 @@ impl Checker {
         let Some((vector, element_type)) = self.check_sort_place(args, env, "sort-by!") else {
             return TypedExpr::error(expression.span);
         };
-        let comparator = self.check_expr(&args[1], env, None);
+        let expected_cmp = Type::Fn {
+            params: vec![
+                Type::Ref {
+                    mutable: false,
+                    inner: Box::new(element_type.clone()),
+                },
+                Type::Ref {
+                    mutable: false,
+                    inner: Box::new(element_type.clone()),
+                },
+            ],
+            ret: Box::new(Type::Struct("Ordering".to_owned())),
+        };
+        let comparator = self.check_expr(&args[1], env, Some(&expected_cmp));
         let Some((params, ret)) = callable_type(&comparator.ty) else {
             if !matches!(comparator.ty, Type::Error) {
                 self.diagnostics.push(
@@ -10574,6 +10590,155 @@ impl Checker {
         Some(canonical_key(&self.root_module, &self.current_module, name))
     }
 
+    fn try_resolve_fn_value(
+        &mut self,
+        name: &str,
+        span: Span,
+        expected: Option<&Type>,
+    ) -> Option<TypedExpr> {
+        let canonical = if let Some((module, simple)) = name.rsplit_once('/') {
+            if !crate::types::is_module_name(module) || !is_value_ident(simple) {
+                return None;
+            }
+            if module == self.current_module {
+                canonical_key(&self.root_module, &self.current_module, simple)
+            } else if self.current_imports.iter().any(|import| import == module) {
+                let key = canonical_key(&self.root_module, module, simple);
+                if let Some(signature) = self.functions.get(&key)
+                    && !signature.public
+                {
+                    self.diagnostics.push(
+                        Diagnostic::error(
+                            "LST6008",
+                            format!("function '{}' is private to module '{}'", name, module),
+                            Some(span),
+                        )
+                        .help("mark the definition pub: (defn pub name ...)"),
+                    );
+                    return Some(TypedExpr::error(span));
+                }
+                key
+            } else {
+                return None;
+            }
+        } else {
+            canonical_key(&self.root_module, &self.current_module, name)
+        };
+        let signature = self.functions.get(&canonical)?.clone();
+        if signature
+            .params
+            .iter()
+            .any(|p| matches!(p.ty.strip_lifetimes(), Type::Fn { .. }))
+            || matches!(signature.return_type.strip_lifetimes(), Type::Fn { .. })
+        {
+            self.diagnostics.push(
+                Diagnostic::error(
+                    "LST3001",
+                    format!(
+                        "higher-order function '{}' cannot be used as a bare value",
+                        name
+                    ),
+                    Some(span),
+                )
+                .help(format!("wrap it in (fn ... ({} ...))", name)),
+            );
+            return Some(TypedExpr::error(span));
+        }
+
+        let raw_fn_ty = Type::Fn {
+            params: signature.params.iter().map(|p| p.ty.clone()).collect(),
+            ret: Box::new(signature.return_type.clone()),
+        };
+
+        if signature.type_params.is_empty() {
+            return Some(TypedExpr {
+                kind: TypedExprKind::FnValue {
+                    function: canonical,
+                    type_args: Vec::new(),
+                },
+                ty: raw_fn_ty,
+                span,
+            });
+        }
+
+        let mut substitutions = HashMap::new();
+        if let Some(expected_ty) = expected {
+            let before = substitutions.clone();
+            if !infer_type_arguments(&raw_fn_ty, expected_ty, &mut substitutions) {
+                substitutions = before;
+            }
+        }
+        for sub in substitutions.values_mut() {
+            *sub = default_type_inference(sub);
+        }
+        let mut type_args = Vec::with_capacity(signature.type_params.len());
+        let mut missing = false;
+        for type_param in &signature.type_params {
+            if let Some(ty) = substitutions.get(&type_param.name) {
+                type_args.push(ty.clone());
+            } else {
+                missing = true;
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        "LST3032",
+                        format!(
+                            "cannot infer type parameter '{}' for function '{}' in value position",
+                            type_param.name, name
+                        ),
+                        Some(span),
+                    )
+                    .help(format!(
+                        "add a function type annotation or wrap '{}' in (fn ...)",
+                        name
+                    )),
+                );
+                substitutions.insert(type_param.name.clone(), Type::Error);
+                type_args.push(Type::Error);
+            }
+        }
+        if missing {
+            return Some(TypedExpr::error(span));
+        }
+        for type_param in &signature.type_params {
+            if type_param.bounds.is_empty() {
+                continue;
+            }
+            let Some(instantiated) = substitutions.get(&type_param.name) else {
+                continue;
+            };
+            if matches!(instantiated, Type::Error) || !contains_type_param(instantiated) {
+                continue;
+            }
+            for bound in &type_param.bounds {
+                if !self.capability_satisfied(instantiated, &bound.name) {
+                    self.diagnostics.push(
+                        Diagnostic::error(
+                            "LST3034",
+                            format!(
+                                "type parameter in {} does not satisfy the {} bound required by '{}'",
+                                instantiated, bound.name, name
+                            ),
+                            Some(span),
+                        )
+                        .help(format!(
+                            "declare the bound on the enclosing function: (defn name ((T {})) ...)",
+                            bound.name
+                        )),
+                    );
+                }
+            }
+        }
+        let fn_ty = self.normalize_assoc_type(&substitute_type(&raw_fn_ty, &substitutions));
+        Some(TypedExpr {
+            kind: TypedExprKind::FnValue {
+                function: canonical,
+                type_args,
+            },
+            ty: fn_ty,
+            span,
+        })
+    }
+
     /// Resolve a trait method name in the current module context using the
     /// same module discipline as function resolution. Returns the canonical
     /// method key plus its trait key and method index.
@@ -12480,6 +12645,7 @@ fn default_inference(expression: &mut TypedExpr) {
         | TypedExprKind::String(_)
         | TypedExprKind::Pass
         | TypedExprKind::Variable(_)
+        | TypedExprKind::FnValue { .. }
         | TypedExprKind::Break
         | TypedExprKind::Continue => {}
         TypedExprKind::Do(items) => {
@@ -12802,7 +12968,8 @@ fn walk_expr_captures(expr: &TypedExpr, local_scope: &HashSet<String>, ctx: &mut
         | TypedExprKind::Break
         | TypedExprKind::Continue
         | TypedExprKind::HashMapNew
-        | TypedExprKind::HashSetNew => {}
+        | TypedExprKind::HashSetNew
+        | TypedExprKind::FnValue { .. } => {}
         TypedExprKind::Variable(name) => {
             if !local_scope.contains(name)
                 && let Some(&var_id) = ctx.outer_locals_by_name.get(name)
@@ -13102,6 +13269,12 @@ fn collect_expr_type_and_lifetime_refs(
         | TypedExprKind::Continue
         | TypedExprKind::HashMapNew
         | TypedExprKind::HashSetNew => {}
+        TypedExprKind::FnValue { type_args, .. } => {
+            for arg in type_args {
+                collect_type_param_names(arg, type_params);
+                collect_lifetime_names(arg, lifetimes);
+            }
+        }
         TypedExprKind::Do(items) => {
             for item in items {
                 collect_expr_type_and_lifetime_refs(item, type_params, lifetimes);

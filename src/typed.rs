@@ -545,6 +545,11 @@ pub enum TypedExprKind {
     String(String),
     Pass,
     Variable(String),
+    /// A top-level `defn` (or `defextern`) referenced in value position.
+    FnValue {
+        function: String,
+        type_args: Vec<Type>,
+    },
     Do(Vec<TypedExpr>),
     Let {
         bindings: Vec<TypedBinding>,

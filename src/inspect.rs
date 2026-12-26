@@ -538,6 +538,15 @@ fn inspect_expr(
             span: expression.span,
             file: file.to_owned(),
         }),
+        TypedExprKind::FnValue { function, .. } => inspection.references.push(ReferenceInfo {
+            kind: "fn-value",
+            name: function.rsplit('/').next().unwrap_or(function).to_owned(),
+            target: Some(format!("function/{}", function)),
+            owner: owner.to_owned(),
+            ty: expression.ty.to_string(),
+            span: expression.span,
+            file: file.to_owned(),
+        }),
         TypedExprKind::Do(items) => {
             for item in items {
                 inspect_expr(item, owner, file, scopes, inspection);

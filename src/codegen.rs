@@ -2471,6 +2471,22 @@ impl Emitter {
             TypedExprKind::String(value) => self.write(&escape_string(value)),
             TypedExprKind::Pass => self.write("()"),
             TypedExprKind::Variable(name) => self.emit_variable(name),
+            TypedExprKind::FnValue {
+                function,
+                type_args,
+            } => {
+                self.write(&rust_value_path(function));
+                if !type_args.is_empty() {
+                    self.write("::<");
+                    for (index, ty) in type_args.iter().enumerate() {
+                        if index > 0 {
+                            self.write(", ");
+                        }
+                        self.write(&ty.rust_name());
+                    }
+                    self.write(">");
+                }
+            }
             TypedExprKind::Do(items) => self.emit_do(items),
             TypedExprKind::Let { bindings, body } => self.emit_let(bindings, body),
             TypedExprKind::Letrec {

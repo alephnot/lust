@@ -9795,3 +9795,172 @@ fn ergonomic_forms_let_star_case_and_internal_define() {
             .success()
     );
 }
+
+#[test]
+fn first_class_defn_values_work_across_higher_order_storage_modules_and_rename() {
+    let temp = tempfile::tempdir().unwrap();
+    let ops_mod = temp.path().join("fnops.lust");
+    write(
+        &ops_mod,
+        r#"(defn pub triple ((x i64)) i64 (+ (* x 3) (hidden -1)))
+(defn hidden ((x i64)) i64 (+ x 1))
+"#,
+    );
+    let source = temp.path().join("fnvals.lust");
+    write(
+        &source,
+        r#"(mod fnops)
+(defstruct Handler (cb (fn (i64) i64)))
+
+(defn inc ((x i64)) i64 (+ x 1))
+(defn dec ((x i64)) i64 (- x 1))
+(defn identity (T) ((x T)) T x)
+(defn cmp-desc ((T Ord)) ((a (ref T)) (b (ref T))) Ordering (cmp b a))
+(defn wrap-ok ((x i64)) (Result i64 string) (Ok (* x 10)))
+(defn tail-str ((s str)) str (slice s 1))
+
+(defn map-i64 ((f (fn (i64) i64)) (xs (vec i64))) (vec i64)
+  (let ((mut out (vec i64) (vector i64)))
+    (for ((x i64) xs)
+      (push! out (f x)))
+    out))
+
+(defn get-inc () (fn (i64) i64) inc)
+
+(defn generic-in-letrec ((T Clone)) ((x T)) T
+  (letrec ((go () T
+             (let ((f (fn (T) T) identity))
+               (f (clone x)))))
+    (go)))
+
+(defn main () unit
+  (let ((f (fn (i64) i64) inc))
+    (assert (= (f 4) 5)))
+  (let ((g (fn (i64) i64) identity))
+    (assert (= (g 9) 9)))
+  (assert (= ((get-inc) 10) 11))
+  (assert (= ((if true inc dec) 5) 6))
+  (assert (= ((if false inc dec) 5) 4))
+  (let ((mapped (vec i64) (map-i64 inc (vector i64 1 2 3))))
+    (assert (= (at mapped 0) 2))
+    (assert (= (at mapped 2) 4)))
+  (let ((tripled (vec i64) (map-i64 fnops/triple (vector i64 2 4))))
+    (assert (= (at tripled 0) 6))
+    (assert (= (at tripled 1) 12)))
+  (let ((mut xs (vec i64) (vector i64 1 5 3 2)))
+    (sort-by! xs cmp-desc)
+    (assert (= (at xs 0) 5))
+    (assert (= (at xs 3) 1)))
+  (let ((h Handler (make Handler (cb inc))))
+    (assert (= ((field h cb) 20) 21)))
+  (let ((fns (vec (fn (i64) i64)) (vector (fn (i64) i64) inc dec fnops/triple)))
+    (assert (= ((at-ref fns 0) 5) 6))
+    (assert (= ((at-ref fns 1) 5) 4))
+    (assert (= ((at-ref fns 2) 5) 15)))
+  (assert (= (unwrap-or (map-ok (make (Result i64 string) (Ok 5)) inc) 0) 6))
+  (assert (= (unwrap-or (and-then (make (Result i64 string) (Ok 5)) wrap-ok) 0) 50))
+  (assert (= (unwrap-or (map-some (Some 7) inc) 0) 8))
+  (let ((hrtb (fn (str) str) tail-str))
+    (assert (= (hrtb "hi!") "i!")))
+  (assert (= (generic-in-letrec 33) 33))
+  (let ((inc i64 99))
+    (assert (= inc 99)))
+  (println "fnvals-ok"))
+"#,
+    );
+    let output = run_lust(&["run", source.to_str().unwrap(), "--json"], temp.path());
+    let json = json_stdout(&output);
+    assert!(
+        output.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(json["exitCode"], 0, "stderr: {}", json["stderr"]);
+    assert_eq!(json["stdout"], "fnvals-ok\n");
+    assert!(
+        json["diagnostics"].as_array().unwrap().is_empty(),
+        "unexpected diagnostics: {}",
+        json["diagnostics"]
+    );
+
+    let check_code = |name: &str, src: &str, expected: &str| {
+        let p = temp.path().join(name);
+        write(&p, src);
+        let out = run_lust(&["check", p.to_str().unwrap(), "--json"], temp.path());
+        assert!(!out.status.success(), "expected failure for {}", name);
+        let j = json_stdout(&out);
+        let codes: Vec<&str> = j["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|d| d["code"].as_str())
+            .collect();
+        assert!(
+            codes.contains(&expected),
+            "expected {} for {}, got {:?}: {}",
+            expected,
+            name,
+            codes,
+            j
+        );
+    };
+    check_code(
+        "priv_fnval.lust",
+        "(mod fnops)\n(defn main () unit (let ((f (fn (i64) i64) fnops/hidden)) pass))",
+        "LST6008",
+    );
+    check_code(
+        "ho_fnval.lust",
+        "(defn apply ((f (fn (i64) i64)) (x i64)) i64 (f x))\n(defn main () unit (let ((g (fn ((fn (i64) i64) i64) i64) apply)) pass))",
+        "LST3001",
+    );
+    check_code(
+        "unannotated_generic_fnval.lust",
+        "(defn id (T) ((x T)) T x)\n(defn main () unit (let ((r i64 0)) (println id)))",
+        "LST3032",
+    );
+
+    // Inspect records fn-value reference and rename rewrites both calls and values
+    let ren_path = temp.path().join("rename_fnval.lust");
+    write(
+        &ren_path,
+        "(defn inc ((x i64)) i64 (+ x 1))\n(defn main () unit\n  (let ((f (fn (i64) i64) inc))\n    (assert (= (f (inc 1)) 3))))\n",
+    );
+    let insp = json_stdout(&run_lust(
+        &["inspect", ren_path.to_str().unwrap(), "--json"],
+        temp.path(),
+    ));
+    let fn_val_refs = insp["references"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|r| r["kind"] == "fn-value" && r["target"] == "function/inc")
+        .count();
+    assert_eq!(fn_val_refs, 1, "{}", insp);
+    let ops_path = temp.path().join("rename_fnval.json");
+    write(
+        &ops_path,
+        &serde_json::json!({
+            "schemaVersion": 1,
+            "operations": [{"op": "rename", "id": "function/inc", "newName": "bump"}]
+        })
+        .to_string(),
+    );
+    let patch_json = json_stdout(&run_lust(
+        &[
+            "patch",
+            ren_path.to_str().unwrap(),
+            "--ops",
+            ops_path.to_str().unwrap(),
+            "--json",
+        ],
+        temp.path(),
+    ));
+    assert_eq!(patch_json["ok"], true, "{}", patch_json);
+    assert!(
+        run_lust(&["run", ren_path.to_str().unwrap()], temp.path())
+            .status
+            .success()
+    );
+}
