@@ -32,7 +32,11 @@ pub fn rustc_check_or_build(
     library: bool,
 ) -> std::io::Result<RustcResult> {
     let key = cache_key(&rust.code, output_binary.is_some(), release, library);
-    let cache_dir = out_dir.join(".lust-cache");
+    let cache_dir = if output_binary.is_some() {
+        out_dir.join(".lust-cache")
+    } else {
+        std::path::PathBuf::from("target/lust/.lust-cache")
+    };
     if let Some(output_binary) = output_binary {
         let stamp_path = cache_dir.join(format!("{}.bin", key));
         if output_binary.exists() && stamp_path.exists() {

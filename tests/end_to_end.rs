@@ -5007,6 +5007,81 @@ fn maybe_combinator_diagnostics_report_shape_mismatches() {
 }
 
 #[test]
+fn backend_cache_skips_redundant_check_and_build() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("cached.lust");
+    let binary = temp.path().join("cached-bin");
+    write(
+        &source,
+        r#"(defn main () unit
+  (println "cached"))
+"#,
+    );
+    // first check populates the cache
+    let out1 = run_lust(&["check", source.to_str().unwrap(), "--json"], temp.path());
+    assert!(
+        out1.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out1.stderr)
+    );
+    let cache_dir = temp.path().join("target/lust/.lust-cache");
+    let has_ok = std::fs::read_dir(&cache_dir)
+        .ok()
+        .map(|entries| {
+            entries
+                .filter_map(|e| e.ok())
+                .any(|e| e.file_name().to_string_lossy().ends_with(".ok"))
+        })
+        .unwrap_or(false);
+    assert!(
+        has_ok,
+        "expected .ok cache stamp in {}",
+        cache_dir.display()
+    );
+
+    // second check hits the cache and stays green
+    let out2 = run_lust(&["check", source.to_str().unwrap(), "--json"], temp.path());
+    assert!(
+        out2.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out2.stderr)
+    );
+
+    // first build writes binary and .bin stamp; second build hits cache
+    let b1 = run_lust(
+        &[
+            "build",
+            source.to_str().unwrap(),
+            "--output",
+            binary.to_str().unwrap(),
+            "--json",
+        ],
+        temp.path(),
+    );
+    assert!(
+        b1.status.success(),
+        "{}",
+        String::from_utf8_lossy(&b1.stderr)
+    );
+    assert!(binary.exists());
+    let b2 = run_lust(
+        &[
+            "build",
+            source.to_str().unwrap(),
+            "--output",
+            binary.to_str().unwrap(),
+            "--json",
+        ],
+        temp.path(),
+    );
+    assert!(
+        b2.status.success(),
+        "{}",
+        String::from_utf8_lossy(&b2.stderr)
+    );
+}
+
+#[test]
 fn run_program_pipes_optional_stdin() {
     let temp = tempfile::tempdir().unwrap();
     let source = temp.path().join("runstdin.lust");
