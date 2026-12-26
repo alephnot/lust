@@ -166,6 +166,198 @@ impl RustOutput {
             preferred
         }
     }
+
+    /// Build a versioned source-map JSON document mapping generated `.rs`
+    /// coordinates (DWARF/PDB/panic frames) back to `.lust` files and lines.
+    pub fn source_map_json(
+        &self,
+        root_file_name: &str,
+        root_lust_file: &str,
+        module_sources: &HashMap<String, String>,
+    ) -> serde_json::Value {
+        let build_entries = |rust_code: &str,
+                             segments: &[SourceSegment],
+                             fallback_file: &str,
+                             fallback_text: &str| {
+            let rust_sf = crate::source::SourceFile::new(root_file_name, rust_code.to_owned());
+            let mut out = Vec::with_capacity(segments.len());
+            for seg in segments {
+                let lust_file = if seg.file.is_empty() {
+                    fallback_file
+                } else {
+                    seg.file.as_str()
+                };
+                let lust_text = module_sources
+                    .get(lust_file)
+                    .map(String::as_str)
+                    .unwrap_or(fallback_text);
+                let lust_sf = crate::source::SourceFile::new(lust_file, lust_text.to_owned());
+                let (rust_line, rust_col) = rust_sf.line_col(seg.rust_start);
+                let (rust_end_line, rust_end_col) = rust_sf.line_col(seg.rust_end);
+                let (lust_line, lust_col) = lust_sf.line_col(seg.source_span.start);
+                out.push(serde_json::json!({
+                    "rustStart": seg.rust_start,
+                    "rustEnd": seg.rust_end,
+                    "rustLine": rust_line,
+                    "rustColumn": rust_col,
+                    "rustEndLine": rust_end_line,
+                    "rustEndColumn": rust_end_col,
+                    "lustFile": lust_file,
+                    "lustLine": lust_line,
+                    "lustColumn": lust_col,
+                    "startByte": seg.source_span.start,
+                    "endByte": seg.source_span.end,
+                }));
+            }
+            out
+        };
+        let mut rust_files = serde_json::Map::new();
+        rust_files.insert(
+            root_file_name.to_owned(),
+            serde_json::json!({
+                "segments": build_entries(&self.code, &self.segments, root_lust_file, &self.source_text)
+            }),
+        );
+        for module in &self.modules {
+            rust_files.insert(
+                module.file_name.clone(),
+                serde_json::json!({
+                    "segments": build_entries(&module.code, &module.segments, &module.name, &module.source_text)
+                }),
+            );
+        }
+        serde_json::json!({
+            "schemaVersion": crate::diagnostic::SCHEMA_VERSION,
+            "rootFile": root_file_name,
+            "lustRoot": root_lust_file,
+            "rustFiles": rust_files,
+        })
+    }
+}
+
+/// Remap any `file.rs:LINE:COL` or `file.rs:LINE` panic/DWARF/PDB frame
+/// references inside `trace` back to `.lust` coordinates using `source_map`.
+pub fn remap_trace_text(
+    source_map: &serde_json::Value,
+    trace: &str,
+) -> (String, Vec<serde_json::Value>) {
+    let Some(rust_files) = source_map.get("rustFiles").and_then(|v| v.as_object()) else {
+        return (trace.to_owned(), Vec::new());
+    };
+    let lookup_segment =
+        |file_token: &str, line: u64, col: Option<u64>| -> Option<&serde_json::Value> {
+            let base = Path::new(file_token)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(file_token);
+            let segs = rust_files
+                .iter()
+                .find(|(k, _)| {
+                    k.as_str() == file_token
+                        || Path::new(k.as_str()).file_name().and_then(|n| n.to_str()) == Some(base)
+                        || file_token.ends_with(k.as_str())
+                })?
+                .1
+                .get("segments")?
+                .as_array()?;
+            let covering = segs
+                .iter()
+                .filter(|s| {
+                    let sl = s["rustLine"].as_u64().unwrap_or(0);
+                    let el = s["rustEndLine"].as_u64().unwrap_or(sl);
+                    if line < sl || line > el {
+                        return false;
+                    }
+                    if let Some(c) = col {
+                        let sc = s["rustColumn"].as_u64().unwrap_or(0);
+                        let ec = s["rustEndColumn"].as_u64().unwrap_or(u64::MAX);
+                        if line == sl && c < sc {
+                            return false;
+                        }
+                        if line == el && c > ec {
+                            return false;
+                        }
+                    }
+                    true
+                })
+                .min_by_key(|s| {
+                    s["rustEnd"]
+                        .as_u64()
+                        .unwrap_or(0)
+                        .saturating_sub(s["rustStart"].as_u64().unwrap_or(0))
+                });
+            covering.or_else(|| {
+                segs.iter()
+                    .filter(|s| s["rustLine"].as_u64() == Some(line))
+                    .min_by_key(|s| {
+                        let sc = s["rustColumn"].as_u64().unwrap_or(0);
+                        col.map(|c| c.abs_diff(sc)).unwrap_or(0)
+                    })
+            })
+        };
+    let mut mapped_frames = Vec::new();
+    let mut out_lines = Vec::new();
+    for raw_line in trace.lines() {
+        let mut annotations = Vec::new();
+        let mut pos = 0usize;
+        while let Some(rel) = raw_line[pos..].find(".rs:") {
+            let rs_end = pos + rel + 3;
+            let mut file_start = pos + rel;
+            while file_start > 0 {
+                let b = raw_line.as_bytes()[file_start - 1];
+                if b.is_ascii_alphanumeric() || matches!(b, b'/' | b'\\' | b'_' | b'-' | b'.') {
+                    file_start -= 1;
+                } else {
+                    break;
+                }
+            }
+            let file_token = &raw_line[file_start..rs_end];
+            let after_colon = &raw_line[rs_end + 1..];
+            let line_digits: String = after_colon
+                .chars()
+                .take_while(|c| c.is_ascii_digit())
+                .collect();
+            pos = rs_end + 1 + line_digits.len();
+            let Ok(rust_line) = line_digits.parse::<u64>() else {
+                continue;
+            };
+            let rest = &raw_line[pos..];
+            let rust_col = if let Some(after_col) = rest.strip_prefix(':') {
+                let col_digits: String = after_col
+                    .chars()
+                    .take_while(|c| c.is_ascii_digit())
+                    .collect();
+                pos += 1 + col_digits.len();
+                col_digits.parse::<u64>().ok()
+            } else {
+                None
+            };
+            if let Some(seg) = lookup_segment(file_token, rust_line, rust_col) {
+                let lf = seg["lustFile"].as_str().unwrap_or("");
+                let ll = seg["lustLine"].as_u64().unwrap_or(0);
+                let lc = seg["lustColumn"].as_u64().unwrap_or(0);
+                annotations.push(format!("{}:{}:{}", lf, ll, lc));
+                mapped_frames.push(serde_json::json!({
+                    "rustFile": file_token,
+                    "rustLine": rust_line,
+                    "rustColumn": rust_col,
+                    "lustFile": lf,
+                    "lustLine": ll,
+                    "lustColumn": lc,
+                }));
+            }
+        }
+        if annotations.is_empty() {
+            out_lines.push(raw_line.to_owned());
+        } else {
+            out_lines.push(format!("{} [lust: {}]", raw_line, annotations.join(", ")));
+        }
+    }
+    let mut joined = out_lines.join("\n");
+    if trace.ends_with('\n') {
+        joined.push('\n');
+    }
+    (joined, mapped_frames)
 }
 
 pub fn emit_rust(program: &CheckedProgram, source_text: &str) -> RustOutput {

@@ -12632,3 +12632,103 @@ fn defproc_procedural_compile_time_macros() {
         "LST4006",
     );
 }
+
+#[test]
+fn source_map_and_map_trace_remap_panic_and_module_frames() {
+    use std::io::Write;
+    let temp = tempfile::tempdir().unwrap();
+    let mod_path = temp.path().join("boommod.lust");
+    write(
+        &mod_path,
+        "(defn pub fail-now () unit\n  (panic \"kaboom\"))\n",
+    );
+    let main_path = temp.path().join("main.lust");
+    write(
+        &main_path,
+        "(mod boommod)\n(defn main () unit\n  (boommod/fail-now))\n",
+    );
+    let bin_path = temp.path().join("boom_bin");
+    let map_path = temp.path().join("boom.lustmap.json");
+    let build_out = run_lust(
+        &[
+            "build",
+            main_path.to_str().unwrap(),
+            "-o",
+            bin_path.to_str().unwrap(),
+            "--source-map",
+            map_path.to_str().unwrap(),
+            "--json",
+        ],
+        temp.path(),
+    );
+    assert!(
+        build_out.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&build_out.stdout),
+        String::from_utf8_lossy(&build_out.stderr)
+    );
+    let build_json = json_stdout(&build_out);
+    assert_eq!(build_json["sourceMap"], map_path.to_str().unwrap());
+
+    // Run the compiled binary to get a real Rust panic frame!
+    let panic_run = Command::new(&bin_path).output().unwrap();
+    assert!(!panic_run.status.success());
+    let stderr_text = String::from_utf8_lossy(&panic_run.stderr);
+    assert!(stderr_text.contains("kaboom"), "{stderr_text}");
+
+    // Pipe real panic stderr into `lust map-trace --map ... --json`
+    let mut child = Command::new(env!("CARGO_BIN_EXE_lust"))
+        .current_dir(temp.path())
+        .args(["map-trace", "--map", map_path.to_str().unwrap(), "--json"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(stderr_text.as_bytes())
+        .unwrap();
+    let mt_out = child.wait_with_output().unwrap();
+    assert!(mt_out.status.success());
+    let mt_json = json_stdout(&mt_out);
+    assert_eq!(mt_json["schemaVersion"], 1);
+    assert_eq!(mt_json["command"], "map-trace");
+    let frames = mt_json["mappedFrames"].as_array().unwrap();
+    assert!(!frames.is_empty(), "{mt_json}\nraw stderr:\n{stderr_text}");
+    assert!(
+        frames.iter().any(|f| f["lustFile"]
+            .as_str()
+            .unwrap_or("")
+            .ends_with("boommod.lust")
+            && f["lustLine"] == 2),
+        "{mt_json}"
+    );
+    let remapped = mt_json["remappedText"].as_str().unwrap();
+    assert!(remapped.contains("boommod.lust:2:"), "{remapped}");
+
+    // `lust emit --source-map` also produces a valid schemaVersion=1 map
+    let emit_rs = temp.path().join("emitted.rs");
+    let emit_map = temp.path().join("emitted.lustmap.json");
+    let em_out = run_lust(
+        &[
+            "emit",
+            main_path.to_str().unwrap(),
+            "-o",
+            emit_rs.to_str().unwrap(),
+            "--source-map",
+            emit_map.to_str().unwrap(),
+            "--json",
+        ],
+        temp.path(),
+    );
+    assert!(em_out.status.success());
+    let em_json = json_stdout(&em_out);
+    assert_eq!(em_json["sourceMap"], emit_map.to_str().unwrap());
+    let parsed_map: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&emit_map).unwrap()).unwrap();
+    assert_eq!(parsed_map["schemaVersion"], 1);
+    assert!(parsed_map["rustFiles"]["emitted.rs"]["segments"].is_array());
+}

@@ -339,6 +339,7 @@ fn parent_dir(path: &Path) -> &Path {
 pub fn emit_command(
     file: &Path,
     output: Option<&Path>,
+    source_map: Option<&Path>,
     library: bool,
     json_output: bool,
 ) -> ExitCode {
@@ -350,6 +351,30 @@ pub fn emit_command(
     if !result.has_errors()
         && let Some(rust) = &result.rust
     {
+        if let Some(map_path) = source_map {
+            let root_name = output
+                .and_then(|p| p.file_name())
+                .and_then(|n| n.to_str())
+                .unwrap_or("main.rs");
+            let mod_sources: std::collections::HashMap<String, String> = result
+                .files
+                .iter()
+                .map(|(k, sf)| (k.clone(), sf.text.clone()))
+                .collect();
+            let map_val =
+                rust.source_map_json(root_name, &file.display().to_string(), &mod_sources);
+            let encoded = serde_json::to_string_pretty(&map_val).expect("source map serializes");
+            if let Err(error) = fs::write(map_path, encoded) {
+                result
+                    .diagnostics
+                    .push(io_diagnostic(map_path, "write source map", &error));
+            } else {
+                extra.insert(
+                    "sourceMap".to_owned(),
+                    json!(map_path.display().to_string()),
+                );
+            }
+        }
         if let Some(output) = output {
             match rust.write_to_root(output) {
                 Ok(()) => {
@@ -424,12 +449,40 @@ pub fn emit_command(
 pub fn build_command(
     file: &Path,
     output: Option<&Path>,
+    source_map: Option<&Path>,
     release: bool,
     library: bool,
     json_output: bool,
 ) -> ExitCode {
-    let (result, binary, generated) = build_internal_with_options(file, output, release, library);
+    let (mut result, binary, generated) =
+        build_internal_with_options(file, output, release, library);
     let mut extra = Map::new();
+    if let Some(map_path) = source_map
+        && !result.has_errors()
+        && let Some(rust) = &result.rust
+    {
+        let root_name = generated
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("main.rs");
+        let mod_sources: std::collections::HashMap<String, String> = result
+            .files
+            .iter()
+            .map(|(k, sf)| (k.clone(), sf.text.clone()))
+            .collect();
+        let map_val = rust.source_map_json(root_name, &file.display().to_string(), &mod_sources);
+        let encoded = serde_json::to_string_pretty(&map_val).expect("source map serializes");
+        if let Err(error) = fs::write(map_path, encoded) {
+            result
+                .diagnostics
+                .push(io_diagnostic(map_path, "write source map", &error));
+        } else {
+            extra.insert(
+                "sourceMap".to_owned(),
+                json!(map_path.display().to_string()),
+            );
+        }
+    }
     extra.insert("binary".to_owned(), json!(binary.display().to_string()));
     extra.insert(
         "generatedRust".to_owned(),
@@ -438,6 +491,90 @@ pub fn build_command(
     extra.insert("release".to_owned(), json!(release));
     extra.insert("library".to_owned(), json!(library));
     finish("build", file, &result, json_output, extra)
+}
+
+pub fn map_trace_command(
+    map_path: &Path,
+    trace_path: Option<&Path>,
+    json_output: bool,
+) -> ExitCode {
+    let map_text = match fs::read_to_string(map_path) {
+        Ok(t) => t,
+        Err(error) => {
+            let msg = format!(
+                "failed to read source map {}: {}",
+                map_path.display(),
+                error
+            );
+            if json_output {
+                let diag = Diagnostic::error("LST0001", msg, None);
+                let empty =
+                    lust::source::SourceFile::new(map_path.display().to_string(), String::new());
+                print_command_json("map-trace", map_path, &empty, &[diag], false, Map::new());
+            } else {
+                eprintln!("error[LST0001]: {}", msg);
+            }
+            return ExitCode::FAILURE;
+        }
+    };
+    let source_map: Value = match serde_json::from_str(&map_text) {
+        Ok(v) => v,
+        Err(error) => {
+            let msg = format!("invalid source map JSON {}: {}", map_path.display(), error);
+            if json_output {
+                let diag = Diagnostic::error("LST0001", msg, None);
+                let empty =
+                    lust::source::SourceFile::new(map_path.display().to_string(), String::new());
+                print_command_json("map-trace", map_path, &empty, &[diag], false, Map::new());
+            } else {
+                eprintln!("error[LST0001]: {}", msg);
+            }
+            return ExitCode::FAILURE;
+        }
+    };
+    let trace = match trace_path {
+        Some(path) => match fs::read_to_string(path) {
+            Ok(t) => t,
+            Err(error) => {
+                let msg = format!("failed to read trace {}: {}", path.display(), error);
+                if json_output {
+                    let diag = Diagnostic::error("LST0001", msg, None);
+                    let empty =
+                        lust::source::SourceFile::new(path.display().to_string(), String::new());
+                    print_command_json("map-trace", path, &empty, &[diag], false, Map::new());
+                } else {
+                    eprintln!("error[LST0001]: {}", msg);
+                }
+                return ExitCode::FAILURE;
+            }
+        },
+        None => {
+            use std::io::Read;
+            let mut buf = String::new();
+            let _ = std::io::stdin().read_to_string(&mut buf);
+            buf
+        }
+    };
+    let (remapped, frames) = lust::codegen::remap_trace_text(&source_map, &trace);
+    if json_output {
+        let payload = json!({
+            "schemaVersion": lust::diagnostic::SCHEMA_VERSION,
+            "tool": { "name": "lust", "version": env!("CARGO_PKG_VERSION") },
+            "command": "map-trace",
+            "ok": true,
+            "sourceMap": map_path.display().to_string(),
+            "mappedFrames": frames,
+            "remappedText": remapped,
+            "diagnostics": [],
+        });
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&payload).expect("map-trace json serializes")
+        );
+    } else {
+        print!("{}", remapped);
+    }
+    ExitCode::SUCCESS
 }
 
 pub fn run_command(

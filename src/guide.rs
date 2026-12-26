@@ -273,7 +273,7 @@ pub fn guide_json() -> Value {
         "roadmap": [
             "v2.0 compiler: separate/incremental compilation database, ownership inference hints, effect/capability annotations, generic traits/supertraits/trait objects, bidirectional inference, package registry + lockfile, structured concurrency",
             "v2.0 Scheme nice-to-haves: all shipped (letrec, proper tail-call lowering, let*, case, internal define, first-class defn values, destructuring, multi-arity defn, optional/default/rest params, dynamic-wind/unwind-protect, numeric tower, lust repl, value-level quasiquote/sexpr, plist/pvec/pmap/pset, defsyntax syntax-rules, defgen/yield generators, condition/restart conventions, defproc procedural macros)",
-            "v2.0 tooling: DWARF/PDB source mapping (shipped: header-comment special-form formatting, lust cache CLI + offline bundle export/import, assoc-type projection / defextern / lifetime rename, lust test runner + property-based/doc-test helpers, lust lsp server)"
+            "v2.0 tooling: all shipped (header-comment special-form formatting, lust cache CLI + offline bundle export/import, assoc-type projection / defextern / lifetime rename, lust test runner + property-based/doc-test helpers, lust lsp server, --source-map + lust map-trace)"
         ]
     })
 }
