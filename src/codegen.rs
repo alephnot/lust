@@ -1,5 +1,8 @@
 use crate::ast::escape_string;
-use crate::ident::{rust_type_ident, rust_type_path, rust_value_ident, rust_value_path};
+use crate::ident::{
+    rust_module_file_name, rust_module_ident, rust_type_ident, rust_type_path, rust_value_ident,
+    rust_value_path,
+};
 use crate::source::Span;
 use crate::typed::{
     BinaryOp, CheckedProgram, CheckedTypeParam, TypedBinding, TypedExpr, TypedExprKind,
@@ -23,6 +26,7 @@ pub struct RustOutput {
     pub segments: Vec<SourceSegment>,
     pub source_text: String,
     pub modules: Vec<GeneratedModule>,
+    pub edition: String,
 }
 
 #[derive(Clone, Debug)]
@@ -84,8 +88,10 @@ impl RustOutput {
         {
             return None;
         }
-        let name = span_path.file_name()?.to_str()?;
-        self.modules.iter().find(|module| module.file_name == name)
+        self.modules
+            .iter()
+            .filter(|module| span_path.ends_with(&module.file_name))
+            .max_by_key(|module| module.file_name.len())
     }
 
     pub fn map_segment_in(
@@ -139,7 +145,13 @@ impl RustOutput {
             .unwrap_or_else(|| Path::new("."));
         std::fs::write(root_path, &self.code)?;
         for module in &self.modules {
-            std::fs::write(dir.join(&module.file_name), &module.code)?;
+            let module_path = dir.join(&module.file_name);
+            if let Some(parent) = module_path.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::write(module_path, &module.code)?;
         }
         Ok(())
     }
@@ -218,9 +230,15 @@ pub fn emit_rust_with_sources(
         .iter()
         .filter(|name| *name != &program.root_module)
     {
+        if module_name.contains('/') {
+            emitter.writeln(&format!(
+                "#[path = \"{}\"]",
+                rust_module_file_name(module_name)
+            ));
+        }
         emitter.writeln(&format!(
             "pub(crate) mod {};",
-            rust_value_ident(module_name)
+            rust_module_ident(module_name)
         ));
         declared_mods = true;
     }
@@ -324,7 +342,7 @@ pub fn emit_rust_with_sources(
             let mod_source = module_sources.get(&path).cloned().unwrap_or_default();
             modules.push(GeneratedModule {
                 name: module_name.clone(),
-                file_name: format!("{}.rs", rust_value_ident(module_name)),
+                file_name: rust_module_file_name(module_name),
                 code: mod_code,
                 segments: mod_segments,
                 source_text: mod_source,
@@ -361,6 +379,7 @@ pub fn emit_rust_with_sources(
         segments: emitter.segments,
         source_text: source_text.to_owned(),
         modules,
+        edition: "2024".to_owned(),
     }
 }
 

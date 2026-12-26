@@ -16,6 +16,8 @@ pub struct CompileResult {
     /// All files of the module graph by path when compiling a project;
     /// empty for buffer-oriented single-file compilation.
     pub files: std::collections::HashMap<String, SourceFile>,
+    /// Loaded `lust.toml` manifest when compiling a project that has one.
+    pub manifest: Option<crate::manifest::Manifest>,
 }
 
 impl CompileResult {
@@ -73,6 +75,7 @@ pub fn compile_source(path: impl Into<String>, text: impl Into<String>) -> Compi
         rust,
         saw_comment: parsed.saw_comment,
         files: std::collections::HashMap::new(),
+        manifest: None,
     }
 }
 
@@ -105,8 +108,17 @@ pub fn compile_project_with_overlays(
     overlays: std::collections::HashMap<String, String>,
 ) -> CompileResult {
     let project = crate::project::load_project_with_overlays(path, overlays);
-    let files = project.files();
-    let mut diagnostics = Vec::new();
+    let mut files = project.files();
+    let mut diagnostics = project.manifest_diagnostics.clone();
+    if let Some(manifest) = &project.manifest {
+        let manifest_path = manifest.path.display().to_string();
+        if let Ok(text) = std::fs::read_to_string(&manifest.path) {
+            files.insert(manifest_path.clone(), SourceFile::new(manifest_path, text));
+        }
+        if let Some(pin_diag) = manifest.check_rustc_version(crate::backend::rustc_version()) {
+            diagnostics.push(pin_diag);
+        }
+    }
     for module in &project.modules {
         let file = module.path.clone();
         for diagnostic in &module.diagnostics {
@@ -138,11 +150,12 @@ pub fn compile_project_with_overlays(
                 .iter()
                 .map(|(path, source)| (path.clone(), source.text.clone()))
                 .collect();
-            rust = Some(emit_rust_with_sources(
-                &check_output.program,
-                &root.source.text,
-                &module_sources,
-            ));
+            let mut emitted =
+                emit_rust_with_sources(&check_output.program, &root.source.text, &module_sources);
+            if let Some(manifest) = &project.manifest {
+                emitted.edition = manifest.build.edition.clone();
+            }
+            rust = Some(emitted);
         }
         checked = Some(check_output);
     }
@@ -168,6 +181,7 @@ pub fn compile_project_with_overlays(
         rust,
         saw_comment: false,
         files,
+        manifest: project.manifest,
     }
 }
 

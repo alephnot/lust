@@ -9,7 +9,7 @@ Grounded path from **`v0.1.0`** to a production-ready **`v1.0.0`**.
 - [x] GitHub Actions CI running `./verify` on push/PR and tagged release builds
 - [x] Modularize `src/main.rs` into focused CLI/orchestration modules
 - [x] Per-module emitted `.rs` files (`mod geometry;`) instead of a single monolithic `main.rs`
-- [ ] Subdirectory modules (`(mod foo/bar)`) and a minimal `lust.toml` manifest (dependencies, reproducible builds)
+- [x] Subdirectory modules (`(mod foo/bar)`) and a minimal `lust.toml` manifest (dependencies, reproducible builds)
 - [ ] Closure return-type annotations on `(fn ...)` literals
 
 ## `v0.3.x` — Language Expressiveness & Ownership

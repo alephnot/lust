@@ -75,16 +75,42 @@ fn is_rust_keyword(name: &str) -> bool {
     )
 }
 
+/// Convert a Lust module path (`geometry` or `math/vec2`) into a Rust module
+/// identifier. Flat modules keep their exact identifier; subdirectory modules
+/// join sanitized segments with `__`.
+pub fn rust_module_ident(name: &str) -> String {
+    if name.contains('/') {
+        name.split('/')
+            .map(rust_value_ident)
+            .collect::<Vec<_>>()
+            .join("__")
+    } else {
+        rust_value_ident(name)
+    }
+}
+
+/// Convert a Lust module path into its emitted relative `.rs` file path
+/// (`geometry.rs` or `math/vec2.rs`).
+pub fn rust_module_file_name(name: &str) -> String {
+    let mut path = name
+        .split('/')
+        .map(rust_value_ident)
+        .collect::<Vec<_>>()
+        .join("/");
+    path.push_str(".rs");
+    path
+}
+
 /// Convert a possibly module-qualified Lust type name into a Rust path.
 /// Qualified references emit crate-absolute (`crate::geometry::Point`), which
 /// is valid Rust even inside the owning module, so codegen never needs
 /// module context. Bare names (type parameters and root-module types in root
 /// position) stay simple.
 pub fn rust_type_path(name: &str) -> String {
-    match name.split_once('/') {
+    match name.rsplit_once('/') {
         Some((module, simple)) => format!(
             "crate::{}::{}",
-            rust_value_ident(module),
+            rust_module_ident(module),
             rust_type_ident(simple)
         ),
         // Bare canonical names belong to the root module; crate-absolute
@@ -95,10 +121,10 @@ pub fn rust_type_path(name: &str) -> String {
 
 /// Same conversion for value-level references (functions).
 pub fn rust_value_path(name: &str) -> String {
-    match name.split_once('/') {
+    match name.rsplit_once('/') {
         Some((module, simple)) => format!(
             "crate::{}::{}",
-            rust_value_ident(module),
+            rust_module_ident(module),
             rust_value_ident(simple)
         ),
         None => format!("crate::{}", rust_value_ident(name)),

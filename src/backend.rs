@@ -20,7 +20,7 @@ struct CachedCheckResult {
     diagnostics: Vec<Diagnostic>,
 }
 
-fn rustc_version() -> &'static str {
+pub(crate) fn rustc_version() -> &'static str {
     static VERSION: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     VERSION.get_or_init(|| {
         Command::new("rustc")
@@ -36,6 +36,8 @@ fn cache_key(rust: &RustOutput, is_build: bool, release: bool, library: bool) ->
     let mut hasher = Sha256::new();
     hasher.update(env!("CARGO_PKG_VERSION").as_bytes());
     hasher.update(rustc_version().as_bytes());
+    hasher.update((rust.edition.len() as u64).to_le_bytes());
+    hasher.update(rust.edition.as_bytes());
     hasher.update([is_build as u8, release as u8, library as u8]);
     hasher.update((rust.code.len() as u64).to_le_bytes());
     hasher.update(rust.code.as_bytes());
@@ -89,7 +91,7 @@ pub fn rustc_check_or_build(
 
     let mut command = Command::new("rustc");
     command
-        .arg("--edition=2024")
+        .arg(format!("--edition={}", rust.edition))
         .arg("--error-format=json")
         .arg("--crate-name")
         .arg("lust_program");

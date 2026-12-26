@@ -5619,3 +5619,261 @@ fn backend_diagnostic_remaps_span_in_separate_module_file() {
         "span should slice the moved binding inside helper.lust: {diag}"
     );
 }
+
+#[test]
+fn subdir_modules_compile_emit_and_remap_diagnostics() {
+    let temp = tempfile::tempdir().unwrap();
+    let math_dir = temp.path().join("math");
+    fs::create_dir_all(&math_dir).unwrap();
+    let ops = math_dir.join("ops.lust");
+    let vec2 = math_dir.join("vec2.lust");
+    let main = temp.path().join("main.lust");
+
+    write(
+        &ops,
+        r#"(defmacro pub double (x)
+  (quasiquote (+ (unquote x) (unquote x))))
+
+(defn pub add2 ((a i64) (b i64)) i64
+  (+ a b))
+"#,
+    );
+    write(
+        &vec2,
+        r#"(mod math/ops)
+
+(defstruct pub Vec2
+  (x i64)
+  (y i64))
+
+(defn pub norm-sq ((v Vec2)) i64
+  (+ (math/ops/double (field v x)) (math/ops/add2 (field v y) 0)))
+"#,
+    );
+    write(
+        &main,
+        r#"(mod math/vec2)
+
+(defn main () unit
+  (let ((v math/vec2/Vec2 (make math/vec2/Vec2 (x 3) (y 4))))
+    (println (math/vec2/norm-sq v))))
+"#,
+    );
+
+    let run = run_lust(&["run", main.to_str().unwrap(), "--json"], temp.path());
+    let run_json = json_stdout(&run);
+    assert!(run.status.success(), "{run_json}");
+    assert_eq!(run_json["stdout"], "10\n");
+
+    let out_dir = temp.path().join("emitted");
+    fs::create_dir_all(&out_dir).unwrap();
+    let out_main = out_dir.join("main.rs");
+    let emit = run_lust(
+        &[
+            "emit",
+            main.to_str().unwrap(),
+            "-o",
+            out_main.to_str().unwrap(),
+            "--json",
+        ],
+        temp.path(),
+    );
+    let emit_json = json_stdout(&emit);
+    assert!(emit.status.success(), "{emit_json}");
+    let root_rs = fs::read_to_string(&out_main).unwrap();
+    assert!(
+        root_rs.contains("#[path = \"math/vec2.rs\"]\npub(crate) mod math__vec2;"),
+        "expected #[path] declaration for nested module: {root_rs}"
+    );
+    assert!(out_dir.join("math/vec2.rs").is_file());
+    assert!(out_dir.join("math/ops.rs").is_file());
+
+    let bin = out_dir.join("app");
+    let rustc_out = Command::new("rustc")
+        .args([
+            "--edition=2024",
+            out_main.to_str().unwrap(),
+            "-o",
+            bin.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        rustc_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&rustc_out.stderr)
+    );
+    let bin_out = Command::new(&bin).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&bin_out.stdout), "10\n");
+
+    let broken_vec2 = r#"(mod math/ops)
+
+(defstruct pub Vec2
+  (x i64)
+  (y i64))
+
+(defn consume ((s string)) unit
+  (println s))
+
+(defn pub norm-sq ((v Vec2)) i64
+  (let ((label string (string "vec")))
+    (consume label)
+    (consume label)
+    (+ (math/ops/double (field v x)) (math/ops/add2 (field v y) 0))))
+"#;
+    write(&vec2, broken_vec2);
+    let broken = run_lust(&["check", main.to_str().unwrap(), "--json"], temp.path());
+    let broken_json = json_stdout(&broken);
+    assert_eq!(broken_json["ok"], false, "{broken_json}");
+    let diag = broken_json["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["backendCode"] == "E0382")
+        .unwrap_or_else(|| panic!("expected E0382 in {broken_json}"));
+    assert_eq!(diag["file"].as_str().unwrap(), vec2.to_str().unwrap());
+    let start = diag["span"]["startByte"].as_u64().unwrap() as usize;
+    let end = diag["span"]["endByte"].as_u64().unwrap() as usize;
+    assert_eq!(&broken_vec2[start..end], "label");
+}
+
+#[test]
+fn subdir_modules_reject_traversal_and_invalid_segments() {
+    let temp = tempfile::tempdir().unwrap();
+    let main = temp.path().join("main.lust");
+    write(
+        &main,
+        r#"(mod ../evil)
+(mod math//vec2)
+
+(defn main () unit
+  (println 1))
+"#,
+    );
+    let output = run_lust(&["check", main.to_str().unwrap(), "--json"], temp.path());
+    let json = json_stdout(&output);
+    assert_eq!(json["ok"], false, "{json}");
+    let codes: Vec<&str> = json["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|d| d["code"].as_str())
+        .collect();
+    assert_eq!(
+        codes.iter().filter(|c| **c == "LST6004").count(),
+        2,
+        "expected two LST6004 diagnostics: {json}"
+    );
+}
+
+#[test]
+fn manifest_loads_path_dependency_and_enforces_rustc_pin() {
+    let temp = tempfile::tempdir().unwrap();
+    let util_src = temp.path().join("util/src");
+    let app_src = temp.path().join("app/src");
+    fs::create_dir_all(&util_src).unwrap();
+    fs::create_dir_all(&app_src).unwrap();
+
+    write(
+        &temp.path().join("util/lust.toml"),
+        r#"[package]
+name = "util"
+version = "0.1.0"
+entry = "src/lib.lust"
+"#,
+    );
+    write(
+        &util_src.join("internal.lust"),
+        r#"(defn pub bump ((x i64)) i64
+  (+ x 1))
+"#,
+    );
+    write(
+        &util_src.join("lib.lust"),
+        r#"(mod internal)
+
+(defn pub greet ((n i64)) i64
+  (* 2 (internal/bump n)))
+"#,
+    );
+    let manifest_path = temp.path().join("app/lust.toml");
+    write(
+        &manifest_path,
+        r#"[package]
+name = "my-app"
+version = "0.1.0"
+entry = "src/main.lust"
+
+[build]
+edition = "2024"
+
+[dependencies]
+util = { path = "../util" }
+"#,
+    );
+    write(
+        &app_src.join("main.lust"),
+        r#"(mod util)
+
+(defn main () unit
+  (println (util/greet 20)))
+"#,
+    );
+
+    let app_dir = temp.path().join("app");
+    let run = run_lust(&["run", app_dir.to_str().unwrap(), "--json"], temp.path());
+    let run_json = json_stdout(&run);
+    assert!(run.status.success(), "{run_json}");
+    assert_eq!(run_json["stdout"], "42\n");
+    assert_eq!(
+        run_json["binary"].as_str().unwrap(),
+        "target/lust/my-app",
+        "manifest package name should name the output binary: {run_json}"
+    );
+
+    write(
+        &manifest_path,
+        r#"[package]
+name = "my-app"
+version = "0.1.0"
+entry = "src/main.lust"
+
+[build]
+rustc_version = "0.0.0-impossible"
+
+[dependencies]
+util = { path = "../util" }
+"#,
+    );
+    let pinned = run_lust(
+        &["check", manifest_path.to_str().unwrap(), "--json"],
+        temp.path(),
+    );
+    let pinned_json = json_stdout(&pinned);
+    assert_eq!(pinned_json["ok"], false, "{pinned_json}");
+    assert!(
+        pinned_json["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["code"] == "LST6021"),
+        "expected LST6021 for rustc version pin mismatch: {pinned_json}"
+    );
+
+    write(&manifest_path, "[package]\nbad line without equals\n");
+    let malformed = run_lust(
+        &["check", manifest_path.to_str().unwrap(), "--json"],
+        temp.path(),
+    );
+    let malformed_json = json_stdout(&malformed);
+    assert_eq!(malformed_json["ok"], false, "{malformed_json}");
+    assert!(
+        malformed_json["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["code"] == "LST6020"
+                && d["file"].as_str() == Some(manifest_path.to_str().unwrap())),
+        "expected LST6020 pointing at lust.toml: {malformed_json}"
+    );
+}

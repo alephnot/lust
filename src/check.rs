@@ -119,7 +119,7 @@ fn canonical_key(root: &str, module: &str, name: &str) -> String {
 fn canonicalize_type(ty: &Type, root: &str, module: &str) -> Type {
     // Qualified references to the root module canonicalize to its bare keys.
     let canonical_name = |name: &str| -> String {
-        match name.split_once('/') {
+        match name.rsplit_once('/') {
             Some((qualifier, simple)) if qualifier == root => simple.to_owned(),
             Some(_) => name.to_owned(),
             // Prelude types share one canonical bare key across every module;
@@ -910,8 +910,8 @@ impl Checker {
                     ));
                     continue;
                 };
-                let bound_shape_ok = if let Some((module, simple)) = bound_name.split_once('/') {
-                    !module.is_empty() && !simple.is_empty() && is_type_name(simple)
+                let bound_shape_ok = if let Some((module, simple)) = bound_name.rsplit_once('/') {
+                    crate::types::is_module_name(module) && is_type_name(simple)
                 } else {
                     is_type_name(&bound_name)
                 };
@@ -5342,7 +5342,7 @@ impl Checker {
         let current_module = self.current_module.clone();
         let root_module = self.root_module.clone();
         let visible = |key: &str| -> bool {
-            match key.split_once('/') {
+            match key.rsplit_once('/') {
                 Some((module, _)) => module == current_module,
                 None => {
                     PRELUDE_TYPE_NAMES.contains(&key)
@@ -6753,15 +6753,15 @@ impl Checker {
     /// direct `(mod ...)` declaration in the current file and a public target;
     /// unqualified references resolve only within the current module.
     fn resolve_function_name(&mut self, name: &str, span: Span) -> Option<String> {
-        if let Some((module, _simple)) = name.split_once('/') {
-            if name.matches('/').count() != 1 || module.is_empty() || name.ends_with('/') {
+        if let Some((module, simple)) = name.rsplit_once('/') {
+            if !crate::types::is_module_name(module) || !is_value_ident(simple) {
                 self.diagnostics.push(
                     Diagnostic::error(
                         "LST6006",
                         format!("malformed qualified reference '{}'", name),
                         Some(span),
                     )
-                    .expected("module/name with exactly one slash"),
+                    .expected("module/name with valid identifier segments"),
                 );
                 return None;
             }
@@ -6770,9 +6770,7 @@ impl Checker {
                 return Some(canonical_key(
                     &self.root_module,
                     &self.current_module,
-                    name.split_once('/')
-                        .map(|(_, simple)| simple)
-                        .unwrap_or(name),
+                    simple,
                 ));
             }
             if !self.current_imports.iter().any(|import| import == module) {
@@ -6786,13 +6784,7 @@ impl Checker {
                 );
                 return None;
             }
-            let key = canonical_key(
-                &self.root_module,
-                module,
-                name.split_once('/')
-                    .map(|(_, simple)| simple)
-                    .unwrap_or(name),
-            );
+            let key = canonical_key(&self.root_module, module, simple);
             if let Some(signature) = self.functions.get(&key)
                 && !signature.public
             {
@@ -7452,7 +7444,7 @@ fn validate_named_type_usage_in(
     // else they arise from explicit root-qualified syntax (`main/Token`) and
     // obey the same import/visibility rules as other qualified references.
     let check_access = |name: &str, diagnostics: &mut Vec<Diagnostic>| {
-        let module = match name.split_once('/') {
+        let module = match name.rsplit_once('/') {
             Some((module, _)) => module,
             None => {
                 // Prelude types are module-less: one canonical definition

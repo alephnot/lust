@@ -66,13 +66,27 @@ pub fn build_internal(
     let mut result = compile_file(file);
     result.diagnostics.extend(validate_entrypoint(&result));
     let build_dir = PathBuf::from("target/lust");
-    let stem = file
-        .file_stem()
-        .and_then(|stem| stem.to_str())
-        .unwrap_or("program");
+    let effective_release = release
+        || result
+            .manifest
+            .as_ref()
+            .is_some_and(|manifest| manifest.build.release);
+    let stem = result
+        .manifest
+        .as_ref()
+        .and_then(|manifest| manifest.package.name.as_deref())
+        .or_else(|| {
+            if file.is_dir() {
+                None
+            } else {
+                file.file_stem().and_then(|stem| stem.to_str())
+            }
+        })
+        .unwrap_or("program")
+        .to_owned();
     let binary = output
         .map(Path::to_path_buf)
-        .unwrap_or_else(|| build_dir.join(stem));
+        .unwrap_or_else(|| build_dir.join(&stem));
     let generated = build_dir.join(format!("{}.rs", stem));
     if result.has_errors() {
         return (result, binary, generated);
@@ -117,7 +131,14 @@ pub fn build_internal(
             .push(io_diagnostic(&generated, "write generated Rust", &error));
         return (result, binary, generated);
     }
-    match rustc_check_or_build(&generated, rust, Some(&binary), &build_dir, release, false) {
+    match rustc_check_or_build(
+        &generated,
+        rust,
+        Some(&binary),
+        &build_dir,
+        effective_release,
+        false,
+    ) {
         Ok(rustc) => {
             let mut backend_diagnostics = rustc.diagnostics;
             lust::pipeline::apply_expansion_context(&result.expanded, &mut backend_diagnostics);

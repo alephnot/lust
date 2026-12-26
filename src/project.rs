@@ -1,8 +1,12 @@
 //! Module-graph loading: discovery, transitive file loading, and per-file
-//! parsing/expansion. Modules are deliberately simple in v0:
+//! parsing/expansion.
 //!
-//! - `(mod geometry)` at top level loads `geometry.lust` next to the importing
-//!   file; nested paths and explicit extensions are rejected
+//! - `(mod geometry)` at top level loads `geometry.lust` from the package's
+//!   source root; subdirectory paths like `(mod math/vec2)` load
+//!   `math/vec2.lust`. Explicit `.lust` extensions and invalid segments
+//!   (`. `, `..`, leading/trailing `/`) are rejected.
+//! - when a `lust.toml` manifest is present, `[dependencies]` entries resolve
+//!   `(mod dep)` (and `(mod dep/sub)`) from the dependency's local path.
 //! - loading is transitive, deduplicated by module name, and cycle-tolerant —
 //!   circular imports are legal because everything compiles as one crate
 //! - `pub` macros cross module boundaries: `expand_project` registers every
@@ -11,14 +15,16 @@
 //! - a file may only reference modules it directly declares
 
 use crate::diagnostic::Diagnostic;
+use crate::manifest::Manifest;
 use crate::parser::parse_source;
 use crate::source::SourceFile;
-use crate::types::is_value_ident;
+use crate::types::is_module_name;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 pub struct ModuleUnit {
-    /// Simple module name; the root unit uses its file stem.
+    /// Module name (simple or slash-separated subdir path); the root unit uses
+    /// its file stem.
     pub name: String,
     /// Path as loaded (not necessarily canonicalized).
     pub path: String,
@@ -34,6 +40,10 @@ pub struct Project {
     /// Index of the root module in `modules` (always 0 by construction).
     pub root: usize,
     pub modules: Vec<ModuleUnit>,
+    /// Discovered `lust.toml` manifest, if any.
+    pub manifest: Option<Manifest>,
+    /// Manifest parse/validation diagnostics attributed to `lust.toml`.
+    pub manifest_diagnostics: Vec<Diagnostic>,
 }
 
 impl Project {
@@ -64,15 +74,42 @@ pub fn load_project_with_overlay(path: &Path, overlay: Option<(&Path, &str)>) ->
 /// Multi-file patch verification uses this to type-check a cross-file
 /// transaction before writing any of it.
 pub fn load_project_with_overlays(path: &Path, overlays: HashMap<String, String>) -> Project {
+    let (entry, manifest, manifest_diagnostics) = crate::manifest::resolve_entry(path);
+    if !entry.is_file()
+        && !overlays.contains_key(&entry.display().to_string())
+        && manifest.is_some()
+    {
+        return Project {
+            root: 0,
+            modules: vec![ModuleUnit {
+                name: "main".to_owned(),
+                path: entry.display().to_string(),
+                source: SourceFile::new(entry.display().to_string(), String::new()),
+                imports: Vec::new(),
+                expressions: Vec::new(),
+                diagnostics: Vec::new(),
+            }],
+            manifest,
+            manifest_diagnostics,
+        };
+    }
+    let root_dir = entry
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+        .to_path_buf();
     let mut loader = Loader {
         modules: Vec::new(),
         indices: HashMap::new(),
         overlay: overlays,
+        manifest: manifest.clone(),
     };
-    loader.load(path, None);
+    loader.load(&entry, None, &root_dir);
     let mut project = Project {
         root: 0,
         modules: loader.modules,
+        manifest,
+        manifest_diagnostics,
     };
     expand_project(&mut project);
     project
@@ -133,10 +170,47 @@ struct Loader {
     /// Module name → index, for deduplication and cycle cutting.
     indices: HashMap<String, usize>,
     overlay: HashMap<String, String>,
+    manifest: Option<Manifest>,
 }
 
 impl Loader {
-    fn load(&mut self, path: &Path, requested_name: Option<&str>) -> usize {
+    fn resolve_module_path(&self, module_name: &str, base_dir: &Path) -> (PathBuf, PathBuf) {
+        if let Some(manifest) = &self.manifest {
+            if let Some(dep) = manifest.dependency(module_name) {
+                let dep_base = dep
+                    .entry
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .unwrap_or_else(|| Path::new("."))
+                    .to_path_buf();
+                return (dep.entry.clone(), dep_base);
+            }
+            if let Some((prefix, rest)) = module_name.split_once('/')
+                && let Some(dep) = manifest.dependency(prefix)
+            {
+                let dep_base = dep
+                    .entry
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .unwrap_or_else(|| Path::new("."))
+                    .to_path_buf();
+                let mut child = dep_base.clone();
+                for segment in rest.split('/') {
+                    child.push(segment);
+                }
+                child.set_extension("lust");
+                return (child, dep_base);
+            }
+        }
+        let mut child = base_dir.to_path_buf();
+        for segment in module_name.split('/') {
+            child.push(segment);
+        }
+        child.set_extension("lust");
+        (child, base_dir.to_path_buf())
+    }
+
+    fn load(&mut self, path: &Path, requested_name: Option<&str>, base_dir: &Path) -> usize {
         let stem = path
             .file_stem()
             .and_then(|stem| stem.to_str())
@@ -206,25 +280,17 @@ impl Loader {
                 ));
                 continue;
             };
-            if module_name.contains('/') || module_name.ends_with(".lust") {
+            if module_name.ends_with(".lust") || !is_module_name(&module_name) {
                 diagnostics.push(
                     Diagnostic::error(
                         "LST6004",
-                        format!("unsupported module name '{}'", module_name),
+                        format!("invalid module name '{}'", module_name),
                         Some(items[1].span),
                     )
                     .help(
-                        "v0 modules are flat sibling files: write (mod geometry) for geometry.lust",
+                        "use identifier segments separated by '/': (mod geometry) or (mod math/vec2)",
                     ),
                 );
-                continue;
-            }
-            if !is_value_ident(&module_name) {
-                diagnostics.push(Diagnostic::error(
-                    "LST6004",
-                    format!("invalid module name '{}'", module_name),
-                    Some(items[1].span),
-                ));
                 continue;
             }
             if imports.contains(&module_name) {
@@ -236,10 +302,7 @@ impl Loader {
                 continue;
             }
             imports.push(module_name.clone());
-            let child_path: PathBuf = path
-                .parent()
-                .unwrap_or_else(|| Path::new("."))
-                .join(format!("{}.lust", module_name));
+            let (child_path, child_base_dir) = self.resolve_module_path(&module_name, base_dir);
             if !child_path.exists() {
                 diagnostics.push(
                     Diagnostic::error(
@@ -251,11 +314,11 @@ impl Loader {
                         ),
                         Some(items[1].span),
                     )
-                    .help("create the file next to the importing module"),
+                    .help("create the file under the package root or declare a [dependencies] entry in lust.toml"),
                 );
                 continue;
             }
-            let child_index = self.load(&child_path, Some(&module_name));
+            let child_index = self.load(&child_path, Some(&module_name), &child_base_dir);
             // Loading is index-stable; duplicates surface only when two
             // different names resolve to distinct files, which cannot happen
             // through a single name. A second file claiming an existing name

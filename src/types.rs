@@ -705,24 +705,30 @@ fn invalid_type(expr: &Expr) -> Diagnostic {
         .actual(expr.flat())
 }
 
-/// Split a possibly module-qualified name into (module, simple): at most one
-/// slash is allowed in v0's flat module system.
+/// Split a possibly module-qualified name into `(module, simple)`, allowing
+/// subdirectory module paths such as `foo/bar/name` -> `(Some("foo/bar"), "name")`.
 pub fn split_qualified(name: &str) -> Option<(Option<&str>, &str)> {
-    match name.split('/').collect::<Vec<_>>().as_slice() {
-        [simple] => Some((None, *simple)),
-        [module, simple] if !module.is_empty() && !simple.is_empty() => {
-            Some((Some(*module), simple))
+    match name.rsplit_once('/') {
+        None => (!name.is_empty()).then_some((None, name)),
+        Some((module, simple)) if is_module_name(module) && !simple.is_empty() => {
+            Some((Some(module), simple))
         }
         _ => None,
     }
 }
 
+/// Whether a name is a valid module path: one or more value-identifier segments
+/// separated by `/`. Rejects empty segments, `.`, `..`, and leading/trailing `/`.
+pub fn is_module_name(name: &str) -> bool {
+    !name.is_empty() && name.split('/').all(is_value_ident)
+}
+
 /// Whether a name is a valid type reference: either a bare UpperCamelCase
-/// name or `module/UpperCamelCase`.
+/// name or `module/UpperCamelCase` (including subdirectory modules).
 pub fn is_type_reference_name(name: &str) -> bool {
     match split_qualified(name) {
         Some((None, simple)) => is_type_name(simple),
-        Some((Some(module), simple)) => is_value_ident(module) && is_type_name(simple),
+        Some((Some(module), simple)) => is_module_name(module) && is_type_name(simple),
         None => false,
     }
 }
