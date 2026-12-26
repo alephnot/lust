@@ -11071,3 +11071,186 @@ fn dynamic_wind_and_unwind_protect_run_guards_on_every_exit_path() {
         "LST4006",
     );
 }
+
+#[test]
+fn numeric_tower_bigint_rational_complex_and_diagnostics() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("tower.lust");
+    write(
+        &source,
+        r#"(defn fact ((n i64)) bigint
+  (letrec ((go ((k i64) (acc bigint)) bigint
+             (if (<= k 1) acc (go (- k 1) (big-mul acc (bigint k))))))
+    (go n (bigint 1))))
+
+(defn fib-big ((n i64)) bigint
+  (letrec ((go ((k i64) (a bigint) (b bigint)) bigint
+             (if (= k 0)
+               a
+               (let ((next bigint (big-add a b)))
+                 (go (- k 1) b next)))))
+    (go n (bigint 0) (bigint 1))))
+
+(defn main () unit
+  ;; BigInt exactness (100!, 2^128, fib(100), div/rem/gcd/parse/overflow)
+  (let ((f100 bigint (fact 100))
+        (f100-expected string (string "93326215443944152681699238856266700490715968264381621468592963895217599993229915608941463976156518286253697920827223758251185210916864000000000000000000000000")))
+    (assert (= (big-to-string f100) f100-expected))
+    (assert (match (big-to-i64 f100) ((Ok _) false) ((Err _) true))))
+  (assert (= (big-to-string (fib-big 100)) "354224848179261915075"))
+  (assert (= (big-to-string (big-pow (bigint 2) 128)) "340282366920938463463374607431768211456"))
+  (let ((big-a bigint (unwrap (parse-bigint "-123456789012345678901234567890")))
+        (big-b bigint (unwrap (parse-bigint "100000000000000000000"))))
+    (assert (= (big-to-string (big-div big-a big-b)) "-1234567890"))
+    (assert (= (big-to-string (big-rem big-a big-b)) "-12345678901234567890"))
+    (assert (= (big-to-string (big-abs big-a)) "123456789012345678901234567890"))
+    (assert (= (big-to-string (big-neg big-a)) "123456789012345678901234567890"))
+    (assert (< big-a big-b))
+    (assert (= (cmp big-a big-b) (Less)))
+    (assert (= (big-to-string (big-gcd (bigint 48) (bigint -18))) "6"))
+    (assert (match (parse-bigint "12x34") ((Ok _) false) ((Err _) true))))
+  (assert (= (unwrap (big-to-i64 (bigint -42))) -42))
+  (let ((big-min bigint (unwrap (parse-bigint "-9223372036854775808")))
+        (big-max bigint (unwrap (parse-bigint "9223372036854775807"))))
+    (assert (= (unwrap (big-to-i64 big-min)) -9223372036854775808))
+    (assert (= (unwrap (big-to-i64 big-max)) 9223372036854775807)))
+
+  ;; Exact Rationals: normalized, negative den, cross-multiplied Ord, HashMap/sort!
+  (let ((r1 rational (rational 1 3))
+        (r2 rational (rational 1 6))
+        (sum rational (rat-add r1 r2))
+        (neg rational (rational 2 -4)))
+    (assert (= sum (rational 1 2)))
+    (assert (= (rat-to-string sum) "1/2"))
+    (assert (= (rat-to-string neg) "-1/2"))
+    (assert (= (rat-to-string (rat-abs neg)) "1/2"))
+    (assert (= (rat-to-string (rat-neg neg)) "1/2"))
+    (assert (= (rat-to-string (rat-mul (rational 2 3) (rational 3 4))) "1/2"))
+    (assert (= (rat-to-string (rat-div (rational 2 3) (rational 4 9))) "3/2"))
+    (assert (= (rat-to-string (rat-sub r1 r2)) "1/6"))
+    (assert (= (rat-to-string (rational 6 3)) "2"))
+    (assert (= (big-to-string (rat-num (rational 6 -4))) "-3"))
+    (assert (= (big-to-string (rat-den (rational 6 -4))) "2"))
+    (assert (= (rat-to-f64 (rational 1 4)) 0.25))
+    (assert (= (rat-to-string (rational (bigint 10) (bigint 15))) "2/3"))
+    (assert (< r2 r1))
+    (assert (= (cmp r2 r1) (Less)))
+    (let ((mut rs (vec rational) (vector rational (rational 3 4) (rational 1 4) (rational -1 2))))
+      (sort! rs)
+      (assert (= (at-ref rs 0) (rational -1 2)))
+      (assert (= (at-ref rs 2) (rational 3 4))))
+    (let ((mut m (hashmap rational i64) (hashmap rational i64)))
+      (map-insert! m (rational 2 4) 50)
+      (assert (= (unwrap-or (map-get m (rational 1 2)) 0) 50))))
+
+  ;; Complex: Copy, arithmetic, Smith div, conj, abs/norm, Display
+  (let ((a complex (complex 3.0 4.0))
+        (b complex (complex 1.0 -2.0)))
+    (assert (= (cx-re a) 3.0))
+    (assert (= (cx-im a) 4.0))
+    (assert (= (cx-abs a) 5.0))
+    (assert (= (cx-norm a) 25.0))
+    (assert (= (cx-add a b) (complex 4.0 2.0)))
+    (assert (= (cx-sub a b) (complex 2.0 6.0)))
+    (assert (= (cx-mul a b) (complex 11.0 -2.0)))
+    (assert (= (cx-div (complex 11.0 -2.0) b) a))
+    (assert (= (cx-neg a) (complex -3.0 -4.0)))
+    (assert (= (cx-conj a) (complex 3.0 -4.0)))
+    (assert (= (cx-to-string a) "3+4i"))
+    (assert (= (cx-to-string b) "1-2i")))
+
+  (println "tower-ok"))
+"#,
+    );
+    let output = run_lust(&["run", source.to_str().unwrap(), "--json"], temp.path());
+    let json = json_stdout(&output);
+    assert!(
+        output.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(json["exitCode"], 0, "stderr: {}", json["stderr"]);
+    assert_eq!(json["stdout"], "tower-ok\n");
+    assert!(
+        json["diagnostics"].as_array().unwrap().is_empty(),
+        "unexpected diagnostics: {}",
+        json["diagnostics"]
+    );
+
+    // Zero bloat: programs not using the numeric tower emit no tower structs.
+    let plain = temp.path().join("plain.lust");
+    write(&plain, "(defn main () unit (println \"hi\"))\n");
+    let emitted = run_lust(&["emit", plain.to_str().unwrap()], temp.path());
+    assert!(emitted.status.success());
+    let rust_text = String::from_utf8_lossy(&emitted.stdout);
+    assert!(!rust_text.contains("LustBigInt"));
+    assert!(!rust_text.contains("LustRational"));
+    assert!(!rust_text.contains("LustComplex"));
+
+    // Diagnostics: no implicit mixed promotion, complex is unordered/unhashable, macro reserved.
+    let check_code = |name: &str, src: &str, expected: &str| {
+        let p = temp.path().join(name);
+        write(&p, src);
+        let out = run_lust(&["check", p.to_str().unwrap(), "--json"], temp.path());
+        assert!(!out.status.success(), "expected failure for {name}");
+        let j = json_stdout(&out);
+        let codes: Vec<&str> = j["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|d| d["code"].as_str())
+            .collect();
+        assert!(
+            codes.contains(&expected),
+            "expected {expected} for {name}, got {codes:?}: {j}"
+        );
+    };
+    check_code(
+        "rat_mixed.lust",
+        "(defn main () unit (let ((r rational (rational (bigint 1) 2))) pass))",
+        "LST3004",
+    );
+    check_code(
+        "cx_lt.lust",
+        "(defn main () unit (assert (< (complex 1.0 0.0) (complex 2.0 0.0))))",
+        "LST3004",
+    );
+    check_code(
+        "cx_cmp.lust",
+        "(defn main () unit (let ((o Ordering (cmp (complex 1.0 0.0) (complex 2.0 0.0)))) pass))",
+        "LST3004",
+    );
+    let cx_hs_path = temp.path().join("cx_hashset.lust");
+    write(
+        &cx_hs_path,
+        "(defn main () unit (let ((mut s (hashset complex) (hashset complex))) (set-insert! s (complex 1.0 0.0))))",
+    );
+    let cx_hs_out = run_lust(
+        &["check", cx_hs_path.to_str().unwrap(), "--json"],
+        temp.path(),
+    );
+    assert!(!cx_hs_out.status.success());
+    let cx_hs_json = json_stdout(&cx_hs_out);
+    assert!(
+        cx_hs_json["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(
+                |d| d["code"] == "LST5001" && d["message"].as_str().unwrap_or("").contains("Eq")
+                    || d["message"].as_str().unwrap_or("").contains("Hash")
+            ),
+        "{cx_hs_json}"
+    );
+    check_code(
+        "cx_int_arg.lust",
+        "(defn main () unit (let ((z complex (complex 1 2))) pass))",
+        "LST3004",
+    );
+    check_code(
+        "shadow_bigint.lust",
+        "(defmacro bigint (x) (quasiquote (unquote x))) (defn main () unit pass)",
+        "LST4006",
+    );
+}

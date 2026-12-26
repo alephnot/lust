@@ -225,6 +225,755 @@ pub fn emit_test_runner_rust(
     (output, skipped, selected)
 }
 
+fn scan_program_tower_usage(program: &CheckedProgram) -> (bool, bool, bool) {
+    let mut big = false;
+    let mut rat = false;
+    let mut cx = false;
+    fn scan_ty(ty: &Type, big: &mut bool, rat: &mut bool, cx: &mut bool) {
+        match ty {
+            Type::BigInt => *big = true,
+            Type::Rational => *rat = true,
+            Type::Complex => *cx = true,
+            Type::Vec(inner)
+            | Type::Rc(inner)
+            | Type::RcMut(inner)
+            | Type::Arc(inner)
+            | Type::ArcMut(inner)
+            | Type::Thread(inner)
+            | Type::HashSet(inner)
+            | Type::Range(inner)
+            | Type::Ref { inner, .. }
+            | Type::Lifetime { inner, .. } => scan_ty(inner, big, rat, cx),
+            Type::HashMap(k, v) => {
+                scan_ty(k, big, rat, cx);
+                scan_ty(v, big, rat, cx);
+            }
+            Type::Generic { args, .. } | Type::LifetimeApp { args, .. } => {
+                for a in args {
+                    scan_ty(a, big, rat, cx);
+                }
+            }
+            Type::Fn { params, ret } => {
+                for p in params {
+                    scan_ty(p, big, rat, cx);
+                }
+                scan_ty(ret, big, rat, cx);
+            }
+            Type::Assoc { base, .. } => scan_ty(base, big, rat, cx),
+            _ => {}
+        }
+    }
+    for s in &program.structs {
+        for f in &s.fields {
+            scan_ty(&f.ty, &mut big, &mut rat, &mut cx);
+        }
+    }
+    for e in &program.enums {
+        for v in &e.variants {
+            for f in &v.fields {
+                scan_ty(&f.ty, &mut big, &mut rat, &mut cx);
+            }
+        }
+    }
+    fn scan_expr(expr: &TypedExpr, big: &mut bool, rat: &mut bool, cx: &mut bool) {
+        scan_ty(&expr.ty, big, rat, cx);
+        match &expr.kind {
+            TypedExprKind::NumericTower { op, .. } => {
+                use crate::typed::NumericTowerOp as N;
+                match op {
+                    N::BigIntFromInt
+                    | N::ParseBigInt
+                    | N::BigAdd
+                    | N::BigSub
+                    | N::BigMul
+                    | N::BigDiv
+                    | N::BigRem
+                    | N::BigNeg
+                    | N::BigAbs
+                    | N::BigPow
+                    | N::BigGcd
+                    | N::BigToI64
+                    | N::BigToString => *big = true,
+                    N::RationalFromInts
+                    | N::RationalFromBigInts
+                    | N::RatNum
+                    | N::RatDen
+                    | N::RatAdd
+                    | N::RatSub
+                    | N::RatMul
+                    | N::RatDiv
+                    | N::RatNeg
+                    | N::RatAbs
+                    | N::RatToF64
+                    | N::RatToString => {
+                        *big = true;
+                        *rat = true;
+                    }
+                    _ => *cx = true,
+                }
+            }
+            TypedExprKind::Do(items) => {
+                for item in items {
+                    scan_expr(item, big, rat, cx);
+                }
+            }
+            TypedExprKind::Let { bindings, body } => {
+                for b in bindings {
+                    scan_ty(&b.ty, big, rat, cx);
+                    scan_expr(&b.value, big, rat, cx);
+                }
+                scan_expr(body, big, rat, cx);
+            }
+            TypedExprKind::Letrec { bindings, body, .. } => {
+                for b in bindings {
+                    for p in &b.params {
+                        scan_ty(&p.ty, big, rat, cx);
+                    }
+                    scan_ty(&b.return_type, big, rat, cx);
+                    scan_expr(&b.body, big, rat, cx);
+                }
+                scan_expr(body, big, rat, cx);
+            }
+            TypedExprKind::If {
+                condition,
+                then_branch,
+                else_branch,
+            } => {
+                scan_expr(condition, big, rat, cx);
+                scan_expr(then_branch, big, rat, cx);
+                scan_expr(else_branch, big, rat, cx);
+            }
+            TypedExprKind::While { condition, body } => {
+                scan_expr(condition, big, rat, cx);
+                scan_expr(body, big, rat, cx);
+            }
+            TypedExprKind::For {
+                binding_type,
+                iterable,
+                body,
+                ..
+            } => {
+                scan_ty(binding_type, big, rat, cx);
+                scan_expr(iterable, big, rat, cx);
+                scan_expr(body, big, rat, cx);
+            }
+            TypedExprKind::Match { scrutinee, arms } => {
+                scan_expr(scrutinee, big, rat, cx);
+                for arm in arms {
+                    if let Some(g) = &arm.guard {
+                        scan_expr(g, big, rat, cx);
+                    }
+                    scan_expr(&arm.body, big, rat, cx);
+                }
+            }
+            TypedExprKind::Closure { params, body, .. } => {
+                for p in params {
+                    scan_ty(&p.ty, big, rat, cx);
+                }
+                scan_expr(body, big, rat, cx);
+            }
+            TypedExprKind::DynamicWind {
+                before,
+                thunk,
+                after,
+            } => {
+                scan_expr(before, big, rat, cx);
+                scan_expr(thunk, big, rat, cx);
+                scan_expr(after, big, rat, cx);
+            }
+            TypedExprKind::UnwindProtect { body, cleanup } => {
+                scan_expr(body, big, rat, cx);
+                scan_expr(cleanup, big, rat, cx);
+            }
+            TypedExprKind::Call { args, .. } | TypedExprKind::LetrecCall { args, .. } => {
+                for a in args {
+                    scan_expr(a, big, rat, cx);
+                }
+            }
+            TypedExprKind::Vector {
+                element_type,
+                elements,
+            } => {
+                scan_ty(element_type, big, rat, cx);
+                for e in elements {
+                    scan_expr(e, big, rat, cx);
+                }
+            }
+            _ => {}
+        }
+    }
+    for f in &program.functions {
+        for p in &f.params {
+            scan_ty(&p.ty, &mut big, &mut rat, &mut cx);
+        }
+        scan_ty(&f.return_type, &mut big, &mut rat, &mut cx);
+        scan_expr(&f.body, &mut big, &mut rat, &mut cx);
+    }
+    (big, rat, cx)
+}
+
+const LUST_BIGINT_RUNTIME: &str = r#"#[allow(dead_code)]
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub(crate) struct LustBigInt {
+    neg: bool,
+    limbs: Vec<u32>,
+}
+
+#[allow(dead_code)]
+impl LustBigInt {
+    const BASE: u64 = 1_000_000_000;
+
+    fn zero() -> Self {
+        Self { neg: false, limbs: Vec::new() }
+    }
+
+    fn one() -> Self {
+        Self { neg: false, limbs: vec![1] }
+    }
+
+    fn is_zero(&self) -> bool {
+        self.limbs.is_empty()
+    }
+
+    fn normalize(&mut self) {
+        while self.limbs.last() == Some(&0) {
+            self.limbs.pop();
+        }
+        if self.limbs.is_empty() {
+            self.neg = false;
+        }
+    }
+
+    fn from_i128(value: i128) -> Self {
+        if value == 0 {
+            return Self::zero();
+        }
+        let neg = value < 0;
+        let mut mag = value.unsigned_abs();
+        let mut limbs = Vec::new();
+        while mag > 0 {
+            limbs.push((mag % (Self::BASE as u128)) as u32);
+            mag /= Self::BASE as u128;
+        }
+        Self { neg, limbs }
+    }
+
+    fn parse(s: &str) -> crate::Result<Self, String> {
+        let trimmed = s.trim();
+        if trimmed.is_empty() {
+            return crate::Result::Err(format!("invalid bigint '{}': empty string", s));
+        }
+        let (neg, digits) = if let Some(rest) = trimmed.strip_prefix('-') {
+            (true, rest)
+        } else if let Some(rest) = trimmed.strip_prefix('+') {
+            (false, rest)
+        } else {
+            (false, trimmed)
+        };
+        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+            return crate::Result::Err(format!("invalid bigint '{}'", s));
+        }
+        let mut limbs = Vec::with_capacity(digits.len().div_ceil(9));
+        let mut end = digits.len();
+        while end > 0 {
+            let start = end.saturating_sub(9);
+            let chunk: u32 = digits[start..end].parse().unwrap();
+            limbs.push(chunk);
+            end = start;
+        }
+        let mut out = Self { neg, limbs };
+        out.normalize();
+        crate::Result::Ok(out)
+    }
+
+    fn cmp_mag(a: &[u32], b: &[u32]) -> std::cmp::Ordering {
+        match a.len().cmp(&b.len()) {
+            std::cmp::Ordering::Equal => {
+                for (da, db) in a.iter().rev().zip(b.iter().rev()) {
+                    match da.cmp(db) {
+                        std::cmp::Ordering::Equal => {}
+                        ord => return ord,
+                    }
+                }
+                std::cmp::Ordering::Equal
+            }
+            ord => ord,
+        }
+    }
+
+    fn add_mag(a: &[u32], b: &[u32]) -> Vec<u32> {
+        let n = a.len().max(b.len());
+        let mut out = Vec::with_capacity(n + 1);
+        let mut carry = 0u64;
+        for i in 0..n {
+            let sum = a.get(i).copied().unwrap_or(0) as u64
+                + b.get(i).copied().unwrap_or(0) as u64
+                + carry;
+            if sum >= Self::BASE {
+                out.push((sum - Self::BASE) as u32);
+                carry = 1;
+            } else {
+                out.push(sum as u32);
+                carry = 0;
+            }
+        }
+        if carry > 0 {
+            out.push(carry as u32);
+        }
+        out
+    }
+
+    fn sub_mag(a: &[u32], b: &[u32]) -> Vec<u32> {
+        let mut out = Vec::with_capacity(a.len());
+        let mut borrow = 0i64;
+        for i in 0..a.len() {
+            let mut diff = a[i] as i64 - b.get(i).copied().unwrap_or(0) as i64 - borrow;
+            if diff < 0 {
+                diff += Self::BASE as i64;
+                borrow = 1;
+            } else {
+                borrow = 0;
+            }
+            out.push(diff as u32);
+        }
+        while out.last() == Some(&0) {
+            out.pop();
+        }
+        out
+    }
+
+    fn mul_u32(a: &[u32], k: u32) -> Vec<u32> {
+        if k == 0 || a.is_empty() {
+            return Vec::new();
+        }
+        let mut out = Vec::with_capacity(a.len() + 1);
+        let mut carry = 0u64;
+        for &d in a {
+            let prod = d as u64 * k as u64 + carry;
+            out.push((prod % Self::BASE) as u32);
+            carry = prod / Self::BASE;
+        }
+        if carry > 0 {
+            out.push(carry as u32);
+        }
+        out
+    }
+
+    fn add(a: &Self, b: &Self) -> Self {
+        let mut out = if a.neg == b.neg {
+            Self { neg: a.neg, limbs: Self::add_mag(&a.limbs, &b.limbs) }
+        } else {
+            match Self::cmp_mag(&a.limbs, &b.limbs) {
+                std::cmp::Ordering::Equal => Self::zero(),
+                std::cmp::Ordering::Greater => {
+                    Self { neg: a.neg, limbs: Self::sub_mag(&a.limbs, &b.limbs) }
+                }
+                std::cmp::Ordering::Less => {
+                    Self { neg: b.neg, limbs: Self::sub_mag(&b.limbs, &a.limbs) }
+                }
+            }
+        };
+        out.normalize();
+        out
+    }
+
+    fn neg(a: &Self) -> Self {
+        if a.is_zero() {
+            Self::zero()
+        } else {
+            Self { neg: !a.neg, limbs: a.limbs.clone() }
+        }
+    }
+
+    fn abs(a: &Self) -> Self {
+        Self { neg: false, limbs: a.limbs.clone() }
+    }
+
+    fn sub(a: &Self, b: &Self) -> Self {
+        Self::add(a, &Self::neg(b))
+    }
+
+    fn mul(a: &Self, b: &Self) -> Self {
+        if a.is_zero() || b.is_zero() {
+            return Self::zero();
+        }
+        let mut limbs = vec![0u64; a.limbs.len() + b.limbs.len()];
+        for (i, &da) in a.limbs.iter().enumerate() {
+            let mut carry = 0u64;
+            for (j, &db) in b.limbs.iter().enumerate() {
+                let cur = limbs[i + j] + da as u64 * db as u64 + carry;
+                limbs[i + j] = cur % Self::BASE;
+                carry = cur / Self::BASE;
+            }
+            if carry > 0 {
+                limbs[i + b.limbs.len()] += carry;
+            }
+        }
+        let mut out = Self {
+            neg: a.neg != b.neg,
+            limbs: limbs.into_iter().map(|d| d as u32).collect(),
+        };
+        out.normalize();
+        out
+    }
+
+    fn div_rem_mag(a: &[u32], b: &[u32]) -> (Vec<u32>, Vec<u32>) {
+        if b.is_empty() {
+            panic!("bigint division by zero");
+        }
+        if Self::cmp_mag(a, b) == std::cmp::Ordering::Less {
+            return (Vec::new(), a.to_vec());
+        }
+        let mut q = vec![0u32; a.len()];
+        let mut rem: Vec<u32> = Vec::new();
+        for i in (0..a.len()).rev() {
+            if !rem.is_empty() || a[i] != 0 {
+                rem.insert(0, a[i]);
+            }
+            let mut lo = 0u64;
+            let mut hi = Self::BASE - 1;
+            let mut best = 0u32;
+            while lo <= hi {
+                let mid = (lo + hi) / 2;
+                let prod = Self::mul_u32(b, mid as u32);
+                if Self::cmp_mag(&prod, &rem) != std::cmp::Ordering::Greater {
+                    best = mid as u32;
+                    lo = mid + 1;
+                } else {
+                    if mid == 0 {
+                        break;
+                    }
+                    hi = mid - 1;
+                }
+            }
+            if best > 0 {
+                let prod = Self::mul_u32(b, best);
+                rem = Self::sub_mag(&rem, &prod);
+            }
+            q[i] = best;
+        }
+        while q.last() == Some(&0) {
+            q.pop();
+        }
+        while rem.last() == Some(&0) {
+            rem.pop();
+        }
+        (q, rem)
+    }
+
+    fn div(a: &Self, b: &Self) -> Self {
+        let (q, _) = Self::div_rem_mag(&a.limbs, &b.limbs);
+        let mut out = Self { neg: a.neg != b.neg, limbs: q };
+        out.normalize();
+        out
+    }
+
+    fn rem(a: &Self, b: &Self) -> Self {
+        let (_, r) = Self::div_rem_mag(&a.limbs, &b.limbs);
+        let mut out = Self { neg: a.neg, limbs: r };
+        out.normalize();
+        out
+    }
+
+    fn pow(base: &Self, mut exp: u64) -> Self {
+        let mut result = Self::one();
+        let mut factor = base.clone();
+        while exp > 0 {
+            if exp & 1 == 1 {
+                result = Self::mul(&result, &factor);
+            }
+            exp >>= 1;
+            if exp > 0 {
+                factor = Self::mul(&factor, &factor);
+            }
+        }
+        result
+    }
+
+    fn gcd(a: &Self, b: &Self) -> Self {
+        let mut x = a.limbs.clone();
+        let mut y = b.limbs.clone();
+        while !y.is_empty() {
+            let (_, r) = Self::div_rem_mag(&x, &y);
+            x = y;
+            y = r;
+        }
+        let mut out = Self { neg: false, limbs: x };
+        out.normalize();
+        out
+    }
+
+    fn to_i64(a: &Self) -> crate::Result<i64, String> {
+        let mut mag = 0u128;
+        for &d in a.limbs.iter().rev() {
+            match mag
+                .checked_mul(Self::BASE as u128)
+                .and_then(|v| v.checked_add(d as u128))
+            {
+                Some(next) => mag = next,
+                None => return crate::Result::Err(format!("bigint {} overflows i64", a)),
+            }
+        }
+        if a.neg {
+            if mag > (i64::MAX as u128) + 1 {
+                crate::Result::Err(format!("bigint {} overflows i64", a))
+            } else if mag == (i64::MAX as u128) + 1 {
+                crate::Result::Ok(i64::MIN)
+            } else {
+                crate::Result::Ok(-(mag as i64))
+            }
+        } else if mag > i64::MAX as u128 {
+            crate::Result::Err(format!("bigint {} overflows i64", a))
+        } else {
+            crate::Result::Ok(mag as i64)
+        }
+    }
+
+    fn to_f64(a: &Self) -> f64 {
+        let mut acc = 0.0f64;
+        for &d in a.limbs.iter().rev() {
+            acc = acc * (Self::BASE as f64) + (d as f64);
+        }
+        if a.neg { -acc } else { acc }
+    }
+
+    fn to_string(a: &Self) -> String {
+        format!("{}", a)
+    }
+}
+
+impl std::cmp::Ord for LustBigInt {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        match (self.neg, other.neg) {
+            (true, false) => std::cmp::Ordering::Less,
+            (false, true) => std::cmp::Ordering::Greater,
+            (false, false) => Self::cmp_mag(&self.limbs, &other.limbs),
+            (true, true) => Self::cmp_mag(&other.limbs, &self.limbs),
+        }
+    }
+}
+
+impl std::cmp::PartialOrd for LustBigInt {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl std::fmt::Display for LustBigInt {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.limbs.is_empty() {
+            return f.write_str("0");
+        }
+        if self.neg {
+            f.write_str("-")?;
+        }
+        let mut iter = self.limbs.iter().rev();
+        if let Some(first) = iter.next() {
+            write!(f, "{}", first)?;
+        }
+        for limb in iter {
+            write!(f, "{:09}", limb)?;
+        }
+        Ok(())
+    }
+}
+
+impl std::fmt::Debug for LustBigInt {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(self, f)
+    }
+}
+"#;
+
+const LUST_RATIONAL_RUNTIME: &str = r#"#[allow(dead_code)]
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub(crate) struct LustRational {
+    num: LustBigInt,
+    den: LustBigInt,
+}
+
+#[allow(dead_code)]
+impl LustRational {
+    fn new(mut num: LustBigInt, mut den: LustBigInt) -> Self {
+        if den.is_zero() {
+            panic!("rational denominator cannot be zero");
+        }
+        if num.is_zero() {
+            return Self { num: LustBigInt::zero(), den: LustBigInt::one() };
+        }
+        if den.neg {
+            num = LustBigInt::neg(&num);
+            den = LustBigInt::neg(&den);
+        }
+        let g = LustBigInt::gcd(&num, &den);
+        if g != LustBigInt::one() {
+            num = LustBigInt::div(&num, &g);
+            den = LustBigInt::div(&den, &g);
+        }
+        Self { num, den }
+    }
+
+    fn add(a: &Self, b: &Self) -> Self {
+        let num = LustBigInt::add(
+            &LustBigInt::mul(&a.num, &b.den),
+            &LustBigInt::mul(&b.num, &a.den),
+        );
+        let den = LustBigInt::mul(&a.den, &b.den);
+        Self::new(num, den)
+    }
+
+    fn sub(a: &Self, b: &Self) -> Self {
+        let num = LustBigInt::sub(
+            &LustBigInt::mul(&a.num, &b.den),
+            &LustBigInt::mul(&b.num, &a.den),
+        );
+        let den = LustBigInt::mul(&a.den, &b.den);
+        Self::new(num, den)
+    }
+
+    fn mul(a: &Self, b: &Self) -> Self {
+        Self::new(
+            LustBigInt::mul(&a.num, &b.num),
+            LustBigInt::mul(&a.den, &b.den),
+        )
+    }
+
+    fn div(a: &Self, b: &Self) -> Self {
+        if b.num.is_zero() {
+            panic!("rational division by zero");
+        }
+        Self::new(
+            LustBigInt::mul(&a.num, &b.den),
+            LustBigInt::mul(&a.den, &b.num),
+        )
+    }
+
+    fn neg(a: &Self) -> Self {
+        Self { num: LustBigInt::neg(&a.num), den: a.den.clone() }
+    }
+
+    fn abs(a: &Self) -> Self {
+        Self { num: LustBigInt::abs(&a.num), den: a.den.clone() }
+    }
+
+    fn to_f64(a: &Self) -> f64 {
+        let (q, r) = LustBigInt::div_rem_mag(&a.num.limbs, &a.den.limbs);
+        let q_big = LustBigInt { neg: false, limbs: q };
+        let r_big = LustBigInt { neg: false, limbs: r };
+        let mag = LustBigInt::to_f64(&q_big) + LustBigInt::to_f64(&r_big) / LustBigInt::to_f64(&a.den);
+        if a.num.neg { -mag } else { mag }
+    }
+
+    fn to_string(a: &Self) -> String {
+        format!("{}", a)
+    }
+}
+
+impl std::cmp::Ord for LustRational {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        let lhs = LustBigInt::mul(&self.num, &other.den);
+        let rhs = LustBigInt::mul(&other.num, &self.den);
+        lhs.cmp(&rhs)
+    }
+}
+
+impl std::cmp::PartialOrd for LustRational {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl std::fmt::Display for LustRational {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.den == LustBigInt::one() {
+            write!(f, "{}", self.num)
+        } else {
+            write!(f, "{}/{}", self.num, self.den)
+        }
+    }
+}
+
+impl std::fmt::Debug for LustRational {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(self, f)
+    }
+}
+"#;
+
+const LUST_COMPLEX_RUNTIME: &str = r#"#[allow(dead_code)]
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(crate) struct LustComplex {
+    re: f64,
+    im: f64,
+}
+
+#[allow(dead_code)]
+impl LustComplex {
+    fn add(a: Self, b: Self) -> Self {
+        Self { re: a.re + b.re, im: a.im + b.im }
+    }
+
+    fn sub(a: Self, b: Self) -> Self {
+        Self { re: a.re - b.re, im: a.im - b.im }
+    }
+
+    fn mul(a: Self, b: Self) -> Self {
+        Self {
+            re: a.re * b.re - a.im * b.im,
+            im: a.re * b.im + a.im * b.re,
+        }
+    }
+
+    fn div(a: Self, b: Self) -> Self {
+        if b.re.abs() >= b.im.abs() {
+            let r = b.im / b.re;
+            let d = b.re + b.im * r;
+            Self {
+                re: (a.re + a.im * r) / d,
+                im: (a.im - a.re * r) / d,
+            }
+        } else {
+            let r = b.re / b.im;
+            let d = b.im + b.re * r;
+            Self {
+                re: (a.re * r + a.im) / d,
+                im: (a.im * r - a.re) / d,
+            }
+        }
+    }
+
+    fn neg(a: Self) -> Self {
+        Self { re: -a.re, im: -a.im }
+    }
+
+    fn conj(a: Self) -> Self {
+        Self { re: a.re, im: -a.im }
+    }
+
+    fn abs(a: Self) -> f64 {
+        a.re.hypot(a.im)
+    }
+
+    fn norm(a: Self) -> f64 {
+        a.re * a.re + a.im * a.im
+    }
+
+    fn to_string(a: Self) -> String {
+        format!("{}", a)
+    }
+}
+
+impl std::fmt::Display for LustComplex {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.im < 0.0 {
+            write!(f, "{}{}i", self.re, self.im)
+        } else {
+            write!(f, "{}+{}i", self.re, self.im)
+        }
+    }
+}
+"#;
+
 fn emit_rust_internal(
     program: &CheckedProgram,
     source_text: &str,
@@ -245,6 +994,9 @@ fn emit_rust_internal(
         slice_helper_used: false,
         index_of_helper_used: false,
         wind_guard_helper_used: false,
+        bigint_helper_used: false,
+        rational_helper_used: false,
+        complex_helper_used: false,
         mono_time_helper_used: false,
         stream_helpers_used: false,
         run_program_helper_used: false,
@@ -599,6 +1351,19 @@ fn emit_rust_internal(
             "#[allow(dead_code)]\nstruct __LustWindGuard<F: FnOnce()>(Option<F>);\n#[allow(dead_code)]\nimpl<F: FnOnce()> Drop for __LustWindGuard<F> {\n    fn drop(&mut self) {\n        if let Some(after) = self.0.take() {\n            after();\n        }\n    }\n}\n",
         );
     }
+    let (sig_big, sig_rat, sig_cx) = scan_program_tower_usage(program);
+    let need_rat = emitter.rational_helper_used || sig_rat;
+    let need_big = emitter.bigint_helper_used || sig_big || need_rat;
+    let need_cx = emitter.complex_helper_used || sig_cx;
+    if need_big {
+        emitter.writeln(LUST_BIGINT_RUNTIME);
+    }
+    if need_rat {
+        emitter.writeln(LUST_RATIONAL_RUNTIME);
+    }
+    if need_cx {
+        emitter.writeln(LUST_COMPLEX_RUNTIME);
+    }
     if emitter.index_of_helper_used {
         // The byte index Rust's find returns is converted to a character
         // index by counting the characters before it — coherent with
@@ -784,7 +1549,13 @@ fn derive_blockers() -> (
     let eq_block = |ty: &Type| {
         matches!(
             ty,
-            Type::F32 | Type::F64 | Type::ArcMut(_) | Type::Thread(_) | Type::Reader | Type::Writer
+            Type::F32
+                | Type::F64
+                | Type::Complex
+                | Type::ArcMut(_)
+                | Type::Thread(_)
+                | Type::Reader
+                | Type::Writer
         )
     };
     let hash_block = |ty: &Type| {
@@ -792,6 +1563,7 @@ fn derive_blockers() -> (
             ty,
             Type::F32
                 | Type::F64
+                | Type::Complex
                 | Type::HashMap(..)
                 | Type::HashSet(_)
                 | Type::RcMut(_)
@@ -2104,6 +2876,9 @@ struct Emitter {
     slice_helper_used: bool,
     index_of_helper_used: bool,
     wind_guard_helper_used: bool,
+    bigint_helper_used: bool,
+    rational_helper_used: bool,
+    complex_helper_used: bool,
     mono_time_helper_used: bool,
     stream_helpers_used: bool,
     run_program_helper_used: bool,
@@ -2623,6 +3398,7 @@ impl Emitter {
             TypedExprKind::String(value) => self.write(&escape_string(value)),
             TypedExprKind::Pass => self.write("()"),
             TypedExprKind::Variable(name) => self.emit_variable(name),
+            TypedExprKind::NumericTower { op, args } => self.emit_numeric_tower(*op, args),
             TypedExprKind::DynamicWind {
                 before,
                 thunk,
@@ -3676,6 +4452,215 @@ impl Emitter {
             fresh
         } else {
             rust_value_ident(name)
+        }
+    }
+
+    fn emit_numeric_tower(&mut self, op: crate::typed::NumericTowerOp, args: &[TypedExpr]) {
+        use crate::typed::NumericTowerOp as N;
+        let emit_borrowed = |this: &mut Self, expr: &TypedExpr| {
+            if matches!(expr.ty.strip_lifetimes(), crate::types::Type::Ref { .. }) {
+                this.emit_expr(expr);
+            } else {
+                this.write("&");
+                this.emit_expr(expr);
+            }
+        };
+        let emit_str_ref = |this: &mut Self, expr: &TypedExpr| {
+            let s = expr.ty.strip_lifetimes();
+            if matches!(s, crate::types::Type::Str) {
+                this.emit_expr(expr);
+            } else if let crate::types::Type::Ref { inner, .. } = &s
+                && matches!(inner.as_ref(), crate::types::Type::Str)
+            {
+                this.write("(*");
+                this.emit_expr(expr);
+                this.write(")");
+            } else if matches!(s, crate::types::Type::Ref { .. }) {
+                this.emit_expr(expr);
+                this.write(".as_str()");
+            } else {
+                this.write("&");
+                this.emit_expr(expr);
+            }
+        };
+        match op {
+            N::BigIntFromInt => {
+                self.bigint_helper_used = true;
+                self.write("crate::LustBigInt::from_i128((");
+                self.emit_expr(&args[0]);
+                self.write(") as i128)");
+            }
+            N::ParseBigInt => {
+                self.bigint_helper_used = true;
+                self.write("crate::LustBigInt::parse(");
+                emit_str_ref(self, &args[0]);
+                self.write(")");
+            }
+            N::BigAdd | N::BigSub | N::BigMul | N::BigDiv | N::BigRem | N::BigGcd => {
+                self.bigint_helper_used = true;
+                let method = match op {
+                    N::BigAdd => "add",
+                    N::BigSub => "sub",
+                    N::BigMul => "mul",
+                    N::BigDiv => "div",
+                    N::BigRem => "rem",
+                    _ => "gcd",
+                };
+                self.write(&format!("crate::LustBigInt::{}(", method));
+                emit_borrowed(self, &args[0]);
+                self.write(", ");
+                emit_borrowed(self, &args[1]);
+                self.write(")");
+            }
+            N::BigNeg | N::BigAbs => {
+                self.bigint_helper_used = true;
+                let method = if matches!(op, N::BigNeg) {
+                    "neg"
+                } else {
+                    "abs"
+                };
+                self.write(&format!("crate::LustBigInt::{}(", method));
+                emit_borrowed(self, &args[0]);
+                self.write(")");
+            }
+            N::BigPow => {
+                self.bigint_helper_used = true;
+                self.write("crate::LustBigInt::pow(");
+                emit_borrowed(self, &args[0]);
+                self.write(", (");
+                self.emit_expr(&args[1]);
+                self.write(") as u64)");
+            }
+            N::BigToI64 => {
+                self.bigint_helper_used = true;
+                self.write("crate::LustBigInt::to_i64(");
+                emit_borrowed(self, &args[0]);
+                self.write(")");
+            }
+            N::BigToString => {
+                self.bigint_helper_used = true;
+                self.write("crate::LustBigInt::to_string(");
+                emit_borrowed(self, &args[0]);
+                self.write(")");
+            }
+            N::RationalFromInts => {
+                self.bigint_helper_used = true;
+                self.rational_helper_used = true;
+                self.write("crate::LustRational::new(crate::LustBigInt::from_i128((");
+                self.emit_expr(&args[0]);
+                self.write(") as i128), crate::LustBigInt::from_i128((");
+                self.emit_expr(&args[1]);
+                self.write(") as i128))");
+            }
+            N::RationalFromBigInts => {
+                self.bigint_helper_used = true;
+                self.rational_helper_used = true;
+                self.write("crate::LustRational::new((");
+                emit_borrowed(self, &args[0]);
+                self.write(").clone(), (");
+                emit_borrowed(self, &args[1]);
+                self.write(").clone())");
+            }
+            N::RatNum | N::RatDen => {
+                self.bigint_helper_used = true;
+                self.rational_helper_used = true;
+                let field = if matches!(op, N::RatNum) {
+                    "num"
+                } else {
+                    "den"
+                };
+                self.write("(");
+                emit_borrowed(self, &args[0]);
+                self.write(&format!(").{}.clone()", field));
+            }
+            N::RatAdd | N::RatSub | N::RatMul | N::RatDiv => {
+                self.bigint_helper_used = true;
+                self.rational_helper_used = true;
+                let method = match op {
+                    N::RatAdd => "add",
+                    N::RatSub => "sub",
+                    N::RatMul => "mul",
+                    _ => "div",
+                };
+                self.write(&format!("crate::LustRational::{}(", method));
+                emit_borrowed(self, &args[0]);
+                self.write(", ");
+                emit_borrowed(self, &args[1]);
+                self.write(")");
+            }
+            N::RatNeg | N::RatAbs => {
+                self.bigint_helper_used = true;
+                self.rational_helper_used = true;
+                let method = if matches!(op, N::RatNeg) {
+                    "neg"
+                } else {
+                    "abs"
+                };
+                self.write(&format!("crate::LustRational::{}(", method));
+                emit_borrowed(self, &args[0]);
+                self.write(")");
+            }
+            N::RatToF64 => {
+                self.bigint_helper_used = true;
+                self.rational_helper_used = true;
+                self.write("crate::LustRational::to_f64(");
+                emit_borrowed(self, &args[0]);
+                self.write(")");
+            }
+            N::RatToString => {
+                self.bigint_helper_used = true;
+                self.rational_helper_used = true;
+                self.write("crate::LustRational::to_string(");
+                emit_borrowed(self, &args[0]);
+                self.write(")");
+            }
+            N::ComplexNew => {
+                self.complex_helper_used = true;
+                self.write("crate::LustComplex { re: ");
+                self.emit_expr(&args[0]);
+                self.write(", im: ");
+                self.emit_expr(&args[1]);
+                self.write(" }");
+            }
+            N::CxRe | N::CxIm => {
+                self.complex_helper_used = true;
+                let field = if matches!(op, N::CxRe) { "re" } else { "im" };
+                self.write("(");
+                self.emit_expr(&args[0]);
+                self.write(&format!(").{}", field));
+            }
+            N::CxAdd | N::CxSub | N::CxMul | N::CxDiv => {
+                self.complex_helper_used = true;
+                let method = match op {
+                    N::CxAdd => "add",
+                    N::CxSub => "sub",
+                    N::CxMul => "mul",
+                    _ => "div",
+                };
+                self.write(&format!("crate::LustComplex::{}(", method));
+                self.emit_expr(&args[0]);
+                self.write(", ");
+                self.emit_expr(&args[1]);
+                self.write(")");
+            }
+            N::CxNeg | N::CxConj | N::CxAbs | N::CxNorm => {
+                self.complex_helper_used = true;
+                let method = match op {
+                    N::CxNeg => "neg",
+                    N::CxConj => "conj",
+                    N::CxAbs => "abs",
+                    _ => "norm",
+                };
+                self.write(&format!("crate::LustComplex::{}(", method));
+                self.emit_expr(&args[0]);
+                self.write(")");
+            }
+            N::CxToString => {
+                self.complex_helper_used = true;
+                self.write("crate::LustComplex::to_string(");
+                self.emit_expr(&args[0]);
+                self.write(")");
+            }
         }
     }
 

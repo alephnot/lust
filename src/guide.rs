@@ -55,7 +55,7 @@ pub fn guide_json() -> Value {
             "pattern": "binding | _ | (Variant pattern ...)"
         },
         "types": {
-            "primitives": ["unit", "bool", "char", "i8", "i16", "i32", "i64", "i128", "isize", "u8", "u16", "u32", "u64", "u128", "usize", "f32", "f64", "never"],
+            "primitives": ["unit", "bool", "char", "i8", "i16", "i32", "i64", "i128", "isize", "u8", "u16", "u32", "u64", "u128", "usize", "f32", "f64", "never", "bigint", "rational", "complex"],
             "lifetimes": "explicit lifetime parameters ('a, 'src; 'static and '_ are built in) may precede type parameters on defstruct/defenum/defn: (defstruct (View 'a) (text (str 'a)) (count (ref 'a i64))), (defstruct (Slice 'a T) (item (ref 'a T))), (defn pick ('a) ((a (str 'a)) (b (str 'a))) (str 'a) ...). Annotate borrows as (str 'a)/(ref 'a T)/(mutref 'a T) and apply types as (View 'a)/(View '_)/(View 'static)/(Slice 'a i64). Unannotated reference fields stay rejected with LST2017; undeclared/missing lifetimes report LST2046; rustc enforces outlives and E0515 escaping borrows. Unannotated str/ref/mutref keep erased implicit lifetimes. Char literals ('a') and lifetime tokens ('a) coexist lexically",
             "stringTypes": {
                 "str": "borrowed string slice; literals are static, lifetimes are implicit in v0 and enforced by rustc",
@@ -267,7 +267,7 @@ pub fn guide_json() -> Value {
         "diagnosticRegistry": registry,
         "roadmap": [
             "v2.0 compiler: separate/incremental compilation database, ownership inference hints, effect/capability annotations, generic traits/supertraits/trait objects, bidirectional inference, package registry + lockfile, structured concurrency",
-            "v2.0 Scheme nice-to-haves: opt-in numeric tower (BigInt/Rational/Complex), procedural/pattern macros, persistent collections, value-level quasiquote, generators, condition/restart conventions, lust repl (shipped: letrec, proper tail-call lowering, let*, case, internal define, first-class defn values, destructuring, multi-arity defn, optional/default/rest params, dynamic-wind/unwind-protect)",
+            "v2.0 Scheme nice-to-haves: procedural/pattern macros, persistent collections, value-level quasiquote, generators, condition/restart conventions, lust repl (shipped: letrec, proper tail-call lowering, let*, case, internal define, first-class defn values, destructuring, multi-arity defn, optional/default/rest params, dynamic-wind/unwind-protect, numeric tower)",
             "v2.0 tooling: LSP server, property-based/doc-test helpers, DWARF/PDB source mapping (shipped: header-comment special-form formatting, lust cache CLI, assoc-type projection / defextern / lifetime rename, lust test runner)"
         ]
     })

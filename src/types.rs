@@ -53,6 +53,12 @@ pub enum Type {
     Usize,
     F32,
     F64,
+    /// Opt-in arbitrary-precision signed integer (`crate::LustBigInt`).
+    BigInt,
+    /// Opt-in exact normalized fraction backed by `LustBigInt`.
+    Rational,
+    /// Opt-in Cartesian complex number over `f64` (`Copy`, unordered).
+    Complex,
     /// A borrowed string slice. Lifetimes are erased in the surface type
     /// system in v0 and enforced by rustc on the generated Rust; string
     /// literals remain zero-copy because &'static str coerces into any
@@ -345,6 +351,9 @@ impl Type {
                 inner.rust_name_at_lifetime_depth(lifetime.clone(), depth)
             ),
             Type::Reader => "Box<dyn std::io::BufRead + Send>".to_owned(),
+            Type::BigInt => "crate::LustBigInt".to_owned(),
+            Type::Rational => "crate::LustRational".to_owned(),
+            Type::Complex => "crate::LustComplex".to_owned(),
             Type::Writer => "Box<dyn std::io::Write + Send>".to_owned(),
             Type::HashMap(key, value) => format!(
                 "std::collections::HashMap<{}, {}>",
@@ -550,6 +559,9 @@ impl Type {
             Type::ArcMut(inner) => format!("(arc-mut {})", inner.language_name()),
             Type::Thread(inner) => format!("(thread {})", inner.language_name()),
             Type::Reader => "reader".to_owned(),
+            Type::BigInt => "bigint".to_owned(),
+            Type::Rational => "rational".to_owned(),
+            Type::Complex => "complex".to_owned(),
             Type::Writer => "writer".to_owned(),
             Type::HashMap(key, value) => format!(
                 "(hashmap {} {})",
@@ -948,6 +960,9 @@ pub fn parse_type_with_refs(expr: &Expr, refs: &mut Vec<TypeNameRef>) -> Result<
             "string" => Ok(Type::String),
             "never" => Ok(Type::Never),
             "reader" => Ok(Type::Reader),
+            "bigint" => Ok(Type::BigInt),
+            "rational" => Ok(Type::Rational),
+            "complex" => Ok(Type::Complex),
             "writer" => Ok(Type::Writer),
             _ if is_type_reference_name(name) => {
                 refs.push(TypeNameRef {

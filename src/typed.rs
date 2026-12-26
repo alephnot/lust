@@ -519,6 +519,47 @@ pub enum BuiltinOp {
     StdinReader,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NumericTowerOp {
+    BigIntFromInt,
+    ParseBigInt,
+    BigAdd,
+    BigSub,
+    BigMul,
+    BigDiv,
+    BigRem,
+    BigNeg,
+    BigAbs,
+    BigPow,
+    BigGcd,
+    BigToI64,
+    BigToString,
+    RationalFromInts,
+    RationalFromBigInts,
+    RatNum,
+    RatDen,
+    RatAdd,
+    RatSub,
+    RatMul,
+    RatDiv,
+    RatNeg,
+    RatAbs,
+    RatToF64,
+    RatToString,
+    ComplexNew,
+    CxRe,
+    CxIm,
+    CxAdd,
+    CxSub,
+    CxMul,
+    CxDiv,
+    CxNeg,
+    CxConj,
+    CxAbs,
+    CxNorm,
+    CxToString,
+}
+
 /// How a stream mutation form accesses its handle, for the shared
 /// place-discipline checking of read-line!/write-string! and friends.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -573,6 +614,11 @@ pub enum TypedExprKind {
     String(String),
     Pass,
     Variable(String),
+    /// Opt-in numeric tower operations (`bigint`, `rational`, `complex`).
+    NumericTower {
+        op: NumericTowerOp,
+        args: Vec<TypedExpr>,
+    },
     /// `(dynamic-wind before thunk after)` — Scheme-style scoped guard using
     /// a zero-allocation stack RAII `Drop` helper.
     DynamicWind {

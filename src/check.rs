@@ -1202,6 +1202,14 @@ impl Checker {
                         | "Display"
                 )
             }
+            Type::BigInt | Type::Rational => matches!(
+                capability,
+                "Clone" | "PartialEq" | "Eq" | "PartialOrd" | "Ord" | "Hash" | "Display" | "Debug"
+            ),
+            Type::Complex => matches!(
+                capability,
+                "Clone" | "Copy" | "PartialEq" | "Display" | "Debug"
+            ),
             Type::Reader | Type::Writer => {
                 // Stream handles are opaque move-only resources inside trait
                 // objects — no capability reaches through the erasure.
@@ -4593,6 +4601,14 @@ impl Checker {
             "letrec" => self.check_letrec(expression, args, env, expected),
             "dynamic-wind" => self.check_dynamic_wind(expression, args, env, expected),
             "unwind-protect" => self.check_unwind_protect(expression, args, env, expected),
+            "bigint" | "parse-bigint" | "big-add" | "big-sub" | "big-mul" | "big-div"
+            | "big-rem" | "big-neg" | "big-abs" | "big-pow" | "big-gcd" | "big-to-i64"
+            | "big-to-string" | "rational" | "rat-num" | "rat-den" | "rat-add" | "rat-sub"
+            | "rat-mul" | "rat-div" | "rat-neg" | "rat-abs" | "rat-to-f64" | "rat-to-string"
+            | "complex" | "cx-re" | "cx-im" | "cx-add" | "cx-sub" | "cx-mul" | "cx-div"
+            | "cx-neg" | "cx-conj" | "cx-abs" | "cx-norm" | "cx-to-string" => {
+                self.check_numeric_tower(expression, head, args, env)
+            }
             "case" => self.check_case(expression, args, env, expected),
             "define" => {
                 self.diagnostics.push(
@@ -5551,6 +5567,359 @@ impl Checker {
             },
             ty,
             span: full_span,
+        }
+    }
+
+    fn check_numeric_tower(
+        &mut self,
+        expression: &Expr,
+        head: &str,
+        args: &[Expr],
+        env: &mut Env,
+    ) -> TypedExpr {
+        use crate::typed::NumericTowerOp;
+        let check_arity = |this: &mut Self, expected: usize| -> bool {
+            if args.len() != expected {
+                this.arity_error(expression, head, expected, args.len());
+                false
+            } else {
+                true
+            }
+        };
+        let is_int = |ty: &Type| {
+            let s = ty.strip_lifetimes();
+            s.is_integer() || matches!(s, Type::InferInt | Type::Error)
+        };
+        let is_str_like = |ty: &Type| {
+            let s = ty.strip_lifetimes();
+            matches!(s, Type::Str | Type::String | Type::Error)
+                || matches!(&s, Type::Ref { inner, .. } if matches!(inner.as_ref(), Type::Str | Type::String))
+        };
+        let is_big_like = |ty: &Type| {
+            let s = peel_references(ty);
+            matches!(s, Type::BigInt | Type::Error)
+        };
+        let is_rat_like = |ty: &Type| {
+            let s = peel_references(ty);
+            matches!(s, Type::Rational | Type::Error)
+        };
+        let expect_f64 = |this: &mut Self, arg: &Expr, env: &mut Env| -> TypedExpr {
+            let mut t = this.check_expr(arg, env, Some(&Type::F64));
+            unify_or_report(
+                &mut this.diagnostics,
+                &t.ty,
+                &Type::F64,
+                arg.span,
+                &format!("{} argument", head),
+            );
+            force_type(&mut t, &Type::F64);
+            default_inference(&mut t);
+            t
+        };
+        let expect_big = |this: &mut Self, arg: &Expr, env: &mut Env| -> TypedExpr {
+            let t = this.check_expr(arg, env, Some(&Type::BigInt));
+            if !is_big_like(&t.ty) {
+                this.diagnostics.push(
+                    Diagnostic::error(
+                        "LST3004",
+                        format!("{} expects bigint or (ref bigint), found {}", head, t.ty),
+                        Some(arg.span),
+                    )
+                    .expected("bigint")
+                    .actual(t.ty.to_string()),
+                );
+            }
+            t
+        };
+        let expect_rat = |this: &mut Self, arg: &Expr, env: &mut Env| -> TypedExpr {
+            let t = this.check_expr(arg, env, Some(&Type::Rational));
+            if !is_rat_like(&t.ty) {
+                this.diagnostics.push(
+                    Diagnostic::error(
+                        "LST3004",
+                        format!(
+                            "{} expects rational or (ref rational), found {}",
+                            head, t.ty
+                        ),
+                        Some(arg.span),
+                    )
+                    .expected("rational")
+                    .actual(t.ty.to_string()),
+                );
+            }
+            t
+        };
+        let expect_cx = |this: &mut Self, arg: &Expr, env: &mut Env| -> TypedExpr {
+            let t = this.check_expr(arg, env, Some(&Type::Complex));
+            let s = peel_references(&t.ty);
+            if !matches!(s, Type::Complex | Type::Error) {
+                this.diagnostics.push(
+                    Diagnostic::error(
+                        "LST3004",
+                        format!("{} expects complex, found {}", head, t.ty),
+                        Some(arg.span),
+                    )
+                    .expected("complex")
+                    .actual(t.ty.to_string()),
+                );
+            }
+            t
+        };
+        let result_ty = |ok: Type| Type::Generic {
+            name: "Result".to_owned(),
+            args: vec![ok, Type::String],
+        };
+        let (op, typed_args, ty) = match head {
+            "bigint" => {
+                if !check_arity(self, 1) {
+                    return TypedExpr::error(expression.span);
+                }
+                let mut a = self.check_expr(&args[0], env, Some(&Type::I64));
+                if !is_int(&a.ty) {
+                    self.diagnostics.push(
+                        Diagnostic::error(
+                            "LST3004",
+                            format!("bigint expects an integer, found {}", a.ty),
+                            Some(args[0].span),
+                        )
+                        .expected("integer")
+                        .actual(a.ty.to_string()),
+                    );
+                }
+                default_inference(&mut a);
+                (NumericTowerOp::BigIntFromInt, vec![a], Type::BigInt)
+            }
+            "parse-bigint" => {
+                if !check_arity(self, 1) {
+                    return TypedExpr::error(expression.span);
+                }
+                let a = self.check_expr(&args[0], env, Some(&Type::Str));
+                if !is_str_like(&a.ty) {
+                    self.diagnostics.push(
+                        Diagnostic::error(
+                            "LST3004",
+                            format!("parse-bigint expects str or string, found {}", a.ty),
+                            Some(args[0].span),
+                        )
+                        .expected("str")
+                        .actual(a.ty.to_string()),
+                    );
+                }
+                (
+                    NumericTowerOp::ParseBigInt,
+                    vec![a],
+                    result_ty(Type::BigInt),
+                )
+            }
+            "big-add" | "big-sub" | "big-mul" | "big-div" | "big-rem" | "big-gcd" => {
+                if !check_arity(self, 2) {
+                    return TypedExpr::error(expression.span);
+                }
+                let a = expect_big(self, &args[0], env);
+                let b = expect_big(self, &args[1], env);
+                let op = match head {
+                    "big-add" => NumericTowerOp::BigAdd,
+                    "big-sub" => NumericTowerOp::BigSub,
+                    "big-mul" => NumericTowerOp::BigMul,
+                    "big-div" => NumericTowerOp::BigDiv,
+                    "big-rem" => NumericTowerOp::BigRem,
+                    _ => NumericTowerOp::BigGcd,
+                };
+                (op, vec![a, b], Type::BigInt)
+            }
+            "big-neg" | "big-abs" => {
+                if !check_arity(self, 1) {
+                    return TypedExpr::error(expression.span);
+                }
+                let a = expect_big(self, &args[0], env);
+                let op = if head == "big-neg" {
+                    NumericTowerOp::BigNeg
+                } else {
+                    NumericTowerOp::BigAbs
+                };
+                (op, vec![a], Type::BigInt)
+            }
+            "big-pow" => {
+                if !check_arity(self, 2) {
+                    return TypedExpr::error(expression.span);
+                }
+                let a = expect_big(self, &args[0], env);
+                let mut e = self.check_expr(&args[1], env, Some(&Type::U64));
+                if !is_int(&e.ty) {
+                    self.diagnostics.push(
+                        Diagnostic::error(
+                            "LST3004",
+                            format!("big-pow exponent must be an integer, found {}", e.ty),
+                            Some(args[1].span),
+                        )
+                        .expected("integer")
+                        .actual(e.ty.to_string()),
+                    );
+                }
+                default_inference(&mut e);
+                (NumericTowerOp::BigPow, vec![a, e], Type::BigInt)
+            }
+            "big-to-i64" => {
+                if !check_arity(self, 1) {
+                    return TypedExpr::error(expression.span);
+                }
+                let a = expect_big(self, &args[0], env);
+                (NumericTowerOp::BigToI64, vec![a], result_ty(Type::I64))
+            }
+            "big-to-string" => {
+                if !check_arity(self, 1) {
+                    return TypedExpr::error(expression.span);
+                }
+                let a = expect_big(self, &args[0], env);
+                (NumericTowerOp::BigToString, vec![a], Type::String)
+            }
+            "rational" => {
+                if !check_arity(self, 2) {
+                    return TypedExpr::error(expression.span);
+                }
+                let mut a = self.check_expr(&args[0], env, None);
+                let mut b = self.check_expr(&args[1], env, None);
+                default_inference(&mut a);
+                default_inference(&mut b);
+                let a_big = matches!(peel_references(&a.ty), Type::BigInt);
+                let b_big = matches!(peel_references(&b.ty), Type::BigInt);
+                let a_int = a.ty.strip_lifetimes().is_integer();
+                let b_int = b.ty.strip_lifetimes().is_integer();
+                let op = if a_big && b_big {
+                    NumericTowerOp::RationalFromBigInts
+                } else if a_int && b_int {
+                    NumericTowerOp::RationalFromInts
+                } else {
+                    self.diagnostics.push(
+                        Diagnostic::error(
+                            "LST3004",
+                            format!(
+                                "rational requires either two integers or two bigints (no implicit mixed promotion), found {} and {}",
+                                a.ty, b.ty
+                            ),
+                            Some(expression.span),
+                        )
+                        .expected("(bigint, bigint) or (int, int)"),
+                    );
+                    NumericTowerOp::RationalFromBigInts
+                };
+                (op, vec![a, b], Type::Rational)
+            }
+            "rat-num" | "rat-den" => {
+                if !check_arity(self, 1) {
+                    return TypedExpr::error(expression.span);
+                }
+                let a = expect_rat(self, &args[0], env);
+                let op = if head == "rat-num" {
+                    NumericTowerOp::RatNum
+                } else {
+                    NumericTowerOp::RatDen
+                };
+                (op, vec![a], Type::BigInt)
+            }
+            "rat-add" | "rat-sub" | "rat-mul" | "rat-div" => {
+                if !check_arity(self, 2) {
+                    return TypedExpr::error(expression.span);
+                }
+                let a = expect_rat(self, &args[0], env);
+                let b = expect_rat(self, &args[1], env);
+                let op = match head {
+                    "rat-add" => NumericTowerOp::RatAdd,
+                    "rat-sub" => NumericTowerOp::RatSub,
+                    "rat-mul" => NumericTowerOp::RatMul,
+                    _ => NumericTowerOp::RatDiv,
+                };
+                (op, vec![a, b], Type::Rational)
+            }
+            "rat-neg" | "rat-abs" => {
+                if !check_arity(self, 1) {
+                    return TypedExpr::error(expression.span);
+                }
+                let a = expect_rat(self, &args[0], env);
+                let op = if head == "rat-neg" {
+                    NumericTowerOp::RatNeg
+                } else {
+                    NumericTowerOp::RatAbs
+                };
+                (op, vec![a], Type::Rational)
+            }
+            "rat-to-f64" => {
+                if !check_arity(self, 1) {
+                    return TypedExpr::error(expression.span);
+                }
+                let a = expect_rat(self, &args[0], env);
+                (NumericTowerOp::RatToF64, vec![a], Type::F64)
+            }
+            "rat-to-string" => {
+                if !check_arity(self, 1) {
+                    return TypedExpr::error(expression.span);
+                }
+                let a = expect_rat(self, &args[0], env);
+                (NumericTowerOp::RatToString, vec![a], Type::String)
+            }
+            "complex" => {
+                if !check_arity(self, 2) {
+                    return TypedExpr::error(expression.span);
+                }
+                let a = expect_f64(self, &args[0], env);
+                let b = expect_f64(self, &args[1], env);
+                (NumericTowerOp::ComplexNew, vec![a, b], Type::Complex)
+            }
+            "cx-re" | "cx-im" | "cx-abs" | "cx-norm" => {
+                if !check_arity(self, 1) {
+                    return TypedExpr::error(expression.span);
+                }
+                let a = expect_cx(self, &args[0], env);
+                let op = match head {
+                    "cx-re" => NumericTowerOp::CxRe,
+                    "cx-im" => NumericTowerOp::CxIm,
+                    "cx-abs" => NumericTowerOp::CxAbs,
+                    _ => NumericTowerOp::CxNorm,
+                };
+                (op, vec![a], Type::F64)
+            }
+            "cx-add" | "cx-sub" | "cx-mul" | "cx-div" => {
+                if !check_arity(self, 2) {
+                    return TypedExpr::error(expression.span);
+                }
+                let a = expect_cx(self, &args[0], env);
+                let b = expect_cx(self, &args[1], env);
+                let op = match head {
+                    "cx-add" => NumericTowerOp::CxAdd,
+                    "cx-sub" => NumericTowerOp::CxSub,
+                    "cx-mul" => NumericTowerOp::CxMul,
+                    _ => NumericTowerOp::CxDiv,
+                };
+                (op, vec![a, b], Type::Complex)
+            }
+            "cx-neg" | "cx-conj" => {
+                if !check_arity(self, 1) {
+                    return TypedExpr::error(expression.span);
+                }
+                let a = expect_cx(self, &args[0], env);
+                let op = if head == "cx-neg" {
+                    NumericTowerOp::CxNeg
+                } else {
+                    NumericTowerOp::CxConj
+                };
+                (op, vec![a], Type::Complex)
+            }
+            "cx-to-string" => {
+                if !check_arity(self, 1) {
+                    return TypedExpr::error(expression.span);
+                }
+                let a = expect_cx(self, &args[0], env);
+                (NumericTowerOp::CxToString, vec![a], Type::String)
+            }
+            _ => unreachable!(),
+        };
+        TypedExpr {
+            kind: TypedExprKind::NumericTower {
+                op,
+                args: typed_args,
+            },
+            ty,
+            span: expression.span,
         }
     }
 
@@ -8066,18 +8435,25 @@ impl Checker {
         if matches!(ty, Type::Error) {
             return;
         }
-        if matches!(ty, Type::F32 | Type::F64 | Type::InferFloat) {
+        if matches!(ty, Type::F32 | Type::F64 | Type::InferFloat | Type::Complex) {
             self.diagnostics.push(
                 Diagnostic::error(
                     "LST3004",
-                    format!(
-                        "{} requires totally ordered types; floats are only partially ordered",
-                        context
-                    ),
+                    if matches!(ty, Type::Complex) {
+                        format!(
+                            "{} requires totally ordered types; complex numbers are unordered",
+                            context
+                        )
+                    } else {
+                        format!(
+                            "{} requires totally ordered types; floats are only partially ordered",
+                            context
+                        )
+                    },
                     Some(span),
                 )
                 .help(
-                    "write an explicit comparator with sort-by! so NaN handling is a deliberate choice",
+                    "write an explicit comparator with sort-by! so ordering is a deliberate choice",
                 ),
             );
             return;
@@ -11648,6 +12024,8 @@ impl Checker {
                 Type::Str
                     | Type::String
                     | Type::Char
+                    | Type::BigInt
+                    | Type::Rational
                     | Type::InferInt
                     | Type::InferFloat
                     | Type::Error
@@ -14035,6 +14413,11 @@ fn default_inference(expression: &mut TypedExpr) {
         | TypedExprKind::FnValue { .. }
         | TypedExprKind::Break
         | TypedExprKind::Continue => {}
+        TypedExprKind::NumericTower { args, .. } => {
+            for arg in args {
+                default_inference(arg);
+            }
+        }
         TypedExprKind::DynamicWind {
             before,
             thunk,
@@ -14370,6 +14753,11 @@ fn walk_expr_captures(expr: &TypedExpr, local_scope: &HashSet<String>, ctx: &mut
         | TypedExprKind::HashMapNew
         | TypedExprKind::HashSetNew
         | TypedExprKind::FnValue { .. } => {}
+        TypedExprKind::NumericTower { args, .. } => {
+            for arg in args {
+                walk_expr_captures(arg, local_scope, ctx);
+            }
+        }
         TypedExprKind::DynamicWind {
             before,
             thunk,
@@ -14686,6 +15074,11 @@ fn collect_expr_type_and_lifetime_refs(
             for arg in type_args {
                 collect_type_param_names(arg, type_params);
                 collect_lifetime_names(arg, lifetimes);
+            }
+        }
+        TypedExprKind::NumericTower { args, .. } => {
+            for arg in args {
+                collect_expr_type_and_lifetime_refs(arg, type_params, lifetimes);
             }
         }
         TypedExprKind::DynamicWind {

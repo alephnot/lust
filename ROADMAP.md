@@ -56,7 +56,7 @@ Post-1.0 priorities keep Lust's core invariants intact: Rust owns safety and cod
 ### Scheme Nice-to-Haves (Rust-native, explicit-cost)
 
 - [x] Proper tail-call lowering for self-recursive and mutually recursive `defn` and `letrec` functions (zero-allocation `loop`/`continue` and enum state-machine dispatchers)
-- [ ] Opt-in numeric tower stdlib (`BigInt`, `Rational`, `Complex`) with explicit constructors and conversions — no implicit promotion or silent boxing
+- [x] Opt-in numeric tower stdlib (`bigint`, `rational`, `complex`) with explicit constructors and conversions — demand-emitted pure-Rust runtimes, no implicit promotion or silent boxing
 - [ ] Procedural / compile-time macro hooks and richer `syntax-rules`-style pattern matching (beyond arity-discriminated quasiquote templates)
 - [x] First-class `defn` values (zero-overhead bare function references in higher-order, combinator, `sort-by!`, and storage positions, with expected-type generic inference and `fn-value` graph `rename`)
 - [x] Multi-arity `defn` clauses (zero-overhead per-arity compilation with `pub`/cross-module privacy, TCO, expected-type `FnValue`, formatting, and unified graph `rename`)

@@ -421,6 +421,14 @@ I/O failures are values rather than panics. Error payloads are owned strings car
 - `(args)` — command-line arguments as `(vec string)`, program name at index 0, mirroring Rust's `env::args`. `lust run file.lust -- arg ...` forwards trailing arguments to the program
 - `(exit code)` — terminate the process with an integer status
 
+### Opt-in numeric tower: `bigint`, `rational`, and `complex`
+
+Programs that do not reference these types emit zero runtime helper code. No implicit promotion or silent boxing exists; every construction and conversion is explicit:
+
+- `bigint` — arbitrary-precision signed integer (`Clone`, `PartialEq`, `Eq`, `PartialOrd`, `Ord`, `Hash`, `Display`, `Debug`; base-$10^9$ `u32` limbs). Constructors/conversions: `(bigint n)`, `(parse-bigint s)` -> `(Result bigint string)`, `(big-to-i64 a)` -> `(Result i64 string)`, `(big-to-string a)`. Non-consuming ops: `big-add`, `big-sub`, `big-mul`, `big-div`, `big-rem`, `big-neg`, `big-abs`, `big-pow`, `big-gcd`. Supports `=`, `!=`, `<`, `<=`, `>`, `>=`, `cmp`, `sort!`, and `hashmap`/`hashset` keys.
+- `rational` — always-reduced exact fraction backed by `bigint` (`Clone`, `PartialEq`, `Eq`, `PartialOrd`, `Ord`, `Hash`, `Display`, `Debug`). Constructors/conversions: `(rational a b)` (both integers or both `bigint`s — mixed int+`bigint` rejected `LST3004`), `(rat-num r)`, `(rat-den r)`, `(rat-to-f64 r)`, `(rat-to-string r)`. Non-consuming ops: `rat-add`, `rat-sub`, `rat-mul`, `rat-div`, `rat-neg`, `rat-abs`. Exact cross-multiplied `=`, `<`, `cmp`, `sort!`, and `hashmap`/`hashset` keys.
+- `complex` — stack-allocated `Copy` Cartesian `f64` pair (`Clone`, `Copy`, `PartialEq`, `Display`, `Debug`; honestly unordered: `<`/`cmp`/`hashset` refused). Constructor/accessors/ops: `(complex re im)` (`f64`, `f64`), `cx-re`, `cx-im`, `cx-add`, `cx-sub`, `cx-mul`, `cx-div` (Smith's overflow-safe algorithm), `cx-neg`, `cx-conj`, `cx-abs` (`hypot`), `cx-norm`, `cx-to-string`.
+
 ### Streaming I/O: `reader` and `writer`
 
 Whole-file `read-file`/`write-file` slurp; the streaming half is two opaque move-only handle types. `reader` is a buffered input stream (`Box<dyn BufRead + Send>` in emission — one type because files and stdin both satisfy the trait object, and `Send` keeps handles mobile across threads), `writer` the buffered output counterpart. Both close by dropping (RAII) — there is no `close` form because there is nothing to leak.
