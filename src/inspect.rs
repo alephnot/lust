@@ -789,6 +789,23 @@ fn inspect_expr(
         TypedExprKind::Yield(inner) | TypedExprKind::GenNext(inner) => {
             inspect_expr(inner, owner, file, scopes, inspection);
         }
+        TypedExprKind::WithRestarts {
+            max_retries,
+            action,
+            handler,
+        } => {
+            inspect_expr(max_retries, owner, file, scopes, inspection);
+            inspect_expr(action, owner, file, scopes, inspection);
+            inspect_expr(handler, owner, file, scopes, inspection);
+        }
+        TypedExprKind::OrRecover { result, handler } => {
+            inspect_expr(result, owner, file, scopes, inspection);
+            inspect_expr(handler, owner, file, scopes, inspection);
+        }
+        TypedExprKind::CondErr { kind, message } => {
+            inspect_expr(kind, owner, file, scopes, inspection);
+            inspect_expr(message, owner, file, scopes, inspection);
+        }
         TypedExprKind::NumericTower { args, .. }
         | TypedExprKind::SExprOp { args, .. }
         | TypedExprKind::Persistent { args, .. }

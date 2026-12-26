@@ -99,7 +99,15 @@ fn bounds_satisfy(bounds: &[String], capability: &str) -> bool {
 /// Types the compiler injects before user code: one canonical definition
 /// visible bare in every module, so fallible builtins have a shared type to
 /// return and values cross module boundaries without conversion.
-pub const PRELUDE_TYPE_NAMES: &[&str] = &["Result", "ProcessOutput", "Pair", "Maybe", "Ordering"];
+pub const PRELUDE_TYPE_NAMES: &[&str] = &[
+    "Result",
+    "ProcessOutput",
+    "Pair",
+    "Maybe",
+    "Ordering",
+    "Condition",
+    "Restart",
+];
 
 /// The shared prelude `(Result ok err)` type as instantiated by fallible
 /// builtins. Bare-keyed: one canonical identity in every module.
@@ -496,6 +504,15 @@ impl Checker {
   (Less)
   (Equal)
   (Greater))
+
+(defstruct Condition
+  (kind string)
+  (message string))
+
+(defenum (Restart T E)
+  (Retry)
+  (UseValue T)
+  (Propagate E))
 "#;
         let source = crate::source::SourceFile::new("<prelude>", prelude);
         let parsed = crate::parser::parse_source(&source);
@@ -4950,7 +4967,7 @@ impl Checker {
             "=" | "!=" | "<" | "<=" | ">" | ">=" => {
                 self.check_comparison(expression, args, env, head)
             }
-            "fn" => self.check_closure(expression, args, env),
+            "fn" => self.check_closure(expression, args, env, expected),
             "quote" => self.check_sexpr_quote(expression, args, env, false),
             "quasiquote" => self.check_sexpr_quote(expression, args, env, true),
             "unquote" | "unquote-splicing" => {
@@ -4979,6 +4996,9 @@ impl Checker {
             }
             "yield" => self.check_yield(expression, args, env),
             "gen-next!" => self.check_gen_next(expression, args, env),
+            "with-restarts" => self.check_with_restarts(expression, args, env, expected),
+            "or-recover" => self.check_or_recover(expression, args, env, expected),
+            "cond-err" => self.check_cond_err(expression, args, env),
             _ => {
                 // Local letrec functions and callable local variables shadow
                 // the top-level function namespace in callee position: lexical
@@ -5012,7 +5032,13 @@ impl Checker {
     /// optional `move` marker selecting Rust's move capture mode. Captures
     /// resolve lexically through the environment and their ownership is
     /// enforced by rustc; the return type is inferred from the body.
-    fn check_closure(&mut self, expression: &Expr, args: &[Expr], env: &mut Env) -> TypedExpr {
+    fn check_closure(
+        &mut self,
+        expression: &Expr,
+        args: &[Expr],
+        env: &mut Env,
+        expected: Option<&Type>,
+    ) -> TypedExpr {
         let (move_capture, args) = if args.first().is_some_and(|arg| arg.is_symbol("move")) {
             (true, &args[1..])
         } else {
@@ -5153,8 +5179,17 @@ impl Checker {
             );
         }
         self.closure_depth += 1;
-        let mut body =
-            self.check_sequence(body_args, env, return_annotation.as_ref(), expression.span);
+        let expected_ret = return_annotation.as_ref().or_else(|| {
+            expected.and_then(|e| match e {
+                Type::Fn { ret, .. }
+                    if !contains_type_param(ret) && !matches!(ret.as_ref(), Type::Error) =>
+                {
+                    Some(ret.as_ref())
+                }
+                _ => None,
+            })
+        });
+        let mut body = self.check_sequence(body_args, env, expected_ret, expression.span);
         if let Some(annotation) = &return_annotation {
             // The annotation is a directional coercion boundary exactly like
             // a defn return type: mismatches are frontend errors, and
@@ -5831,6 +5866,237 @@ impl Checker {
             },
             ty,
             span: full_span,
+        }
+    }
+
+    fn check_with_restarts(
+        &mut self,
+        expression: &Expr,
+        args: &[Expr],
+        env: &mut Env,
+        expected: Option<&Type>,
+    ) -> TypedExpr {
+        if args.len() != 3 {
+            return self.arity_error(expression, "with-restarts", 3, args.len());
+        }
+        let mut max_retries = self.check_expr(&args[0], env, Some(&Type::I64));
+        if !(max_retries.ty.strip_lifetimes().is_integer()
+            || matches!(max_retries.ty, Type::InferInt | Type::Error))
+        {
+            self.diagnostics.push(
+                Diagnostic::error(
+                    "LST3004",
+                    format!(
+                        "with-restarts max-retries must be an integer, found {}",
+                        max_retries.ty
+                    ),
+                    Some(args[0].span),
+                )
+                .expected("i64"),
+            );
+        }
+        default_inference(&mut max_retries);
+        let action_expected = expected.map(|ret| Type::Fn {
+            params: vec![Type::I64],
+            ret: Box::new(ret.clone()),
+        });
+        let action = self.check_expr(&args[1], env, action_expected.as_ref());
+        let (ok_ty, err_ty) = match callable_type(&action.ty) {
+            Some((params, ret)) => {
+                if params.len() != 1 {
+                    self.diagnostics.push(
+                        Diagnostic::error(
+                            "LST3003",
+                            format!(
+                                "with-restarts action must take 1 attempt parameter (i64), found {}",
+                                params.len()
+                            ),
+                            Some(args[1].span),
+                        )
+                        .expected("(fn (i64) (Result T E))"),
+                    );
+                } else {
+                    unify_or_report(
+                        &mut self.diagnostics,
+                        &params[0],
+                        &Type::I64,
+                        args[1].span,
+                        "with-restarts attempt parameter",
+                    );
+                }
+                match ret.named_parts() {
+                    Some(("Result", targs)) if targs.len() == 2 => {
+                        (targs[0].clone(), targs[1].clone())
+                    }
+                    _ => {
+                        if !matches!(*ret, Type::Error) {
+                            self.diagnostics.push(
+                                Diagnostic::error(
+                                    "LST3040",
+                                    format!(
+                                        "with-restarts action must return (Result T E), found {}",
+                                        ret
+                                    ),
+                                    Some(args[1].span),
+                                )
+                                .expected("(Result T E)"),
+                            );
+                        }
+                        (Type::Error, Type::Error)
+                    }
+                }
+            }
+            None => {
+                if !matches!(action.ty, Type::Error) {
+                    self.diagnostics.push(
+                        Diagnostic::error(
+                            "LST3041",
+                            format!(
+                                "with-restarts action must be (fn (i64) (Result T E)), found {}",
+                                action.ty
+                            ),
+                            Some(args[1].span),
+                        )
+                        .expected("(fn (i64) (Result T E))"),
+                    );
+                }
+                (Type::Error, Type::Error)
+            }
+        };
+        let restart_ty = Type::Generic {
+            name: "Restart".to_owned(),
+            args: vec![ok_ty.clone(), err_ty.clone()],
+        };
+        let handler_expected = Type::Fn {
+            params: vec![
+                Type::Ref {
+                    mutable: false,
+                    inner: Box::new(err_ty.clone()),
+                },
+                Type::I64,
+            ],
+            ret: Box::new(restart_ty),
+        };
+        let handler = self.check_expr(&args[2], env, Some(&handler_expected));
+        if !matches!(ok_ty, Type::Error) && !matches!(err_ty, Type::Error) {
+            unify_or_report(
+                &mut self.diagnostics,
+                &handler.ty,
+                &handler_expected,
+                args[2].span,
+                "with-restarts handler",
+            );
+        }
+        TypedExpr {
+            kind: TypedExprKind::WithRestarts {
+                max_retries: Box::new(max_retries),
+                action: Box::new(action),
+                handler: Box::new(handler),
+            },
+            ty: Type::Generic {
+                name: "Result".to_owned(),
+                args: vec![ok_ty, err_ty],
+            },
+            span: expression.span,
+        }
+    }
+
+    fn check_or_recover(
+        &mut self,
+        expression: &Expr,
+        args: &[Expr],
+        env: &mut Env,
+        expected: Option<&Type>,
+    ) -> TypedExpr {
+        if args.len() != 2 {
+            return self.arity_error(expression, "or-recover", 2, args.len());
+        }
+        let result = self.check_expr(&args[0], env, expected);
+        let (ok_ty, err_ty) = match result.ty.named_parts() {
+            Some(("Result", targs)) if targs.len() == 2 => (targs[0].clone(), targs[1].clone()),
+            _ => {
+                if !matches!(result.ty, Type::Error) {
+                    self.diagnostics.push(
+                        Diagnostic::error(
+                            "LST3040",
+                            format!("or-recover expects a (Result T E), found {}", result.ty),
+                            Some(args[0].span),
+                        )
+                        .expected("(Result T E)"),
+                    );
+                }
+                (Type::Error, Type::Error)
+            }
+        };
+        let res_ty = Type::Generic {
+            name: "Result".to_owned(),
+            args: vec![ok_ty.clone(), err_ty.clone()],
+        };
+        let handler_expected = Type::Fn {
+            params: vec![err_ty.clone()],
+            ret: Box::new(res_ty.clone()),
+        };
+        let handler = self.check_expr(&args[1], env, Some(&handler_expected));
+        if !matches!(ok_ty, Type::Error) && !matches!(err_ty, Type::Error) {
+            unify_or_report(
+                &mut self.diagnostics,
+                &handler.ty,
+                &handler_expected,
+                args[1].span,
+                "or-recover handler",
+            );
+        }
+        TypedExpr {
+            kind: TypedExprKind::OrRecover {
+                result: Box::new(result),
+                handler: Box::new(handler),
+            },
+            ty: res_ty,
+            span: expression.span,
+        }
+    }
+
+    fn check_cond_err(&mut self, expression: &Expr, args: &[Expr], env: &mut Env) -> TypedExpr {
+        if args.len() != 2 {
+            return self.arity_error(expression, "cond-err", 2, args.len());
+        }
+        let is_str_like = |ty: &Type| {
+            let s = ty.strip_lifetimes();
+            matches!(s, Type::Str | Type::String | Type::Error)
+                || matches!(&s, Type::Ref { inner, .. } if matches!(inner.as_ref(), Type::Str | Type::String))
+        };
+        let kind = self.check_expr(&args[0], env, Some(&Type::Str));
+        if !is_str_like(&kind.ty) {
+            self.diagnostics.push(
+                Diagnostic::error(
+                    "LST3004",
+                    format!("cond-err kind expects str or string, found {}", kind.ty),
+                    Some(args[0].span),
+                )
+                .expected("str"),
+            );
+        }
+        let message = self.check_expr(&args[1], env, Some(&Type::Str));
+        if !is_str_like(&message.ty) {
+            self.diagnostics.push(
+                Diagnostic::error(
+                    "LST3004",
+                    format!(
+                        "cond-err message expects str or string, found {}",
+                        message.ty
+                    ),
+                    Some(args[1].span),
+                )
+                .expected("str"),
+            );
+        }
+        TypedExpr {
+            kind: TypedExprKind::CondErr {
+                kind: Box::new(kind),
+                message: Box::new(message),
+            },
+            ty: Type::Struct("Condition".to_owned()),
+            span: expression.span,
         }
     }
 
@@ -15876,6 +16142,23 @@ fn default_inference(expression: &mut TypedExpr) {
         TypedExprKind::Yield(inner) | TypedExprKind::GenNext(inner) => {
             default_inference(inner);
         }
+        TypedExprKind::WithRestarts {
+            max_retries,
+            action,
+            handler,
+        } => {
+            default_inference(max_retries);
+            default_inference(action);
+            default_inference(handler);
+        }
+        TypedExprKind::OrRecover { result, handler } => {
+            default_inference(result);
+            default_inference(handler);
+        }
+        TypedExprKind::CondErr { kind, message } => {
+            default_inference(kind);
+            default_inference(message);
+        }
         TypedExprKind::NumericTower { args, .. }
         | TypedExprKind::SExprOp { args, .. }
         | TypedExprKind::Persistent { args, .. }
@@ -16223,6 +16506,23 @@ fn walk_expr_captures(expr: &TypedExpr, local_scope: &HashSet<String>, ctx: &mut
         TypedExprKind::Yield(inner) | TypedExprKind::GenNext(inner) => {
             walk_expr_captures(inner, local_scope, ctx);
         }
+        TypedExprKind::WithRestarts {
+            max_retries,
+            action,
+            handler,
+        } => {
+            walk_expr_captures(max_retries, local_scope, ctx);
+            walk_expr_captures(action, local_scope, ctx);
+            walk_expr_captures(handler, local_scope, ctx);
+        }
+        TypedExprKind::OrRecover { result, handler } => {
+            walk_expr_captures(result, local_scope, ctx);
+            walk_expr_captures(handler, local_scope, ctx);
+        }
+        TypedExprKind::CondErr { kind, message } => {
+            walk_expr_captures(kind, local_scope, ctx);
+            walk_expr_captures(message, local_scope, ctx);
+        }
         TypedExprKind::NumericTower { args, .. }
         | TypedExprKind::SExprOp { args, .. }
         | TypedExprKind::Persistent { args, .. }
@@ -16552,6 +16852,23 @@ fn collect_expr_type_and_lifetime_refs(
         }
         TypedExprKind::Yield(inner) | TypedExprKind::GenNext(inner) => {
             collect_expr_type_and_lifetime_refs(inner, type_params, lifetimes);
+        }
+        TypedExprKind::WithRestarts {
+            max_retries,
+            action,
+            handler,
+        } => {
+            collect_expr_type_and_lifetime_refs(max_retries, type_params, lifetimes);
+            collect_expr_type_and_lifetime_refs(action, type_params, lifetimes);
+            collect_expr_type_and_lifetime_refs(handler, type_params, lifetimes);
+        }
+        TypedExprKind::OrRecover { result, handler } => {
+            collect_expr_type_and_lifetime_refs(result, type_params, lifetimes);
+            collect_expr_type_and_lifetime_refs(handler, type_params, lifetimes);
+        }
+        TypedExprKind::CondErr { kind, message } => {
+            collect_expr_type_and_lifetime_refs(kind, type_params, lifetimes);
+            collect_expr_type_and_lifetime_refs(message, type_params, lifetimes);
         }
         TypedExprKind::NumericTower { args, .. }
         | TypedExprKind::SExprOp { args, .. }

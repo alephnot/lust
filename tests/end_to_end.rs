@@ -12427,3 +12427,112 @@ fn defgen_zero_alloc_generators_and_yield() {
         "LST4006",
     );
 }
+
+#[test]
+fn conditions_and_restarts_layer_cleanly_over_result() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("restarts.lust");
+    write(
+        &source,
+        r#"(defn flaky ((attempt i64)) (Result i64 Condition)
+  (if (< attempt 2)
+    (Err (cond-err "transient" "not ready"))
+    (Ok 42)))
+
+(defn always-bad ((_attempt i64)) (Result i64 Condition)
+  (Err (cond-err "fatal" "boom")))
+
+(defn main () unit
+  ;; 1) Retry succeeds on attempt 2
+  (let ((r1 (Result i64 Condition)
+            (with-restarts 3 flaky
+              (fn ((c (ref Condition)) (_att i64))
+                (if (= (field c kind) "transient")
+                  (Retry)
+                  (Propagate (clone c)))))))
+    (assert (= (unwrap r1) 42)))
+
+  ;; 2) UseValue substitutes a fallback value on Err
+  (let ((r2 (Result i64 Condition)
+            (with-restarts 1 always-bad
+              (fn ((_c (ref Condition)) (_att i64))
+                (UseValue 99)))))
+    (assert (= (unwrap r2) 99)))
+
+  ;; 3) Propagate replaces/forwards condition immediately without retrying
+  (let ((r3 (Result i64 Condition)
+            (with-restarts 5 always-bad
+              (fn ((c (ref Condition)) (_att i64))
+                (Propagate (cond-err "wrapped" (clone (field c message))))))))
+    (match r3
+      ((Ok _) (assert false))
+      ((Err e)
+        (assert (= (field e kind) "wrapped"))
+        (assert (= (field e message) "boom")))))
+
+  ;; 4) Retry exhaustion returns the exact original Err
+  (let ((r4 (Result i64 Condition)
+            (with-restarts 1 flaky
+              (fn ((_c (ref Condition)) (_att i64)) (Retry)))))
+    (match r4
+      ((Ok _) (assert false))
+      ((Err e) (assert (= (field e kind) "transient")))))
+
+  ;; 5) or-recover chains fallback over Result
+  (let ((parsed (Result i64 string)
+                (or-recover (parse-int "nope") (fn ((_e string)) (Ok 7)))))
+    (assert (= (unwrap parsed) 7)))
+
+  (println "restarts-ok"))
+"#,
+    );
+    let output = run_lust(&["run", source.to_str().unwrap(), "--json"], temp.path());
+    let json = json_stdout(&output);
+    assert!(
+        output.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(json["exitCode"], 0, "stderr: {}", json["stderr"]);
+    assert_eq!(json["stdout"], "restarts-ok\n");
+    assert!(
+        json["diagnostics"].as_array().unwrap().is_empty(),
+        "unexpected diagnostics: {}",
+        json["diagnostics"]
+    );
+
+    // Diagnostics: non-Result action (LST3040), non-fn action (LST3041), macro shadow (LST4006)
+    let check_code = |name: &str, src: &str, expected: &str| {
+        let p = temp.path().join(name);
+        write(&p, src);
+        let out = run_lust(&["check", p.to_str().unwrap(), "--json"], temp.path());
+        assert!(!out.status.success(), "expected failure for {name}");
+        let j = json_stdout(&out);
+        let codes: Vec<&str> = j["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|d| d["code"].as_str())
+            .collect();
+        assert!(
+            codes.contains(&expected),
+            "expected {expected} for {name}, got {codes:?}: {j}"
+        );
+    };
+    check_code(
+        "rs_non_result.lust",
+        "(defn main () unit (let ((_r i64 (with-restarts 1 (fn ((a i64)) a) (fn ((_e (ref i64)) (_a i64)) (Retry))))) pass))",
+        "LST3040",
+    );
+    check_code(
+        "rs_non_fn.lust",
+        "(defn main () unit (let ((_r i64 (with-restarts 1 42 (fn ((_e (ref i64)) (_a i64)) (Retry))))) pass))",
+        "LST3041",
+    );
+    check_code(
+        "rs_shadow.lust",
+        "(defmacro with-restarts (a b c) (quasiquote (unquote a))) (defn main () unit pass)",
+        "LST4006",
+    );
+}

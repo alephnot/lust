@@ -699,6 +699,20 @@ pub enum TypedExprKind {
     Yield(Box<TypedExpr>),
     /// `(gen-next! gen)` advancing a generator/iterator by one item.
     GenNext(Box<TypedExpr>),
+    /// Structured condition/restart protocol layered over `Result`.
+    WithRestarts {
+        max_retries: Box<TypedExpr>,
+        action: Box<TypedExpr>,
+        handler: Box<TypedExpr>,
+    },
+    OrRecover {
+        result: Box<TypedExpr>,
+        handler: Box<TypedExpr>,
+    },
+    CondErr {
+        kind: Box<TypedExpr>,
+        message: Box<TypedExpr>,
+    },
     /// Deterministic SplitMix64 property-based test helpers.
     Prop {
         op: PropOp,

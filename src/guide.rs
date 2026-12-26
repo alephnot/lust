@@ -90,7 +90,9 @@ pub fn guide_json() -> Value {
                 "Maybe": "(defenum (Maybe T) (None) (Some T)) backs index-of/map-get/env-var and try-on-Maybe; same injection and visibility rules as Result",
                 "Pair": "(defstruct (Pair A B) (first A) (second B)) — the zip/enumerate and hashmap-iteration element type",
                 "ProcessOutput": "(defstruct ProcessOutput (status i64) (stdout string) (stderr string)) — the run-program result payload",
-                "Ordering": "(defenum Ordering (Less) (Equal) (Greater)) backs cmp/sort-by!; same injection and visibility rules as Result"
+                "Ordering": "(defenum Ordering (Less) (Equal) (Greater)) backs cmp/sort-by!; same injection and visibility rules as Result",
+                "Condition": "(defstruct Condition (kind string) (message string)) for structured condition/restart conventions",
+                "Restart": "(defenum (Restart T E) (Retry) (UseValue T) (Propagate E)) returned by with-restarts handlers"
             },
             "inference": "integer literals default to i64 and float literals to f64 only when no surrounding type constrains them; generic call type arguments are inferred locally from arguments and expected result context",
             "functions": "(fn (T ...) R) is a closure type, valid in every position. Bare defn (and imported pub module/fn) names work directly as function values — zero-overhead Rust fn items in impl Fn/combinator/sort-by! positions and automatically boxed in storage, with expected-type generic instantiation and fn-value graph rename (higher-order defns with direct impl Fn params/returns stay LST3001). defn parameters/returns emit impl Fn (borrow-friendly); storage positions (struct/enum fields, vector elements) and closure parameters/returns are boxed Box<dyn Fn> with automatic coercion. Borrowing closure signatures use conservative higher-ranked lifetimes internally. Stored closures must have 'static captures — write (fn move ...). defn parameters of function type that flow into storage (directly or via forwarding calls) automatically receive + 'static on their impl Fn bound; trait impl methods still reject storing them with LST2031. A closure cannot return a borrow captured from its environment in v0 — only one tied to its own call inputs, or a static literal"
@@ -269,7 +271,7 @@ pub fn guide_json() -> Value {
         "diagnosticRegistry": registry,
         "roadmap": [
             "v2.0 compiler: separate/incremental compilation database, ownership inference hints, effect/capability annotations, generic traits/supertraits/trait objects, bidirectional inference, package registry + lockfile, structured concurrency",
-            "v2.0 Scheme nice-to-haves: procedural macros, condition/restart conventions (shipped: letrec, proper tail-call lowering, let*, case, internal define, first-class defn values, destructuring, multi-arity defn, optional/default/rest params, dynamic-wind/unwind-protect, numeric tower, lust repl, value-level quasiquote/sexpr, plist/pvec/pmap/pset, defsyntax syntax-rules, defgen/yield generators)",
+            "v2.0 Scheme nice-to-haves: procedural macros (shipped: letrec, proper tail-call lowering, let*, case, internal define, first-class defn values, destructuring, multi-arity defn, optional/default/rest params, dynamic-wind/unwind-protect, numeric tower, lust repl, value-level quasiquote/sexpr, plist/pvec/pmap/pset, defsyntax syntax-rules, defgen/yield generators, condition/restart conventions)",
             "v2.0 tooling: DWARF/PDB source mapping (shipped: header-comment special-form formatting, lust cache CLI + offline bundle export/import, assoc-type projection / defextern / lifetime rename, lust test runner + property-based/doc-test helpers, lust lsp server)"
         ]
     })

@@ -2541,7 +2541,10 @@ fn emit_struct(
 ) {
     // Injected prelude types exist whether or not a program uses them;
     // compiler infrastructure must not surface as dead-code warnings.
-    if matches!(struct_def.name.as_str(), "ProcessOutput" | "Pair") {
+    if matches!(
+        struct_def.name.as_str(),
+        "ProcessOutput" | "Pair" | "Condition"
+    ) {
         emitter.writeln("#[allow(dead_code)]");
     }
     if !fn_types.contains(&struct_def.name) {
@@ -2584,7 +2587,10 @@ fn emit_enum(
 ) {
     // The injected prelude types exist whether or not a program uses
     // them; compiler infrastructure must not surface as dead-code warnings.
-    if matches!(enum_def.name.as_str(), "Result" | "Maybe" | "Ordering") {
+    if matches!(
+        enum_def.name.as_str(),
+        "Result" | "Maybe" | "Ordering" | "Restart"
+    ) {
         emitter.writeln("#[allow(dead_code)]");
     }
     if !fn_types.contains(&enum_def.name) {
@@ -4786,6 +4792,49 @@ impl Emitter {
                 self.write("{ let __lust_y = ");
                 self.emit_expr(inner);
                 self.write("; __lust_y }");
+            }
+            TypedExprKind::WithRestarts {
+                max_retries,
+                action,
+                handler,
+            } => {
+                self.write("{ let __lust_max = (");
+                self.emit_expr(max_retries);
+                self.write(") as i64; let __lust_act = ");
+                self.emit_expr(action);
+                self.write("; let __lust_hdl = ");
+                self.emit_expr(handler);
+                self.write("; let mut __lust_att: i64 = 0; loop { match __lust_act(__lust_att) { crate::Result::Ok(__lust_v) => break crate::Result::Ok(__lust_v), crate::Result::Err(__lust_e) => match __lust_hdl(&__lust_e, __lust_att) { crate::Restart::UseValue(__lust_v) => break crate::Result::Ok(__lust_v), crate::Restart::Propagate(__lust_e2) => break crate::Result::Err(__lust_e2), crate::Restart::Retry => { if __lust_att < __lust_max { __lust_att += 1; } else { break crate::Result::Err(__lust_e); } } } } } }");
+            }
+            TypedExprKind::OrRecover { result, handler } => {
+                self.write("match ");
+                self.emit_expr(result);
+                self.write(" { crate::Result::Ok(__lust_v) => crate::Result::Ok(__lust_v), crate::Result::Err(__lust_e) => (");
+                self.emit_expr(handler);
+                self.write(")(__lust_e) }");
+            }
+            TypedExprKind::CondErr { kind, message } => {
+                let emit_owned = |this: &mut Self, expr: &TypedExpr| {
+                    let s = expr.ty.strip_lifetimes();
+                    if matches!(s, crate::types::Type::String) {
+                        this.emit_expr(expr);
+                    } else if let crate::types::Type::Ref { inner, .. } = &s
+                        && matches!(inner.as_ref(), crate::types::Type::Str)
+                    {
+                        this.write("(*");
+                        this.emit_expr(expr);
+                        this.write(").to_owned()");
+                    } else {
+                        this.write("(");
+                        this.emit_expr(expr);
+                        this.write(").to_owned()");
+                    }
+                };
+                self.write("crate::Condition { kind: ");
+                emit_owned(self, kind);
+                self.write(", message: ");
+                emit_owned(self, message);
+                self.write(" }");
             }
             TypedExprKind::GenNext(inner) => {
                 self.write("match (");
