@@ -106,6 +106,14 @@ pub enum Type {
     },
     /// A type parameter scoped to the current generic definition or function.
     Param(String),
+    /// An associated type projection `(assoc Base Item)` (or
+    /// `(assoc Base Trait Item)`). `trait_key` is populated during checking
+    /// once the defining trait is resolved from bounds or impls.
+    Assoc {
+        base: Box<Type>,
+        trait_key: Option<String>,
+        name: String,
+    },
     /// A closure type. Emitted as `impl Fn` in the positions where it may
     /// appear, so nested use is restricted by the checker.
     Fn {
@@ -185,6 +193,7 @@ impl Type {
             | Type::Struct(_)
             | Type::Generic { .. }
             | Type::Param(_)
+            | Type::Assoc { .. }
             | Type::Fn { .. }
             | Type::Never
             | Type::Error => false,
@@ -301,6 +310,24 @@ impl Type {
             ),
             Type::Param(name) if name == "Self" => "Self".to_owned(),
             Type::Param(name) => crate::ident::rust_type_ident(name),
+            Type::Assoc {
+                base,
+                trait_key,
+                name,
+            } => {
+                let base_rust = base.rust_name_at_lifetime_depth(lifetime, depth);
+                let assoc_rust = crate::ident::rust_type_ident(name);
+                if let Some(trait_key) = trait_key {
+                    format!(
+                        "<{} as {}>::{}",
+                        base_rust,
+                        crate::ident::rust_type_path(trait_key),
+                        assoc_rust
+                    )
+                } else {
+                    format!("{}::{}", base_rust, assoc_rust)
+                }
+            }
             // Storage representation: boxed trait object. Function parameter
             // and return positions on defns emit `impl Fn` instead — those
             // are the only positions where Rust accepts it, and they keep
@@ -364,6 +391,7 @@ impl Type {
             Type::HashSet(inner) => inner.contains_borrow(),
             Type::HashMap(key, value) => key.contains_borrow() || value.contains_borrow(),
             Type::Generic { args, .. } => args.iter().any(Type::contains_borrow),
+            Type::Assoc { base, .. } => base.contains_borrow(),
             // A closure type's own parameter/return borrows belong to the
             // closure's calling convention, not to the outer value that
             // carries the closure. render_fn_type gives those inner borrows
@@ -426,6 +454,16 @@ impl Type {
                     .join(" ")
             ),
             Type::Param(name) => name.clone(),
+            Type::Assoc {
+                base,
+                trait_key: Some(trait_key),
+                name,
+            } => format!("(assoc {} {} {})", base.language_name(), trait_key, name),
+            Type::Assoc {
+                base,
+                trait_key: None,
+                name,
+            } => format!("(assoc {} {})", base.language_name(), name),
             Type::Fn { params, ret } => format!(
                 "(fn ({}) {})",
                 params
@@ -636,6 +674,22 @@ pub fn unify(left: &Type, right: &Type) -> Option<Type> {
                 args,
             })
         }
+        (
+            Type::Assoc {
+                base: left_base,
+                trait_key: left_trait,
+                name: left_name,
+            },
+            Type::Assoc {
+                base: right_base,
+                trait_key: right_trait,
+                name: right_name,
+            },
+        ) if left_trait == right_trait && left_name == right_name => Some(Type::Assoc {
+            base: Box::new(unify_strict(left_base, right_base)?),
+            trait_key: left_trait.clone(),
+            name: left_name.clone(),
+        }),
         _ => None,
     }
 }
@@ -725,6 +779,22 @@ pub fn unify_strict(left: &Type, right: &Type) -> Option<Type> {
                 ret: Box::new(unify_strict(left_ret, right_ret)?),
             })
         }
+        (
+            Type::Assoc {
+                base: left_base,
+                trait_key: left_trait,
+                name: left_name,
+            },
+            Type::Assoc {
+                base: right_base,
+                trait_key: right_trait,
+                name: right_name,
+            },
+        ) if left_trait == right_trait && left_name == right_name => Some(Type::Assoc {
+            base: Box::new(unify_strict(left_base, right_base)?),
+            trait_key: left_trait.clone(),
+            name: left_name.clone(),
+        }),
         _ => None,
     }
 }
@@ -835,6 +905,40 @@ pub fn parse_type_with_refs(expr: &Expr, refs: &mut Vec<TypeNameRef>) -> Result<
                 let value = parse_type_with_refs(&items[2], refs)?;
                 return Ok(Type::HashMap(Box::new(key), Box::new(value)));
             }
+            if head == "assoc" {
+                if items.len() == 3 {
+                    let base = parse_type_with_refs(&items[1], refs)?;
+                    let Some(assoc_name) = items[2].as_symbol() else {
+                        return Err(invalid_type(expr));
+                    };
+                    if !is_type_name(assoc_name) {
+                        return Err(invalid_type(expr));
+                    }
+                    return Ok(Type::Assoc {
+                        base: Box::new(base),
+                        trait_key: None,
+                        name: assoc_name.to_owned(),
+                    });
+                }
+                if items.len() == 4 {
+                    let base = parse_type_with_refs(&items[1], refs)?;
+                    let Some(trait_name) = items[2].as_symbol() else {
+                        return Err(invalid_type(expr));
+                    };
+                    let Some(assoc_name) = items[3].as_symbol() else {
+                        return Err(invalid_type(expr));
+                    };
+                    if !is_type_reference_name(trait_name) || !is_type_name(assoc_name) {
+                        return Err(invalid_type(expr));
+                    }
+                    return Ok(Type::Assoc {
+                        base: Box::new(base),
+                        trait_key: Some(trait_name.to_owned()),
+                        name: assoc_name.to_owned(),
+                    });
+                }
+                return Err(invalid_type(expr));
+            }
             if is_type_reference_name(head) && items.len() >= 2 {
                 refs.push(TypeNameRef {
                     name: head.to_owned(),
@@ -883,6 +987,15 @@ pub fn qualify_type_params(ty: &Type, type_params: &[String]) -> Type {
                 .map(|argument| qualify_type_params(argument, type_params))
                 .collect(),
         },
+        Type::Assoc {
+            base,
+            trait_key,
+            name,
+        } => Type::Assoc {
+            base: Box::new(qualify_type_params(base, type_params)),
+            trait_key: trait_key.clone(),
+            name: name.clone(),
+        },
         Type::Fn { params, ret } => Type::Fn {
             params: params
                 .iter()
@@ -922,6 +1035,15 @@ pub fn substitute_type(ty: &Type, substitutions: &HashMap<String, Type>) -> Type
                 .map(|argument| substitute_type(argument, substitutions))
                 .collect(),
         },
+        Type::Assoc {
+            base,
+            trait_key,
+            name,
+        } => Type::Assoc {
+            base: Box::new(substitute_type(base, substitutions)),
+            trait_key: trait_key.clone(),
+            name: name.clone(),
+        },
         Type::Fn { params, ret } => Type::Fn {
             params: params
                 .iter()
@@ -957,6 +1079,7 @@ pub fn type_param_names(ty: &Type, output: &mut Vec<String>) {
                 type_param_names(argument, output);
             }
         }
+        Type::Assoc { base, .. } => type_param_names(base, output),
         Type::Fn { params, ret } => {
             for param in params {
                 type_param_names(param, output);

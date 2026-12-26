@@ -238,6 +238,19 @@ pub fn inspect_program(program: &CheckedProgram) -> Inspection {
             name_span: Some(trait_def.name_span),
             file: file_of(&trait_def.module),
         });
+        for assoc in &trait_def.assoc_types {
+            let file = file_of(&trait_def.module);
+            inspection.definitions.push(DefinitionInfo {
+                id: format!("{}/type/{}", trait_id, assoc.name),
+                kind: "trait-assoc-type",
+                name: assoc.name.clone(),
+                owner: Some(trait_id.clone()),
+                signature: None,
+                span: assoc.span,
+                name_span: Some(assoc.name_span),
+                file,
+            });
+        }
         for method in &trait_def.methods {
             let method_id = format!("{}/method/{}", trait_id, method.name);
             let file = file_of(&trait_def.module);

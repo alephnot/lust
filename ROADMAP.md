@@ -19,7 +19,7 @@ Grounded path from **`v0.1.0`** to a production-ready **`v1.0.0`**.
 - [x] Thread-safe shared ownership and threads (`(arc T)` / `(arc-mut T)` / `(thread T)` with `thread-spawn`, `thread-join`, `with-lock`, `arc-set!`)
 - [x] Stored function-typed parameters (`defn` params entering storage via automatic boxing)
 - [x] Trait default methods in `deftrait` (inherited or overridden by `impl`)
-- [ ] Trait associated types
+- [x] Trait associated types (`(type Item)` in `deftrait`, `(type Item Type)` in `impl`, `(assoc T Item)` / `(assoc T Trait Item)` projections)
 - [x] `Result` / `Maybe` bridge helpers (`ok-or`, `ok`) and `try` on `(Maybe T)`
 - [x] `HashMap`/`HashSet` with `Hash` capability, derivation lattice, and ownership-shaped iteration
 - [x] Vector sorting: `cmp`/`sort!`/`sort-by!` with the prelude `Ordering` enum and honest float semantics

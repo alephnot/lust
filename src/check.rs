@@ -159,6 +159,15 @@ fn canonicalize_type(ty: &Type, root: &str, module: &str) -> Type {
                 .map(|argument| canonicalize_type(argument, root, module))
                 .collect(),
         },
+        Type::Assoc {
+            base,
+            trait_key,
+            name,
+        } => Type::Assoc {
+            base: Box::new(canonicalize_type(base, root, module)),
+            trait_key: trait_key.clone(),
+            name: name.clone(),
+        },
         Type::Fn { params, ret } => Type::Fn {
             params: params
                 .iter()
@@ -238,6 +247,7 @@ struct PendingImpl {
     trait_key: String,
     type_key: String,
     module: String,
+    assoc_types: Vec<crate::typed::CheckedImplAssocType>,
     method_exprs: Vec<Expr>,
     span: Span,
 }
@@ -260,6 +270,8 @@ struct Checker {
     trait_methods: HashMap<String, (String, usize)>,
     /// (canonical trait key, canonical type key) pairs that have an impl.
     impl_registry: HashSet<(String, String)>,
+    /// (canonical trait key, canonical type key, assoc name) -> concrete type.
+    impl_assoc_types: HashMap<(String, String, String), Type>,
     /// Parsed impl forms awaiting body checking, in module order.
     pending_impls: Vec<PendingImpl>,
     /// Default trait method bodies awaiting body checking after registration.
@@ -299,6 +311,7 @@ impl Checker {
             traits: HashMap::new(),
             trait_methods: HashMap::new(),
             impl_registry: HashSet::new(),
+            impl_assoc_types: HashMap::new(),
             pending_impls: Vec::new(),
             pending_trait_defaults: Vec::new(),
             diagnostics: Vec::new(),
@@ -646,6 +659,7 @@ impl Checker {
         }
 
         self.validate_bound_names();
+        self.resolve_signature_assoc_types();
         self.validate_type_parameter_shadowing();
         self.validate_struct_references();
         self.validate_sized_type_cycles();
@@ -749,6 +763,7 @@ impl Checker {
         let module = self.current_module.clone();
         self.canonicalize_refs(ref_start, &type_params);
         let parsed = parsed.map(|ty| canonicalize_type(&ty, &root, &module));
+        let parsed = parsed.map(|ty| self.resolve_assoc_type(&ty, expression.span));
         if let Ok(ty) = &parsed {
             self.validate_type_use(ty, expression.span);
         }
@@ -1415,6 +1430,403 @@ impl Checker {
         })
     }
 
+    fn resolve_signature_assoc_types(&mut self) {
+        let trait_keys: Vec<String> = self.traits.keys().cloned().collect();
+        for trait_key in trait_keys {
+            let Some(trait_def) = self.traits.get(&trait_key).cloned() else {
+                continue;
+            };
+            self.current_module = trait_def.module.clone();
+            self.current_imports = self.module_imports(&trait_def.module);
+            let saved_bounds = std::mem::replace(
+                &mut self.current_type_bounds,
+                HashMap::from([("Self".to_owned(), vec![trait_key.clone()])]),
+            );
+            let mut updated = trait_def;
+            for method in &mut updated.methods {
+                for param in &mut method.params {
+                    param.ty = self.resolve_assoc_type(&param.ty, param.type_span);
+                }
+                method.return_type = self.resolve_assoc_type(&method.return_type, method.span);
+            }
+            self.current_type_bounds = saved_bounds;
+            self.traits.insert(trait_key, updated);
+        }
+
+        let fn_keys: Vec<String> = self.functions.keys().cloned().collect();
+        for fn_key in fn_keys {
+            let Some(signature) = self.functions.get(&fn_key).cloned() else {
+                continue;
+            };
+            self.current_module = signature.module.clone();
+            self.current_imports = self.module_imports(&signature.module);
+            let bounds_map: HashMap<String, Vec<String>> = signature
+                .type_params
+                .iter()
+                .map(|param| {
+                    (
+                        param.name.clone(),
+                        param
+                            .bounds
+                            .iter()
+                            .map(|bound| bound.name.clone())
+                            .collect(),
+                    )
+                })
+                .collect();
+            let saved_bounds = std::mem::replace(&mut self.current_type_bounds, bounds_map);
+            let mut updated = signature;
+            for param in &mut updated.params {
+                param.ty = self.resolve_assoc_type(&param.ty, param.type_span);
+            }
+            updated.return_type = self.resolve_assoc_type(&updated.return_type, updated.span);
+            self.current_type_bounds = saved_bounds;
+            self.functions.insert(fn_key, updated);
+        }
+
+        // Normalize associated type values inside impls too (e.g. an impl
+        // whose associated type references another impl's associated type).
+        let assoc_keys: Vec<(String, String, String)> =
+            self.impl_assoc_types.keys().cloned().collect();
+        for key in assoc_keys {
+            if let Some(ty) = self.impl_assoc_types.get(&key).cloned() {
+                let resolved = self.resolve_assoc_type(&ty, Span::default());
+                self.impl_assoc_types.insert(key, resolved);
+            }
+        }
+        for pending in &mut self.pending_impls {
+            for assoc in &mut pending.assoc_types {
+                if let Some(resolved) = self.impl_assoc_types.get(&(
+                    pending.trait_key.clone(),
+                    pending.type_key.clone(),
+                    assoc.name.clone(),
+                )) {
+                    assoc.ty = resolved.clone();
+                }
+            }
+        }
+    }
+
+    fn resolve_assoc_type(&mut self, ty: &Type, span: Span) -> Type {
+        self.resolve_assoc_type_depth(ty, span, 0)
+    }
+
+    fn resolve_assoc_type_depth(&mut self, ty: &Type, span: Span, depth: usize) -> Type {
+        if depth > 16 {
+            return ty.clone();
+        }
+        match ty {
+            Type::Vec(inner) => Type::Vec(Box::new(self.resolve_assoc_type_depth(
+                inner,
+                span,
+                depth + 1,
+            ))),
+            Type::Rc(inner) => Type::Rc(Box::new(self.resolve_assoc_type_depth(
+                inner,
+                span,
+                depth + 1,
+            ))),
+            Type::RcMut(inner) => Type::RcMut(Box::new(self.resolve_assoc_type_depth(
+                inner,
+                span,
+                depth + 1,
+            ))),
+            Type::Arc(inner) => Type::Arc(Box::new(self.resolve_assoc_type_depth(
+                inner,
+                span,
+                depth + 1,
+            ))),
+            Type::ArcMut(inner) => Type::ArcMut(Box::new(self.resolve_assoc_type_depth(
+                inner,
+                span,
+                depth + 1,
+            ))),
+            Type::Thread(inner) => Type::Thread(Box::new(self.resolve_assoc_type_depth(
+                inner,
+                span,
+                depth + 1,
+            ))),
+            Type::HashMap(key, value) => Type::HashMap(
+                Box::new(self.resolve_assoc_type_depth(key, span, depth + 1)),
+                Box::new(self.resolve_assoc_type_depth(value, span, depth + 1)),
+            ),
+            Type::HashSet(inner) => Type::HashSet(Box::new(self.resolve_assoc_type_depth(
+                inner,
+                span,
+                depth + 1,
+            ))),
+            Type::Range(inner) => Type::Range(Box::new(self.resolve_assoc_type_depth(
+                inner,
+                span,
+                depth + 1,
+            ))),
+            Type::Ref { mutable, inner } => Type::Ref {
+                mutable: *mutable,
+                inner: Box::new(self.resolve_assoc_type_depth(inner, span, depth + 1)),
+            },
+            Type::Generic { name, args } => Type::Generic {
+                name: name.clone(),
+                args: args
+                    .iter()
+                    .map(|arg| self.resolve_assoc_type_depth(arg, span, depth + 1))
+                    .collect(),
+            },
+            Type::Fn { params, ret } => Type::Fn {
+                params: params
+                    .iter()
+                    .map(|param| self.resolve_assoc_type_depth(param, span, depth + 1))
+                    .collect(),
+                ret: Box::new(self.resolve_assoc_type_depth(ret, span, depth + 1)),
+            },
+            Type::Assoc {
+                base,
+                trait_key,
+                name,
+            } => {
+                let resolved_base = self.resolve_assoc_type_depth(base, span, depth + 1);
+                let resolved_trait = trait_key
+                    .as_deref()
+                    .and_then(|tk| self.resolve_trait_key(tk).or_else(|| Some(tk.to_owned())));
+                match &resolved_base {
+                    Type::Param(param_name) => {
+                        if let Some(tk) = resolved_trait {
+                            let valid = self.traits.get(&tk).is_some_and(|td| {
+                                td.assoc_types.iter().any(|assoc| assoc.name == *name)
+                            });
+                            if !valid {
+                                self.diagnostics.push(Diagnostic::error(
+                                    "LST2043",
+                                    format!(
+                                        "trait '{}' does not declare associated type '{}'",
+                                        tk, name
+                                    ),
+                                    Some(span),
+                                ));
+                            }
+                            return Type::Assoc {
+                                base: Box::new(resolved_base),
+                                trait_key: Some(tk),
+                                name: name.clone(),
+                            };
+                        }
+                        let candidates: Vec<String> = self
+                            .current_type_bounds
+                            .get(param_name)
+                            .into_iter()
+                            .flatten()
+                            .filter(|bound| {
+                                self.traits.get(bound.as_str()).is_some_and(|td| {
+                                    td.assoc_types.iter().any(|assoc| assoc.name == *name)
+                                })
+                            })
+                            .cloned()
+                            .collect();
+                        match candidates.as_slice() {
+                            [single] => Type::Assoc {
+                                base: Box::new(resolved_base),
+                                trait_key: Some(single.clone()),
+                                name: name.clone(),
+                            },
+                            [] => {
+                                self.diagnostics.push(
+                                    Diagnostic::error(
+                                        "LST2043",
+                                        format!(
+                                            "type parameter '{}' has no trait bound declaring associated type '{}'",
+                                            param_name, name
+                                        ),
+                                        Some(span),
+                                    )
+                                    .help("add the trait bound declaring the associated type to the type parameter"),
+                                );
+                                Type::Assoc {
+                                    base: Box::new(resolved_base),
+                                    trait_key: None,
+                                    name: name.clone(),
+                                }
+                            }
+                            many => {
+                                self.diagnostics.push(
+                                    Diagnostic::error(
+                                        "LST2043",
+                                        format!(
+                                            "ambiguous associated type '{}' on type parameter '{}': declared by {}",
+                                            param_name, name, many.join(", ")
+                                        ),
+                                        Some(span),
+                                    )
+                                    .help(format!(
+                                        "disambiguate as (assoc {} Trait {})",
+                                        param_name, name
+                                    )),
+                                );
+                                Type::Assoc {
+                                    base: Box::new(resolved_base),
+                                    trait_key: None,
+                                    name: name.clone(),
+                                }
+                            }
+                        }
+                    }
+                    Type::Struct(type_key) | Type::Generic { name: type_key, .. } => {
+                        if let Some(tk) = resolved_trait {
+                            if let Some(concrete) = self
+                                .impl_assoc_types
+                                .get(&(tk.clone(), type_key.clone(), name.clone()))
+                                .cloned()
+                            {
+                                return self.resolve_assoc_type_depth(&concrete, span, depth + 1);
+                            }
+                            self.diagnostics.push(Diagnostic::error(
+                                "LST2042",
+                                format!(
+                                    "type '{}' does not define associated type '{}' for trait '{}'",
+                                    type_key, name, tk
+                                ),
+                                Some(span),
+                            ));
+                            return Type::Error;
+                        }
+                        let matches: Vec<Type> = self
+                            .impl_assoc_types
+                            .iter()
+                            .filter(|((_, tyk, an), _)| tyk == type_key && an == name)
+                            .map(|(_, ty)| ty.clone())
+                            .collect();
+                        match matches.as_slice() {
+                            [single] => self.resolve_assoc_type_depth(single, span, depth + 1),
+                            [] => {
+                                self.diagnostics.push(Diagnostic::error(
+                                    "LST2042",
+                                    format!(
+                                        "type '{}' has no trait impl defining associated type '{}'",
+                                        type_key, name
+                                    ),
+                                    Some(span),
+                                ));
+                                Type::Error
+                            }
+                            _ => {
+                                self.diagnostics.push(
+                                    Diagnostic::error(
+                                        "LST2042",
+                                        format!(
+                                            "ambiguous associated type '{}' on type '{}'",
+                                            name, type_key
+                                        ),
+                                        Some(span),
+                                    )
+                                    .help(format!(
+                                        "disambiguate as (assoc {} Trait {})",
+                                        type_key, name
+                                    )),
+                                );
+                                Type::Error
+                            }
+                        }
+                    }
+                    _ => Type::Assoc {
+                        base: Box::new(resolved_base),
+                        trait_key: resolved_trait,
+                        name: name.clone(),
+                    },
+                }
+            }
+            other => other.clone(),
+        }
+    }
+
+    fn normalize_assoc_type(&self, ty: &Type) -> Type {
+        self.normalize_assoc_type_depth(ty, 0)
+    }
+
+    fn normalize_assoc_type_depth(&self, ty: &Type, depth: usize) -> Type {
+        if depth > 16 {
+            return ty.clone();
+        }
+        match ty {
+            Type::Vec(inner) => {
+                Type::Vec(Box::new(self.normalize_assoc_type_depth(inner, depth + 1)))
+            }
+            Type::Rc(inner) => {
+                Type::Rc(Box::new(self.normalize_assoc_type_depth(inner, depth + 1)))
+            }
+            Type::RcMut(inner) => {
+                Type::RcMut(Box::new(self.normalize_assoc_type_depth(inner, depth + 1)))
+            }
+            Type::Arc(inner) => {
+                Type::Arc(Box::new(self.normalize_assoc_type_depth(inner, depth + 1)))
+            }
+            Type::ArcMut(inner) => {
+                Type::ArcMut(Box::new(self.normalize_assoc_type_depth(inner, depth + 1)))
+            }
+            Type::Thread(inner) => {
+                Type::Thread(Box::new(self.normalize_assoc_type_depth(inner, depth + 1)))
+            }
+            Type::HashMap(key, value) => Type::HashMap(
+                Box::new(self.normalize_assoc_type_depth(key, depth + 1)),
+                Box::new(self.normalize_assoc_type_depth(value, depth + 1)),
+            ),
+            Type::HashSet(inner) => {
+                Type::HashSet(Box::new(self.normalize_assoc_type_depth(inner, depth + 1)))
+            }
+            Type::Range(inner) => {
+                Type::Range(Box::new(self.normalize_assoc_type_depth(inner, depth + 1)))
+            }
+            Type::Ref { mutable, inner } => Type::Ref {
+                mutable: *mutable,
+                inner: Box::new(self.normalize_assoc_type_depth(inner, depth + 1)),
+            },
+            Type::Generic { name, args } => Type::Generic {
+                name: name.clone(),
+                args: args
+                    .iter()
+                    .map(|arg| self.normalize_assoc_type_depth(arg, depth + 1))
+                    .collect(),
+            },
+            Type::Fn { params, ret } => Type::Fn {
+                params: params
+                    .iter()
+                    .map(|param| self.normalize_assoc_type_depth(param, depth + 1))
+                    .collect(),
+                ret: Box::new(self.normalize_assoc_type_depth(ret, depth + 1)),
+            },
+            Type::Assoc {
+                base,
+                trait_key,
+                name,
+            } => {
+                let norm_base = self.normalize_assoc_type_depth(base, depth + 1);
+                if let Type::Struct(type_key) | Type::Generic { name: type_key, .. } = &norm_base {
+                    if let Some(tk) = trait_key {
+                        if let Some(concrete) =
+                            self.impl_assoc_types
+                                .get(&(tk.clone(), type_key.clone(), name.clone()))
+                        {
+                            return self.normalize_assoc_type_depth(concrete, depth + 1);
+                        }
+                    } else {
+                        let matches: Vec<&Type> = self
+                            .impl_assoc_types
+                            .iter()
+                            .filter(|((_, tyk, an), _)| tyk == type_key && an == name)
+                            .map(|(_, ty)| ty)
+                            .collect();
+                        if let [single] = matches.as_slice() {
+                            return self.normalize_assoc_type_depth(single, depth + 1);
+                        }
+                    }
+                }
+                Type::Assoc {
+                    base: Box::new(norm_base),
+                    trait_key: trait_key.clone(),
+                    name: name.clone(),
+                }
+            }
+            other => other.clone(),
+        }
+    }
+
     /// Late validation that every bound on every function signature names a
     /// real trait: builtin derivables or a registered user trait. Runs after
     /// registration so definition order is irrelevant.
@@ -1632,12 +2044,113 @@ impl Checker {
         }
         // Method coverage and signature agreement are validated lazily in
         // the body pass, where substitution machinery and default-method flags
-        // are available.
-        let method_exprs: Vec<Expr> = items[4..].to_vec();
+        // are available. Associated types are registered eagerly here so
+        // functions defined in any order normalize them during body checking.
+        let mut assoc_types = Vec::new();
+        let mut seen_assoc = HashSet::new();
+        let mut method_exprs = Vec::new();
+        let trait_def = self.traits.get(&trait_key).cloned();
+        let type_simple = type_key.rsplit('/').next().unwrap_or(&type_key).to_owned();
+        for item in &items[4..] {
+            if item
+                .as_list()
+                .and_then(|list| list.first())
+                .and_then(Expr::as_symbol)
+                == Some("type")
+            {
+                let parts = item.as_list().expect("list checked");
+                if parts.len() != 3 {
+                    self.diagnostics.push(
+                        Diagnostic::error(
+                            "LST2035",
+                            "impl associated type must be (type Name Type)",
+                            Some(item.span),
+                        )
+                        .expected("(type AssocName ConcreteType)"),
+                    );
+                    continue;
+                }
+                let Some(assoc_name) = parts[1].as_symbol().map(str::to_owned) else {
+                    self.diagnostics.push(Diagnostic::error(
+                        "LST2035",
+                        "associated type name must be a symbol",
+                        Some(parts[1].span),
+                    ));
+                    continue;
+                };
+                let declared_assoc = trait_def
+                    .as_ref()
+                    .is_some_and(|td| td.assoc_types.iter().any(|assoc| assoc.name == assoc_name));
+                if !declared_assoc {
+                    self.diagnostics.push(
+                        Diagnostic::error(
+                            "LST2040",
+                            format!(
+                                "associated type '{}' is not declared in trait '{}'",
+                                assoc_name, trait_name
+                            ),
+                            Some(parts[1].span),
+                        )
+                        .help("impls may only define associated types their trait declares"),
+                    );
+                    continue;
+                }
+                if !seen_assoc.insert(assoc_name.clone()) {
+                    self.diagnostics.push(Diagnostic::error(
+                        "LST2040",
+                        format!("duplicate associated type '{}' in impl", assoc_name),
+                        Some(parts[1].span),
+                    ));
+                    continue;
+                }
+                let substituted_ty_expr = substitute_self_expr(&parts[2], &type_simple);
+                let ref_start = self.type_references.len();
+                match parse_type_with_refs(&substituted_ty_expr, &mut self.type_references) {
+                    Ok(ty) => {
+                        self.canonicalize_refs(ref_start, &[]);
+                        let canonical = canonicalize_type(&ty, &root, &module);
+                        self.impl_assoc_types.insert(
+                            (trait_key.clone(), type_key.clone(), assoc_name.clone()),
+                            canonical.clone(),
+                        );
+                        assoc_types.push(crate::typed::CheckedImplAssocType {
+                            name: assoc_name,
+                            ty: canonical,
+                            name_span: parts[1].span,
+                            type_span: parts[2].span,
+                            span: item.span,
+                        });
+                    }
+                    Err(diagnostic) => {
+                        self.diagnostics.push(diagnostic);
+                    }
+                }
+            } else {
+                method_exprs.push(item.clone());
+            }
+        }
+        if let Some(td) = &trait_def {
+            for declared_assoc in &td.assoc_types {
+                if !seen_assoc.contains(&declared_assoc.name) {
+                    self.diagnostics.push(
+                        Diagnostic::error(
+                            "LST2039",
+                            format!(
+                                "impl of trait '{}' for type '{}' is missing associated type '{}'",
+                                td.name, type_key, declared_assoc.name
+                            ),
+                            Some(expression.span),
+                        )
+                        .help("define it with (type Name ConcreteType)"),
+                    );
+                }
+            }
+        }
         self.pending_impls.push(PendingImpl {
             trait_key,
             type_key,
             module: self.current_module.clone(),
+            assoc_types,
             method_exprs,
             span: expression.span,
         });
@@ -1718,24 +2231,7 @@ impl Checker {
             // substitute it at the syntax level — value identifiers are
             // lowercase, so a bare Self symbol is unambiguously the type.
             let type_simple = type_key.rsplit('/').next().unwrap_or(&type_key).to_owned();
-            let substitute_expr = |expr: &Expr| -> Expr {
-                fn walk(expr: &Expr, type_simple: &str) -> Expr {
-                    match &expr.kind {
-                        crate::ast::ExprKind::Symbol(symbol) if symbol == "Self" => {
-                            Expr::symbol(type_simple, expr.span)
-                        }
-                        crate::ast::ExprKind::List(items) => Expr::new(
-                            crate::ast::ExprKind::List(
-                                items.iter().map(|item| walk(item, type_simple)).collect(),
-                            ),
-                            expr.span,
-                        ),
-                        _ => expr.clone(),
-                    }
-                }
-                walk(expr, &type_simple)
-            };
-            let substituted_form = substitute_expr(method_expr);
+            let substituted_form = substitute_self_expr(method_expr, &type_simple);
             let substituted_items = substituted_form.as_list().expect("list preserved");
             let mut defn_items = vec![
                 Expr::symbol("defn", method_expr.span),
@@ -1745,21 +2241,28 @@ impl Checker {
             ];
             defn_items.extend(substituted_items[3..].iter().cloned());
             let defn_expr = Expr::new(crate::ast::ExprKind::List(defn_items), method_expr.span);
-            let Some(signature) = self.parse_function_signature(&defn_expr) else {
+            let Some(mut signature) = self.parse_function_signature(&defn_expr) else {
                 continue;
             };
+            // Normalize associated type projections on both sides so impls may
+            // write either the concrete type or (assoc Self Item).
+            for param in &mut signature.params {
+                param.ty = self.normalize_assoc_type(&param.ty);
+            }
+            signature.return_type = self.normalize_assoc_type(&signature.return_type);
             // Validate agreement with the trait signature after substitution.
             let expected_params: Vec<Type> = declared
                 .params
                 .iter()
-                .map(|param| substitute_self(&param.ty, &concrete))
+                .map(|param| self.normalize_assoc_type(&substitute_self(&param.ty, &concrete)))
                 .collect();
             let actual_params: Vec<Type> = signature
                 .params
                 .iter()
                 .map(|param| param.ty.clone())
                 .collect();
-            let expected_return = substitute_self(&declared.return_type, &concrete);
+            let expected_return =
+                self.normalize_assoc_type(&substitute_self(&declared.return_type, &concrete));
             if actual_params != expected_params || signature.return_type != expected_return {
                 self.diagnostics.push(
                     Diagnostic::error(
@@ -1809,6 +2312,7 @@ impl Checker {
             trait_name: trait_key,
             type_name: type_key,
             module,
+            assoc_types: pending.assoc_types,
             methods,
             span,
         })
@@ -1918,6 +2422,8 @@ impl Checker {
             return None;
         }
         let name_span = items[1 + base].span;
+        let mut assoc_types = Vec::new();
+        let mut seen_assoc = HashSet::new();
         let mut methods = Vec::new();
         let mut defaults = Vec::new();
         let mut seen_methods = HashSet::new();
@@ -1927,11 +2433,60 @@ impl Checker {
             let Some(method_items) = method_expr.as_list() else {
                 self.diagnostics.push(Diagnostic::error(
                     "LST2033",
-                    "trait method must be a (name ((param Type) ...) ReturnType [body ...]) list",
+                    "trait item must be (type Name) or (name ((param Type) ...) ReturnType [body ...])",
                     Some(method_expr.span),
                 ));
                 continue;
             };
+            if method_items.first().and_then(Expr::as_symbol) == Some("type") {
+                if method_items.len() != 2 {
+                    self.diagnostics.push(
+                        Diagnostic::error(
+                            "LST2033",
+                            "trait associated type must be (type Name)",
+                            Some(method_expr.span),
+                        )
+                        .expected("(type AssocName)"),
+                    );
+                    continue;
+                }
+                let Some(assoc_name) = method_items[1].as_symbol().map(str::to_owned) else {
+                    self.diagnostics.push(Diagnostic::error(
+                        "LST2033",
+                        "associated type name must be a symbol",
+                        Some(method_items[1].span),
+                    ));
+                    continue;
+                };
+                if !is_type_name(&assoc_name) {
+                    self.diagnostics.push(
+                        Diagnostic::error(
+                            "LST2033",
+                            format!("invalid associated type name '{}'", assoc_name),
+                            Some(method_items[1].span),
+                        )
+                        .help("use ASCII UpperCamelCase, as for struct and enum names"),
+                    );
+                    continue;
+                }
+                if !seen_assoc.insert(assoc_name.clone()) {
+                    self.diagnostics.push(Diagnostic::error(
+                        "LST2033",
+                        format!(
+                            "duplicate associated type '{}' in trait '{}'",
+                            assoc_name, name
+                        ),
+                        Some(method_items[1].span),
+                    ));
+                    continue;
+                }
+                assoc_types.push(crate::typed::CheckedTraitAssocType {
+                    name: assoc_name,
+                    name_span: method_items[1].span,
+                    span: method_expr.span,
+                });
+                continue;
+            }
             if method_items.len() < 3 {
                 self.diagnostics.push(
                     Diagnostic::error(
@@ -2010,7 +2565,7 @@ impl Checker {
             }
         }
         self.current_type_params = saved_params;
-        if methods.is_empty() {
+        if methods.is_empty() && assoc_types.is_empty() {
             return None;
         }
         Some((
@@ -2019,6 +2574,7 @@ impl Checker {
                 name_span,
                 module: self.current_module.clone(),
                 public,
+                assoc_types,
                 methods,
                 span: expression.span,
             },
@@ -8791,7 +9347,7 @@ impl Checker {
         let substituted: Vec<Type> = declared
             .params
             .iter()
-            .map(|param| substitute_self(&param.ty, &witness))
+            .map(|param| self.normalize_assoc_type(&substitute_self(&param.ty, &witness)))
             .collect();
         match &witness {
             Type::Param(param_name) => {
@@ -8868,7 +9424,7 @@ impl Checker {
                 args: typed_args,
                 through_trait: Some(trait_key.to_owned()),
             },
-            ty: substitute_self(&declared.return_type, &witness),
+            ty: self.normalize_assoc_type(&substitute_self(&declared.return_type, &witness)),
             span: expression.span,
         }
     }
@@ -9125,7 +9681,8 @@ impl Checker {
                 continue;
             }
             if let Some(param) = signature.params.get(index) {
-                let expected_type = substitute_type(&param.ty, &substitutions);
+                let expected_type =
+                    self.normalize_assoc_type(&substitute_type(&param.ty, &substitutions));
                 unify_or_report(
                     &mut self.diagnostics,
                     &typed.ty,
@@ -9157,7 +9714,7 @@ impl Checker {
                 args: typed_args,
                 through_trait: None,
             },
-            ty: substitute_type(&signature.return_type, &substitutions),
+            ty: self.normalize_assoc_type(&substitute_type(&signature.return_type, &substitutions)),
             span: expression.span,
         }
     }
@@ -9218,6 +9775,15 @@ fn default_type_inference(ty: &Type) -> Type {
         Type::Generic { name, args } => Type::Generic {
             name: name.clone(),
             args: args.iter().map(default_type_inference).collect(),
+        },
+        Type::Assoc {
+            base,
+            trait_key,
+            name,
+        } => Type::Assoc {
+            base: Box::new(default_type_inference(base)),
+            trait_key: trait_key.clone(),
+            name: name.clone(),
         },
         _ => ty.clone(),
     }
@@ -9641,6 +10207,17 @@ fn validate_named_type_usage_in(
             referring_imports,
             root_module,
         ),
+        Type::Assoc { base, .. } => validate_named_type_usage_in(
+            base,
+            span,
+            structs,
+            enums,
+            local_type_params,
+            diagnostics,
+            referring_module,
+            referring_imports,
+            root_module,
+        ),
         _ => {}
     }
 }
@@ -9713,6 +10290,7 @@ fn infer_type_arguments(
             }
             _ => false,
         },
+        Type::Assoc { .. } => true,
         Type::Fn {
             params: parameter_params,
             ret: parameter_ret,
@@ -10257,7 +10835,28 @@ fn contains_reference(ty: &Type) -> bool {
         Type::HashMap(key, value) => contains_reference(key) || contains_reference(value),
         Type::Ref { .. } => true,
         Type::Generic { args, .. } => args.iter().any(contains_reference),
+        Type::Assoc { base, .. } => contains_reference(base),
         _ => false,
+    }
+}
+
+/// Replace bare `Self` symbols with the implementing type's simple name
+/// across an impl item syntax tree.
+fn substitute_self_expr(expr: &Expr, type_simple: &str) -> Expr {
+    match &expr.kind {
+        crate::ast::ExprKind::Symbol(symbol) if symbol == "Self" => {
+            Expr::symbol(type_simple, expr.span)
+        }
+        crate::ast::ExprKind::List(items) => Expr::new(
+            crate::ast::ExprKind::List(
+                items
+                    .iter()
+                    .map(|item| substitute_self_expr(item, type_simple))
+                    .collect(),
+            ),
+            expr.span,
+        ),
+        _ => expr.clone(),
     }
 }
 
@@ -10287,6 +10886,15 @@ fn substitute_self(ty: &Type, concrete: &Type) -> Type {
                 .iter()
                 .map(|arg| substitute_self(arg, concrete))
                 .collect(),
+        },
+        Type::Assoc {
+            base,
+            trait_key,
+            name,
+        } => Type::Assoc {
+            base: Box::new(substitute_self(base, concrete)),
+            trait_key: trait_key.clone(),
+            name: name.clone(),
         },
         Type::Fn { params, ret } => Type::Fn {
             params: params

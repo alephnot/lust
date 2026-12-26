@@ -2629,6 +2629,171 @@ fn user_traits_cross_module_dispatch() {
 }
 
 #[test]
+fn user_traits_associated_types_project_disambiguate_and_diagnose() {
+    let temp = tempfile::tempdir().unwrap();
+    let traits_mod = temp.path().join("containers.lust");
+    let main = temp.path().join("main.lust");
+    write(
+        &traits_mod,
+        r#"(deftrait pub Container
+  (type Item)
+  (get-item ((c (ref Self))) (assoc Self Item))
+  (pair-with ((c (ref Self)) (x (assoc Self Item))) (Pair (assoc Self Item) (assoc Self Item))
+    (make (Pair (assoc Self Item) (assoc Self Item)) (first (get-item c)) (second x))))
+"#,
+    );
+    write(
+        &main,
+        r#"(mod containers)
+
+(deftrait Labelled
+  (type Output)
+  (label ((x (ref Self))) (assoc Self Output)))
+
+(deftrait Tagged
+  (type Output)
+  (tag ((x (ref Self))) (assoc Self Output)))
+
+(deftrait RefHolder
+  (type Target)
+  (borrow ((x (ref Self))) (ref (assoc Self Target))))
+
+(defstruct IntBox
+  (value i64))
+
+(defstruct WordBox
+  (word string))
+
+(impl containers/Container for IntBox
+  (type Item i64)
+  (get-item ((c (ref IntBox))) i64
+    (field (deref c) value)))
+
+(impl containers/Container for WordBox
+  (type Item string)
+  (get-item ((c (ref WordBox))) (assoc Self Item)
+    (clone (field (deref c) word))))
+
+(impl Labelled for IntBox
+  (type Output str)
+  (label ((_x (ref IntBox))) str "labelled"))
+
+(impl Tagged for IntBox
+  (type Output i64)
+  (tag ((x (ref IntBox))) i64 (field (deref x) value)))
+
+(impl RefHolder for IntBox
+  (type Target i64)
+  (borrow ((x (ref IntBox))) (ref i64) (ref (field (deref x) value))))
+
+(defn extract ((T containers/Container)) ((c (ref T))) (assoc T Item)
+  (containers/get-item c))
+
+(defn extract-or ((T containers/Container)) ((c (ref T)) (fallback (assoc T Item))) (assoc T Item)
+  (let ((x (assoc T Item) (containers/get-item c)))
+    (if true x fallback)))
+
+(defn both ((T Labelled Tagged)) ((x (ref T))) (Pair (assoc T Labelled Output) (assoc T Tagged Output))
+  (make (Pair (assoc T Labelled Output) (assoc T Tagged Output))
+    (first (label x))
+    (second (tag x))))
+
+(defn main () unit
+  (let ((ib IntBox (make IntBox (value 41)))
+        (wb WordBox (make WordBox (word "hello"))))
+    (println (+ (containers/get-item (ref ib)) 1))
+    (println (extract (ref ib)))
+    (println (extract (ref wb)))
+    (println (extract-or (ref ib) 99))
+    (let ((p (Pair i64 i64) (containers/pair-with (ref ib) 7)))
+      (println (field p first))
+      (println (field p second)))
+    (let ((b (Pair str i64) (both (ref ib))))
+      (println (field b first))
+      (println (field b second)))
+    (println (deref (borrow (ref ib))))))
+"#,
+    );
+    let output = run_lust(&["run", main.to_str().unwrap(), "--json"], temp.path());
+    let json = json_stdout(&output);
+    assert!(output.status.success(), "{json}");
+    assert_eq!(
+        json["stdout"],
+        "42\n41\nhello\n41\n41\n7\nlabelled\n41\n41\n"
+    );
+
+    let inspect = run_lust(
+        &["inspect", traits_mod.to_str().unwrap(), "--json"],
+        temp.path(),
+    );
+    let inspect_json = json_stdout(&inspect);
+    assert!(inspect.status.success(), "{inspect_json}");
+    assert!(
+        inspect_json["definitions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|def| def["kind"] == "trait-assoc-type" && def["name"] == "Item"),
+        "{inspect_json}"
+    );
+
+    let bad = temp.path().join("bad_assoc.lust");
+    write(
+        &bad,
+        r#"(deftrait A
+  (type Item)
+  (get-a ((x (ref Self))) (assoc Self Item)))
+
+(deftrait B
+  (type Item)
+  (get-b ((x (ref Self))) (assoc Self Item)))
+
+(defstruct S (n i64))
+
+(impl A for S
+  (get-a ((x (ref S))) i64 (field (deref x) n)))
+
+(impl B for S
+  (type Item i64)
+  (type Extra i64)
+  (type Item i64)
+  (get-b ((x (ref S))) i64 (field (deref x) n)))
+
+(defn missing-bound (T) ((x (ref T))) (assoc T Item)
+  (get-a x))
+
+(defn ambiguous ((T A B)) ((x (ref T))) (assoc T Item)
+  (get-a x))
+
+(defn main () unit pass)
+"#,
+    );
+    let output = run_lust(&["check", bad.to_str().unwrap(), "--json"], temp.path());
+    assert!(!output.status.success());
+    let json = json_stdout(&output);
+    let diags = json["diagnostics"].as_array().unwrap();
+    let has = |code: &str, needle: &str| {
+        diags
+            .iter()
+            .any(|d| d["code"] == code && d["message"].as_str().unwrap_or("").contains(needle))
+    };
+    assert!(
+        has("LST2039", "missing associated type 'Item'"),
+        "{diags:?}"
+    );
+    assert!(has("LST2040", "not declared in trait 'B'"), "{diags:?}");
+    assert!(
+        has("LST2040", "duplicate associated type 'Item'"),
+        "{diags:?}"
+    );
+    assert!(
+        has("LST2043", "no trait bound declaring associated type"),
+        "{diags:?}"
+    );
+    assert!(has("LST2043", "ambiguous associated type"), "{diags:?}");
+}
+
+#[test]
 fn user_traits_default_methods_inherit_override_and_diagnose() {
     let temp = tempfile::tempdir().unwrap();
     let shapes = temp.path().join("shapes.lust");

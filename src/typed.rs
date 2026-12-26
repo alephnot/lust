@@ -109,12 +109,29 @@ pub struct CheckedVariantField {
 /// first parameter is the `Self` receiver. Methods are invoked with ordinary
 /// function-call syntax and dispatch statically through the impl registry.
 #[derive(Clone, Debug)]
+pub struct CheckedTraitAssocType {
+    pub name: String,
+    pub name_span: Span,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub struct CheckedImplAssocType {
+    pub name: String,
+    pub ty: Type,
+    pub name_span: Span,
+    pub type_span: Span,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
 pub struct CheckedTrait {
     pub name: String,
     pub name_span: Span,
     /// Simple name of the defining module; the root module uses its file stem.
     pub module: String,
     pub public: bool,
+    pub assoc_types: Vec<CheckedTraitAssocType>,
     pub methods: Vec<CheckedTraitMethod>,
     pub span: Span,
 }
@@ -138,6 +155,7 @@ pub struct CheckedImpl {
     pub type_name: String,
     /// Simple name of the module the impl form appears in.
     pub module: String,
+    pub assoc_types: Vec<CheckedImplAssocType>,
     pub methods: Vec<CheckedFunction>,
     pub span: Span,
 }

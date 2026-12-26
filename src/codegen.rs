@@ -406,7 +406,15 @@ pub fn emit_rust_with_sources(
             .iter()
             .filter(|definition| &definition.module == module_name)
         {
-            emit_impl(&mut emitter, impl_def);
+            let trait_def = program.traits.iter().find(|candidate| {
+                let key = if candidate.module == program.root_module {
+                    candidate.name.clone()
+                } else {
+                    format!("{}/{}", candidate.module, candidate.name)
+                };
+                key == impl_def.trait_name
+            });
+            emit_impl(&mut emitter, impl_def, trait_def);
         }
         if let Some((saved_output, saved_segments)) = saved {
             let mod_code = std::mem::replace(&mut emitter.output, saved_output);
@@ -520,6 +528,7 @@ fn type_reaches_fn(ty: &crate::types::Type, fn_types: &std::collections::HashSet
         Type::Generic { name, args } => {
             fn_types.contains(name) || args.iter().any(|arg| type_reaches_fn(arg, fn_types))
         }
+        Type::Assoc { base, .. } => type_reaches_fn(base, fn_types),
         _ => false,
     }
 }
@@ -550,6 +559,7 @@ fn type_tree_any(
         }
         Type::Ref { inner, .. } => type_tree_any(inner, predicate),
         Type::Generic { args, .. } => args.iter().any(|arg| type_tree_any(arg, predicate)),
+        Type::Assoc { base, .. } => type_tree_any(base, predicate),
         _ => false,
     }
 }
@@ -579,6 +589,7 @@ fn collect_user_type_refs(ty: &crate::types::Type, output: &mut Vec<String>) {
             collect_user_type_refs(value, output);
         }
         Type::Ref { inner, .. } => collect_user_type_refs(inner, output),
+        Type::Assoc { base, .. } => collect_user_type_refs(base, output),
         _ => {}
     }
 }
@@ -740,6 +751,10 @@ fn emit_trait(emitter: &mut Emitter, trait_def: &crate::typed::CheckedTrait) {
         rust_type_ident(&trait_def.name)
     ));
     emitter.indent += 1;
+    for assoc in &trait_def.assoc_types {
+        emitter.write_indent();
+        emitter.writeln(&format!("type {};", rust_type_ident(&assoc.name)));
+    }
     for method in &trait_def.methods {
         emitter.write_indent();
         let lifetime = signature_lifetime_mode(&method.params, &method.return_type);
@@ -785,17 +800,51 @@ fn emit_trait(emitter: &mut Emitter, trait_def: &crate::typed::CheckedTrait) {
     emitter.writeln("");
 }
 
-fn emit_impl(emitter: &mut Emitter, impl_def: &crate::typed::CheckedImpl) {
+fn emit_impl(
+    emitter: &mut Emitter,
+    impl_def: &crate::typed::CheckedImpl,
+    trait_def: Option<&crate::typed::CheckedTrait>,
+) {
     emitter.writeln(&format!(
         "impl {} for {} {{",
         rust_type_path(&impl_def.trait_name),
         rust_type_path(&impl_def.type_name)
     ));
     emitter.indent += 1;
+    for assoc in &impl_def.assoc_types {
+        emitter.write_indent();
+        emitter.writeln(&format!(
+            "type {} = {};",
+            rust_type_ident(&assoc.name),
+            assoc.ty.rust_name_with_lifetime(RustLifetimeMode::Static)
+        ));
+    }
     for method in &impl_def.methods {
         emitter.write_indent();
-        let lifetime = signature_lifetime_mode(&method.params, &method.return_type);
-        let input_mode = input_lifetime_mode(lifetime.clone());
+        // Match the trait declaration's lifetime mode: when a trait method
+        // returns an associated type directly (e.g. `type Output = &'static str`),
+        // the normalized concrete `str` return must stay `'static` rather than
+        // binding to the receiver lifetime.
+        let declared_method = trait_def.and_then(|td| {
+            td.methods
+                .iter()
+                .find(|candidate| candidate.name == method.name)
+        });
+        let (lifetime, input_mode) = if let Some(declared) = declared_method {
+            let trait_mode = signature_lifetime_mode(&declared.params, &declared.return_type);
+            let input_mode = input_lifetime_mode(trait_mode.clone());
+            let return_mode = if matches!(trait_mode, RustLifetimeMode::Elided)
+                && method.return_type.contains_borrow()
+            {
+                RustLifetimeMode::Static
+            } else {
+                trait_mode
+            };
+            (return_mode, input_mode)
+        } else {
+            let mode = signature_lifetime_mode(&method.params, &method.return_type);
+            (mode.clone(), input_lifetime_mode(mode))
+        };
         emitter.write(&format!(
             "fn {}{}(",
             rust_value_ident(&method.name),

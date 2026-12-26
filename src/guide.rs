@@ -104,20 +104,21 @@ pub fn guide_json() -> Value {
                 "userTraits": "user-defined traits (see the traits block) are valid bounds; they do not propagate structurally through vec or user types"
             },
             "limitations": [
-                "user traits are non-generic and impls target concrete named types only; no higher-kinded type parameters, associated types, variance controls, or user-written lifetime bounds",
+                "user traits are non-generic and impls target concrete named types only; no higher-kinded type parameters, variance controls, or user-written lifetime bounds on traits",
                 "struct/enum type parameters must be used by a field/variant; function type parameters must occur in the signature",
                 "operations on type parameters require the declared bounds listed in traitBounds"
             ]
         },
         "traits": {
-            "define": "(deftrait Name (method ((receiver (ref Self)) (param Type) ...) ReturnType [body ...]) ...); omit body for required methods, supply body for default methods",
-            "implement": "(impl Name for Type (method ((receiver (ref Type)) ...) ReturnType body ...) ...); every required method exactly once, default methods may be omitted (inherited) or overridden, no extra methods; signatures must match with Self substituted",
+            "define": "(deftrait Name (type AssocName) ... (method ((receiver (ref Self)) (param Type) ...) ReturnType [body ...]) ...); omit body for required methods, supply body for default methods",
+            "associatedTypes": "(type AssocName) declares an associated type on a trait; (type AssocName ConcreteType) defines it in impl; project with (assoc T AssocName) or (assoc T Trait AssocName) when disambiguating across bounds",
+            "implement": "(impl Name for Type (type AssocName Type) ... (method ((receiver (ref Type)) ...) ReturnType body ...) ...); every required method and associated type exactly once, default methods may be omitted (inherited) or overridden, no extra items; signatures must match with Self and associated types substituted",
             "receiver": "every method's first parameter must be exactly Self, (ref Self), or (mutref Self); dispatch is static on that receiver type",
             "invocation": "ordinary function-call syntax with explicit receivers: (area (ref shape)), (increment (mutref tally))",
             "bounds": "user trait names are valid type-parameter bounds, optionally module-qualified: ((T Measurable)) or ((T geometry/Measurable)); user trait bounds do not propagate structurally",
             "visibility": "pub traits cross modules like functions; private traits are module-local; impls may live in any module that sees both trait and type",
             "rename": "trait/Name/method/method-name renames rewrite the declaration, every impl, and every call site transactionally",
-            "limitations": "no generic traits, generic impls, supertraits, associated types, or trait objects; trait methods are not first-class values"
+            "limitations": "no generic traits, generic impls, supertraits, or trait objects; trait methods are not first-class values"
         },
         "forms": {
             "do": "(do expr ...) evaluates in order and returns the final expression",
