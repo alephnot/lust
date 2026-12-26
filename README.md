@@ -6,7 +6,7 @@
   <a href="Cargo.toml"><img alt="Version" src="https://img.shields.io/badge/version-v1.0.0-f97316?style=flat-square"></a>
   <img alt="Status" src="https://img.shields.io/badge/status-v1.0.0-38bdf8?style=flat-square">
   <img alt="Backend" src="https://img.shields.io/badge/backend-rustc%20(native)-1e293b?style=flat-square">
-  <img alt="Tests" src="https://img.shields.io/badge/tests-124%20unit%20%2B%20210%20e2e-22c55e?style=flat-square">
+  <img alt="Tests" src="https://img.shields.io/badge/tests-124%20unit%20%2B%20211%20e2e-22c55e?style=flat-square">
 </p>
 
 <p align="center">
@@ -192,29 +192,30 @@ rustc dominates end-to-end latency as expected; the frontend adds single-digit-m
 - user traits are non-generic with concrete-type impls only (no supertraits or trait objects); generic inference is deliberately local
 - reading with `at` requires copyable element types; non-copy reads use `at-ref` plus explicit `clone`
 - the formatter preserves comments in every position, with generic-layout degradation for comments between special-form header items
-- template macros are hygienic over lexical binders (`let`/`for`/`fn`/`match`) and report full `expansionStack` provenance chains across nested and recursive expansions
-- “ultra fast” is a credible performance model, not yet a validated benchmark claim
 
 ## Repository layout
 
 - `src/lexer.rs`, `src/parser.rs` — tokenization and homoiconic AST parsing
-- `src/expand.rs` — template macro expansion
-- `src/check.rs`, `src/types.rs`, `src/typed.rs` — semantic checking and typed AST
-- `src/codegen.rs` — Rust emission plus generated-byte-to-source span mapping
-- `src/backend.rs` — rustc JSON ingestion, diagnostic normalization, fix translation
-- `src/inspect.rs` — resolved symbol/reference graph
+- `src/expand.rs` — hygienic template macro expansion with multi-span provenance stacks
+- `src/check.rs`, `src/types.rs`, `src/typed.rs` — semantic checking, explicit lifetimes, trait associated types, and typed AST
+- `src/codegen.rs` — Rust emission (binary and `--lib`), single-pass helpers, and generated-byte-to-source span mapping
+- `src/backend.rs` — rustc JSON ingestion, diagnostic normalization, streaming SHA-256 atomic cache with pruning, fix translation
+- `src/diagnostic.rs` — frozen `SCHEMA_VERSION`, `MCP_PROTOCOL_VERSION`, and `DIAGNOSTIC_CODES` registry
+- `src/inspect.rs` — multi-file resolved symbol/reference graph
 - `src/format.rs` — canonical formatter
-- `src/guide.rs` — embedded machine-readable language guide
-- `src/project.rs`, `src/manifest.rs` — module-graph loading and `lust.toml` project/dependency resolution
+- `src/guide.rs` — embedded machine-readable language guide and diagnostic registry
+- `src/project.rs`, `src/manifest.rs` — module-graph loading, `lust.toml` manifests, path dependencies, and `[extern]` Rust crates
 - `src/patch.rs` — transactional patch engine (byte-exact spans, definition operations, graph-aware rename)
-- `src/mcp_server.rs` — MCP stdio server exposing every compiler surface as tools
+- `src/mcp_server.rs` — MCP stdio server (`2025-06-18`) exposing all 10 compiler tools
 - `src/main.rs`, `src/cli/` — `lust` CLI dispatch, command handlers, driver orchestration, and envelopes
-- `tests/end_to_end.rs` — end-to-end compiler/repair tests
-- `examples/` — runnable language examples
+- `tests/end_to_end.rs` — end-to-end compiler, interop, MCP, and repair tests
+- `examples/` — runnable language examples, including the multi-file `examples/logtool/` CLI
+- `bench/` — runtime parity and compile-latency benchmark suite (`python3 bench/run.py --check`)
+- `verify` — full local verification gate (fmt, clippy, tests, examples, bench kernels, `examples/logtool`)
 
 ## Verification
 
-Fast validation tiers (or run `./verify` for the full local gate):
+Fast validation tiers:
 
 ```sh
 cargo check
@@ -223,18 +224,15 @@ cargo test --test end_to_end
 cargo clippy --all-targets -- -D warnings
 ```
 
-Full local validation:
+Full local validation and benchmark regression check:
 
 ```sh
-cargo test
-for f in examples/*.lust; do cargo run --quiet -- check "$f" >/dev/null || exit 1; done
+./verify
+python3 bench/run.py --check
 ```
 
 ## Roadmap
 
-Highest-value next steps:
+All `v0.2.x`–`v1.0.0` milestones are complete. Planned **`v2.0`** work covers separate/incremental compilation, generic traits and trait objects, ownership inference hints, effect/capability annotations, LSP/REPL/test-runner tooling, and Scheme nice-to-haves (tail-call lowering, opt-in numeric tower, procedural/pattern macros, first-class `defn` values, multi-arity functions, persistent collections, destructuring, generators, and `dynamic-wind`).
 
-1. ownership inference layered above the explicit/rustc safety floor
-2. effects/capabilities for agent-safe automation
-
-See `SPEC.md` for the v0 language and protocol contract.
+See `ROADMAP.md` for the full plan and `SPEC.md` for the frozen `v1.0.0` language and protocol contract.

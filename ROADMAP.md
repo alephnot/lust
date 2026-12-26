@@ -38,3 +38,41 @@ Grounded path from **`v0.1.0`** to a production-ready **`v1.0.0`**. All planned 
 - [x] Documented Rust interop (calling Cargo/rlib crates via `[extern]` + `defextern` and exporting Lust libraries via `lust build --lib` / `lust emit --lib`)
 - [x] Hardened `run-program` (deadlock-free threaded stdin pipe, `BrokenPipe` handling), path handling (`[package].name`/`entry` validation), and reproducible build/cache guarantees (deterministic trait ordering, atomic cache writes, binary SHA-256 stamp verification, `LUST_CACHE_DIR`, extern crate hashing)
 - [x] Real-world multi-file dogfood CLI (`examples/logtool/`) with CI benchmark regression tracking (`bench/run.py --check` in GitHub Actions)
+
+## `v2.0` — Scale, Tooling & Scheme Nice-to-Haves
+
+Post-1.0 priorities keep Lust's core invariants intact: Rust owns safety and codegen, allocation/conversion costs stay explicit, and no hidden GC or runtime is introduced.
+
+### Language & Compiler Architecture
+
+- [ ] Separate/incremental compilation database with content-addressed definitions
+- [ ] Ownership inference hints and automated borrow/lifetime tightening above the `rustc` safety floor
+- [ ] Effect and capability annotations for agent-safe automation (e.g. pure / io / fs / net / thread markers)
+- [ ] Trait system expansion: generic traits, generic `impl`s, supertraits, trait objects (`dyn Trait`), and default associated types
+- [ ] Richer bidirectional generic and closure inference (reducing annotation ceremony at nested call sites)
+- [ ] Published-package registry, lockfile (`lust.lock`), and Cargo crate build-graph integration (no manual `.rlib` paths)
+- [ ] Native `async`/`await` or structured concurrency built cleanly on Rust futures
+
+### Scheme Nice-to-Haves (Rust-native, explicit-cost)
+
+- [ ] Proper tail-call lowering for self-recursive and mutually recursive functions (loop/trampoline emission, since `rustc` does not guarantee arbitrary PTC)
+- [ ] Opt-in numeric tower stdlib (`BigInt`, `Rational`, `Complex`) with explicit constructors and conversions — no implicit promotion or silent boxing
+- [ ] Procedural / compile-time macro hooks and richer `syntax-rules`-style pattern matching (beyond arity-discriminated quasiquote templates)
+- [ ] First-class `defn` values (auto-wrapping named functions in higher-order positions without manual `(fn ...)` eta-expansion)
+- [ ] Multi-arity `defn` clauses plus optional, default, and rest parameters (mirroring `defmacro` clause dispatch)
+- [ ] Persistent immutable collections (`List`, HAMT map/set, persistent vector) alongside mutable `vec`/`hashmap`/`hashset`
+- [ ] Destructuring bindings in `let`, `fn`, and `for` (tuples, pairs, structs, and list shapes)
+- [ ] Quasiquote as a value-level s-expression builder (for scripts and code-generating tools outside `defmacro`)
+- [ ] Generators / lazy iterators (`yield` lowered to explicit state machines with zero heap allocation)
+- [ ] `dynamic-wind`-style scoped unwind/cleanup guards and structured condition/restart conventions layered over `Result`
+- [ ] Ergonomic Lisp forms: `let*` / `letrec`-style local helper functions, `case` shorthand over literal `match`, and `define`-style local bindings
+- [ ] Interactive REPL (`lust repl`) evaluating forms incrementally against a warm compilation session
+
+### Tooling & Ecosystem
+
+- [ ] LSP server built directly on the frozen `inspect`, `check`, `fmt`, and `patch` engine
+- [ ] Built-in `lust test` runner with property-based helpers and doc-test extraction
+- [ ] Graph-aware `rename` for `(assoc T Item)` projections, `defextern` symbols, and lifetime parameters
+- [ ] Debug info / source-map integration mapping DWARF/PDB frames back to `.lust` lines and macro stacks
+- [ ] Formatter upgrade preserving special-form layout even with comments between header items
+- [ ] `lust cache` management CLI (inspect size, manual prune, offline bundle export)

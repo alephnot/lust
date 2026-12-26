@@ -94,7 +94,7 @@ pub fn command_json_value(
     )
 }
 
-fn command_json_value_in(
+pub fn command_json_value_in(
     command: &str,
     file: &Path,
     files: &HashMap<String, SourceFile>,

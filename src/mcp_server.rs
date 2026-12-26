@@ -4,29 +4,27 @@
 //! the MCP stdio binding. Nothing but protocol messages may reach stdout, so
 //! diagnostics and logging go to stderr.
 //!
-//! The server exposes the compiler's agent surface as MCP tools. Every tool
-//! returns the same versioned envelope the CLI produces, both as serialized
-//! text content and as structuredContent, so MCP clients and shell-driving
-//! agents share one contract.
+//! Every tool matches its CLI counterpart's semantics and returns the frozen
+//! `schemaVersion: 1` envelope in both serialized text content and
+//! `structuredContent`.
 
 use crate::cli::driver::{
-    attach_backend_diagnostics, build_internal, build_internal_with_options, compile_file,
+    apply_library_emit, attach_backend_diagnostics, build_internal, build_internal_with_options,
+    compile_file,
 };
 use crate::cli::fix::fix_execute;
-use crate::cli::output::command_json_value;
+use crate::cli::output::{command_json_value, command_json_value_in, read_source};
 use crate::cli::patch::patch_execute;
-use lust::diagnostic::{MCP_PROTOCOL_VERSION, Severity};
-use lust::expand::expand_program;
+use lust::diagnostic::{MCP_PROTOCOL_VERSION, SCHEMA_VERSION, Severity};
 use lust::format::{format_program, format_program_with_comments};
 use lust::guide::guide_json;
-use lust::inspect::{inspect_program, inspection_json};
+use lust::inspect::{inspect_program, inspection_json_in};
 use lust::parser::parse_source;
-use lust::pipeline::validate_entrypoint;
-use lust::source::SourceFile;
+use lust::pipeline::CompileResult;
 use serde_json::{Map, Value, json};
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
-use std::process::ExitCode;
+use std::process::{Command, ExitCode, Stdio};
 
 const PROTOCOL_VERSION: &str = MCP_PROTOCOL_VERSION;
 
@@ -113,11 +111,10 @@ fn initialize_result() -> Value {
             "version": env!("CARGO_PKG_VERSION"),
         },
         "instructions": concat!(
-            "Lust compiler tools. Spans are UTF-8 byte offsets. ",
-            "Typical loop: inspect or check a file, apply exact edits with patch ",
-            "(include baseSha256 for optimistic concurrency), then read the patch ",
-            "response's diagnostics and verificationOk. guide returns the machine-",
-            "readable language reference; use it before writing Lust syntax."
+            "Lust compiler tools (v1.0.0, frozen schemaVersion=1). Spans are UTF-8 byte offsets. ",
+            "Typical loop: inspect or check a file/project, apply mechanical/behavior-preserving ",
+            "fixes with fix or exact edits with patch (include baseSha256 for optimistic concurrency), ",
+            "then read diagnostics and verificationOk. Use guide before writing unfamiliar Lust syntax."
         ),
     })
 }
@@ -126,11 +123,12 @@ fn tool_definitions() -> Value {
     json!([
         {
             "name": "check",
-            "description": "Parse, macro-expand, type-check, and rustc-check a Lust file; returns structured LST diagnostics with byte-precise spans.",
+            "description": "Parse, macro-expand, type-check, and rustc-check a Lust file or project (no main required, matching CLI lust check); returns structured LST diagnostics with per-file spans.",
+            "annotations": { "readOnlyHint": true, "destructiveHint": false },
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "path": { "type": "string", "description": "path to the .lust source file" },
+                    "path": { "type": "string", "description": "path to the .lust source file, lust.toml, or project directory" },
                     "frontendOnly": { "type": "boolean", "description": "skip rustc validation for lower latency" }
                 },
                 "required": ["path"],
@@ -138,33 +136,36 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "inspect",
-            "description": "Emit the resolved definition/reference graph: stable ids, signatures, types, and byte-precise spans. Definition ids are the targets of patch rename/definition operations.",
+            "description": "Emit the resolved multi-file definition/reference graph: stable ids, signatures, types, and byte-precise spans. Definition ids target patch rename and definition operations.",
+            "annotations": { "readOnlyHint": true, "destructiveHint": false },
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "path": { "type": "string", "description": "path to the .lust source file" }
+                    "path": { "type": "string", "description": "path to the .lust source file, lust.toml, or project directory" }
                 },
                 "required": ["path"],
             },
         },
         {
             "name": "expand",
-            "description": "Print the macro-expanded Lust source.",
+            "description": "Print macro-expanded Lust source, resolving cross-module pub macros through the project loader (matching CLI lust expand).",
+            "annotations": { "readOnlyHint": true, "destructiveHint": false },
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "path": { "type": "string", "description": "path to the .lust source file" }
+                    "path": { "type": "string", "description": "path to the .lust source file, lust.toml, or project directory" }
                 },
                 "required": ["path"],
             },
         },
         {
             "name": "emit",
-            "description": "Emit generated Rust source for a Lust file or project (--lib exports pub items as pub Rust).",
+            "description": "Emit generated Rust source for a Lust file or project (lib=true exports pub items as pub Rust).",
+            "annotations": { "readOnlyHint": true, "destructiveHint": false },
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "path": { "type": "string", "description": "path to the .lust source file or project directory" },
+                    "path": { "type": "string", "description": "path to the .lust source file, lust.toml, or project directory" },
                     "lib": { "type": "boolean", "description": "export pub Lust items as pub Rust items" }
                 },
                 "required": ["path"],
@@ -173,10 +174,11 @@ fn tool_definitions() -> Value {
         {
             "name": "build",
             "description": "Build a native binary or linkable Rust library (.rlib when lib=true) through rustc.",
+            "annotations": { "readOnlyHint": false, "destructiveHint": false },
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "path": { "type": "string", "description": "path to the .lust source file or project directory" },
+                    "path": { "type": "string", "description": "path to the .lust source file, lust.toml, or project directory" },
                     "output": { "type": "string", "description": "optional output artifact path" },
                     "release": { "type": "boolean", "description": "build with optimizations" },
                     "lib": { "type": "boolean", "description": "build a linkable Rust .rlib exporting pub items" }
@@ -186,7 +188,8 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "fix",
-            "description": "Apply mechanical and behavior-preserving repairs (or a selected fixId / manual-review fixes) and verify the repaired source.",
+            "description": "Apply mechanical and behavior-preserving repairs (or a selected fixId / manual-review fixes) and re-verify the repaired source.",
+            "annotations": { "readOnlyHint": false, "destructiveHint": false },
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -200,12 +203,19 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "run",
-            "description": "Build and execute a Lust program in a temporary directory; returns exit code and captured stdout/stderr.",
+            "description": "Build and execute a Lust program, capturing exit code and stdout/stderr. Optional args and stdin are forwarded safely without attaching the MCP transport's own stdin.",
+            "annotations": { "readOnlyHint": false, "destructiveHint": false },
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "path": { "type": "string", "description": "path to the .lust source file" },
-                    "release": { "type": "boolean", "description": "build with optimizations" }
+                    "path": { "type": "string", "description": "path to the .lust source file, lust.toml, or project directory" },
+                    "release": { "type": "boolean", "description": "build with optimizations" },
+                    "args": {
+                        "type": "array",
+                        "description": "command-line arguments forwarded to the program",
+                        "items": { "type": "string" }
+                    },
+                    "stdin": { "type": "string", "description": "optional UTF-8 text piped to the program's stdin" }
                 },
                 "required": ["path"],
             },
@@ -221,6 +231,7 @@ fn tool_definitions() -> Value {
                 "(rolled back exactly if any write fails). The patched project is recompiled and diagnostics ",
                 "are returned. Include baseSha256 from a prior response for optimistic concurrency."
             ),
+            "annotations": { "readOnlyHint": false, "destructiveHint": false },
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -240,7 +251,8 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "fmt",
-            "description": "Check or apply canonical Lust formatting.",
+            "description": "Check or apply canonical Lust formatting (preserving comments in every position).",
+            "annotations": { "readOnlyHint": false, "destructiveHint": false },
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -252,7 +264,8 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "guide",
-            "description": "Return the versioned machine-readable Lust language guide: grammar, forms, types, generics, diagnostics contract, and patching rules.",
+            "description": "Return the versioned machine-readable Lust language guide, grammar, frozen contract, and diagnostic code registry.",
+            "annotations": { "readOnlyHint": true, "destructiveHint": false },
             "inputSchema": {
                 "type": "object",
                 "properties": {},
@@ -260,6 +273,8 @@ fn tool_definitions() -> Value {
         },
     ])
 }
+
+type ToolResult = Result<(Value, bool), (i64, String)>;
 
 fn call_tool(params: &Value) -> Result<Value, (i64, String)> {
     let name = params
@@ -272,24 +287,20 @@ fn call_tool(params: &Value) -> Result<Value, (i64, String)> {
         .and_then(Value::as_object)
         .unwrap_or(&empty);
 
-    let result = match name {
-        "check" => envelope_result(check_tool(arguments)),
-        "inspect" => envelope_result(inspect_tool(arguments)),
-        "expand" => envelope_result(expand_tool(arguments)),
-        "emit" => envelope_result(emit_tool(arguments)),
-        "build" => envelope_result(build_tool(arguments)),
-        "fix" => envelope_result(fix_tool(arguments)),
-        "run" => envelope_result(run_tool(arguments)),
-        "patch" => envelope_result(patch_tool(arguments)),
-        "fmt" => envelope_result(fmt_tool(arguments)),
-        "guide" => {
-            let guide = guide_json();
-            Ok((json!({ "ok": true, "guide": guide }), true))
-        }
-        other => Err((-32602, format!("unknown tool: {}", other))),
-    }?;
+    let (envelope, ok) = match name {
+        "check" => check_tool(arguments)?,
+        "inspect" => inspect_tool(arguments)?,
+        "expand" => expand_tool(arguments)?,
+        "emit" => emit_tool(arguments)?,
+        "build" => build_tool(arguments)?,
+        "fix" => fix_tool(arguments)?,
+        "run" => run_tool(arguments)?,
+        "patch" => patch_tool(arguments)?,
+        "fmt" => fmt_tool(arguments)?,
+        "guide" => (json!({ "ok": true, "guide": guide_json() }), true),
+        other => return Err((-32602, format!("unknown tool: {}", other))),
+    };
 
-    let (envelope, ok) = result;
     let text = serde_json::to_string(&envelope).expect("envelope serializes");
     Ok(json!({
         "content": [{ "type": "text", "text": text }],
@@ -298,20 +309,15 @@ fn call_tool(params: &Value) -> Result<Value, (i64, String)> {
     }))
 }
 
-type ToolResult = Result<(Value, bool), (i64, String)>;
-
-fn envelope_result(result: Result<(Value, bool), String>) -> ToolResult {
-    result.map_err(|message| (-32603, message))
-}
-
 fn required_path(arguments: &Map<String, Value>) -> Result<PathBuf, (i64, String)> {
     arguments
         .get("path")
         .and_then(Value::as_str)
+        .filter(|path| !path.is_empty())
         .map(PathBuf::from)
         .ok_or((
             -32602,
-            "tool requires a string \"path\" argument".to_owned(),
+            "tool requires a non-empty string \"path\" argument".to_owned(),
         ))
 }
 
@@ -322,11 +328,33 @@ fn bool_arg(arguments: &Map<String, Value>, name: &str) -> bool {
         .unwrap_or(false)
 }
 
-fn check_tool(arguments: &Map<String, Value>) -> Result<(Value, bool), String> {
-    let file = required_path(arguments).map_err(|(_, message)| message)?;
+fn result_envelope(
+    command: &str,
+    file: &Path,
+    result: &CompileResult,
+    extra: Map<String, Value>,
+) -> (Value, bool) {
+    let ok = !result.has_errors();
+    (
+        command_json_value_in(
+            command,
+            file,
+            &result.files,
+            &result.source,
+            &result.diagnostics,
+            ok,
+            extra,
+        ),
+        ok,
+    )
+}
+
+fn check_tool(arguments: &Map<String, Value>) -> ToolResult {
+    let file = required_path(arguments)?;
     let frontend_only = bool_arg(arguments, "frontendOnly");
+    // Match CLI `lust check`: skip entrypoint validation so module and library
+    // files typecheck cleanly without a main function.
     let mut result = compile_file(&file);
-    result.diagnostics.extend(validate_entrypoint(&result));
     let mut extra = Map::new();
     extra.insert(
         "mode".to_owned(),
@@ -339,64 +367,49 @@ fn check_tool(arguments: &Map<String, Value>) -> Result<(Value, bool), String> {
     if !frontend_only {
         attach_backend_diagnostics(&mut result);
     }
-    let ok = !result.has_errors();
-    Ok((
-        command_json_value(
-            "check",
-            &file,
-            &result.source,
-            &result.diagnostics,
-            ok,
-            extra,
-        ),
-        ok,
-    ))
+    Ok(result_envelope("check", &file, &result, extra))
 }
 
-fn inspect_tool(arguments: &Map<String, Value>) -> Result<(Value, bool), String> {
-    let file = required_path(arguments).map_err(|(_, message)| message)?;
+fn inspect_tool(arguments: &Map<String, Value>) -> ToolResult {
+    let file = required_path(arguments)?;
     let result = compile_file(&file);
     let mut extra = Map::new();
     if !result.has_errors()
         && let Some(checked) = &result.checked
     {
         let inspection = inspect_program(&checked.program);
-        if let Value::Object(graph) = inspection_json(&result.source, &inspection) {
+        if let Value::Object(graph) = inspection_json_in(&result.files, &result.source, &inspection)
+        {
             extra.extend(graph);
         }
     }
-    let ok = !result.has_errors();
-    Ok((
-        command_json_value(
-            "inspect",
-            &file,
-            &result.source,
-            &result.diagnostics,
-            ok,
-            extra,
-        ),
-        ok,
-    ))
+    Ok(result_envelope("inspect", &file, &result, extra))
 }
 
-fn expand_tool(arguments: &Map<String, Value>) -> Result<(Value, bool), String> {
-    let file = required_path(arguments).map_err(|(_, message)| message)?;
-    let text = std::fs::read_to_string(&file).unwrap_or_default();
-    let source = SourceFile::new(file.display().to_string(), text);
-    let parsed = parse_source(&source);
-    let mut diagnostics = parsed.diagnostics;
+fn expand_tool(arguments: &Map<String, Value>) -> ToolResult {
+    let file = required_path(arguments)?;
+    let (source, mut diagnostics) = match read_source(&file) {
+        Ok(source) => {
+            let parsed = parse_source(&source);
+            (source, parsed.diagnostics)
+        }
+        Err((source, diagnostic)) => (source, vec![diagnostic]),
+    };
     let mut expanded_source = String::new();
     if !diagnostics
         .iter()
         .any(|diagnostic| diagnostic.severity == Severity::Error)
     {
-        let expansion = expand_program(&parsed.expressions);
-        diagnostics.extend(expansion.diagnostics);
+        // Use the project loader so cross-module pub macros expand identically
+        // to CLI `lust expand` and compilation.
+        let project = lust::project::load_project(&file);
+        let root = &project.modules[project.root];
+        diagnostics.extend(root.diagnostics.iter().cloned());
         if !diagnostics
             .iter()
             .any(|diagnostic| diagnostic.severity == Severity::Error)
         {
-            expanded_source = format_program(&expansion.expressions);
+            expanded_source = format_program(&root.expressions);
         }
     }
     let ok = !diagnostics
@@ -410,34 +423,18 @@ fn expand_tool(arguments: &Map<String, Value>) -> Result<(Value, bool), String> 
     ))
 }
 
-fn emit_tool(arguments: &Map<String, Value>) -> Result<(Value, bool), String> {
-    let file = required_path(arguments).map_err(|(_, message)| message)?;
+fn emit_tool(arguments: &Map<String, Value>) -> ToolResult {
+    let file = required_path(arguments)?;
     let library = bool_arg(arguments, "lib");
     let mut result = compile_file(&file);
-    if library
-        && !result.has_errors()
-        && let Some(checked) = &result.checked
-    {
-        let module_sources: std::collections::HashMap<String, String> = result
-            .files
-            .iter()
-            .map(|(path, source)| (path.clone(), source.text.clone()))
-            .collect();
-        let mut emitted = lust::codegen::emit_rust_with_options(
-            &checked.program,
-            &result.source.text,
-            &module_sources,
-            true,
-        );
-        if let Some(manifest) = &result.manifest {
-            emitted.edition = manifest.build.edition.clone();
-        }
-        result.rust = Some(emitted);
+    if library {
+        apply_library_emit(&mut result);
     }
-    let ok = !result.has_errors();
     let mut extra = Map::new();
     extra.insert("library".to_owned(), json!(library));
-    if ok && let Some(rust) = &result.rust {
+    if !result.has_errors()
+        && let Some(rust) = &result.rust
+    {
         extra.insert("rust".to_owned(), json!(rust.code));
         if !rust.modules.is_empty() {
             extra.insert(
@@ -455,21 +452,11 @@ fn emit_tool(arguments: &Map<String, Value>) -> Result<(Value, bool), String> {
             );
         }
     }
-    Ok((
-        command_json_value(
-            "emit",
-            &file,
-            &result.source,
-            &result.diagnostics,
-            ok,
-            extra,
-        ),
-        ok,
-    ))
+    Ok(result_envelope("emit", &file, &result, extra))
 }
 
-fn build_tool(arguments: &Map<String, Value>) -> Result<(Value, bool), String> {
-    let file = required_path(arguments).map_err(|(_, message)| message)?;
+fn build_tool(arguments: &Map<String, Value>) -> ToolResult {
+    let file = required_path(arguments)?;
     let output = arguments
         .get("output")
         .and_then(Value::as_str)
@@ -478,7 +465,6 @@ fn build_tool(arguments: &Map<String, Value>) -> Result<(Value, bool), String> {
     let library = bool_arg(arguments, "lib");
     let (result, binary, generated) =
         build_internal_with_options(&file, output.as_deref(), release, library);
-    let ok = !result.has_errors();
     let mut extra = Map::new();
     extra.insert("binary".to_owned(), json!(binary.display().to_string()));
     extra.insert(
@@ -487,21 +473,11 @@ fn build_tool(arguments: &Map<String, Value>) -> Result<(Value, bool), String> {
     );
     extra.insert("release".to_owned(), json!(release));
     extra.insert("library".to_owned(), json!(library));
-    Ok((
-        command_json_value(
-            "build",
-            &file,
-            &result.source,
-            &result.diagnostics,
-            ok,
-            extra,
-        ),
-        ok,
-    ))
+    Ok(result_envelope("build", &file, &result, extra))
 }
 
-fn fix_tool(arguments: &Map<String, Value>) -> Result<(Value, bool), String> {
-    let file = required_path(arguments).map_err(|(_, message)| message)?;
+fn fix_tool(arguments: &Map<String, Value>) -> ToolResult {
+    let file = required_path(arguments)?;
     let dry_run = bool_arg(arguments, "dryRun");
     let apply_reviewed = bool_arg(arguments, "applyReviewed");
     let fix_id = arguments.get("fixId").and_then(Value::as_str);
@@ -509,9 +485,31 @@ fn fix_tool(arguments: &Map<String, Value>) -> Result<(Value, bool), String> {
     Ok((envelope, ok))
 }
 
-fn run_tool(arguments: &Map<String, Value>) -> Result<(Value, bool), String> {
-    let file = required_path(arguments).map_err(|(_, message)| message)?;
+fn run_tool(arguments: &Map<String, Value>) -> ToolResult {
+    let file = required_path(arguments)?;
     let release = bool_arg(arguments, "release");
+    let program_args: Vec<String> = match arguments.get("args") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(items)) => items
+            .iter()
+            .map(|item| {
+                item.as_str()
+                    .map(str::to_owned)
+                    .ok_or((-32602, "run \"args\" entries must be strings".to_owned()))
+            })
+            .collect::<Result<_, _>>()?,
+        Some(_) => {
+            return Err((
+                -32602,
+                "run \"args\" must be an array of strings".to_owned(),
+            ));
+        }
+    };
+    let stdin_text = match arguments.get("stdin") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(text)) => Some(text.clone()),
+        Some(_) => return Err((-32602, "run \"stdin\" must be a string".to_owned())),
+    };
     let (result, binary, generated) = build_internal(&file, None, release);
     let mut extra = Map::new();
     extra.insert("binary".to_owned(), json!(binary.display().to_string()));
@@ -520,19 +518,56 @@ fn run_tool(arguments: &Map<String, Value>) -> Result<(Value, bool), String> {
         json!(generated.display().to_string()),
     );
     if result.has_errors() {
-        return Ok((
-            command_json_value(
-                "run",
-                &file,
-                &result.source,
-                &result.diagnostics,
-                false,
-                extra,
-            ),
-            false,
-        ));
+        return Ok(result_envelope("run", &file, &result, extra));
     }
-    match std::process::Command::new(&binary).output() {
+    let mut command = Command::new(&binary);
+    command
+        .args(&program_args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let output_result = if let Some(input) = stdin_text {
+        command.stdin(Stdio::piped());
+        let mut child = command.spawn().map_err(|error| {
+            (
+                -32603,
+                format!("failed to execute {}: {}", binary.display(), error),
+            )
+        })?;
+        let writer = if input.is_empty() {
+            drop(child.stdin.take());
+            None
+        } else {
+            let owned = input.into_bytes();
+            child
+                .stdin
+                .take()
+                .map(|mut pipe| std::thread::spawn(move || pipe.write_all(&owned)))
+        };
+        let waited = child.wait_with_output();
+        if let Some(handle) = writer {
+            match handle.join() {
+                Ok(Err(error)) if error.kind() != std::io::ErrorKind::BrokenPipe => {
+                    return Err((
+                        -32603,
+                        format!("failed writing stdin to {}: {}", binary.display(), error),
+                    ));
+                }
+                Err(_) => {
+                    return Err((
+                        -32603,
+                        format!("stdin writer thread panicked for {}", binary.display()),
+                    ));
+                }
+                _ => {}
+            }
+        }
+        waited
+    } else {
+        // Never inherit the MCP stdio transport's own stdin into user code.
+        command.stdin(Stdio::null());
+        command.output()
+    };
+    match output_result {
         Ok(output) => {
             extra.insert("exitCode".to_owned(), json!(output.status.code()));
             extra.insert(
@@ -545,21 +580,32 @@ fn run_tool(arguments: &Map<String, Value>) -> Result<(Value, bool), String> {
             );
             let ok = output.status.success();
             Ok((
-                command_json_value("run", &file, &result.source, &result.diagnostics, ok, extra),
+                command_json_value_in(
+                    "run",
+                    &file,
+                    &result.files,
+                    &result.source,
+                    &result.diagnostics,
+                    ok,
+                    extra,
+                ),
                 ok,
             ))
         }
-        Err(error) => Err(format!("failed to execute {}: {}", binary.display(), error)),
+        Err(error) => Err((
+            -32603,
+            format!("failed to execute {}: {}", binary.display(), error),
+        )),
     }
 }
 
-fn patch_tool(arguments: &Map<String, Value>) -> Result<(Value, bool), String> {
-    let file = required_path(arguments).map_err(|(_, message)| message)?;
+fn patch_tool(arguments: &Map<String, Value>) -> ToolResult {
+    let file = required_path(arguments)?;
     let Some(operations) = arguments.get("operations").cloned() else {
-        return Err("patch requires an operations array".to_owned());
+        return Err((-32602, "patch requires an operations array".to_owned()));
     };
     let mut document = Map::new();
-    document.insert("schemaVersion".to_owned(), json!(1));
+    document.insert("schemaVersion".to_owned(), json!(SCHEMA_VERSION));
     document.insert("operations".to_owned(), operations);
     if let Some(hash) = arguments.get("baseSha256").and_then(Value::as_str) {
         document.insert("baseSha256".to_owned(), json!(hash));
@@ -574,19 +620,23 @@ fn patch_tool(arguments: &Map<String, Value>) -> Result<(Value, bool), String> {
     Ok((envelope, execution.envelope_ok))
 }
 
-fn fmt_tool(arguments: &Map<String, Value>) -> Result<(Value, bool), String> {
-    let file: &Path = &required_path(arguments).map_err(|(_, message)| message)?;
+fn fmt_tool(arguments: &Map<String, Value>) -> ToolResult {
+    let file: &Path = &required_path(arguments)?;
     let write = bool_arg(arguments, "write");
-    let text = std::fs::read_to_string(file).unwrap_or_default();
-    let source = SourceFile::new(file.display().to_string(), text);
-    let parsed = parse_source(&source);
-    let mut diagnostics = parsed.diagnostics;
+    let (source, mut diagnostics) = match read_source(file) {
+        Ok(source) => {
+            let parsed = parse_source(&source);
+            (source, parsed.diagnostics)
+        }
+        Err((source, diagnostic)) => (source, vec![diagnostic]),
+    };
     let mut formatted = String::new();
     let mut changed = false;
     if !diagnostics
         .iter()
         .any(|diagnostic| diagnostic.severity == Severity::Error)
     {
+        let parsed = parse_source(&source);
         formatted = format_program_with_comments(&parsed.expressions, &parsed.comments, &source);
         changed = formatted != source.text;
         if write {

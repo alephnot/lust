@@ -239,8 +239,11 @@ pub fn guide_json() -> Value {
             "frozen": true,
             "tools": ["check", "inspect", "expand", "emit", "build", "fix", "run", "patch", "fmt", "guide"],
             "notes": [
-                "every tool returns the same envelope as the CLI in both text content and structuredContent",
-                "tool failures arrive as isError results with diagnostics, not protocol errors, so agents can self-correct",
+                "every tool returns the frozen schemaVersion=1 envelope in both text content and structuredContent (guide returns {ok, guide})",
+                "tool failures (compile errors, missing files, invalid patches) arrive as isError results with diagnostics so agents can self-correct; malformed requests use JSON-RPC codes -32700/-32601/-32602/-32603",
+                "check skips entrypoint validation to match CLI lust check; expand uses the project loader for cross-module pub macros",
+                "run accepts optional args and stdin (never inheriting the MCP transport's own stdin)",
+                "every tool advertises readOnlyHint and destructiveHint annotations",
                 "the patch tool takes operations and baseSha256 directly as arguments",
                 "the server is sequential; stdin EOF shuts it down"
             ]
@@ -257,9 +260,9 @@ pub fn guide_json() -> Value {
         },
         "diagnosticRegistry": registry,
         "roadmap": [
-            "incremental compilation database and content-addressed definitions",
-            "ownership inference above the rustc safety floor",
-            "effect/capability annotations for agent-safe automation"
+            "v2.0 compiler: separate/incremental compilation database, ownership inference hints, effect/capability annotations, generic traits/supertraits/trait objects, bidirectional inference, package registry + lockfile, structured concurrency",
+            "v2.0 Scheme nice-to-haves: tail-call lowering, opt-in numeric tower (BigInt/Rational/Complex), procedural/pattern macros, first-class defn values, multi-arity/rest params, persistent collections, destructuring, value-level quasiquote, generators, dynamic-wind guards, lust repl",
+            "v2.0 tooling: LSP server, lust test runner, assoc-type projection rename, DWARF/PDB source mapping, header-comment special-form formatting, cache CLI"
         ]
     })
 }

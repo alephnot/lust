@@ -1,6 +1,6 @@
-# Lust v0 specification
+# Lust v1.0 specification
 
-This document describes the implemented vertical slice. Anything not listed here should be treated as unimplemented rather than implied by Lisp, Scheme, or Rust familiarity.
+This document describes the implemented `v1.0.0` language and compiler protocol. Anything not listed here should be treated as unimplemented rather than implied by Lisp, Scheme, or Rust familiarity; planned post-1.0 work (including Scheme nice-to-haves) lives in `ROADMAP.md`.
 
 ## Lexical syntax
 
@@ -1023,7 +1023,11 @@ Pass `--lib` to `lust build` or `lust emit`:
 
 `lust mcp` runs a Model Context Protocol server over the stdio binding: newline-delimited JSON-RPC 2.0, one message per line, no embedded newlines, nothing but protocol messages on stdout. Protocol version `2025-06-18`. EOF on stdin shuts the server down; the server is sequential.
 
-Tools: `check`, `inspect`, `expand`, `emit`, `build`, `fix`, `run`, `patch`, `fmt`, `guide`. Every tool returns the same versioned envelope as the corresponding CLI command, both as serialized text content and as `structuredContent`. Tool-level failures (compile errors, invalid patches) are reported inside results with `isError: true` — never as JSON-RPC protocol errors — so calling agents can read diagnostics and self-correct. The `patch` tool takes `operations` and `baseSha256` directly as arguments rather than a document file.
+Tools: `check`, `inspect`, `expand`, `emit`, `build`, `fix`, `run`, `patch`, `fmt`, `guide`. Every tool declares MCP `annotations` (`readOnlyHint`, `destructiveHint`) and matches its CLI counterpart's semantics: `check` skips entrypoint validation so library/module files validate without `main`, `expand` uses the project loader for cross-module `pub` macros, `inspect`/`check`/`emit`/`build`/`run` attribute diagnostics per file via `command_json_value_in` and `inspection_json_in`, and `expand`/`fmt` surface missing files as `LST0001`.
+
+`run` accepts optional `args` (`string[]`) and `stdin` (`string`): stdin is written on a dedicated thread (avoiding deadlocks and ignoring only `BrokenPipe`), and when omitted `stdin` is bound to `Stdio::null()` so user programs can never consume or stall the MCP JSON-RPC transport.
+
+Tool-level failures (compile errors, invalid patches, missing files) arrive as `isError: true` results carrying the frozen `schemaVersion: 1` envelope so calling agents can read diagnostics and self-correct. Malformed protocol requests return standard JSON-RPC error codes: `-32700` (parse error), `-32601` (method not found), `-32602` (invalid params, missing/empty `path`, unknown tool), `-32603` (internal execution error).
 
 `run`/`build` artifacts are written under `target/lust` of the server's working directory, matching CLI behavior.
 

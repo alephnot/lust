@@ -4,7 +4,8 @@ pub mod output;
 pub mod patch;
 
 use self::driver::{
-    attach_backend_diagnostics, build_internal, build_internal_with_options, compile_file,
+    apply_library_emit, attach_backend_diagnostics, build_internal, build_internal_with_options,
+    compile_file,
 };
 use self::output::{
     exit_for, finish, io_diagnostic, print_command_json, print_human_diagnostics, read_source,
@@ -92,25 +93,8 @@ pub fn emit_command(
     json_output: bool,
 ) -> ExitCode {
     let mut result = compile_file(file);
-    if library
-        && !result.has_errors()
-        && let Some(checked) = &result.checked
-    {
-        let module_sources: std::collections::HashMap<String, String> = result
-            .files
-            .iter()
-            .map(|(path, source)| (path.clone(), source.text.clone()))
-            .collect();
-        let mut emitted = lust::codegen::emit_rust_with_options(
-            &checked.program,
-            &result.source.text,
-            &module_sources,
-            true,
-        );
-        if let Some(manifest) = &result.manifest {
-            emitted.edition = manifest.build.edition.clone();
-        }
-        result.rust = Some(emitted);
+    if library {
+        apply_library_emit(&mut result);
     }
     let mut extra = Map::new();
     if !result.has_errors()

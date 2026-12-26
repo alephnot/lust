@@ -2629,6 +2629,93 @@ fn user_traits_cross_module_dispatch() {
 }
 
 #[test]
+fn mcp_parity_covers_lib_check_cross_module_expand_run_io_and_annotations() {
+    let temp = tempfile::tempdir().unwrap();
+    let lib_file = temp.path().join("libmod.lust");
+    write(&lib_file, "(defn pub add1 ((x i64)) i64 (+ x 1))\n");
+    let macros_mod = temp.path().join("macs.lust");
+    write(
+        &macros_mod,
+        "(defmacro pub twice (e) (quasiquote (+ (unquote e) (unquote e))))\n",
+    );
+    let main_file = temp.path().join("use_macs.lust");
+    write(
+        &main_file,
+        "(mod macs)\n(defn main () unit (println (macs/twice 21)))\n",
+    );
+    let missing = temp.path().join("does_not_exist.lust");
+    let logtool = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/logtool");
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_lust"))
+        .arg("mcp")
+        .current_dir(temp.path())
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let session = format!(
+        concat!(
+            "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}}\n",
+            "{{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{{\"name\":\"check\",\"arguments\":{{\"path\":\"{}\"}}}}}}\n",
+            "{{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{{\"name\":\"expand\",\"arguments\":{{\"path\":\"{}\"}}}}}}\n",
+            "{{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{{\"name\":\"run\",\"arguments\":{{\"path\":\"{}\",\"stdin\":\"INFO: a\\nERROR: b\\nINFO: c\\n\"}}}}}}\n",
+            "{{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{{\"name\":\"expand\",\"arguments\":{{\"path\":\"{}\"}}}}}}\n",
+            "{{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{{\"name\":\"check\",\"arguments\":{{}}}}}}\n",
+        ),
+        lib_file.display(),
+        main_file.display(),
+        logtool.display(),
+        missing.display(),
+    );
+    use std::io::Write as _;
+    child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(session.as_bytes())
+        .unwrap();
+    drop(child.stdin.take());
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success());
+    let responses: Vec<Value> = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(responses.len(), 6, "{responses:?}");
+
+    // Every tool advertises annotations.readOnlyHint and annotations.destructiveHint.
+    for tool in responses[0]["result"]["tools"].as_array().unwrap() {
+        assert!(tool["annotations"]["readOnlyHint"].is_boolean(), "{tool}");
+        assert!(
+            tool["annotations"]["destructiveHint"].is_boolean(),
+            "{tool}"
+        );
+    }
+    // check on a library file without main succeeds (matches CLI).
+    assert_eq!(responses[1]["result"]["isError"], false, "{}", responses[1]);
+    assert_eq!(responses[1]["result"]["structuredContent"]["ok"], true);
+    // expand resolves cross-module pub macros.
+    let expanded = responses[2]["result"]["structuredContent"]["expanded"]
+        .as_str()
+        .unwrap();
+    assert!(expanded.contains("(+ 21 21)"), "{expanded}");
+    // run forwards stdin cleanly without touching the MCP transport.
+    assert_eq!(responses[3]["result"]["isError"], false, "{}", responses[3]);
+    assert_eq!(
+        responses[3]["result"]["structuredContent"]["stdout"],
+        "total: 3\nINFO: 2\nERROR: 1\n"
+    );
+    // missing file on expand reports LST0001 instead of silently succeeding.
+    assert_eq!(responses[4]["result"]["isError"], true, "{}", responses[4]);
+    assert_eq!(
+        responses[4]["result"]["structuredContent"]["diagnostics"][0]["code"],
+        "LST0001"
+    );
+    // missing path argument returns JSON-RPC Invalid params (-32602).
+    assert_eq!(responses[5]["error"]["code"], -32602, "{}", responses[5]);
+}
+
+#[test]
 fn audit_fixes_cover_lifetimes_macros_fix_assoc_and_mcp() {
     let temp = tempfile::tempdir().unwrap();
 

@@ -86,6 +86,30 @@ pub fn build_internal(
     build_internal_with_options(file, output, release, false)
 }
 
+pub fn apply_library_emit(result: &mut CompileResult) {
+    if result.has_errors() {
+        return;
+    }
+    let Some(checked) = &result.checked else {
+        return;
+    };
+    let module_sources: std::collections::HashMap<String, String> = result
+        .files
+        .iter()
+        .map(|(path, source)| (path.clone(), source.text.clone()))
+        .collect();
+    let mut emitted = lust::codegen::emit_rust_with_options(
+        &checked.program,
+        &result.source.text,
+        &module_sources,
+        true,
+    );
+    if let Some(manifest) = &result.manifest {
+        emitted.edition = manifest.build.edition.clone();
+    }
+    result.rust = Some(emitted);
+}
+
 pub fn build_internal_with_options(
     file: &Path,
     output: Option<&Path>,
@@ -127,22 +151,8 @@ pub fn build_internal_with_options(
     if result.has_errors() {
         return (result, binary, generated);
     }
-    if library && let Some(checked) = &result.checked {
-        let module_sources: std::collections::HashMap<String, String> = result
-            .files
-            .iter()
-            .map(|(path, source)| (path.clone(), source.text.clone()))
-            .collect();
-        let mut emitted = lust::codegen::emit_rust_with_options(
-            &checked.program,
-            &result.source.text,
-            &module_sources,
-            true,
-        );
-        if let Some(manifest) = &result.manifest {
-            emitted.edition = manifest.build.edition.clone();
-        }
-        result.rust = Some(emitted);
+    if library {
+        apply_library_emit(&mut result);
     }
     if let Err(error) = fs::create_dir_all(&build_dir) {
         result
