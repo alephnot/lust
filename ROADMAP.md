@@ -28,9 +28,9 @@ Grounded path from **`v0.1.0`** to a production-ready **`v1.0.0`**.
 
 ## `v0.4.x` — Macro Hygiene & Diagnostics
 
-- [ ] Hygienic macros preventing accidental capture across module boundaries and nested expansions
-- [ ] Multi-span macro provenance stacks for recursive/nested macro diagnostics
-- [ ] More verified, behavior-preserving machine-applicable repairs in `lust fix`
+- [x] Hygienic macros preventing accidental capture across module boundaries and nested expansions (alpha-renaming template-introduced `let`/`for`/`fn`/`match` binders before substitution)
+- [x] Multi-span macro provenance stacks for recursive/nested macro diagnostics (`expansionStack` in JSON and full stack in human output)
+- [x] More verified, behavior-preserving machine-applicable repairs in `lust fix` (`empty-list-to-pass`, `add-mut-*`, `unused-prefix-*`, `remove-unused-mut-*`)
 
 ## `v1.0.0` — Production Readiness
 

@@ -5,10 +5,10 @@ use std::fmt;
 pub struct Expr {
     pub kind: ExprKind,
     pub span: Span,
-    /// Nearest macro-expansion context that produced this node, when the node
-    /// came out of template instantiation. Spans inside still point at real
-    /// source text; provenance records *why* the node exists in the program.
-    pub provenance: Option<Box<MacroProvenance>>,
+    /// Macro-expansion provenance stack from outermost to innermost, when
+    /// this node came out of template instantiation. Spans inside still point
+    /// at real source text; provenance records the full chain of expansions.
+    pub provenance: Vec<MacroProvenance>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -33,7 +33,7 @@ impl Expr {
         Self {
             kind,
             span,
-            provenance: None,
+            provenance: Vec::new(),
         }
     }
 
@@ -63,12 +63,12 @@ impl Expr {
         self.as_list()?.first()?.as_symbol()
     }
 
-    /// Tag every node that does not already carry expansion provenance with
-    /// the given macro context. Nodes copied out of an inner expansion keep
-    /// their existing (nearer or upstream) provenance.
+    /// Push the given macro context onto every node's provenance stack
+    /// (outermost first, innermost last), skipping exact duplicates so
+    /// repeated re-traversal never bloats the stack.
     pub fn tag_provenance(&mut self, provenance: &MacroProvenance) {
-        if self.provenance.is_none() {
-            self.provenance = Some(Box::new(provenance.clone()));
+        if !self.provenance.contains(provenance) {
+            self.provenance.push(provenance.clone());
         }
         if let ExprKind::List(items) = &mut self.kind {
             for item in items {

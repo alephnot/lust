@@ -246,18 +246,28 @@ pub fn validate_entrypoint(result: &CompileResult) -> Vec<Diagnostic> {
 /// duplicate-diagnostic collapse, which also keeps the first occurrence.
 pub fn expansion_context_index(
     expanded: &[Expr],
-) -> std::collections::HashMap<(usize, usize), crate::diagnostic::ExpansionContext> {
+) -> std::collections::HashMap<(usize, usize), Vec<crate::diagnostic::ExpansionContext>> {
     let mut index = std::collections::HashMap::new();
     fn walk(
         expression: &Expr,
-        index: &mut std::collections::HashMap<(usize, usize), crate::diagnostic::ExpansionContext>,
+        index: &mut std::collections::HashMap<
+            (usize, usize),
+            Vec<crate::diagnostic::ExpansionContext>,
+        >,
     ) {
-        if let Some(provenance) = &expression.provenance {
+        if !expression.provenance.is_empty() {
             index
                 .entry((expression.span.start, expression.span.end))
-                .or_insert_with(|| crate::diagnostic::ExpansionContext {
-                    macro_name: provenance.macro_name.clone(),
-                    invocation_span: provenance.invocation_span,
+                .or_insert_with(|| {
+                    expression
+                        .provenance
+                        .iter()
+                        .rev()
+                        .map(|provenance| crate::diagnostic::ExpansionContext {
+                            macro_name: provenance.macro_name.clone(),
+                            invocation_span: provenance.invocation_span,
+                        })
+                        .collect()
                 });
         }
         if let ExprKind::List(items) = &expression.kind {
@@ -294,9 +304,11 @@ pub fn apply_expansion_context(
             continue;
         }
         if let Some(span) = diagnostic.span
-            && let Some(context) = index.get(&(span.start, span.end))
+            && let Some(stack) = index.get(&(span.start, span.end))
+            && let Some(innermost) = stack.first()
         {
-            diagnostic.expansion = Some(context.clone());
+            diagnostic.expansion = Some(innermost.clone());
+            diagnostic.expansion_stack = stack.clone();
         }
     }
 }

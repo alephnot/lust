@@ -185,12 +185,12 @@ rustc dominates end-to-end latency as expected; the frontend adds single-digit-m
 - not compatible with Scheme; no Scheme numeric tower, continuations, tail-call guarantee, or standard Scheme runtime
 - Rust ownership errors are inherently difficult to map back through macros and generated Rust perfectly
 - explicit annotations are safer for agents but more verbose than inference-first Lisp designs
-- template macros are currently unhygienic and cannot run arbitrary compile-time code
+- template macros cannot run arbitrary compile-time code
 - modules are whole-program compilations with local path dependencies (`lust.toml`); no separate compilation or published-package registry yet
-- user traits are non-generic with concrete-type impls only (no supertraits, associated types, or trait objects); no user-visible lifetime syntax; generic inference is deliberately local
+- user traits are non-generic with concrete-type impls only (no supertraits or trait objects); generic inference is deliberately local
 - reading with `at` requires copyable element types; non-copy reads use `at-ref` plus explicit `clone`
 - the formatter preserves comments in every position, with generic-layout degradation for comments between special-form header items
-- macro expansion is unhygienic; provenance is single-slot (one expansion context per node) rather than a full chain
+- template macros are hygienic over lexical binders (`let`/`for`/`fn`/`match`) and report full `expansionStack` provenance chains across nested and recursive expansions
 - “ultra fast” is a credible performance model, not yet a validated benchmark claim
 
 ## Repository layout

@@ -55,8 +55,11 @@ pub struct Diagnostic {
     pub help: Option<String>,
     pub backend_code: Option<String>,
     pub fixes: Vec<Fix>,
-    /// Macro expansion that produced the offending code, when diagnosable.
+    /// Innermost macro expansion that produced the offending code, when diagnosable.
     pub expansion: Option<ExpansionContext>,
+    /// Full macro expansion provenance stack from innermost to outermost.
+    #[serde(default)]
+    pub expansion_stack: Vec<ExpansionContext>,
 }
 
 impl Diagnostic {
@@ -73,6 +76,7 @@ impl Diagnostic {
             backend_code: None,
             fixes: Vec::new(),
             expansion: None,
+            expansion_stack: Vec::new(),
         }
     }
 
@@ -93,6 +97,7 @@ impl Diagnostic {
             backend_code: None,
             fixes: Vec::new(),
             expansion: None,
+            expansion_stack: Vec::new(),
         }
     }
 
@@ -143,6 +148,8 @@ pub struct DiagnosticJson {
     pub fixes: Vec<Fix>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub expansion: Option<ExpansionContextJson>,
+    #[serde(skip_serializing_if = "Vec::is_empty", rename = "expansionStack")]
+    pub expansion_stack: Vec<ExpansionContextJson>,
 }
 
 #[derive(Serialize)]
@@ -181,7 +188,7 @@ pub fn diagnostic_json(source: &SourceFile, diagnostic: &Diagnostic) -> Diagnost
             end_column,
         }
     });
-    let expansion = diagnostic.expansion.as_ref().map(|context| {
+    let to_expansion_json = |context: &ExpansionContext| {
         let span = context.invocation_span;
         let (line, column) = source.line_col(span.start);
         let (end_line, end_column) = source.line_col(span.end);
@@ -197,7 +204,13 @@ pub fn diagnostic_json(source: &SourceFile, diagnostic: &Diagnostic) -> Diagnost
                 end_column,
             },
         }
-    });
+    };
+    let expansion = diagnostic.expansion.as_ref().map(to_expansion_json);
+    let expansion_stack = diagnostic
+        .expansion_stack
+        .iter()
+        .map(to_expansion_json)
+        .collect();
     DiagnosticJson {
         severity: diagnostic.severity,
         code: diagnostic.code.clone(),
@@ -210,6 +223,7 @@ pub fn diagnostic_json(source: &SourceFile, diagnostic: &Diagnostic) -> Diagnost
         backend_code: diagnostic.backend_code.clone(),
         fixes: diagnostic.fixes.clone(),
         expansion,
+        expansion_stack,
     }
 }
 
@@ -251,7 +265,15 @@ pub fn render_human(source: &SourceFile, diagnostic: &Diagnostic) -> String {
     if let Some(backend) = &diagnostic.backend_code {
         output.push_str(&format!("   = rust diagnostic: {}\n", backend));
     }
-    if let Some(context) = &diagnostic.expansion {
+    if !diagnostic.expansion_stack.is_empty() {
+        for context in &diagnostic.expansion_stack {
+            let (line, column) = source.line_col(context.invocation_span.start);
+            output.push_str(&format!(
+                "   = in expansion of macro '{}' invoked at {}:{}:{}\n",
+                context.macro_name, source.path, line, column
+            ));
+        }
+    } else if let Some(context) = &diagnostic.expansion {
         let (line, column) = source.line_col(context.invocation_span.start);
         output.push_str(&format!(
             "   = in expansion of macro '{}' invoked at {}:{}:{}\n",

@@ -213,6 +213,10 @@ struct FunctionSig {
 struct VarInfo {
     ty: Type,
     mutable: bool,
+    /// Span of the binding name when introduced by a mutable-eligible `let`
+    /// or `for` header, so immutable-mutation errors can offer a
+    /// behavior-preserving `mut ` insertion fix.
+    decl_name_span: Option<Span>,
     /// Whether a function-typed value is already in boxed storage
     /// representation. Determines where Box::new coercions must be inserted;
     /// irrelevant for non-function types.
@@ -2555,6 +2559,7 @@ impl Checker {
                 VarInfo {
                     ty: param.ty.clone(),
                     mutable: false,
+                    decl_name_span: None,
                     fn_boxed: false,
                     fn_generic_param: None,
                 },
@@ -3378,6 +3383,7 @@ impl Checker {
                 VarInfo {
                     ty: param.ty.clone(),
                     mutable: false,
+                    decl_name_span: None,
                     // defn parameters emit as impl Fn: unboxed, and tracked by
                     // parameter index so storing them adds `+ 'static`.
                     fn_boxed: false,
@@ -3512,13 +3518,28 @@ impl Checker {
     ) -> TypedExpr {
         let before = self.diagnostics.len();
         let result = self.check_expr_dispatch(expression, env, expected);
-        if let Some(provenance) = &expression.provenance {
+        if !expression.provenance.is_empty() {
+            let stack: Vec<crate::diagnostic::ExpansionContext> = expression
+                .provenance
+                .iter()
+                .rev()
+                .map(|provenance| crate::diagnostic::ExpansionContext {
+                    macro_name: provenance.macro_name.clone(),
+                    invocation_span: provenance.invocation_span,
+                })
+                .collect();
             for diagnostic in &mut self.diagnostics[before..] {
-                if diagnostic.expansion.is_none() {
-                    diagnostic.expansion = Some(crate::diagnostic::ExpansionContext {
-                        macro_name: provenance.macro_name.clone(),
-                        invocation_span: provenance.invocation_span,
-                    });
+                if diagnostic.expansion.is_none()
+                    && let Some(innermost) = stack.first()
+                {
+                    diagnostic.expansion = Some(innermost.clone());
+                    diagnostic.expansion_stack = stack.clone();
+                } else if !diagnostic.expansion_stack.is_empty() {
+                    for frame in &stack {
+                        if !diagnostic.expansion_stack.contains(frame) {
+                            diagnostic.expansion_stack.push(frame.clone());
+                        }
+                    }
                 }
             }
         }
@@ -3613,7 +3634,17 @@ impl Checker {
                     "empty list is not a value",
                     Some(expression.span),
                 )
-                .help("use pass for the unit value"),
+                .help("use pass for the unit value")
+                .fix(crate::diagnostic::fix(
+                    "empty-list-to-pass",
+                    "replace empty list with pass",
+                    crate::diagnostic::FixSafety::Mechanical,
+                    vec![crate::diagnostic::TextEdit {
+                        start: expression.span.start,
+                        end: expression.span.end,
+                        replacement: "pass".to_owned(),
+                    }],
+                )),
             );
             return TypedExpr::error(expression.span);
         }
@@ -3871,6 +3902,7 @@ impl Checker {
                 VarInfo {
                     ty: param.ty.clone(),
                     mutable: false,
+                    decl_name_span: None,
                     // closure parameters emit as Box<dyn Fn>: boxed storage
                     // representation, which is what makes closure-typed
                     // closure parameters valid Rust at all.
@@ -4109,6 +4141,7 @@ impl Checker {
                 VarInfo {
                     ty: declared.clone(),
                     mutable,
+                    decl_name_span: Some(parts[offset].span),
                     fn_boxed,
                     fn_generic_param,
                 },
@@ -4375,14 +4408,25 @@ impl Checker {
                 if info.mutable {
                     true
                 } else {
-                    self.diagnostics.push(
-                        Diagnostic::error(
-                            "LST3005",
-                            format!("cannot assign to immutable binding '{}'", name),
-                            Some(target.span),
-                        )
-                        .help("declare it as (mut name Type init) if mutation is intentional"),
-                    );
+                    let mut diagnostic = Diagnostic::error(
+                        "LST3005",
+                        format!("cannot assign to immutable binding '{}'", name),
+                        Some(target.span),
+                    )
+                    .help("declare it as (mut name Type init) if mutation is intentional");
+                    if let Some(decl_span) = info.decl_name_span {
+                        diagnostic = diagnostic.fix(crate::diagnostic::fix(
+                            &format!("add-mut-{}", name),
+                            &format!("mark binding '{}' as mut", name),
+                            crate::diagnostic::FixSafety::BehaviorPreserving,
+                            vec![crate::diagnostic::TextEdit {
+                                start: decl_span.start,
+                                end: decl_span.start,
+                                replacement: "mut ".to_owned(),
+                            }],
+                        ));
+                    }
+                    self.diagnostics.push(diagnostic);
                     false
                 }
             }
@@ -4668,6 +4712,7 @@ impl Checker {
             VarInfo {
                 ty: declared.clone(),
                 mutable,
+                decl_name_span: Some(binding[offset].span),
                 // iterating a vector of closures yields boxed storage values
                 fn_boxed: matches!(declared, Type::Fn { .. }),
                 fn_generic_param: None,
@@ -6922,6 +6967,7 @@ impl Checker {
                 VarInfo {
                     ty: ty.clone(),
                     mutable: false,
+                    decl_name_span: None,
                     // variant fields live in storage representation
                     fn_boxed: matches!(ty, Type::Fn { .. }),
                     fn_generic_param: None,

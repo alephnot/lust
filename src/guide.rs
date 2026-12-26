@@ -183,10 +183,10 @@ pub fn guide_json() -> Value {
             "example": "(defmacro whenever (condition body ...) (quasiquote (if (unquote condition) (do (unquote-splicing body)) pass)))",
             "limitations": [
                 "templates are data substitution, not arbitrary compile-time programs",
-                "macro expansion is currently unhygienic",
-                "provenance is single-slot rather than a full expansion chain"
+                "recursive macros are capped at 128 expansion levels"
             ],
-            "provenance": "expansion keeps natural spans: argument copies point at invocation argument text, user template pieces point at the defmacro body, and prelude template pieces retarget to the invocation; diagnostics carry an expansion field naming the macro and invocation span"
+            "hygiene": "template-introduced let/for/fn/match bindings are alpha-renamed to fresh identifiers before unquote substitution, preventing accidental capture across nested, recursive, and cross-module expansions",
+            "provenance": "expansion keeps natural spans and records a full provenance stack: diagnostics expose expansion (innermost frame) and expansionStack (innermost to outermost) in JSON and one note line per frame in human output"
         },
         "ownership": {
             "model": "Rust ownership, moves, borrowing, lifetimes, and drops are enforced by rustc on generated Rust",
@@ -249,8 +249,6 @@ pub fn guide_json() -> Value {
             "closureStorage": "(defstruct Handler\n  (callback (fn (i64) i64)))\n\n(defn main () unit\n  (println ((field (make Handler (callback (fn ((x i64)) (* x 2)))) callback) 21)))"
         },
         "roadmap": [
-            "full expansion-chain provenance instead of single-slot",
-            "richer generic inference and explicit lifetimes",
             "incremental compilation database and content-addressed definitions",
             "ownership inference above the rustc safety floor",
             "effect/capability annotations for agent-safe automation"

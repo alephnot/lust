@@ -837,20 +837,14 @@ Arity discrimination is what makes recursive variadic macros terminate: the recu
 
 The single-clause form `(defmacro name (params) template)` is exactly the one-clause case of the same machinery. The prelude defines `when`, `unless`, and `cond` with this machinery, plus the type-independent `unwrap` and `expect` Result macros described above.
 
-Expansion keeps **natural spans**: substituted argument copies point at the actual argument text in the invocation, and template skeleton nodes point at the defmacro body. Every expanded node carries provenance recording which macro produced it and where that macro was invoked. Diagnostics surface this as `expansion` in JSON (`macro` plus `invocation` span) and as an `in expansion of macro 'name' invoked at ...` note in human output. Consequences:
+Expansion keeps **natural spans**: substituted argument copies point at the actual argument text in the invocation, and template skeleton nodes point at the defmacro body. Every expanded node carries a **provenance stack** recording the full chain of macros that produced it. Diagnostics expose `expansion` (innermost frame, for compatibility) and `expansionStack` (innermost to outermost) in JSON, and emit one `in expansion of macro 'name' invoked at ...` line per frame in human output.
 
-- errors in arguments point at the argument, errors in user templates point at the template — both with the invocation note
-- because substitution duplicates expressions, exact duplicate diagnostics (same severity, code, message, and span) are collapsed, keeping the first expansion context
-- prelude macros are defined in synthetic source, so their template pieces cannot meaningfully point anywhere; those nodes alone are retargeted to the invocation span. Arguments still keep precise spans
-- rustc diagnostics remapped through the source map recover expansion context post-hoc by exact span match against the expanded program
-- graph-aware rename works inside macro-using code: references in arguments rewrite the invocation, references in templates rewrite the defmacro
+Template macros are **hygienic** over lexical bindings: before `unquote`/`unquote-splicing` substitution, every template-introduced binder (`let`, `for`, `fn`, and `match` pattern bindings) is alpha-renamed to a unique fresh identifier (`__hyg_<id>_<name>`). Caller arguments are never renamed, so nested expansions, recursive macros, and cross-module `pub` macros cannot accidentally capture caller variables or collide with each other (for example, `(let ((err string "ctx")) (expect res err))` works without capturing `err`).
 
 Current limitations:
 
-- expansion is unhygienic
 - templates are data substitution, not arbitrary compile-time programs
-- recursive macros are rejected by a recursion depth limit
-- provenance is single-slot: a node records one expansion context rather than a full chain, and nodes copied through several expansions keep their earliest assigned context
+- recursive macros are rejected by a recursion depth limit (128)
 
 ## Ownership semantics
 

@@ -302,14 +302,57 @@ fn convert_diagnostic(
         if !edits.is_empty() {
             // Backend suggestions are syntactically exact after remapping, but
             // ownership-related repairs such as `.clone()` can have real cost
-            // and semantic implications. They are therefore review-gated even
-            // when rustc labels them MachineApplicable.
-            diagnostic.fixes.push(fix(
-                &format!("rustc-suggestion-{}", index),
-                &child.message,
-                FixSafety::ManualReview,
-                edits,
-            ));
+            // and semantic implications and stay manual-review even when rustc
+            // marks them MachineApplicable. Strictly zero-cost hygiene lints
+            // (prefixing an unused binding with `_`, removing a redundant `mut`)
+            // are behavior-preserving and verified by re-running the compiler.
+            let backend_code = rustc.code.as_ref().map(|code| code.code.as_str());
+            let mut final_edits = edits;
+            let (id, safety) = if severity == Severity::Warning
+                && backend_code == Some("unused_variables")
+                && final_edits.len() == 1
+                && rust
+                    .source_text_for_file(&child.spans[0].file_name, generated_path)
+                    .get(final_edits[0].start..final_edits[0].end)
+                    .is_some_and(|original| final_edits[0].replacement == format!("_{original}"))
+            {
+                (
+                    format!("unused-prefix-{}", index),
+                    FixSafety::BehaviorPreserving,
+                )
+            } else if severity == Severity::Warning
+                && backend_code == Some("unused_mut")
+                && final_edits.len() == 1
+                && final_edits[0].replacement.is_empty()
+                && let Some(original) = rust
+                    .source_text_for_file(&child.spans[0].file_name, generated_path)
+                    .get(final_edits[0].start..final_edits[0].end)
+                && let Some(mut_offset) = original.find("mut")
+                && original[mut_offset..]
+                    .trim_start_matches("mut")
+                    .trim()
+                    .is_empty()
+                && original[..mut_offset]
+                    .trim_start_matches('(')
+                    .trim()
+                    .is_empty()
+            {
+                // Narrow `(mut ` spans to just `mut ` so the opening delimiter
+                // of the Lust binding is preserved.
+                final_edits[0].start += mut_offset;
+                (
+                    format!("remove-unused-mut-{}", index),
+                    FixSafety::BehaviorPreserving,
+                )
+            } else {
+                (
+                    format!("rustc-suggestion-{}", index),
+                    FixSafety::ManualReview,
+                )
+            };
+            diagnostic
+                .fixes
+                .push(fix(&id, &child.message, safety, final_edits));
         }
     }
     if !rustc.children.is_empty() {

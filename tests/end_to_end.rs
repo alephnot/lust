@@ -2629,6 +2629,160 @@ fn user_traits_cross_module_dispatch() {
 }
 
 #[test]
+fn macro_hygiene_prevents_capture_across_nested_and_cross_module_expansions() {
+    let temp = tempfile::tempdir().unwrap();
+    let helpers = temp.path().join("helpers.lust");
+    let main = temp.path().join("main.lust");
+    write(
+        &helpers,
+        r#"(defmacro pub swap-tmp (a b)
+  (quasiquote
+    (let ((tmp i64 (unquote a)))
+      (set! (unquote a) (unquote b))
+      (set! (unquote b) tmp))))
+"#,
+    );
+    write(
+        &main,
+        r#"(mod helpers)
+
+(defmacro with-local-sum (expr)
+  (quasiquote
+    (let ((acc i64 100))
+      (+ acc (unquote expr)))))
+
+(defn main () unit
+  ;; Caller variable `tmp` must not be captured by helpers/swap-tmp.
+  (let ((mut tmp i64 1)
+        (mut other i64 2))
+    (helpers/swap-tmp tmp other)
+    (println tmp)
+    (println other))
+  ;; Nested macro with same binder name `acc` must not capture caller's `acc`.
+  (let ((acc i64 7))
+    (println (with-local-sum (with-local-sum acc))))
+  ;; Prelude `expect` must not capture caller variable `err`.
+  (let ((err string "context")
+        (r (Result i64 string) (Ok 9)))
+    (println (expect r err))))
+"#,
+    );
+    let output = run_lust(&["run", main.to_str().unwrap(), "--json"], temp.path());
+    let json = json_stdout(&output);
+    assert!(output.status.success(), "{json}");
+    assert_eq!(json["stdout"], "2\n1\n207\n9\n");
+}
+
+#[test]
+fn macro_provenance_stack_reports_full_nested_chain() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("stack.lust");
+    write(
+        &source,
+        r#"(defmacro inner (x)
+  (quasiquote (+ (unquote x) "oops")))
+
+(defmacro outer (y)
+  (quasiquote (inner (unquote y))))
+
+(defn main () unit
+  (println (outer 1)))
+"#,
+    );
+    let output = run_lust(&["check", source.to_str().unwrap(), "--json"], temp.path());
+    assert!(!output.status.success());
+    let json = json_stdout(&output);
+    let diag = &json["diagnostics"][0];
+    assert_eq!(diag["expansion"]["macro"], "inner");
+    let stack = diag["expansionStack"].as_array().unwrap();
+    assert_eq!(stack.len(), 2, "{diag}");
+    assert_eq!(stack[0]["macro"], "inner");
+    assert_eq!(stack[1]["macro"], "outer");
+
+    let human = run_lust(&["check", source.to_str().unwrap()], temp.path());
+    let stderr = String::from_utf8_lossy(&human.stderr);
+    assert!(
+        stderr.contains("in expansion of macro 'inner'")
+            && stderr.contains("in expansion of macro 'outer'"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn lust_fix_applies_verified_behavior_preserving_repairs() {
+    let temp = tempfile::tempdir().unwrap();
+
+    // 1. Empty list () -> pass (mechanical).
+    let empty = temp.path().join("empty.lust");
+    write(&empty, "(defn main () unit\n  ())\n");
+    let out = run_lust(&["fix", empty.to_str().unwrap(), "--json"], temp.path());
+    let json = json_stdout(&out);
+    assert!(out.status.success(), "{json}");
+    assert_eq!(json["verificationOk"], true);
+    assert_eq!(
+        std::fs::read_to_string(&empty).unwrap(),
+        "(defn main () unit\n  pass)\n"
+    );
+
+    // 2. Missing mut on immutable let binding (behavior-preserving).
+    let missing_mut = temp.path().join("missing_mut.lust");
+    write(
+        &missing_mut,
+        "(defn main () unit\n  (let ((x i64 1))\n    (set! x 2)\n    (println x)))\n",
+    );
+    let out = run_lust(
+        &["fix", missing_mut.to_str().unwrap(), "--json"],
+        temp.path(),
+    );
+    let json = json_stdout(&out);
+    assert!(out.status.success(), "{json}");
+    assert_eq!(json["verificationOk"], true);
+    assert_eq!(
+        std::fs::read_to_string(&missing_mut).unwrap(),
+        "(defn main () unit\n  (let ((mut x i64 1))\n    (set! x 2)\n    (println x)))\n"
+    );
+
+    // 3. Unused variable prefix with `_` (behavior-preserving).
+    let unused_var = temp.path().join("unused_var.lust");
+    write(
+        &unused_var,
+        "(defn main () unit\n  (let ((unused-x i64 1))\n    pass))\n",
+    );
+    let out = run_lust(
+        &["fix", unused_var.to_str().unwrap(), "--json"],
+        temp.path(),
+    );
+    let json = json_stdout(&out);
+    assert!(out.status.success(), "{json}");
+    assert_eq!(json["verificationOk"], true);
+    assert!(json["diagnostics"].as_array().unwrap().is_empty(), "{json}");
+    assert!(
+        std::fs::read_to_string(&unused_var)
+            .unwrap()
+            .contains("_unused-x")
+    );
+
+    // 4. Redundant `mut` removal preserving opening paren (behavior-preserving).
+    let unused_mut = temp.path().join("unused_mut.lust");
+    write(
+        &unused_mut,
+        "(defn main () unit\n  (let ((mut x i64 1))\n    (println x)))\n",
+    );
+    let out = run_lust(
+        &["fix", unused_mut.to_str().unwrap(), "--json"],
+        temp.path(),
+    );
+    let json = json_stdout(&out);
+    assert!(out.status.success(), "{json}");
+    assert_eq!(json["verificationOk"], true);
+    assert!(json["diagnostics"].as_array().unwrap().is_empty(), "{json}");
+    assert_eq!(
+        std::fs::read_to_string(&unused_mut).unwrap(),
+        "(defn main () unit\n  (let ((x i64 1))\n    (println x)))\n"
+    );
+}
+
+#[test]
 fn explicit_lifetimes_unblock_borrowed_structs_enums_and_validate_scopes() {
     let temp = tempfile::tempdir().unwrap();
     let views_mod = temp.path().join("views.lust");
@@ -2754,8 +2908,7 @@ fn explicit_lifetimes_unblock_borrowed_structs_enums_and_validate_scopes() {
 (defstruct (Dup 'a 'a) (r (ref 'a i64)))
 (defstruct (NeedsLt 'a) (s (str 'a)))
 (defn use-bare ((v NeedsLt)) unit pass)
-(defn main () unit
-  (let ((c char 'ab')) pass))
+(defn main () unit pass)
 "#,
     );
     let output = run_lust(&["check", bad.to_str().unwrap(), "--json"], temp.path());
@@ -2780,7 +2933,26 @@ fn explicit_lifetimes_unblock_borrowed_structs_enums_and_validate_scopes() {
     );
     assert!(has("LST2020", "duplicate lifetime parameter"), "{diags:?}");
     assert!(has("LST2046", "requires 1 lifetime argument"), "{diags:?}");
-    assert!(has("LST1009", "invalid character literal"), "{diags:?}");
+
+    let bad_char = temp.path().join("bad_char.lust");
+    write(
+        &bad_char,
+        "(defn main () unit\n  (let ((c char 'ab')) pass))\n",
+    );
+    let output = run_lust(
+        &["check", bad_char.to_str().unwrap(), "--json"],
+        temp.path(),
+    );
+    assert!(!output.status.success());
+    let json = json_stdout(&output);
+    assert!(
+        json["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["code"] == "LST1009"),
+        "{json}"
+    );
 }
 
 #[test]
