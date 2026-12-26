@@ -4801,6 +4801,9 @@ impl Checker {
             | "pmap-remove" | "pmap-get" | "pmap-contains?" | "pmap-len" | "pmap-keys"
             | "pmap-entries" | "pset" | "pset-insert" | "pset-remove" | "pset-contains?"
             | "pset-len" | "pset-to-vec" => self.check_persistent(expression, head, args, env),
+            "prop-check" | "prop-int" | "prop-bool" | "prop-string" => {
+                self.check_prop(expression, head, args, env)
+            }
             _ => {
                 // Local letrec functions and callable local variables shadow
                 // the top-level function namespace in callee position: lexical
@@ -5653,6 +5656,174 @@ impl Checker {
             },
             ty,
             span: full_span,
+        }
+    }
+
+    fn check_prop(
+        &mut self,
+        expression: &Expr,
+        head: &str,
+        args: &[Expr],
+        env: &mut Env,
+    ) -> TypedExpr {
+        use crate::typed::PropOp;
+        let check_arity = |this: &mut Self, expected: usize| -> bool {
+            if args.len() != expected {
+                this.arity_error(expression, head, expected, args.len());
+                false
+            } else {
+                true
+            }
+        };
+        let is_str_like = |ty: &Type| {
+            let s = ty.strip_lifetimes();
+            matches!(s, Type::Str | Type::String | Type::Error)
+                || matches!(&s, Type::Ref { inner, .. } if matches!(inner.as_ref(), Type::Str | Type::String))
+        };
+        let is_int = |ty: &Type| {
+            let s = ty.strip_lifetimes();
+            s.is_integer() || matches!(s, Type::InferInt | Type::Error)
+        };
+        let (op, typed_args, ty) = match head {
+            "prop-check" => {
+                if !check_arity(self, 3) {
+                    return TypedExpr::error(expression.span);
+                }
+                let name = self.check_expr(&args[0], env, Some(&Type::Str));
+                if !is_str_like(&name.ty) {
+                    self.diagnostics.push(
+                        Diagnostic::error(
+                            "LST3004",
+                            format!("prop-check name expects str or string, found {}", name.ty),
+                            Some(args[0].span),
+                        )
+                        .expected("str")
+                        .actual(name.ty.to_string()),
+                    );
+                }
+                let mut trials = self.check_expr(&args[1], env, Some(&Type::U64));
+                if !is_int(&trials.ty) {
+                    self.diagnostics.push(
+                        Diagnostic::error(
+                            "LST3004",
+                            format!("prop-check trials expects an integer, found {}", trials.ty),
+                            Some(args[1].span),
+                        )
+                        .expected("integer")
+                        .actual(trials.ty.to_string()),
+                    );
+                }
+                default_inference(&mut trials);
+                let pred_ty = Type::Fn {
+                    params: vec![Type::U64],
+                    ret: Box::new(Type::Bool),
+                };
+                let pred = self.check_expr(&args[2], env, Some(&pred_ty));
+                unify_or_report(
+                    &mut self.diagnostics,
+                    &pred.ty,
+                    &pred_ty,
+                    args[2].span,
+                    "prop-check predicate",
+                );
+                (PropOp::Check, vec![name, trials, pred], Type::Unit)
+            }
+            "prop-int" => {
+                if !check_arity(self, 3) {
+                    return TypedExpr::error(expression.span);
+                }
+                let mut seed = self.check_expr(&args[0], env, Some(&Type::U64));
+                unify_or_report(
+                    &mut self.diagnostics,
+                    &seed.ty,
+                    &Type::U64,
+                    args[0].span,
+                    "prop-int seed",
+                );
+                force_type(&mut seed, &Type::U64);
+                default_inference(&mut seed);
+                let mut lo = self.check_expr(&args[1], env, Some(&Type::I64));
+                let mut hi = self.check_expr(&args[2], env, Some(&Type::I64));
+                if !is_int(&lo.ty) {
+                    self.diagnostics.push(
+                        Diagnostic::error(
+                            "LST3004",
+                            format!("prop-int lo expects an integer, found {}", lo.ty),
+                            Some(args[1].span),
+                        )
+                        .expected("i64"),
+                    );
+                }
+                if !is_int(&hi.ty) {
+                    self.diagnostics.push(
+                        Diagnostic::error(
+                            "LST3004",
+                            format!("prop-int hi expects an integer, found {}", hi.ty),
+                            Some(args[2].span),
+                        )
+                        .expected("i64"),
+                    );
+                }
+                default_inference(&mut lo);
+                default_inference(&mut hi);
+                (PropOp::Int, vec![seed, lo, hi], Type::I64)
+            }
+            "prop-bool" => {
+                if !check_arity(self, 1) {
+                    return TypedExpr::error(expression.span);
+                }
+                let mut seed = self.check_expr(&args[0], env, Some(&Type::U64));
+                unify_or_report(
+                    &mut self.diagnostics,
+                    &seed.ty,
+                    &Type::U64,
+                    args[0].span,
+                    "prop-bool seed",
+                );
+                force_type(&mut seed, &Type::U64);
+                default_inference(&mut seed);
+                (PropOp::Bool, vec![seed], Type::Bool)
+            }
+            "prop-string" => {
+                if !check_arity(self, 2) {
+                    return TypedExpr::error(expression.span);
+                }
+                let mut seed = self.check_expr(&args[0], env, Some(&Type::U64));
+                unify_or_report(
+                    &mut self.diagnostics,
+                    &seed.ty,
+                    &Type::U64,
+                    args[0].span,
+                    "prop-string seed",
+                );
+                force_type(&mut seed, &Type::U64);
+                default_inference(&mut seed);
+                let mut max_len = self.check_expr(&args[1], env, Some(&Type::Usize));
+                if !is_int(&max_len.ty) {
+                    self.diagnostics.push(
+                        Diagnostic::error(
+                            "LST3004",
+                            format!(
+                                "prop-string max-len expects an integer, found {}",
+                                max_len.ty
+                            ),
+                            Some(args[1].span),
+                        )
+                        .expected("integer"),
+                    );
+                }
+                default_inference(&mut max_len);
+                (PropOp::String, vec![seed, max_len], Type::String)
+            }
+            _ => unreachable!(),
+        };
+        TypedExpr {
+            kind: TypedExprKind::Prop {
+                op,
+                args: typed_args,
+            },
+            ty,
+            span: expression.span,
         }
     }
 
@@ -15460,7 +15631,8 @@ fn default_inference(expression: &mut TypedExpr) {
         | TypedExprKind::Continue => {}
         TypedExprKind::NumericTower { args, .. }
         | TypedExprKind::SExprOp { args, .. }
-        | TypedExprKind::Persistent { args, .. } => {
+        | TypedExprKind::Persistent { args, .. }
+        | TypedExprKind::Prop { args, .. } => {
             for arg in args {
                 default_inference(arg);
             }
@@ -15803,7 +15975,8 @@ fn walk_expr_captures(expr: &TypedExpr, local_scope: &HashSet<String>, ctx: &mut
         | TypedExprKind::FnValue { .. } => {}
         TypedExprKind::NumericTower { args, .. }
         | TypedExprKind::SExprOp { args, .. }
-        | TypedExprKind::Persistent { args, .. } => {
+        | TypedExprKind::Persistent { args, .. }
+        | TypedExprKind::Prop { args, .. } => {
             for arg in args {
                 walk_expr_captures(arg, local_scope, ctx);
             }
@@ -16129,7 +16302,8 @@ fn collect_expr_type_and_lifetime_refs(
         }
         TypedExprKind::NumericTower { args, .. }
         | TypedExprKind::SExprOp { args, .. }
-        | TypedExprKind::Persistent { args, .. } => {
+        | TypedExprKind::Persistent { args, .. }
+        | TypedExprKind::Prop { args, .. } => {
             for arg in args {
                 collect_expr_type_and_lifetime_refs(arg, type_params, lifetimes);
             }

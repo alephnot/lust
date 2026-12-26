@@ -1,8 +1,8 @@
-use super::driver::compile_file;
 use super::output::{exit_for, io_diagnostic};
 use lust::backend::rustc_check_or_build_with_externs;
 use lust::codegen::emit_test_runner_rust;
 use lust::diagnostic::{Diagnostic, SCHEMA_VERSION, Severity};
+use lust::pipeline::compile_project_path_with_overlay;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::fs;
@@ -31,7 +31,7 @@ fn discover_test_files(target: &Path, out: &mut Vec<PathBuf>) -> std::io::Result
             discover_test_files(&path, out)?;
         } else if path.extension().and_then(|ext| ext.to_str()) == Some("lust")
             && let Ok(text) = fs::read_to_string(&path)
-            && text.contains("(deftest")
+            && (text.contains("(deftest") || text.contains("```lust"))
         {
             out.push(path);
         }
@@ -39,7 +39,99 @@ fn discover_test_files(target: &Path, out: &mut Vec<PathBuf>) -> std::io::Result
     Ok(())
 }
 
-pub fn test_command(target: &Path, filter: Option<&str>, json_output: bool) -> ExitCode {
+fn sanitize_test_slug(raw: &str) -> String {
+    let mut out = String::new();
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+        } else if !out.ends_with('-') {
+            out.push('-');
+        }
+    }
+    let trimmed = out.trim_matches('-');
+    if trimmed.is_empty() {
+        "doctest".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+fn extract_doc_tests(text: &str) -> String {
+    let lines: Vec<&str> = text.lines().collect();
+    let mut generated = String::new();
+    let mut i = 0usize;
+    while i < lines.len() {
+        let trimmed = lines[i].trim_start();
+        let comment = trimmed
+            .strip_prefix(";;")
+            .or_else(|| trimmed.strip_prefix(';'));
+        let Some(body_head) = comment else {
+            i += 1;
+            continue;
+        };
+        if body_head.trim() != "```lust" {
+            i += 1;
+            continue;
+        }
+        let start_line = i + 1;
+        i += 1;
+        let mut snippet = Vec::new();
+        let mut closed = false;
+        while i < lines.len() {
+            let t = lines[i].trim_start();
+            let Some(c) = t.strip_prefix(";;").or_else(|| t.strip_prefix(';')) else {
+                break;
+            };
+            if c.trim() == "```" {
+                closed = true;
+                i += 1;
+                break;
+            }
+            snippet.push(c.strip_prefix(' ').unwrap_or(c));
+            i += 1;
+        }
+        if !closed || snippet.iter().all(|s| s.trim().is_empty()) {
+            continue;
+        }
+        let mut label = "doctest".to_owned();
+        let mut peek = i;
+        while peek < lines.len() {
+            let pt = lines[peek].trim();
+            if pt.is_empty() || pt.starts_with(';') {
+                peek += 1;
+                continue;
+            }
+            if let Some(after) = pt.strip_prefix('(') {
+                let tokens: Vec<&str> = after.split_whitespace().collect();
+                if tokens.len() >= 2 {
+                    let raw = if tokens[1] == "pub" && tokens.len() >= 3 {
+                        tokens[2]
+                    } else {
+                        tokens[1]
+                    };
+                    label = sanitize_test_slug(raw.trim_matches(|c| c == '(' || c == ')'));
+                }
+            }
+            break;
+        }
+        generated.push_str(&format!("\n(deftest doc-{}-line-{}\n", label, start_line));
+        for s in snippet {
+            generated.push_str("  ");
+            generated.push_str(s);
+            generated.push('\n');
+        }
+        generated.push_str(")\n");
+    }
+    generated
+}
+
+pub fn test_command(
+    target: &Path,
+    filter: Option<&str>,
+    seed: Option<u64>,
+    no_doc: bool,
+    json_output: bool,
+) -> ExitCode {
     let start = Instant::now();
     let mut files = Vec::new();
     let mut diagnostics: Vec<Diagnostic> = Vec::new();
@@ -64,7 +156,22 @@ pub fn test_command(target: &Path, filter: Option<&str>, json_output: bool) -> E
     }
 
     for file in &files {
-        let mut result = compile_file(file);
+        let doc_suffix = if no_doc {
+            String::new()
+        } else {
+            fs::read_to_string(file)
+                .map(|t| extract_doc_tests(&t))
+                .unwrap_or_default()
+        };
+        let augmented;
+        let overlay = if doc_suffix.is_empty() {
+            None
+        } else {
+            let base = fs::read_to_string(file).unwrap_or_default();
+            augmented = format!("{}\n{}", base, doc_suffix);
+            Some((file.as_path(), augmented.as_str()))
+        };
+        let mut result = compile_project_path_with_overlay(file, overlay);
         if result.has_errors() {
             for diag in &result.diagnostics {
                 let diag_file = diag
@@ -176,11 +283,15 @@ pub fn test_command(target: &Path, filter: Option<&str>, json_output: bool) -> E
             }
             continue;
         }
-        let run_out = Command::new(&binary)
+        let mut run_cmd = Command::new(&binary);
+        run_cmd
             .env("LUST_TEST_RESULTS", &results_file)
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .output();
+            .stderr(Stdio::piped());
+        if let Some(seed_val) = seed {
+            run_cmd.env("LUST_PROP_SEED", seed_val.to_string());
+        }
+        let run_out = run_cmd.output();
         match run_out {
             Ok(_) => {
                 let raw = fs::read_to_string(&results_file).unwrap_or_default();

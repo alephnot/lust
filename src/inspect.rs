@@ -788,7 +788,8 @@ fn inspect_expr(
         }),
         TypedExprKind::NumericTower { args, .. }
         | TypedExprKind::SExprOp { args, .. }
-        | TypedExprKind::Persistent { args, .. } => {
+        | TypedExprKind::Persistent { args, .. }
+        | TypedExprKind::Prop { args, .. } => {
             for arg in args {
                 inspect_expr(arg, owner, file, scopes, inspection);
             }

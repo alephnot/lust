@@ -12051,3 +12051,117 @@ fn persistent_collections_plist_pmap_hamt_and_pset() {
         "LST4006",
     );
 }
+
+#[test]
+fn property_based_tests_and_doctest_extraction() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().join("prop_suite");
+    std::fs::create_dir_all(&dir).unwrap();
+    let lib = dir.join("math_doc.lust");
+    write(
+        &lib,
+        r#";; Doubles an integer.
+;; ```lust
+;; (assert (= (double 21) 42))
+;; ```
+(defn pub double ((x i64)) i64
+  (* x 2))
+
+;; Re-exports addition property.
+;; ```lust
+;; (prop-check "add-commutes" 100
+;;   (fn ((s u64))
+;;     (let ((a i64 (prop-int s -1000 1000))
+;;           (b i64 (prop-int (+ s 1) -1000 1000))
+;;           (flag bool (prop-bool s))
+;;           (txt string (prop-string s 12)))
+;;       (and (= (+ a b) (+ b a))
+;;            (and (or flag (not flag))
+;;                 (<= (len txt) 12))))))
+;; ```
+(deftest double-zero
+  (assert (= (double 0) 0)))
+"#,
+    );
+
+    // Directory discovery finds math_doc.lust, runs explicit deftest + both doc-tests
+    let ok_out = run_lust(
+        &["test", dir.to_str().unwrap(), "--seed", "42", "--json"],
+        &dir,
+    );
+    assert!(
+        ok_out.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&ok_out.stdout),
+        String::from_utf8_lossy(&ok_out.stderr)
+    );
+    let ok_json = json_stdout(&ok_out);
+    assert_eq!(ok_json["ok"], true, "{ok_json}");
+    assert_eq!(ok_json["passed"], 3, "{ok_json}");
+    assert_eq!(ok_json["failed"], 0, "{ok_json}");
+
+    // --no-doc skips fenced ```lust doc-tests and runs only the explicit deftest
+    let no_doc = run_lust(&["test", lib.to_str().unwrap(), "--no-doc", "--json"], &dir);
+    assert!(no_doc.status.success());
+    let nd_json = json_stdout(&no_doc);
+    assert_eq!(nd_json["passed"], 1, "{nd_json}");
+
+    // Reproducible property failure reports identical trial + seed across runs
+    let fail_file = temp.path().join("prop_fail.lust");
+    write(
+        &fail_file,
+        r#"(deftest always-lt-50
+  (prop-check "lt-50" 200
+    (fn ((s u64)) (< (prop-int s 0 100) 50))))
+"#,
+    );
+    let f1 = run_lust(
+        &[
+            "test",
+            fail_file.to_str().unwrap(),
+            "--seed",
+            "12345",
+            "--json",
+        ],
+        temp.path(),
+    );
+    let f2 = run_lust(
+        &[
+            "test",
+            fail_file.to_str().unwrap(),
+            "--seed",
+            "12345",
+            "--json",
+        ],
+        temp.path(),
+    );
+    assert!(!f1.status.success());
+    assert!(!f2.status.success());
+    let e1 = json_stdout(&f1)["tests"][0]["error"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let e2 = json_stdout(&f2)["tests"][0]["error"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(e1, e2, "counterexample must be reproducible with --seed");
+    assert!(e1.contains("lt-50") && e1.contains("base=12345"), "{e1}");
+
+    // Zero bloat: plain programs emit no SplitMix64 helpers
+    let plain = temp.path().join("plain_prop.lust");
+    write(&plain, "(defn main () unit (println \"hi\"))\n");
+    let emitted = run_lust(&["emit", plain.to_str().unwrap()], temp.path());
+    assert!(emitted.status.success());
+    assert!(!String::from_utf8_lossy(&emitted.stdout).contains("__lust_splitmix64"));
+
+    // Macro shadowing reserved prop-check fails with LST4006
+    let shadow = temp.path().join("shadow_prop.lust");
+    write(
+        &shadow,
+        "(defmacro prop-check (a b c) (quasiquote (unquote a))) (defn main () unit pass)\n",
+    );
+    let sh_out = run_lust(&["check", shadow.to_str().unwrap(), "--json"], temp.path());
+    assert!(!sh_out.status.success());
+    assert_eq!(json_stdout(&sh_out)["diagnostics"][0]["code"], "LST4006");
+}

@@ -124,7 +124,7 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// Discover and execute (deftest ...) test suites
+    /// Discover and execute (deftest ...) and fenced ```lust doc-test suites
     Test {
         /// File or directory to test (defaults to current directory)
         #[arg(default_value = ".")]
@@ -132,6 +132,12 @@ enum Commands {
         /// Only execute tests whose names contain this substring
         #[arg(long)]
         filter: Option<String>,
+        /// Deterministic base seed for property-based test helpers (LUST_PROP_SEED)
+        #[arg(long)]
+        seed: Option<u64>,
+        /// Skip fenced ```lust doc-tests extracted from comments
+        #[arg(long)]
+        no_doc: bool,
         #[arg(long)]
         json: bool,
     },
@@ -220,9 +226,13 @@ fn main() -> ExitCode {
             json,
         ),
         Commands::Repl { load, json } => cli::repl::repl_command(load.as_deref(), json),
-        Commands::Test { path, filter, json } => {
-            cli::test::test_command(&path, filter.as_deref(), json)
-        }
+        Commands::Test {
+            path,
+            filter,
+            seed,
+            no_doc,
+            json,
+        } => cli::test::test_command(&path, filter.as_deref(), seed, no_doc, json),
         Commands::Cache {
             action,
             bundle,

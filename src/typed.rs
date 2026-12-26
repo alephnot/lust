@@ -552,6 +552,14 @@ pub enum SExprOp {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PropOp {
+    Check,
+    Int,
+    Bool,
+    String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PersistentOp {
     PListNew,
     PListCons,
@@ -682,6 +690,11 @@ pub enum TypedExprKind {
     /// Opt-in numeric tower operations (`bigint`, `rational`, `complex`).
     NumericTower {
         op: NumericTowerOp,
+        args: Vec<TypedExpr>,
+    },
+    /// Deterministic SplitMix64 property-based test helpers.
+    Prop {
+        op: PropOp,
         args: Vec<TypedExpr>,
     },
     /// Persistent immutable collection operations (`plist`, `pmap`, `pset`).

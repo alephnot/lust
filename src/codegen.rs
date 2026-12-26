@@ -467,6 +467,59 @@ fn scan_program_tower_usage(program: &CheckedProgram) -> (bool, bool, bool, bool
     (big, rat, cx, sx, plist, pmap)
 }
 
+const LUST_PROP_RUNTIME: &str = r#"#[allow(dead_code)]
+fn __lust_splitmix64(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}
+
+#[allow(dead_code)]
+fn __lust_prop_check<F: Fn(u64) -> bool>(name: &str, trials: u64, predicate: F) {
+    let base_seed = std::env::var("LUST_PROP_SEED")
+        .ok()
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(0x9e37_79b9_7f4a_7c15);
+    let mut state = base_seed;
+    for trial in 0..trials {
+        state = __lust_splitmix64(state);
+        if !predicate(state) {
+            panic!("property '{}' failed at trial {} (seed={}, base={})", name, trial, state, base_seed);
+        }
+    }
+}
+
+#[allow(dead_code)]
+fn __lust_prop_int(seed: u64, lo: i64, hi: i64) -> i64 {
+    if lo > hi {
+        panic!("prop-int: lower bound {} exceeds upper bound {}", lo, hi);
+    }
+    let span = (hi as i128 - lo as i128) as u128 + 1;
+    let mixed = __lust_splitmix64(seed) as u128;
+    let offset = if span == 0 { 0 } else { mixed % span };
+    (lo as i128 + offset as i128) as i64
+}
+
+#[allow(dead_code)]
+fn __lust_prop_bool(seed: u64) -> bool {
+    (__lust_splitmix64(seed) >> 63) != 0
+}
+
+#[allow(dead_code)]
+fn __lust_prop_string(seed: u64, max_len: usize) -> String {
+    const ALPHABET: &[u8] = b"abcdefghijklmnopqrstuvwxyz0123456789";
+    let mut state = __lust_splitmix64(seed);
+    let len = if max_len == 0 { 0 } else { (state as usize) % (max_len + 1) };
+    let mut out = String::with_capacity(len);
+    for _ in 0..len {
+        state = __lust_splitmix64(state);
+        out.push(ALPHABET[(state as usize) % ALPHABET.len()] as char);
+    }
+    out
+}
+"#;
+
 const LUST_PLIST_RUNTIME: &str = r#"#[allow(dead_code)]
 #[derive(Clone, Debug)]
 pub(crate) struct LustPList<T> {
@@ -1849,6 +1902,7 @@ fn emit_rust_internal(
         slice_helper_used: false,
         index_of_helper_used: false,
         wind_guard_helper_used: false,
+        prop_helper_used: false,
         bigint_helper_used: false,
         rational_helper_used: false,
         complex_helper_used: false,
@@ -2205,6 +2259,9 @@ fn emit_rust_internal(
         emitter.writeln(
             "#[allow(dead_code)]\nstruct __LustWindGuard<F: FnOnce()>(Option<F>);\n#[allow(dead_code)]\nimpl<F: FnOnce()> Drop for __LustWindGuard<F> {\n    fn drop(&mut self) {\n        if let Some(after) = self.0.take() {\n            after();\n        }\n    }\n}\n",
         );
+    }
+    if emitter.prop_helper_used {
+        emitter.writeln(LUST_PROP_RUNTIME);
     }
     let (sig_big, sig_rat, sig_cx, sig_sx, sig_plist, sig_pmap) = scan_program_tower_usage(program);
     let need_rat = emitter.rational_helper_used || sig_rat;
@@ -3746,6 +3803,7 @@ struct Emitter {
     slice_helper_used: bool,
     index_of_helper_used: bool,
     wind_guard_helper_used: bool,
+    prop_helper_used: bool,
     bigint_helper_used: bool,
     rational_helper_used: bool,
     complex_helper_used: bool,
@@ -4272,6 +4330,7 @@ impl Emitter {
             TypedExprKind::SExprQuote(tmpl) => self.emit_sexpr_template(tmpl),
             TypedExprKind::SExprOp { op, args } => self.emit_sexpr_op(*op, args),
             TypedExprKind::Persistent { op, args } => self.emit_persistent(*op, args),
+            TypedExprKind::Prop { op, args } => self.emit_prop(*op, args),
             TypedExprKind::DynamicWind {
                 before,
                 thunk,
@@ -5325,6 +5384,61 @@ impl Emitter {
             fresh
         } else {
             rust_value_ident(name)
+        }
+    }
+
+    fn emit_prop(&mut self, op: crate::typed::PropOp, args: &[TypedExpr]) {
+        use crate::typed::PropOp as P;
+        self.prop_helper_used = true;
+        let emit_str_ref = |this: &mut Self, expr: &TypedExpr| {
+            let s = expr.ty.strip_lifetimes();
+            if matches!(s, crate::types::Type::Str) {
+                this.emit_expr(expr);
+            } else if let crate::types::Type::Ref { inner, .. } = &s
+                && matches!(inner.as_ref(), crate::types::Type::Str)
+            {
+                this.write("(*");
+                this.emit_expr(expr);
+                this.write(")");
+            } else if matches!(s, crate::types::Type::Ref { .. }) {
+                this.emit_expr(expr);
+                this.write(".as_str()");
+            } else {
+                this.write("&");
+                this.emit_expr(expr);
+            }
+        };
+        match op {
+            P::Check => {
+                self.write("crate::__lust_prop_check(");
+                emit_str_ref(self, &args[0]);
+                self.write(", (");
+                self.emit_expr(&args[1]);
+                self.write(") as u64, ");
+                self.emit_expr(&args[2]);
+                self.write(")");
+            }
+            P::Int => {
+                self.write("crate::__lust_prop_int(");
+                self.emit_expr(&args[0]);
+                self.write(", (");
+                self.emit_expr(&args[1]);
+                self.write(") as i64, (");
+                self.emit_expr(&args[2]);
+                self.write(") as i64)");
+            }
+            P::Bool => {
+                self.write("crate::__lust_prop_bool(");
+                self.emit_expr(&args[0]);
+                self.write(")");
+            }
+            P::String => {
+                self.write("crate::__lust_prop_string(");
+                self.emit_expr(&args[0]);
+                self.write(", (");
+                self.emit_expr(&args[1]);
+                self.write(") as usize)");
+            }
         }
     }
 
