@@ -10400,3 +10400,98 @@ fn optional_default_and_rest_params_work_across_modules_generics_and_fn_values()
             .success()
     );
 }
+
+#[test]
+fn cache_cli_reports_prunes_and_clears_only_cache_artifacts() {
+    let temp = tempfile::tempdir().unwrap();
+    let cache_dir = temp.path().join("cache");
+    std::fs::create_dir_all(&cache_dir).unwrap();
+    // Seed 3 .ok files with distinct timestamps, 1 .bin stamp, 1 .tmp file, and 1 unrelated file
+    write(
+        &cache_dir.join("a.ok"),
+        r#"{"success":true,"diagnostics":[]}"#,
+    );
+    std::thread::sleep(std::time::Duration::from_millis(15));
+    write(
+        &cache_dir.join("b.ok"),
+        r#"{"success":true,"diagnostics":[]}"#,
+    );
+    std::thread::sleep(std::time::Duration::from_millis(15));
+    write(
+        &cache_dir.join("c.ok"),
+        r#"{"success":true,"diagnostics":[]}"#,
+    );
+    std::thread::sleep(std::time::Duration::from_millis(15));
+    write(&cache_dir.join("d.bin"), "deadbeef\n");
+    write(&cache_dir.join(".tmp.123.d.bin"), "partial");
+    write(&cache_dir.join("keep.txt"), "do-not-delete");
+
+    let dir_str = cache_dir.to_str().unwrap();
+    let status = json_stdout(&run_lust(
+        &["cache", "status", "--dir", dir_str, "--json"],
+        temp.path(),
+    ));
+    assert_eq!(status["ok"], true, "{status}");
+    assert_eq!(status["command"], "cache");
+    assert_eq!(status["action"], "status");
+    assert_eq!(status["entryCount"], 4, "{status}");
+    assert_eq!(status["okCount"], 3);
+    assert_eq!(status["binCount"], 1);
+    assert!(status["totalBytes"].as_u64().unwrap() > 0);
+    assert_eq!(status["maxEntries"], 256);
+
+    let pruned = json_stdout(&run_lust(
+        &[
+            "cache",
+            "prune",
+            "--dir",
+            dir_str,
+            "--max-entries",
+            "2",
+            "--json",
+        ],
+        temp.path(),
+    ));
+    assert_eq!(pruned["ok"], true, "{pruned}");
+    assert_eq!(pruned["removed"], 2, "{pruned}");
+    assert_eq!(pruned["remaining"], 2, "{pruned}");
+    assert!(!cache_dir.join("a.ok").exists());
+    assert!(!cache_dir.join("b.ok").exists());
+    assert!(cache_dir.join("c.ok").exists());
+    assert!(cache_dir.join("d.bin").exists());
+    assert!(cache_dir.join("keep.txt").exists());
+
+    let cleared = json_stdout(&run_lust(
+        &["cache", "clear", "--dir", dir_str, "--json"],
+        temp.path(),
+    ));
+    assert_eq!(cleared["ok"], true, "{cleared}");
+    assert_eq!(cleared["removed"], 3, "{cleared}"); // c.ok, d.bin, .tmp.123.d.bin
+    assert_eq!(cleared["remaining"], 0, "{cleared}");
+    assert_eq!(cleared["totalBytes"], 0);
+    assert!(cache_dir.join("keep.txt").exists());
+
+    // Human output defaults to status
+    let human = run_lust(&["cache", "--dir", dir_str], temp.path());
+    assert!(human.status.success());
+    let human_stdout = String::from_utf8_lossy(&human.stdout);
+    assert!(human_stdout.contains("0 entries"), "{human_stdout}");
+
+    // Unknown action fails with structured error
+    let bad = run_lust(&["cache", "bogus", "--dir", dir_str, "--json"], temp.path());
+    assert!(!bad.status.success());
+    let bad_json = json_stdout(&bad);
+    assert_eq!(bad_json["ok"], false);
+    assert_eq!(bad_json["diagnostics"][0]["code"], "LST6020");
+
+    // Honors LUST_CACHE_DIR env var when --dir is omitted
+    let env_out = Command::new(env!("CARGO_BIN_EXE_lust"))
+        .current_dir(temp.path())
+        .env("LUST_CACHE_DIR", dir_str)
+        .args(["cache", "status", "--json"])
+        .output()
+        .unwrap();
+    assert!(env_out.status.success());
+    let env_json = json_stdout(&env_out);
+    assert_eq!(env_json["cacheDir"], dir_str);
+}

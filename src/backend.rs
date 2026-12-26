@@ -53,7 +53,91 @@ fn file_sha256(path: &Path) -> Option<String> {
     )
 }
 
-const MAX_CACHE_ENTRIES: usize = 256;
+pub const MAX_CACHE_ENTRIES: usize = 256;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CacheStats {
+    pub cache_dir: std::path::PathBuf,
+    pub entry_count: usize,
+    pub ok_count: usize,
+    pub bin_count: usize,
+    pub total_bytes: u64,
+    pub max_entries: usize,
+}
+
+pub fn resolve_cache_dir(dir_override: Option<&Path>) -> std::path::PathBuf {
+    if let Some(dir) = dir_override {
+        return dir.to_path_buf();
+    }
+    if let Ok(dir) = std::env::var("LUST_CACHE_DIR")
+        && !dir.is_empty()
+    {
+        std::path::PathBuf::from(dir)
+    } else {
+        std::path::PathBuf::from("target/lust/.lust-cache")
+    }
+}
+
+fn is_cache_artifact_name(name: &str) -> bool {
+    !name.starts_with(".tmp.") && (name.ends_with(".ok") || name.ends_with(".bin"))
+}
+
+pub fn cache_stats(cache_dir: &Path) -> CacheStats {
+    let mut stats = CacheStats {
+        cache_dir: cache_dir.to_path_buf(),
+        entry_count: 0,
+        ok_count: 0,
+        bin_count: 0,
+        total_bytes: 0,
+        max_entries: MAX_CACHE_ENTRIES,
+    };
+    let Ok(read_dir) = std::fs::read_dir(cache_dir) else {
+        return stats;
+    };
+    for entry in read_dir.flatten() {
+        let path = entry.path();
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if !is_cache_artifact_name(name) {
+            continue;
+        }
+        stats.entry_count += 1;
+        if name.ends_with(".ok") {
+            stats.ok_count += 1;
+        } else if name.ends_with(".bin") {
+            stats.bin_count += 1;
+        }
+        if let Ok(meta) = entry.metadata() {
+            stats.total_bytes += meta.len();
+        }
+    }
+    stats
+}
+
+pub fn prune_cache_dir(cache_dir: &Path, max_entries: usize) -> (usize, CacheStats) {
+    let before = cache_stats(cache_dir).entry_count;
+    prune_cache(cache_dir, max_entries);
+    let after = cache_stats(cache_dir);
+    (before.saturating_sub(after.entry_count), after)
+}
+
+pub fn clear_cache_dir(cache_dir: &Path) -> std::io::Result<(usize, CacheStats)> {
+    let mut removed = 0usize;
+    if cache_dir.exists() {
+        for entry in std::fs::read_dir(cache_dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if is_cache_artifact_name(name) || name.starts_with(".tmp.") {
+                std::fs::remove_file(&path)?;
+                removed += 1;
+            }
+        }
+    }
+    Ok((removed, cache_stats(cache_dir)))
+}
 
 fn prune_cache(cache_dir: &Path, max_entries: usize) {
     let Ok(read_dir) = std::fs::read_dir(cache_dir) else {
@@ -63,7 +147,7 @@ fn prune_cache(cache_dir: &Path, max_entries: usize) {
     for entry in read_dir.flatten() {
         let path = entry.path();
         let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-        if name.starts_with(".tmp.") || !(name.ends_with(".ok") || name.ends_with(".bin")) {
+        if !is_cache_artifact_name(name) {
             continue;
         }
         let modified = entry
@@ -198,7 +282,7 @@ pub fn rustc_check_or_build_with_externs(
     } else if output_binary.is_some() {
         out_dir.join(".lust-cache")
     } else {
-        std::path::PathBuf::from("target/lust/.lust-cache")
+        resolve_cache_dir(None)
     };
     if let Some(output_binary) = output_binary {
         let stamp_path = cache_dir.join(format!("{}.bin", key));

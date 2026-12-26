@@ -260,6 +260,8 @@ impl Formatter<'_> {
                 if first_line.len() + indent * 2 < WIDTH {
                     return self.format_special_layout(items, body_start, &prefix, span, indent);
                 }
+            } else {
+                return self.format_special_header_comments(items, body_start, span, indent);
             }
         }
 
@@ -291,6 +293,68 @@ impl Formatter<'_> {
                 output.push_str(&"  ".repeat(item_indent));
                 output.push_str(&formatted);
             }
+            force_break = false;
+            cursor = item.span.end;
+        }
+
+        let final_gap = self.gap_comments_before(span.end, cursor);
+        if final_gap.is_empty() {
+            output.push(')');
+        } else {
+            self.render_gap(&mut output, &final_gap, item_indent, &mut force_break);
+            output.push('\n');
+            output.push_str(&"  ".repeat(item_indent));
+            output.push(')');
+        }
+        output
+    }
+
+    /// Preserve canonical one-body-item-per-line special-form layout even when
+    /// comments appear between header items.
+    fn format_special_header_comments(
+        &mut self,
+        items: &[Expr],
+        body_start: usize,
+        span: Span,
+        indent: usize,
+    ) -> String {
+        let item_indent = indent + 1;
+        let mut output = String::new();
+        output.push('(');
+        let mut force_break = false;
+        let mut cursor = span.start + 1;
+
+        for (item_index, item) in items[..body_start].iter().enumerate() {
+            let gap = self.gap_comments_before(item.span.start, cursor);
+            self.render_gap(&mut output, &gap, item_indent, &mut force_break);
+            let formatted = self.format_expr(item, item_indent);
+            if item_index == 0 && !force_break {
+                output.push_str(&formatted);
+            } else {
+                let last_line_len = output.rsplit('\n').next().unwrap_or("").len();
+                if !force_break
+                    && !formatted.contains('\n')
+                    && last_line_len + 1 + formatted.len() <= WIDTH
+                {
+                    output.push(' ');
+                    output.push_str(&formatted);
+                } else {
+                    output.push('\n');
+                    output.push_str(&"  ".repeat(item_indent));
+                    output.push_str(&formatted);
+                }
+            }
+            force_break = false;
+            cursor = item.span.end;
+        }
+
+        for item in &items[body_start..] {
+            let gap = self.gap_comments_before(item.span.start, cursor);
+            self.render_gap(&mut output, &gap, item_indent, &mut force_break);
+            let formatted = self.format_expr(item, item_indent);
+            output.push('\n');
+            output.push_str(&"  ".repeat(item_indent));
+            output.push_str(&formatted);
             force_break = false;
             cursor = item.span.end;
         }
@@ -709,10 +773,23 @@ mod tests {
     }
 
     #[test]
-    fn comments_in_form_prefixes_degrade_to_generic_layout() {
-        let formatted = format_source("(defn ;; bizarre\n  main () unit\n  pass)\n");
-        assert!(formatted.contains(";; bizarre"), "{formatted}");
-        assert!(formatted.contains("main"), "{formatted}");
+    fn comments_in_form_prefixes_preserve_special_body_layout() {
+        let input = "(defn ;; bizarre\n  main () unit\n  (println \"one\")\n  (println \"two\"))\n";
+        let formatted = format_source(input);
+        assert_eq!(
+            formatted,
+            "(defn  ;; bizarre\n  main () unit\n  (println \"one\")\n  (println \"two\"))\n"
+        );
+        let twice = format_source(&formatted);
+        assert_eq!(formatted, twice);
+
+        let let_input = "(defn main () unit\n  (let ;; note\n    ((x i64 1))\n    (println x)\n    (println (+ x 1))))\n";
+        let let_fmt = format_source(let_input);
+        assert_eq!(
+            let_fmt,
+            "(defn main () unit\n  (let  ;; note\n    ((x i64 1))\n    (println x)\n    (println (+ x 1))))\n"
+        );
+        assert_eq!(let_fmt, format_source(&let_fmt));
     }
 
     #[test]

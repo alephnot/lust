@@ -19,6 +19,130 @@ use std::fs;
 use std::path::Path;
 use std::process::{Command, ExitCode};
 
+pub fn cache_command(
+    action: &str,
+    dir: Option<&Path>,
+    max_entries: Option<usize>,
+    json_output: bool,
+) -> ExitCode {
+    let cache_dir = lust::backend::resolve_cache_dir(dir);
+    let mut payload = match action {
+        "status" => {
+            let stats = lust::backend::cache_stats(&cache_dir);
+            json!({
+                "schemaVersion": lust::diagnostic::SCHEMA_VERSION,
+                "tool": { "name": "lust", "version": env!("CARGO_PKG_VERSION") },
+                "command": "cache",
+                "action": "status",
+                "ok": true,
+                "diagnostics": [],
+                "cacheDir": stats.cache_dir.display().to_string(),
+                "entryCount": stats.entry_count,
+                "okCount": stats.ok_count,
+                "binCount": stats.bin_count,
+                "totalBytes": stats.total_bytes,
+                "maxEntries": stats.max_entries,
+            })
+        }
+        "prune" => {
+            let limit = max_entries.unwrap_or(lust::backend::MAX_CACHE_ENTRIES);
+            let (removed, stats) = lust::backend::prune_cache_dir(&cache_dir, limit);
+            json!({
+                "schemaVersion": lust::diagnostic::SCHEMA_VERSION,
+                "tool": { "name": "lust", "version": env!("CARGO_PKG_VERSION") },
+                "command": "cache",
+                "action": "prune",
+                "ok": true,
+                "diagnostics": [],
+                "cacheDir": stats.cache_dir.display().to_string(),
+                "removed": removed,
+                "remaining": stats.entry_count,
+                "totalBytes": stats.total_bytes,
+                "maxEntries": limit,
+            })
+        }
+        "clear" => match lust::backend::clear_cache_dir(&cache_dir) {
+            Ok((removed, stats)) => json!({
+                "schemaVersion": lust::diagnostic::SCHEMA_VERSION,
+                "tool": { "name": "lust", "version": env!("CARGO_PKG_VERSION") },
+                "command": "cache",
+                "action": "clear",
+                "ok": true,
+                "diagnostics": [],
+                "cacheDir": stats.cache_dir.display().to_string(),
+                "removed": removed,
+                "remaining": stats.entry_count,
+                "totalBytes": stats.total_bytes,
+            }),
+            Err(error) => {
+                let diag = io_diagnostic(&cache_dir, "clear cache", &error);
+                if json_output {
+                    let mut extra = Map::new();
+                    extra.insert("action".to_owned(), json!("clear"));
+                    extra.insert(
+                        "cacheDir".to_owned(),
+                        json!(cache_dir.display().to_string()),
+                    );
+                    let empty = lust::source::SourceFile::new(
+                        cache_dir.display().to_string(),
+                        String::new(),
+                    );
+                    print_command_json("cache", &cache_dir, &empty, &[diag], false, extra);
+                } else {
+                    eprintln!("error[LST0001]: {}", diag.message);
+                }
+                return ExitCode::FAILURE;
+            }
+        },
+        other => {
+            let msg = format!(
+                "unknown cache action '{}'; expected status, prune, or clear",
+                other
+            );
+            if json_output {
+                let diag = Diagnostic::error("LST6020", msg.clone(), None);
+                let mut extra = Map::new();
+                extra.insert("action".to_owned(), json!(other));
+                let empty =
+                    lust::source::SourceFile::new(cache_dir.display().to_string(), String::new());
+                print_command_json("cache", &cache_dir, &empty, &[diag], false, extra);
+            } else {
+                eprintln!("error: {}", msg);
+            }
+            return ExitCode::FAILURE;
+        }
+    };
+    if json_output {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&payload).expect("cache json serializes")
+        );
+    } else if let Some(obj) = payload.as_object_mut() {
+        let dir_str = obj["cacheDir"].as_str().unwrap_or("");
+        match action {
+            "status" => println!(
+                "cache: {} ({} entries: {} ok, {} bin, {} bytes, max {})",
+                dir_str,
+                obj["entryCount"],
+                obj["okCount"],
+                obj["binCount"],
+                obj["totalBytes"],
+                obj["maxEntries"]
+            ),
+            "prune" => println!(
+                "pruned {} entries from {} ({} remaining, {} bytes)",
+                obj["removed"], dir_str, obj["remaining"], obj["totalBytes"]
+            ),
+            "clear" => println!(
+                "cleared {} entries from {} ({} remaining, {} bytes)",
+                obj["removed"], dir_str, obj["remaining"], obj["totalBytes"]
+            ),
+            _ => {}
+        }
+    }
+    ExitCode::SUCCESS
+}
+
 pub fn check_command(file: &Path, json_output: bool, frontend_only: bool) -> ExitCode {
     // check deliberately skips entrypoint validation: module files are
     // compilable units without a main, and build/run enforce the entrypoint.

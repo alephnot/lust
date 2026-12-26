@@ -114,6 +114,20 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+    /// Inspect, prune, or clear the compiler cache
+    Cache {
+        /// status | prune | clear (defaults to status)
+        #[arg(default_value = "status")]
+        action: String,
+        /// Override the cache directory (defaults to LUST_CACHE_DIR or target/lust/.lust-cache)
+        #[arg(long)]
+        dir: Option<PathBuf>,
+        /// Maximum entries to retain when running prune
+        #[arg(long)]
+        max_entries: Option<usize>,
+        #[arg(long)]
+        json: bool,
+    },
     /// Run a Model Context Protocol server over stdio
     Mcp,
     /// Emit the versioned language guide for humans or agents
@@ -180,6 +194,12 @@ fn main() -> ExitCode {
             frontend_only,
             json,
         ),
+        Commands::Cache {
+            action,
+            dir,
+            max_entries,
+            json,
+        } => cli::cache_command(&action, dir.as_deref(), max_entries, json),
         Commands::Mcp => mcp_server::serve(),
         Commands::Guide { json } => {
             if json {
