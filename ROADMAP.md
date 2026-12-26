@@ -80,4 +80,4 @@ Post-1.0 priorities keep Lust's core invariants intact: Rust owns safety and cod
 - [ ] Debug info / source-map integration mapping DWARF/PDB frames back to `.lust` lines and macro stacks
 - [x] Formatter upgrade preserving special-form layout even with comments between header items
 - [x] `lust cache` management CLI (`status`, `prune`, `clear`, `--dir` and `LUST_CACHE_DIR`, JSON output)
-- [ ] `lust cache` offline bundle export
+- [x] `lust cache` offline bundle export/import (`export`/`import`, deterministic `LUSTCACHE1` format with per-entry SHA-256 verification and path-safety checks)

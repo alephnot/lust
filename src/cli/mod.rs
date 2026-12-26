@@ -23,6 +23,7 @@ use std::process::{Command, ExitCode};
 
 pub fn cache_command(
     action: &str,
+    bundle: Option<&Path>,
     dir: Option<&Path>,
     max_entries: Option<usize>,
     json_output: bool,
@@ -96,9 +97,117 @@ pub fn cache_command(
                 return ExitCode::FAILURE;
             }
         },
+        "export" => {
+            let Some(bundle_path) = bundle else {
+                let msg = "cache export requires a bundle path: lust cache export OUT.bundle";
+                if json_output {
+                    let diag = Diagnostic::error("LST6020", msg, None);
+                    let mut extra = Map::new();
+                    extra.insert("action".to_owned(), json!("export"));
+                    let empty = lust::source::SourceFile::new(
+                        cache_dir.display().to_string(),
+                        String::new(),
+                    );
+                    print_command_json("cache", &cache_dir, &empty, &[diag], false, extra);
+                } else {
+                    eprintln!("error[LST6020]: {}", msg);
+                }
+                return ExitCode::FAILURE;
+            };
+            match lust::backend::export_cache_bundle(&cache_dir, bundle_path) {
+                Ok((count, bytes)) => json!({
+                    "schemaVersion": lust::diagnostic::SCHEMA_VERSION,
+                    "tool": { "name": "lust", "version": env!("CARGO_PKG_VERSION") },
+                    "command": "cache",
+                    "action": "export",
+                    "ok": true,
+                    "diagnostics": [],
+                    "cacheDir": cache_dir.display().to_string(),
+                    "bundle": bundle_path.display().to_string(),
+                    "entryCount": count,
+                    "totalBytes": bytes,
+                }),
+                Err(error) => {
+                    let diag = io_diagnostic(bundle_path, "export cache bundle", &error);
+                    if json_output {
+                        let mut extra = Map::new();
+                        extra.insert("action".to_owned(), json!("export"));
+                        extra.insert(
+                            "bundle".to_owned(),
+                            json!(bundle_path.display().to_string()),
+                        );
+                        let empty = lust::source::SourceFile::new(
+                            bundle_path.display().to_string(),
+                            String::new(),
+                        );
+                        print_command_json("cache", bundle_path, &empty, &[diag], false, extra);
+                    } else {
+                        eprintln!("error[LST0001]: {}", diag.message);
+                    }
+                    return ExitCode::FAILURE;
+                }
+            }
+        }
+        "import" => {
+            let Some(bundle_path) = bundle else {
+                let msg = "cache import requires a bundle path: lust cache import IN.bundle";
+                if json_output {
+                    let diag = Diagnostic::error("LST6020", msg, None);
+                    let mut extra = Map::new();
+                    extra.insert("action".to_owned(), json!("import"));
+                    let empty = lust::source::SourceFile::new(
+                        cache_dir.display().to_string(),
+                        String::new(),
+                    );
+                    print_command_json("cache", &cache_dir, &empty, &[diag], false, extra);
+                } else {
+                    eprintln!("error[LST6020]: {}", msg);
+                }
+                return ExitCode::FAILURE;
+            };
+            match lust::backend::import_cache_bundle(&cache_dir, bundle_path) {
+                Ok((imported, stats)) => json!({
+                    "schemaVersion": lust::diagnostic::SCHEMA_VERSION,
+                    "tool": { "name": "lust", "version": env!("CARGO_PKG_VERSION") },
+                    "command": "cache",
+                    "action": "import",
+                    "ok": true,
+                    "diagnostics": [],
+                    "cacheDir": stats.cache_dir.display().to_string(),
+                    "bundle": bundle_path.display().to_string(),
+                    "imported": imported,
+                    "entryCount": stats.entry_count,
+                    "totalBytes": stats.total_bytes,
+                }),
+                Err(error) => {
+                    let code = if error.kind() == std::io::ErrorKind::InvalidData {
+                        "LST6020"
+                    } else {
+                        "LST0001"
+                    };
+                    let diag = Diagnostic::error(code, error.to_string(), None);
+                    if json_output {
+                        let mut extra = Map::new();
+                        extra.insert("action".to_owned(), json!("import"));
+                        extra.insert(
+                            "bundle".to_owned(),
+                            json!(bundle_path.display().to_string()),
+                        );
+                        let empty = lust::source::SourceFile::new(
+                            bundle_path.display().to_string(),
+                            String::new(),
+                        );
+                        print_command_json("cache", bundle_path, &empty, &[diag], false, extra);
+                    } else {
+                        eprintln!("error[{}]: {}", code, diag.message);
+                    }
+                    return ExitCode::FAILURE;
+                }
+            }
+        }
         other => {
             let msg = format!(
-                "unknown cache action '{}'; expected status, prune, or clear",
+                "unknown cache action '{}'; expected status, prune, clear, export, or import",
                 other
             );
             if json_output {
@@ -138,6 +247,21 @@ pub fn cache_command(
             "clear" => println!(
                 "cleared {} entries from {} ({} remaining, {} bytes)",
                 obj["removed"], dir_str, obj["remaining"], obj["totalBytes"]
+            ),
+            "export" => println!(
+                "exported {} entries from {} to {} ({} bytes)",
+                obj["entryCount"],
+                dir_str,
+                obj["bundle"].as_str().unwrap_or(""),
+                obj["totalBytes"]
+            ),
+            "import" => println!(
+                "imported {} entries into {} from {} ({} total entries, {} bytes)",
+                obj["imported"],
+                dir_str,
+                obj["bundle"].as_str().unwrap_or(""),
+                obj["entryCount"],
+                obj["totalBytes"]
             ),
             _ => {}
         }

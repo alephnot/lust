@@ -135,11 +135,13 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// Inspect, prune, or clear the compiler cache
+    /// Inspect, prune, clear, export, or import the compiler cache
     Cache {
-        /// status | prune | clear (defaults to status)
+        /// status | prune | clear | export | import (defaults to status)
         #[arg(default_value = "status")]
         action: String,
+        /// Bundle file path for export or import
+        bundle: Option<PathBuf>,
         /// Override the cache directory (defaults to LUST_CACHE_DIR or target/lust/.lust-cache)
         #[arg(long)]
         dir: Option<PathBuf>,
@@ -223,10 +225,17 @@ fn main() -> ExitCode {
         }
         Commands::Cache {
             action,
+            bundle,
             dir,
             max_entries,
             json,
-        } => cli::cache_command(&action, dir.as_deref(), max_entries, json),
+        } => cli::cache_command(
+            &action,
+            bundle.as_deref(),
+            dir.as_deref(),
+            max_entries,
+            json,
+        ),
         Commands::Lsp => lsp_server::serve(),
         Commands::Mcp => mcp_server::serve(),
         Commands::Guide { json } => {

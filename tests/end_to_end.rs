@@ -10494,6 +10494,126 @@ fn cache_cli_reports_prunes_and_clears_only_cache_artifacts() {
     assert!(env_out.status.success());
     let env_json = json_stdout(&env_out);
     assert_eq!(env_json["cacheDir"], dir_str);
+
+    // Offline bundle export -> clear -> import roundtrip (deterministic bytes + SHA-256 verification)
+    std::fs::write(cache_dir.join("aaa.ok"), b"ok-payload").unwrap();
+    std::fs::write(cache_dir.join("bbb.bin"), b"binary-bytes").unwrap();
+    let bundle1 = temp.path().join("cache1.bundle");
+    let bundle2 = temp.path().join("cache2.bundle");
+    let exp1 = run_lust(
+        &[
+            "cache",
+            "export",
+            bundle1.to_str().unwrap(),
+            "--dir",
+            dir_str,
+            "--json",
+        ],
+        temp.path(),
+    );
+    assert!(
+        exp1.status.success(),
+        "{}",
+        String::from_utf8_lossy(&exp1.stdout)
+    );
+    let exp1_json = json_stdout(&exp1);
+    assert_eq!(exp1_json["action"], "export");
+    assert_eq!(exp1_json["entryCount"], 2, "{exp1_json}");
+    let exp2 = run_lust(
+        &[
+            "cache",
+            "export",
+            bundle2.to_str().unwrap(),
+            "--dir",
+            dir_str,
+            "--json",
+        ],
+        temp.path(),
+    );
+    assert!(exp2.status.success());
+    let b1 = std::fs::read(&bundle1).unwrap();
+    let b2 = std::fs::read(&bundle2).unwrap();
+    assert_eq!(b1, b2, "offline cache bundles must be byte-deterministic");
+
+    let target_dir = temp.path().join("imported-cache");
+    let imp = run_lust(
+        &[
+            "cache",
+            "import",
+            bundle1.to_str().unwrap(),
+            "--dir",
+            target_dir.to_str().unwrap(),
+            "--json",
+        ],
+        temp.path(),
+    );
+    assert!(
+        imp.status.success(),
+        "{}",
+        String::from_utf8_lossy(&imp.stdout)
+    );
+    let imp_json = json_stdout(&imp);
+    assert_eq!(imp_json["action"], "import");
+    assert_eq!(imp_json["imported"], 2, "{imp_json}");
+    assert_eq!(
+        std::fs::read(target_dir.join("aaa.ok")).unwrap(),
+        b"ok-payload"
+    );
+    assert_eq!(
+        std::fs::read(target_dir.join("bbb.bin")).unwrap(),
+        b"binary-bytes"
+    );
+
+    // Tampered payload fails SHA-256 verification without writing partial files
+    let mut tampered = b1.clone();
+    let last = tampered.len() - 1;
+    tampered[last] ^= 0xff;
+    let bad_bundle = temp.path().join("tampered.bundle");
+    std::fs::write(&bad_bundle, &tampered).unwrap();
+    let clean_dir = temp.path().join("clean-cache");
+    let tamp_out = run_lust(
+        &[
+            "cache",
+            "import",
+            bad_bundle.to_str().unwrap(),
+            "--dir",
+            clean_dir.to_str().unwrap(),
+            "--json",
+        ],
+        temp.path(),
+    );
+    assert!(!tamp_out.status.success());
+    assert_eq!(json_stdout(&tamp_out)["diagnostics"][0]["code"], "LST6020");
+    assert!(!clean_dir.exists());
+
+    // Path-traversal entry name in bundle is rejected
+    let mut evil = b"LUSTCACHE1\n../evil.ok\0".to_vec();
+    evil.extend_from_slice(&1u64.to_be_bytes());
+    evil.extend_from_slice(&[0u8; 32]);
+    evil.push(b'x');
+    let evil_bundle = temp.path().join("evil.bundle");
+    std::fs::write(&evil_bundle, &evil).unwrap();
+    let evil_out = run_lust(
+        &[
+            "cache",
+            "import",
+            evil_bundle.to_str().unwrap(),
+            "--dir",
+            clean_dir.to_str().unwrap(),
+            "--json",
+        ],
+        temp.path(),
+    );
+    assert!(!evil_out.status.success());
+    assert_eq!(json_stdout(&evil_out)["diagnostics"][0]["code"], "LST6020");
+
+    // Missing bundle path fails cleanly with LST6020
+    let miss_out = run_lust(
+        &["cache", "export", "--dir", dir_str, "--json"],
+        temp.path(),
+    );
+    assert!(!miss_out.status.success());
+    assert_eq!(json_stdout(&miss_out)["diagnostics"][0]["code"], "LST6020");
 }
 
 #[test]

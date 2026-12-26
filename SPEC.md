@@ -965,7 +965,7 @@ Ids are stable within one inspected file revision, but they are not yet content 
 
 `lust test [PATH] [--filter SUBSTR] [--json]` discovers and executes `(deftest name body ...)` suites (skipping `target/` and hidden directories) with per-test `catch_unwind` isolation, `LUST_TEST_RESULTS` JSONL reporting, and `schemaVersion: 1` summary output (`passed`, `failed`, `skipped`, `durationMs`, `tests`, `diagnostics`). `deftest` forms are type-checked during normal `lust check`/`lust build`, emit `#[allow(dead_code)]`, are reserved against macro shadowing (`LST4006`), and appear with `kind: "test"` in `inspect`.
 
-`lust cache [status|prune|clear] [--dir DIR] [--max-entries N] [--json]` inspects, prunes (oldest-first), or clears `.ok`, `.bin`, and stale `.tmp.*` artifacts in `LUST_CACHE_DIR` / `target/lust/.lust-cache` without touching unrelated files.
+`lust cache [status|prune|clear|export|import] [BUNDLE] [--dir DIR] [--max-entries N] [--json]` inspects, prunes (oldest-first), clears (`.ok`, `.bin`, and stale `.tmp.*`), exports, or imports deterministic `LUSTCACHE1` offline cache bundles (sorted entries, per-entry SHA-256 integrity checks, unsafe-name rejection, atomic staging) in `LUST_CACHE_DIR` / `target/lust/.lust-cache` without touching unrelated files.
 
 ```json
 {

@@ -139,6 +139,124 @@ pub fn clear_cache_dir(cache_dir: &Path) -> std::io::Result<(usize, CacheStats)>
     Ok((removed, cache_stats(cache_dir)))
 }
 
+const CACHE_BUNDLE_MAGIC: &[u8] = b"LUSTCACHE1\n";
+
+fn is_safe_bundle_entry_name(name: &str) -> bool {
+    is_cache_artifact_name(name) && !name.contains(['/', '\\']) && !name.contains("..")
+}
+
+pub fn export_cache_bundle(cache_dir: &Path, bundle_path: &Path) -> std::io::Result<(usize, u64)> {
+    use std::io::Write;
+    let mut entries: Vec<(String, std::path::PathBuf)> = Vec::new();
+    if cache_dir.exists() {
+        for entry in std::fs::read_dir(cache_dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if is_safe_bundle_entry_name(name) {
+                entries.push((name.to_owned(), path));
+            }
+        }
+    }
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    if let Some(parent) = bundle_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    let tmp = bundle_path.with_extension(format!("tmp.{}", std::process::id()));
+    let mut out = std::fs::File::create(&tmp)?;
+    out.write_all(CACHE_BUNDLE_MAGIC)?;
+    let mut total_bytes = CACHE_BUNDLE_MAGIC.len() as u64;
+    for (name, path) in &entries {
+        let data = std::fs::read(path)?;
+        let digest = Sha256::digest(&data);
+        out.write_all(name.as_bytes())?;
+        out.write_all(&[0])?;
+        out.write_all(&(data.len() as u64).to_be_bytes())?;
+        out.write_all(&digest)?;
+        out.write_all(&data)?;
+        total_bytes += name.len() as u64 + 1 + 8 + 32 + data.len() as u64;
+    }
+    out.flush()?;
+    drop(out);
+    std::fs::rename(&tmp, bundle_path)?;
+    Ok((entries.len(), total_bytes))
+}
+
+pub fn import_cache_bundle(
+    cache_dir: &Path,
+    bundle_path: &Path,
+) -> std::io::Result<(usize, CacheStats)> {
+    let raw = std::fs::read(bundle_path)?;
+    let Some(mut cursor) = raw.strip_prefix(CACHE_BUNDLE_MAGIC) else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "invalid cache bundle header (expected LUSTCACHE1)",
+        ));
+    };
+    let mut staged: Vec<(String, &[u8])> = Vec::new();
+    while !cursor.is_empty() {
+        let Some(nul) = cursor.iter().position(|&b| b == 0) else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "truncated cache bundle entry name",
+            ));
+        };
+        let name = std::str::from_utf8(&cursor[..nul]).map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "invalid UTF-8 in cache bundle entry name",
+            )
+        })?;
+        if !is_safe_bundle_entry_name(name) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("unsafe cache bundle entry name '{}'", name),
+            ));
+        }
+        cursor = &cursor[nul + 1..];
+        if cursor.len() < 40 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("truncated header for cache bundle entry '{}'", name),
+            ));
+        }
+        let len = u64::from_be_bytes(cursor[..8].try_into().unwrap()) as usize;
+        let expected_hash = &cursor[8..40];
+        cursor = &cursor[40..];
+        if cursor.len() < len {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("truncated payload for cache bundle entry '{}'", name),
+            ));
+        }
+        let payload = &cursor[..len];
+        cursor = &cursor[len..];
+        let actual_hash = Sha256::digest(payload);
+        if actual_hash.as_slice() != expected_hash {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("SHA-256 mismatch for cache bundle entry '{}'", name),
+            ));
+        }
+        staged.push((name.to_owned(), payload));
+    }
+    std::fs::create_dir_all(cache_dir)?;
+    for (name, payload) in &staged {
+        let dest = cache_dir.join(name);
+        let tmp = cache_dir.join(format!(".tmp.{}.{}", std::process::id(), name));
+        std::fs::write(&tmp, payload)?;
+        std::fs::rename(&tmp, &dest)?;
+    }
+    Ok((staged.len(), cache_stats(cache_dir)))
+}
+
 fn prune_cache(cache_dir: &Path, max_entries: usize) {
     let Ok(read_dir) = std::fs::read_dir(cache_dir) else {
         return;
