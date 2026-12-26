@@ -49,7 +49,7 @@
   </text>
   <text x="600" y="234" font-family="ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, sans-serif"
         font-size="14" font-weight="400" letter-spacing="0.4" fill="#94a3b8" text-anchor="middle">
-    Homoiconic syntax &middot; Explicit ownership &middot; Proper tail calls &middot; Machine-first compiler protocol
+    Homoiconic syntax &#183; Explicit ownership &#183; Proper tail calls &#183; Machine-first compiler protocol
   </text>
 
   <!-- Feature pills -->
