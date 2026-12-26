@@ -12165,3 +12165,130 @@ fn property_based_tests_and_doctest_extraction() {
     assert!(!sh_out.status.success());
     assert_eq!(json_stdout(&sh_out)["diagnostics"][0]["code"], "LST4006");
 }
+
+#[test]
+fn defsyntax_syntax_rules_patterns_ellipsis_hygiene_and_modules() {
+    let temp = tempfile::tempdir().unwrap();
+    let mod_path = temp.path().join("synmod.lust");
+    write(
+        &mod_path,
+        r#"(defsyntax pub my-or
+  ()
+  ((my-or) false)
+  ((my-or e) e)
+  ((my-or e1 e2 ...)
+   (let ((t bool e1))
+     (if t t (synmod/my-or e2 ...)))))
+"#,
+    );
+    let main_path = temp.path().join("main.lust");
+    write(
+        &main_path,
+        r#"(mod synmod)
+
+;; Literal keyword `else`, recursive rule, wildcard `_`, and ellipsis body...
+(defsyntax my-cond
+  (else)
+  ((my-cond (else body ...))
+   (do body ...))
+  ((my-cond (test body ...) rest ...)
+   (if test (do body ...) (my-cond rest ...))))
+
+;; Nested ellipsis pattern ((var val) ...) with protected pattern vars
+(defsyntax my-let-i64
+  ()
+  ((my-let-i64 ((var val) ...) body ...)
+   (let ((var i64 val) ...) body ...)))
+
+;; Literal keyword `->` plus prefix + repetition + suffix
+(defsyntax sum-arrow
+  (->)
+  ((sum-arrow init -> x ... -> last)
+   (+ (+ init last) (sum-list x ...))))
+
+(defsyntax sum-list
+  ()
+  ((sum-list) 0)
+  ((sum-list x) x)
+  ((sum-list x rest ...) (+ x (sum-list rest ...))))
+
+;; Datum matching + wildcard + hygiene test
+(defsyntax tag-num
+  ()
+  ((tag-num 0 _) "zero")
+  ((tag-num _ n) (let ((tmp i64 n)) (if (> tmp 0) "pos" "neg"))))
+
+(defn main () unit
+  (assert (= (my-cond
+               (false 1)
+               ((= 2 2) (let ((_i i64 20)) pass) 42)
+               (else 99))
+             42))
+  (assert (= (my-let-i64 ((a 10) (b 32)) (+ a b)) 42))
+  (assert (= (sum-arrow 1 -> 2 3 4 -> 5) 15))
+  (assert (= (sum-arrow 10 -> -> 5) 15))
+  (assert (= (tag-num 0 999) "zero"))
+  (let ((tmp i64 -7))
+    (assert (= (tag-num 1 tmp) "neg")))
+  ;; Cross-module pub defsyntax + hygiene against caller binding `t`
+  (let ((t bool false))
+    (assert (synmod/my-or false t true)))
+  (assert (not (synmod/my-or)))
+  (println "defsyntax-ok"))
+"#,
+    );
+    let output = run_lust(&["run", main_path.to_str().unwrap(), "--json"], temp.path());
+    let json = json_stdout(&output);
+    assert!(
+        output.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(json["exitCode"], 0, "stderr: {}", json["stderr"]);
+    assert_eq!(json["stdout"], "defsyntax-ok\n");
+    assert!(
+        json["diagnostics"].as_array().unwrap().is_empty(),
+        "unexpected diagnostics: {}",
+        json["diagnostics"]
+    );
+
+    // Diagnostics: no matching rule (LST4003), duplicate pat var (LST4001), shadow reserved (LST4006)
+    let check_code = |name: &str, src: &str, expected: &str| {
+        let p = temp.path().join(name);
+        write(&p, src);
+        let out = run_lust(&["check", p.to_str().unwrap(), "--json"], temp.path());
+        assert!(!out.status.success(), "expected failure for {name}");
+        let j = json_stdout(&out);
+        let codes: Vec<&str> = j["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|d| d["code"].as_str())
+            .collect();
+        assert!(
+            codes.contains(&expected),
+            "expected {expected} for {name}, got {codes:?}: {j}"
+        );
+    };
+    check_code(
+        "ds_nomatch.lust",
+        "(defsyntax only-one () ((only-one a) a)) (defn main () unit (let ((x i64 (only-one 1 2))) pass))",
+        "LST4003",
+    );
+    check_code(
+        "ds_dup.lust",
+        "(defsyntax bad () ((bad x x) x)) (defn main () unit pass)",
+        "LST4001",
+    );
+    check_code(
+        "ds_shadow.lust",
+        "(defsyntax defsyntax () ((defsyntax x) x)) (defn main () unit pass)",
+        "LST4006",
+    );
+    check_code(
+        "ds_ellipsis_miss.lust",
+        "(defsyntax bad () ((bad x ...) x)) (defn main () unit (let ((y i64 (bad 1 2))) pass))",
+        "LST4001",
+    );
+}

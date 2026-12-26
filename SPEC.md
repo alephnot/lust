@@ -330,6 +330,8 @@ The parser is deliberately minimal (no external TOML dependency): sections, stri
 
 ## Expression forms
 
+- `(defsyntax pub? name (literal ...) ((name pattern ...) template) ...)` — R7RS `syntax-rules`-style hygienic pattern macros supporting `_` wildcards, literal symbols/datums, nested structural matching, single-per-list `...` ellipsis repetitions (0 or more, including nested `((var val) ...)`), recursive rules, and cross-module `pub` export. Pattern variables stay protected from hygienic alpha-renaming while template-introduced binders are renamed safely.
+
 - `(dynamic-wind before thunk after)` — Scheme-style scoped guard taking `before: (fn () unit)`, `thunk: (fn () T)`, and `after: (fn () unit)` (including bare `defn` values); lowers to a zero-allocation stack `Drop` guard (`__LustWindGuard`) so `after` runs unconditionally on normal return or panic unwind once `before` returns
 - `(unwind-protect body cleanup ...)` — runs `cleanup ...` unconditionally via the same stack `Drop` guard when `body` exits normally or via `return`, `try`, `break`, `continue`, or panic unwind (`cleanup` resets `return`/`try`/loop context so it cannot abort itself)
 - `(do expr ...)` — sequence; value of final expression

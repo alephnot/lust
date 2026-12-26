@@ -134,6 +134,7 @@ impl ReplSession {
                 | "deftrait"
                 | "impl"
                 | "defmacro"
+                | "defsyntax"
                 | "mod"
                 | "deftest"
         ) {

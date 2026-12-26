@@ -16,7 +16,11 @@ pub fn expand_program(expressions: &[Expr]) -> ExpandOutput {
 /// by design: malformed macros export nothing here and are diagnosed during
 /// their own module's expansion, so errors appear exactly once.
 pub fn parse_macro_definition(expression: &Expr) -> Option<(String, MacroDef)> {
-    Expander::new().parse_macro(expression, false)
+    match expression.head_symbol() {
+        Some("defmacro") => Expander::new().parse_macro(expression, false),
+        Some("defsyntax") => Expander::new().parse_syntax(expression),
+        _ => None,
+    }
 }
 
 /// Expand with cross-module macros pre-seeded under qualified names
@@ -46,8 +50,38 @@ struct MacroClause {
 }
 
 #[derive(Clone)]
+enum SynPat {
+    Wildcard,
+    LiteralSym(String),
+    Var(String),
+    Int(String),
+    Float(String),
+    Str(String),
+    Bool(bool),
+    Char(char),
+    List {
+        prefix: Vec<SynPat>,
+        repeat: Option<(Box<SynPat>, Vec<SynPat>)>,
+    },
+}
+
+#[derive(Clone)]
+enum SynBinding {
+    One(Expr),
+    Seq(Vec<SynBinding>),
+}
+
+#[derive(Clone)]
+struct SyntaxRule {
+    args_pattern: SynPat,
+    pat_vars: std::collections::HashSet<String>,
+    template: Expr,
+}
+
+#[derive(Clone)]
 pub struct MacroDef {
     clauses: Vec<MacroClause>,
+    syntax_rules: Vec<SyntaxRule>,
     /// Whether importers may invoke this macro qualified. Irrelevant within
     /// the defining file, where every macro is visible regardless.
     pub public: bool,
@@ -141,8 +175,13 @@ impl Expander {
     fn expand_program(mut self, expressions: &[Expr]) -> ExpandOutput {
         let mut output = Vec::new();
         for expression in expressions {
-            if expression.head_symbol() == Some("defmacro") {
-                if let Some(macro_def) = self.parse_macro(expression, false) {
+            if matches!(expression.head_symbol(), Some("defmacro" | "defsyntax")) {
+                let parsed = if expression.head_symbol() == Some("defmacro") {
+                    self.parse_macro(expression, false)
+                } else {
+                    self.parse_syntax(expression)
+                };
+                if let Some(macro_def) = parsed {
                     if let Some(home) = &self.home_module {
                         self.macros
                             .insert(format!("{}/{}", home, macro_def.0), macro_def.1.clone());
@@ -340,8 +379,157 @@ impl Expander {
             name,
             MacroDef {
                 clauses,
+                syntax_rules: Vec::new(),
                 public,
                 internal,
+            },
+        ))
+    }
+
+    fn parse_syntax(&mut self, expression: &Expr) -> Option<(String, MacroDef)> {
+        let items = expression.as_list()?;
+        if items.len() < 4 {
+            self.diagnostics.push(
+                Diagnostic::error("LST4001", "malformed defsyntax", Some(expression.span))
+                    .expected("(defsyntax name (literals ...) ((name pattern ...) template) ...)"),
+            );
+            return None;
+        }
+        let public = items[1].is_symbol("pub");
+        let name_index = if public { 2 } else { 1 };
+        if public && items.len() < 5 {
+            self.diagnostics.push(
+                Diagnostic::error("LST4001", "malformed defsyntax", Some(expression.span))
+                    .expected(
+                        "(defsyntax pub name (literals ...) ((name pattern ...) template) ...)",
+                    ),
+            );
+            return None;
+        }
+        let Some(name) = items[name_index].as_symbol().map(str::to_owned) else {
+            self.diagnostics.push(Diagnostic::error(
+                "LST4001",
+                "syntax macro name must be a symbol",
+                Some(items[name_index].span),
+            ));
+            return None;
+        };
+        if name.contains('/') {
+            self.diagnostics.push(
+                Diagnostic::error(
+                    "LST4001",
+                    format!("macro name '{}' must not contain '/'", name),
+                    Some(items[name_index].span),
+                )
+                .help("the slash is the module qualifier; macro names themselves are simple"),
+            );
+            return None;
+        }
+        if is_reserved_form(&name) {
+            self.diagnostics.push(
+                Diagnostic::error(
+                    "LST4006",
+                    format!("macro '{}' attempts to shadow a core form", name),
+                    Some(items[name_index].span),
+                )
+                .help("core forms are stable extension points and cannot be shadowed in v0"),
+            );
+            return None;
+        }
+        if self.macros.contains_key(&name) {
+            self.diagnostics.push(Diagnostic::error(
+                "LST4002",
+                format!("duplicate macro '{}'", name),
+                Some(items[name_index].span),
+            ));
+            return None;
+        }
+        let Some(lit_exprs) = items[name_index + 1].as_list() else {
+            self.diagnostics.push(Diagnostic::error(
+                "LST4001",
+                "defsyntax literal list must be a list of symbols",
+                Some(items[name_index + 1].span),
+            ));
+            return None;
+        };
+        let mut literals = std::collections::HashSet::new();
+        for lit in lit_exprs {
+            let Some(sym) = lit.as_symbol() else {
+                self.diagnostics.push(Diagnostic::error(
+                    "LST4001",
+                    "defsyntax literal must be a symbol",
+                    Some(lit.span),
+                ));
+                return None;
+            };
+            literals.insert(sym.to_owned());
+        }
+        let mut syntax_rules = Vec::new();
+        for rule_expr in &items[name_index + 2..] {
+            let Some(pair) = rule_expr.as_list() else {
+                self.diagnostics.push(Diagnostic::error(
+                    "LST4001",
+                    "defsyntax rule must be a (pattern template) pair",
+                    Some(rule_expr.span),
+                ));
+                continue;
+            };
+            if pair.len() != 2 {
+                self.diagnostics.push(Diagnostic::error(
+                    "LST4001",
+                    "defsyntax rule must be a (pattern template) pair",
+                    Some(rule_expr.span),
+                ));
+                continue;
+            }
+            let Some(pat_items) = pair[0].as_list() else {
+                self.diagnostics.push(Diagnostic::error(
+                    "LST4001",
+                    "defsyntax rule pattern must be a list starting with the macro name or _",
+                    Some(pair[0].span),
+                ));
+                continue;
+            };
+            if pat_items.is_empty()
+                || !(pat_items[0].is_symbol(&name) || pat_items[0].is_symbol("_"))
+            {
+                self.diagnostics.push(Diagnostic::error(
+                    "LST4001",
+                    format!("defsyntax pattern head must be '{}' or '_'", name),
+                    Some(pair[0].span),
+                ));
+                continue;
+            }
+            let mut pat_vars = std::collections::HashSet::new();
+            let Some(args_pattern) = compile_syn_pat_list(
+                &pat_items[1..],
+                &literals,
+                &mut pat_vars,
+                &mut self.diagnostics,
+            ) else {
+                continue;
+            };
+            syntax_rules.push(SyntaxRule {
+                args_pattern,
+                pat_vars,
+                template: pair[1].clone(),
+            });
+        }
+        if syntax_rules.is_empty() {
+            self.diagnostics.push(Diagnostic::error(
+                "LST4001",
+                "defsyntax declares no valid rules",
+                Some(expression.span),
+            ));
+            return None;
+        }
+        Some((
+            name,
+            MacroDef {
+                clauses: Vec::new(),
+                syntax_rules,
+                public,
+                internal: false,
             },
         ))
     }
@@ -366,23 +554,48 @@ impl Expander {
             && let Some(macro_def) = self.macros.get(head).cloned()
         {
             let args = &items[1..];
-            let Some((clause, bindings)) = self.bind_macro_args(&macro_def, args, expression.span)
-            else {
-                return expression.clone();
+            let mut expanded = if !macro_def.syntax_rules.is_empty() {
+                let mut matched = None;
+                for rule in &macro_def.syntax_rules {
+                    let mut bindings = HashMap::new();
+                    if match_syn_pat_list(&rule.args_pattern, args, &mut bindings) {
+                        matched = Some((rule, bindings));
+                        break;
+                    }
+                }
+                let Some((rule, bindings)) = matched else {
+                    self.diagnostics.push(Diagnostic::error(
+                        "LST4003",
+                        format!("no defsyntax rule of '{}' matched this invocation", head),
+                        Some(expression.span),
+                    ));
+                    return expression.clone();
+                };
+                self.hygiene_counter += 1;
+                let hygiene_id = self.hygiene_counter;
+                let hygienized_template =
+                    hygienize_template_except(&rule.template, hygiene_id, &rule.pat_vars);
+                expand_syn_template(&hygienized_template, &bindings, &mut self.diagnostics)
+            } else {
+                let Some((clause, bindings)) =
+                    self.bind_macro_args(&macro_def, args, expression.span)
+                else {
+                    return expression.clone();
+                };
+                self.hygiene_counter += 1;
+                let hygiene_id = self.hygiene_counter;
+                let hygienized_template = hygienize_template(&clause.template, hygiene_id);
+                instantiate_template(
+                    &hygienized_template,
+                    &bindings,
+                    if macro_def.internal {
+                        Some(expression.span)
+                    } else {
+                        None
+                    },
+                    &mut self.diagnostics,
+                )
             };
-            self.hygiene_counter += 1;
-            let hygiene_id = self.hygiene_counter;
-            let hygienized_template = hygienize_template(&clause.template, hygiene_id);
-            let mut expanded = instantiate_template(
-                &hygienized_template,
-                &bindings,
-                if macro_def.internal {
-                    Some(expression.span)
-                } else {
-                    None
-                },
-                &mut self.diagnostics,
-            );
             // Expansion keeps natural spans: template skeleton nodes point at
             // the defmacro body and substituted arguments point at the actual
             // argument text, so diagnostics and reference resolution stay
@@ -468,6 +681,329 @@ impl Expander {
         );
         None
     }
+}
+
+fn compile_syn_pat(
+    expr: &Expr,
+    literals: &std::collections::HashSet<String>,
+    pat_vars: &mut std::collections::HashSet<String>,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> Option<SynPat> {
+    match &expr.kind {
+        ExprKind::Symbol(s) if s == "_" => Some(SynPat::Wildcard),
+        ExprKind::Symbol(s) if s == "..." => {
+            diagnostics.push(Diagnostic::error(
+                "LST4001",
+                "unexpected '...' in defsyntax pattern",
+                Some(expr.span),
+            ));
+            None
+        }
+        ExprKind::Symbol(s) if literals.contains(s) => Some(SynPat::LiteralSym(s.clone())),
+        ExprKind::Symbol(s) => {
+            if !pat_vars.insert(s.clone()) {
+                diagnostics.push(Diagnostic::error(
+                    "LST4001",
+                    format!("duplicate pattern variable '{}' in defsyntax rule", s),
+                    Some(expr.span),
+                ));
+                return None;
+            }
+            Some(SynPat::Var(s.clone()))
+        }
+        ExprKind::Integer(raw) => Some(SynPat::Int(raw.clone())),
+        ExprKind::Float(raw) => Some(SynPat::Float(raw.clone())),
+        ExprKind::String(s) => Some(SynPat::Str(s.clone())),
+        ExprKind::Bool(b) => Some(SynPat::Bool(*b)),
+        ExprKind::Char(c) => Some(SynPat::Char(*c)),
+        ExprKind::List(items) => compile_syn_pat_list(items, literals, pat_vars, diagnostics),
+    }
+}
+
+fn compile_syn_pat_list(
+    items: &[Expr],
+    literals: &std::collections::HashSet<String>,
+    pat_vars: &mut std::collections::HashSet<String>,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> Option<SynPat> {
+    let mut prefix = Vec::new();
+    let mut repeat = None;
+    let mut i = 0usize;
+    while i < items.len() {
+        if i + 1 < items.len() && items[i + 1].is_symbol("...") {
+            if repeat.is_some() {
+                diagnostics.push(Diagnostic::error(
+                    "LST4001",
+                    "defsyntax list pattern may contain at most one '...' repetition",
+                    Some(items[i + 1].span),
+                ));
+                return None;
+            }
+            let rep = compile_syn_pat(&items[i], literals, pat_vars, diagnostics)?;
+            let mut suffix = Vec::new();
+            i += 2;
+            while i < items.len() {
+                if i + 1 < items.len() && items[i + 1].is_symbol("...") {
+                    diagnostics.push(Diagnostic::error(
+                        "LST4001",
+                        "defsyntax list pattern may contain at most one '...' repetition",
+                        Some(items[i + 1].span),
+                    ));
+                    return None;
+                }
+                suffix.push(compile_syn_pat(&items[i], literals, pat_vars, diagnostics)?);
+                i += 1;
+            }
+            repeat = Some((Box::new(rep), suffix));
+            break;
+        }
+        prefix.push(compile_syn_pat(&items[i], literals, pat_vars, diagnostics)?);
+        i += 1;
+    }
+    Some(SynPat::List { prefix, repeat })
+}
+
+fn collect_syn_pat_vars(pat: &SynPat, out: &mut Vec<String>) {
+    match pat {
+        SynPat::Var(v) => out.push(v.clone()),
+        SynPat::List { prefix, repeat } => {
+            for p in prefix {
+                collect_syn_pat_vars(p, out);
+            }
+            if let Some((rep, suffix)) = repeat {
+                collect_syn_pat_vars(rep, out);
+                for s in suffix {
+                    collect_syn_pat_vars(s, out);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn match_syn_pat(pat: &SynPat, expr: &Expr, bindings: &mut HashMap<String, SynBinding>) -> bool {
+    match (pat, &expr.kind) {
+        (SynPat::Wildcard, _) => true,
+        (SynPat::LiteralSym(lit), ExprKind::Symbol(s)) => lit == s,
+        (SynPat::Var(v), _) => {
+            bindings.insert(v.clone(), SynBinding::One(expr.clone()));
+            true
+        }
+        (SynPat::Int(a), ExprKind::Integer(b)) => a == b,
+        (SynPat::Float(a), ExprKind::Float(b)) => a == b,
+        (SynPat::Str(a), ExprKind::String(b)) => a == b,
+        (SynPat::Bool(a), ExprKind::Bool(b)) => a == b,
+        (SynPat::Char(a), ExprKind::Char(b)) => a == b,
+        (SynPat::List { .. }, ExprKind::List(items)) => match_syn_pat_list(pat, items, bindings),
+        _ => false,
+    }
+}
+
+fn match_syn_pat_list(
+    pat: &SynPat,
+    items: &[Expr],
+    bindings: &mut HashMap<String, SynBinding>,
+) -> bool {
+    let SynPat::List { prefix, repeat } = pat else {
+        return false;
+    };
+    let Some((rep_pat, suffix)) = repeat else {
+        if items.len() != prefix.len() {
+            return false;
+        }
+        return prefix
+            .iter()
+            .zip(items.iter())
+            .all(|(p, e)| match_syn_pat(p, e, bindings));
+    };
+    if items.len() < prefix.len() + suffix.len() {
+        return false;
+    }
+    let mid_end = items.len() - suffix.len();
+    for (p, e) in prefix.iter().zip(&items[..prefix.len()]) {
+        if !match_syn_pat(p, e, bindings) {
+            return false;
+        }
+    }
+    let mut rep_vars = Vec::new();
+    collect_syn_pat_vars(rep_pat, &mut rep_vars);
+    let mut seqs: HashMap<String, Vec<SynBinding>> =
+        rep_vars.iter().map(|v| (v.clone(), Vec::new())).collect();
+    for e in &items[prefix.len()..mid_end] {
+        let mut sub = HashMap::new();
+        if !match_syn_pat(rep_pat, e, &mut sub) {
+            return false;
+        }
+        for v in &rep_vars {
+            if let Some(b) = sub.remove(v) {
+                seqs.get_mut(v).unwrap().push(b);
+            }
+        }
+    }
+    for (v, list) in seqs {
+        bindings.insert(v, SynBinding::Seq(list));
+    }
+    for (s, e) in suffix.iter().zip(&items[mid_end..]) {
+        if !match_syn_pat(s, e, bindings) {
+            return false;
+        }
+    }
+    true
+}
+
+fn collect_template_seq_vars(
+    expr: &Expr,
+    bindings: &HashMap<String, SynBinding>,
+    out: &mut Vec<(String, usize)>,
+) {
+    match &expr.kind {
+        ExprKind::Symbol(s) => {
+            if let Some(SynBinding::Seq(list)) = bindings.get(s)
+                && !out.iter().any(|(name, _)| name == s)
+            {
+                out.push((s.clone(), list.len()));
+            }
+        }
+        ExprKind::List(items) => {
+            for item in items {
+                collect_template_seq_vars(item, bindings, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn expand_syn_template(
+    expr: &Expr,
+    bindings: &HashMap<String, SynBinding>,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> Expr {
+    match &expr.kind {
+        ExprKind::Symbol(s) => match bindings.get(s) {
+            Some(SynBinding::One(val)) => val.clone(),
+            Some(SynBinding::Seq(_)) => {
+                diagnostics.push(Diagnostic::error(
+                    "LST4001",
+                    format!(
+                        "defsyntax pattern variable '{}' must be followed by '...'",
+                        s
+                    ),
+                    Some(expr.span),
+                ));
+                expr.clone()
+            }
+            None => expr.clone(),
+        },
+        ExprKind::List(items) => {
+            let mut out = Vec::new();
+            let mut i = 0usize;
+            while i < items.len() {
+                if i + 1 < items.len() && items[i + 1].is_symbol("...") {
+                    let mut seq_vars = Vec::new();
+                    collect_template_seq_vars(&items[i], bindings, &mut seq_vars);
+                    if seq_vars.is_empty() {
+                        diagnostics.push(Diagnostic::error(
+                            "LST4001",
+                            "defsyntax '...' template contains no repeated pattern variables",
+                            Some(items[i + 1].span),
+                        ));
+                        i += 2;
+                        continue;
+                    }
+                    let count = seq_vars[0].1;
+                    if let Some((other_name, other_len)) =
+                        seq_vars.iter().find(|(_, n)| *n != count)
+                    {
+                        diagnostics.push(Diagnostic::error(
+                            "LST4001",
+                            format!(
+                                "defsyntax repetition length mismatch: '{}' has {} item(s) vs '{}' with {}",
+                                seq_vars[0].0, count, other_name, other_len
+                            ),
+                            Some(items[i + 1].span),
+                        ));
+                        i += 2;
+                        continue;
+                    }
+                    for idx in 0..count {
+                        let mut sub = bindings.clone();
+                        for (name, _) in &seq_vars {
+                            if let Some(SynBinding::Seq(list)) = bindings.get(name) {
+                                sub.insert(name.clone(), list[idx].clone());
+                            }
+                        }
+                        out.push(expand_syn_template(&items[i], &sub, diagnostics));
+                    }
+                    i += 2;
+                    continue;
+                }
+                out.push(expand_syn_template(&items[i], bindings, diagnostics));
+                i += 1;
+            }
+            let mut res = Expr::new(ExprKind::List(out), expr.span);
+            res.provenance = expr.provenance.clone();
+            res
+        }
+        _ => expr.clone(),
+    }
+}
+
+fn hygienize_template_except(
+    template: &Expr,
+    hygiene_id: usize,
+    protected: &std::collections::HashSet<String>,
+) -> Expr {
+    let mut env: HashMap<String, String> = HashMap::new();
+    for name in protected {
+        env.insert(name.clone(), name.clone());
+    }
+    fn rename_protected(
+        expr: &Expr,
+        hygiene_id: usize,
+        protected: &std::collections::HashSet<String>,
+    ) -> Expr {
+        // Re-use hygienize_template, then restore any protected pattern-var
+        // occurrences that were renamed from `__hyg_{id}_{orig}` back to `{orig}`.
+        fn restore(
+            node: &Expr,
+            prefix: &str,
+            protected: &std::collections::HashSet<String>,
+        ) -> Expr {
+            match &node.kind {
+                ExprKind::Symbol(s) => {
+                    if let Some(orig) = s.strip_prefix(prefix)
+                        && protected.contains(orig)
+                    {
+                        let mut res = Expr::new(ExprKind::Symbol(orig.to_owned()), node.span);
+                        res.provenance = node.provenance.clone();
+                        return res;
+                    }
+                    node.clone()
+                }
+                ExprKind::List(items) => {
+                    let mut res = Expr::new(
+                        ExprKind::List(
+                            items
+                                .iter()
+                                .map(|i| restore(i, prefix, protected))
+                                .collect(),
+                        ),
+                        node.span,
+                    );
+                    res.provenance = node.provenance.clone();
+                    res
+                }
+                _ => node.clone(),
+            }
+        }
+        let renamed = hygienize_template(expr, hygiene_id);
+        if protected.is_empty() {
+            return renamed;
+        }
+        let prefix = format!("__hyg_{}_", hygiene_id);
+        restore(&renamed, &prefix, protected)
+    }
+    rename_protected(template, hygiene_id, protected)
 }
 
 fn hygienize_template(template: &Expr, hygiene_id: usize) -> Expr {
@@ -1316,6 +1852,7 @@ fn is_reserved_form(name: &str) -> bool {
             | "impl"
             | "mod"
             | "defmacro"
+            | "defsyntax"
             | "do"
             | "let"
             | "let*"
