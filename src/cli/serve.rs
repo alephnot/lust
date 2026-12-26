@@ -1,7 +1,7 @@
 //! Zero-dependency local HTTP dev server (`lust serve <dir>`) for browser
 //! WebGPU bundles: serves `application/wasm` MIME types, COOP/COEP headers for
 //! `SharedArrayBuffer`/threads, strict path-traversal rejection, and a live
-//! reload SSE stream (`/__lust_reload`).
+//! reload SSE stream (`/__lust_reload`) plus a cheap probe endpoint.
 
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
@@ -93,6 +93,10 @@ fn handle_client(mut stream: TcpStream, root: PathBuf) {
             "text/plain",
             b"method not allowed",
         );
+        return;
+    }
+    if raw_path.starts_with("/__lust_reload_probe") {
+        send_response(&mut stream, "200 OK", "text/plain", b"lust-serve");
         return;
     }
     if raw_path.starts_with("/__lust_reload") {

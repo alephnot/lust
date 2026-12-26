@@ -10,6 +10,8 @@
 //! - `[extern]`: `alias = { rlib = "../target/release/libfoo.rlib" }` (Rust crates)
 //! - `[crates]`: Rust crates resolved through Cargo — `name = "1"` or an
 //!   inline table with `version`/`path`/`git`/`tag`/`rev`/`features`
+//! - `[web]`: browser bundle extras — `scripts = ["src/host.js"]`, copied
+//!   into `lust build --web` output and loaded before `loader.js`
 //!
 //! Dependency *entries* are parsed here; versioned graph resolution,
 //! registries, git checkouts, and `lust.lock` live in `crate::packages`.
@@ -34,6 +36,8 @@ pub struct Manifest {
     pub dependencies: Vec<Dependency>,
     pub extern_crates: Vec<ExternCrate>,
     pub crates: Vec<CrateDep>,
+    /// Browser bundle extras (`[web]`).
+    pub web: WebConfig,
     /// Resolved package graph lock produced by `crate::packages::resolve`;
     /// `Some` only when the graph contains versioned (lockable) packages.
     pub package_lock: Option<crate::packages::PackageLock>,
@@ -148,6 +152,13 @@ impl CrateDep {
 pub struct ExternCrate {
     pub name: String,
     pub path: PathBuf,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct WebConfig {
+    /// JavaScript modules copied into a `--web` bundle and loaded before
+    /// the generated loader. Paths are relative to the package root.
+    pub scripts: Vec<PathBuf>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -349,7 +360,7 @@ pub fn load_manifest(path: &Path) -> (Option<Manifest>, Vec<Diagnostic>) {
             };
             if !matches!(
                 name,
-                "package" | "build" | "dependencies" | "extern" | "crates"
+                "package" | "build" | "dependencies" | "extern" | "crates" | "web"
             ) {
                 push_error(
                     &mut diagnostics,
@@ -384,7 +395,7 @@ pub fn load_manifest(path: &Path) -> (Option<Manifest>, Vec<Diagnostic>) {
             push_error(
                 &mut diagnostics,
                 format!(
-                    "key '{}' must appear under [package], [build], [dependencies], or [extern]",
+                    "key '{}' must appear under [package], [build], [dependencies], [extern], [crates], or [web]",
                     key
                 ),
                 line_span,
@@ -557,6 +568,17 @@ pub fn load_manifest(path: &Path) -> (Option<Manifest>, Vec<Diagnostic>) {
                     Err(msg) => push_error(&mut diagnostics, msg, line_span),
                 }
             }
+            "web" => match key {
+                "scripts" => match parse_web_scripts(value) {
+                    Ok(scripts) => manifest.web.scripts = scripts,
+                    Err(msg) => push_error(&mut diagnostics, msg, line_span),
+                },
+                other => push_error(
+                    &mut diagnostics,
+                    format!("unknown key '{}' in [web]", other),
+                    line_span,
+                ),
+            },
             _ => {}
         }
     }
@@ -724,6 +746,46 @@ struct LustDepTable {
     version: Option<String>,
     rev: Option<String>,
     tag: Option<String>,
+}
+
+/// Parse `[web].scripts` as a TOML string array. Bundle script paths are
+/// deliberately conservative: package-relative, no parent traversal, stable
+/// ASCII characters, and a `.js`/`.mjs` extension. They are copied under the
+/// same relative path in the web bundle so module-relative imports keep working.
+fn parse_web_scripts(raw: &str) -> Result<Vec<PathBuf>, String> {
+    let document = format!("scripts = {}", raw);
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Wrapper {
+        scripts: Vec<String>,
+    }
+    let wrapper = toml::from_str::<Wrapper>(&document)
+        .map_err(|error| format!("invalid [web].scripts array: {}", error))?;
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for script in wrapper.scripts {
+        let path = PathBuf::from(&script);
+        let valid_shape = !script.is_empty()
+            && !path.is_absolute()
+            && path
+                .components()
+                .all(|component| matches!(component, std::path::Component::Normal(_)))
+            && script
+                .chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.' | '/'))
+            && (script.ends_with(".js") || script.ends_with(".mjs"));
+        if !valid_shape {
+            return Err(format!(
+                "invalid [web] script '{}' (use a package-relative .js/.mjs path without '..' or special characters)",
+                script
+            ));
+        }
+        if !seen.insert(script.clone()) {
+            return Err(format!("duplicate [web] script '{}'", script));
+        }
+        out.push(path);
+    }
+    Ok(out)
 }
 
 /// Parse `[extern]` values: a bare quoted `.rlib` path or `{ rlib = "..." }`.

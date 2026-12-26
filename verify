@@ -5,6 +5,7 @@ python3 scripts/generate_banner.py --check
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 cargo test
+scripts/browser_smoke_test.sh
 for f in examples/*.lust; do
   echo "checking $f"
   cargo run --quiet -- check "$f" --json >/tmp/lust-verify-check.json

@@ -22,6 +22,8 @@ pub struct WebBundleReport {
     pub wasm_file: PathBuf,
     pub wasm_bindgen_used: bool,
     pub wasm_opt_used: bool,
+    /// Bundle destinations of `[web].scripts`, in manifest order.
+    pub scripts: Vec<PathBuf>,
 }
 
 fn tool_exists(name: &str) -> bool {
@@ -38,13 +40,23 @@ fn validate_wasm(bytes: &[u8]) -> bool {
     bytes.len() >= 8 && bytes[..4] == [0x00, 0x61, 0x73, 0x6d] && bytes[4..8] == [1, 0, 0, 0]
 }
 
-pub fn render_index_html(title: &str) -> String {
+pub fn render_index_html(title: &str, scripts: &[PathBuf]) -> String {
+    let script_tags = scripts
+        .iter()
+        .map(|path| {
+            format!(
+                "  <script type=\"module\" src=\"./{}\"></script>\n",
+                path.display()
+            )
+        })
+        .collect::<String>();
     format!(
         r#"<!doctype html>
 <html lang="en">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <link rel="icon" href="data:," />
   <title>{title}</title>
   <style>
     html, body {{ margin: 0; height: 100%; background: #0f1117; color: #e6edf3; font-family: system-ui, sans-serif; }}
@@ -55,11 +67,27 @@ pub fn render_index_html(title: &str) -> String {
 <body>
   <canvas id="lust-canvas"></canvas>
   <div id="lust-status">loading {title}...</div>
-  <script type="module" src="./loader.js"></script>
+{script_tags}  <script type="module" src="./loader.js"></script>
 </body>
 </html>
 "#
     )
+}
+
+/// Shape allowed inside a bundle for a `[web].scripts` entry. The manifest
+/// parser rejects invalid entries earlier; direct `emit_web_bundle` callers
+/// get the same invariant here.
+fn valid_bundle_script_rel(path: &Path) -> bool {
+    let text = path.to_string_lossy();
+    !text.is_empty()
+        && !path.is_absolute()
+        && path
+            .components()
+            .all(|component| matches!(component, std::path::Component::Normal(_)))
+        && text
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.' | '/'))
+        && (text.ends_with(".js") || text.ends_with(".mjs"))
 }
 
 /// Substitute the per-bundle constants and splice in the ABI boot snippet.
@@ -104,6 +132,7 @@ fn run_wasm_opt(wasm_file: &Path) -> bool {
     false
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn emit_web_bundle(
     bundle_dir: &Path,
     stem: &str,
@@ -112,6 +141,7 @@ pub fn emit_web_bundle(
     root_rs_name: &str,
     root_lust_file: &str,
     module_sources: &std::collections::HashMap<String, String>,
+    web_scripts: &[(PathBuf, PathBuf)],
 ) -> Result<WebBundleReport, Diagnostic> {
     // Reject a missing or malformed artifact before writing anything: the
     // browser would only fail later with an opaque instantiation error.
@@ -136,6 +166,18 @@ pub fn emit_web_bundle(
             ),
             None,
         ));
+    }
+    for (_, rel) in web_scripts {
+        if !valid_bundle_script_rel(rel) {
+            return Err(Diagnostic::error(
+                "LST6029",
+                format!(
+                    "web script '{}' is not a safe package-relative .js/.mjs path",
+                    rel.display()
+                ),
+                None,
+            ));
+        }
     }
     fs::create_dir_all(bundle_dir).map_err(|e| io_error("failed to create web bundle dir", &e))?;
 
@@ -189,8 +231,34 @@ pub fn emit_web_bundle(
     let map_json = serde_json::to_string_pretty(&map_val).expect("source map serializes");
     fs::write(&source_map, map_json).map_err(|e| io_error("failed to write web source map", &e))?;
 
+    let mut copied_scripts = Vec::new();
+    for (source, rel) in web_scripts {
+        let dest = bundle_dir.join(rel);
+        if let Some(parent) = dest.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|e| io_error("failed to create web script directory", &e))?;
+        }
+        fs::copy(source, &dest).map_err(|e| {
+            Diagnostic::error(
+                "LST6029",
+                format!(
+                    "failed to copy web script '{}' to '{}': {}",
+                    source.display(),
+                    dest.display(),
+                    e
+                ),
+                None,
+            )
+        })?;
+        copied_scripts.push(dest);
+    }
+
     let index_html = bundle_dir.join("index.html");
-    fs::write(&index_html, render_index_html(stem))
+    let script_rels = web_scripts
+        .iter()
+        .map(|(_, rel)| rel.clone())
+        .collect::<Vec<_>>();
+    fs::write(&index_html, render_index_html(stem, &script_rels))
         .map_err(|e| io_error("failed to write index.html", &e))?;
 
     let loader_js = bundle_dir.join("loader.js");
@@ -208,5 +276,6 @@ pub fn emit_web_bundle(
         wasm_file,
         wasm_bindgen_used,
         wasm_opt_used,
+        scripts: copied_scripts,
     })
 }

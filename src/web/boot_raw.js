@@ -30,8 +30,6 @@ async function instantiateRaw() {
     if (!resp.ok) {
       throw new Error(`failed to fetch ${LUST_WASM_URL}: HTTP ${resp.status}`);
     }
-    globalThis.__lustServeHint =
-      resp.headers.get("x-lust-serve") === "1";
     const bytes = await resp.arrayBuffer();
     const { instance } = await WebAssembly.instantiate(bytes, {
       env: {

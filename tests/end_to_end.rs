@@ -13068,6 +13068,7 @@ fn v3_target_cfg_assets_layout_math_reexports_new_and_web_pipeline() {
         "main.rs",
         "main.lust",
         &std::collections::HashMap::new(),
+        &[],
     );
     assert_eq!(missing.expect_err("missing wasm must fail").code, "LST6029");
     assert!(!web_dir.exists() || fs::read_dir(&web_dir).unwrap().next().is_none());
@@ -13083,6 +13084,7 @@ fn v3_target_cfg_assets_layout_math_reexports_new_and_web_pipeline() {
         "main.rs",
         "main.lust",
         &std::collections::HashMap::new(),
+        &[],
     );
     assert_eq!(bad.expect_err("bad magic must fail").code, "LST6029");
 
@@ -13099,6 +13101,7 @@ fn v3_target_cfg_assets_layout_math_reexports_new_and_web_pipeline() {
         "main.rs",
         "main.lust",
         &std::collections::HashMap::new(),
+        &[],
     )
     .unwrap();
     assert!(report.index_html.is_file());
@@ -13117,6 +13120,105 @@ fn v3_target_cfg_assets_layout_math_reexports_new_and_web_pipeline() {
     // Serve path traversal check (direct check without binding a socket)
     let html_file = web_dir.join("index.html");
     assert!(html_file.is_file());
+}
+
+#[test]
+fn v3_web_scripts_copy_into_bundle_and_manifest_validation() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let manifest_path = dir.join("lust.toml");
+    write(
+        &manifest_path,
+        "[package]\nname = \"scripted\"\n\n[web]\nscripts = [\"src/host.js\", \"assets/nested.mjs\"]\n",
+    );
+    let (manifest, diagnostics) = lust::manifest::load_manifest(&manifest_path);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    let manifest = manifest.unwrap();
+    assert_eq!(manifest.web.scripts.len(), 2);
+    assert_eq!(
+        manifest.web.scripts[0],
+        std::path::PathBuf::from("src/host.js")
+    );
+
+    for (idx, bad_scripts) in [
+        "scripts = [\"../escape.js\"]",
+        "scripts = [\"src/host.js\", \"src/host.js\"]",
+        "scripts = [\"src/host.txt\"]",
+        "scripts = [\"/absolute.js\"]",
+    ]
+    .iter()
+    .enumerate()
+    {
+        write(
+            &manifest_path,
+            &format!("[package]\nname = \"scripted\"\n\n[web]\n{}\n", bad_scripts),
+        );
+        let (_, diagnostics) = lust::manifest::load_manifest(&manifest_path);
+        assert!(
+            diagnostics.iter().any(|d| d.code == "LST6020"),
+            "case {idx}: {diagnostics:?}"
+        );
+    }
+
+    let host_src = dir.join("src/host.js");
+    fs::create_dir_all(host_src.parent().unwrap()).unwrap();
+    write(
+        &host_src,
+        "globalThis.notify = (x) => console.log('notify', x);\n",
+    );
+    let nested_src = dir.join("assets/nested.mjs");
+    fs::create_dir_all(nested_src.parent().unwrap()).unwrap();
+    write(&nested_src, "export const nested = true;\n");
+
+    let dummy_src = lust::source::SourceFile::new("main.lust", "(defn main () unit pass)");
+    let parsed = lust::parser::parse_source(&dummy_src);
+    let checked = lust::check::check_program(&parsed.expressions);
+    let emitted = lust::codegen::emit_rust(&checked.program, &dummy_src.text);
+    let good_wasm = dir.join("good.wasm");
+    fs::write(&good_wasm, [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]).unwrap();
+    let web_dir = dir.join("bundle");
+    let scripts = vec![
+        (host_src, std::path::PathBuf::from("src/host.js")),
+        (nested_src, std::path::PathBuf::from("assets/nested.mjs")),
+    ];
+    let report = lust::web::emit_web_bundle(
+        &web_dir,
+        "scripted",
+        &good_wasm,
+        &emitted,
+        "main.rs",
+        "main.lust",
+        &std::collections::HashMap::new(),
+        &scripts,
+    )
+    .unwrap();
+    assert_eq!(report.scripts.len(), 2);
+    assert!(web_dir.join("src/host.js").is_file());
+    assert!(web_dir.join("assets/nested.mjs").is_file());
+    let index = fs::read_to_string(&report.index_html).unwrap();
+    let host_pos = index.find("./src/host.js").unwrap();
+    let nested_pos = index.find("./assets/nested.mjs").unwrap();
+    let loader_pos = index.find("./loader.js").unwrap();
+    assert!(host_pos < nested_pos && nested_pos < loader_pos, "{index}");
+
+    // Missing script sources are bundle errors, never silently absent imports.
+    let missing = lust::web::emit_web_bundle(
+        &dir.join("bad-bundle"),
+        "scripted",
+        &good_wasm,
+        &emitted,
+        "main.rs",
+        "main.lust",
+        &std::collections::HashMap::new(),
+        &[(
+            dir.join("missing.js"),
+            std::path::PathBuf::from("missing.js"),
+        )],
+    );
+    assert_eq!(
+        missing.expect_err("missing script must fail").code,
+        "LST6029"
+    );
 }
 
 // ---------------------------------------------------------------------------

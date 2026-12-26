@@ -167,13 +167,14 @@ boot().catch((err) => {
   }, 0);
 });
 
-// Live reload only under `lust serve`: the server marks its responses with
-// X-Lust-Serve (raw mode records the hint during fetch) and localhost
-// origins opt in directly. Production hosts never see reload traffic.
-const __lustServeHint = globalThis.__lustServeHint === true;
-const __lustLocal = ["localhost", "127.0.0.1", "[::1]"].includes(location.hostname);
-if ((__lustServeHint || __lustLocal) && typeof EventSource !== "undefined") {
+// Live reload only under `lust serve`. A tiny probe distinguishes that dev
+// server from an arbitrary localhost/static host, so production deployments
+// and unrelated localhost servers never open reload traffic.
+async function connectLiveReload() {
+  if (typeof EventSource === "undefined") return;
   try {
+    const probe = await fetch("/__lust_reload_probe", { cache: "no-store" });
+    if (!probe.ok || (await probe.text()).trim() !== "lust-serve") return;
     const es = new EventSource("/__lust_reload");
     es.onmessage = (ev) => {
       if (ev.data === "reload") location.reload();
@@ -182,3 +183,4 @@ if ((__lustServeHint || __lustLocal) && typeof EventSource !== "undefined") {
     // SSE is best-effort dev convenience only.
   }
 }
+connectLiveReload();

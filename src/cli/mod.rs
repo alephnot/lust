@@ -570,6 +570,18 @@ pub fn build_command(
             .iter()
             .map(|(k, sf)| (k.clone(), sf.text.clone()))
             .collect();
+        let web_scripts = result
+            .manifest
+            .as_ref()
+            .map(|manifest| {
+                manifest
+                    .web
+                    .scripts
+                    .iter()
+                    .map(|rel| (manifest.root_dir.join(rel), rel.clone()))
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
         match lust::web::emit_web_bundle(
             &bundle_dir,
             stem,
@@ -578,6 +590,7 @@ pub fn build_command(
             root_name,
             &result.source.path,
             &mod_sources,
+            &web_scripts,
         ) {
             Ok(report) => {
                 extra.insert(
@@ -590,6 +603,7 @@ pub fn build_command(
                         "wasm": report.wasm_file.display().to_string(),
                         "wasmBindgen": report.wasm_bindgen_used,
                         "wasmOpt": report.wasm_opt_used,
+                        "scripts": report.scripts.iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
                     }),
                 );
             }
