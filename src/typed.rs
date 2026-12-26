@@ -202,6 +202,8 @@ pub struct CheckedFunction {
     /// True for synthesized forwarding wrappers emitted for optional/default
     /// `defn` parameters.
     pub overload_wrapper: bool,
+    /// True for `(deftest name body ...)` test functions.
+    pub is_test: bool,
     pub span: Span,
 }
 

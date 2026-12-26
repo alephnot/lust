@@ -179,43 +179,45 @@ pub fn inspect_program(program: &CheckedProgram) -> Inspection {
         if function.overload_wrapper {
             continue;
         }
-        let (function_id, def_name, signature) =
-            if let Some((base_name, _)) = &function.overload_group {
-                let base_key = qualified(root, &function.module, base_name);
-                let base_id = format!("function/{}", base_key);
-                let sig = overload_signatures
-                    .get(&base_key)
-                    .map(|parts| parts.join(" | "))
-                    .unwrap_or_default();
-                (base_id, base_name.clone(), sig)
+        let (function_id, def_name, signature) = if function.is_test {
+            let test_id = format!("test/{}", qualified(root, &function.module, &function.name));
+            (test_id, function.name.clone(), "() unit".to_owned())
+        } else if let Some((base_name, _)) = &function.overload_group {
+            let base_key = qualified(root, &function.module, base_name);
+            let base_id = format!("function/{}", base_key);
+            let sig = overload_signatures
+                .get(&base_key)
+                .map(|parts| parts.join(" | "))
+                .unwrap_or_default();
+            (base_id, base_name.clone(), sig)
+        } else {
+            let function_id = format!(
+                "function/{}",
+                qualified(root, &function.module, &function.name)
+            );
+            let joined_params = function
+                .params
+                .iter()
+                .map(|param| format!("({} {})", param.name, param.ty))
+                .collect::<Vec<_>>()
+                .join(" ");
+            let params_text = if joined_params.is_empty() {
+                "()".to_owned()
             } else {
-                let function_id = format!(
-                    "function/{}",
-                    qualified(root, &function.module, &function.name)
-                );
-                let joined_params = function
-                    .params
-                    .iter()
-                    .map(|param| format!("({} {})", param.name, param.ty))
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                let params_text = if joined_params.is_empty() {
-                    "()".to_owned()
-                } else {
-                    format!("({})", joined_params)
-                };
-                let signature = format!(
-                    "{}{} {}",
-                    type_params_text(&function.type_params),
-                    params_text,
-                    function.return_type
-                );
-                (function_id, function.name.clone(), signature)
+                format!("({})", joined_params)
             };
+            let signature = format!(
+                "{}{} {}",
+                type_params_text(&function.type_params),
+                params_text,
+                function.return_type
+            );
+            (function_id, function.name.clone(), signature)
+        };
         if function.overload_group.is_none() || emitted_overload_defs.insert(function_id.clone()) {
             inspection.definitions.push(DefinitionInfo {
                 id: function_id.clone(),
-                kind: "function",
+                kind: if function.is_test { "test" } else { "function" },
                 name: def_name,
                 owner: None,
                 signature: Some(signature),

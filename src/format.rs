@@ -445,7 +445,7 @@ fn special_shape(items: &[Expr]) -> Option<usize> {
                 None
             }
         }
-        "defstruct" | "defenum" if items.len() >= 2 => Some(2),
+        "defstruct" | "defenum" | "deftest" if items.len() >= 2 => Some(2),
         "defmacro" if items.len() == 4 => Some(3),
         "if" if items.len() == 4 => Some(2),
         "match" | "case" | "while" | "for" | "let" | "let*" | "letrec" if items.len() >= 3 => {
@@ -540,22 +540,12 @@ fn format_special(items: &[Expr], indent: usize) -> Option<String> {
             }
             None
         }
-        "defstruct" if items.len() >= 2 => {
-            let mut output = format!("(defstruct {}", items[1].flat());
+        "defstruct" | "defenum" | "deftest" if items.len() >= 2 => {
+            let mut output = format!("({} {}", head, items[1].flat());
             for field in &items[2..] {
                 output.push('\n');
                 output.push_str(&"  ".repeat(indent + 1));
                 output.push_str(&format_expr(field, indent + 1));
-            }
-            output.push(')');
-            Some(output)
-        }
-        "defenum" if items.len() >= 2 => {
-            let mut output = format!("(defenum {}", items[1].flat());
-            for variant in &items[2..] {
-                output.push('\n');
-                output.push_str(&"  ".repeat(indent + 1));
-                output.push_str(&format_expr(variant, indent + 1));
             }
             output.push(')');
             Some(output)

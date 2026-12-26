@@ -941,6 +941,8 @@ Ids are stable within one inspected file revision, but they are not yet content 
 
 `lust patch FILE [--ops PATCH.json|-] [--dry-run] [--require-clean] [--frontend-only] [--json]` applies a versioned JSON patch document atomically. With `--ops` omitted the document is read from stdin; `lust mcp` exposes the same engine as the `patch` tool. Graph-aware `rename` covers functions (including `defextern`, multi-arity, default/rest, and `fn-value` sites), `letrec` functions, parameters, locals, match/for bindings, structs, enums, fields (including destructuring patterns), variants, trait methods, trait associated types (declaration, `impl` `(type ...)`, and `(assoc ...)` projections), and lifetime parameters (`struct/.../lifetime/...`, `enum/.../lifetime/...`, `function/.../lifetime/...`; rejects `'static`, `'_'`, and non-lifetime names with `LST8009`).
 
+`lust test [PATH] [--filter SUBSTR] [--json]` discovers and executes `(deftest name body ...)` suites (skipping `target/` and hidden directories) with per-test `catch_unwind` isolation, `LUST_TEST_RESULTS` JSONL reporting, and `schemaVersion: 1` summary output (`passed`, `failed`, `skipped`, `durationMs`, `tests`, `diagnostics`). `deftest` forms are type-checked during normal `lust check`/`lust build`, emit `#[allow(dead_code)]`, are reserved against macro shadowing (`LST4006`), and appear with `kind: "test"` in `inspect`.
+
 `lust cache [status|prune|clear] [--dir DIR] [--max-entries N] [--json]` inspects, prunes (oldest-first), or clears `.ok`, `.bin`, and stale `.tmp.*` artifacts in `LUST_CACHE_DIR` / `target/lust/.lust-cache` without touching unrelated files.
 
 ```json

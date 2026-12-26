@@ -212,6 +212,7 @@ struct FunctionSig {
     extern_path: Option<String>,
     overload_group: Option<(String, usize)>,
     overload_wrapper: bool,
+    is_test: bool,
     span: Span,
 }
 
@@ -782,6 +783,27 @@ impl Checker {
                                 overloads.sort_by_key(|(arity, _)| *arity);
                                 self.multi_arity_fns.insert(key.clone(), overloads);
                                 self.multi_arity_public.insert(key, public);
+                            }
+                        }
+                    }
+                    Some("deftest") => {
+                        if let Some(test_sig) = self.parse_deftest(expression) {
+                            let key = format!(
+                                "test/{}",
+                                canonical_key(&root, &module.name, &test_sig.name)
+                            );
+                            if self
+                                .functions
+                                .insert(key.clone(), test_sig.clone())
+                                .is_some()
+                            {
+                                self.diagnostics.push(Diagnostic::error(
+                                    "LST2005",
+                                    format!("duplicate test '{}'", test_sig.name),
+                                    Some(test_sig.name_span),
+                                ));
+                            } else {
+                                function_order.push(key);
                             }
                         }
                     }
@@ -3211,6 +3233,48 @@ impl Checker {
         }
     }
 
+    fn parse_deftest(&mut self, expression: &Expr) -> Option<FunctionSig> {
+        let items = expression.as_list()?;
+        if items.len() < 3 {
+            self.diagnostics.push(
+                Diagnostic::error("LST2003", "malformed deftest", Some(expression.span))
+                    .expected("(deftest name body ...)"),
+            );
+            return None;
+        }
+        let Some(name) = items[1].as_symbol().map(str::to_owned) else {
+            self.diagnostics.push(
+                Diagnostic::error("LST2003", "test name must be a symbol", Some(items[1].span))
+                    .expected("a lowercase snake_case or kebab-case identifier"),
+            );
+            return None;
+        };
+        if !is_value_ident(&name) {
+            self.diagnostics.push(Diagnostic::error(
+                "LST2008",
+                format!("invalid test identifier '{}'", name),
+                Some(items[1].span),
+            ));
+        }
+        Some(FunctionSig {
+            name,
+            name_span: items[1].span,
+            module: self.current_module.clone(),
+            public: false,
+            lifetimes: Vec::new(),
+            type_params: Vec::new(),
+            params: Vec::new(),
+            rest_elem_type: None,
+            return_type: Type::Unit,
+            body: items[2..].to_vec(),
+            extern_path: None,
+            overload_group: None,
+            overload_wrapper: false,
+            is_test: true,
+            span: expression.span,
+        })
+    }
+
     fn parse_function_signature(&mut self, expression: &Expr) -> Option<FunctionSig> {
         self.parse_defn_with_defaults(expression)
             .map(|(sig, _)| sig)
@@ -3544,6 +3608,7 @@ impl Checker {
                     extern_path: None,
                     overload_group: Some((name.clone(), arity)),
                     overload_wrapper: true,
+                    is_test: false,
                     span: default_expr.span,
                 });
             }
@@ -3563,6 +3628,7 @@ impl Checker {
                 extern_path: None,
                 overload_group: None,
                 overload_wrapper: false,
+                is_test: false,
                 span: expression.span,
             },
             wrappers,
@@ -3734,6 +3800,7 @@ impl Checker {
                 extern_path: None,
                 overload_group: Some((base_name.clone(), arity)),
                 overload_wrapper: false,
+                is_test: false,
                 span: clause_expr.span,
             });
         }
@@ -3888,6 +3955,7 @@ impl Checker {
             extern_path: Some(rust_path.clone()),
             overload_group: None,
             overload_wrapper: false,
+            is_test: false,
             span: expression.span,
         })
     }
@@ -4196,6 +4264,7 @@ impl Checker {
                 extern_path: signature.extern_path.clone(),
                 overload_group: signature.overload_group.clone(),
                 overload_wrapper: signature.overload_wrapper,
+                is_test: signature.is_test,
                 span: signature.span,
             });
         }
@@ -4284,6 +4353,7 @@ impl Checker {
             extern_path: None,
             overload_group: signature.overload_group.clone(),
             overload_wrapper: signature.overload_wrapper,
+            is_test: signature.is_test,
             span: signature.span,
         })
     }
@@ -7822,9 +7892,9 @@ impl Checker {
         }
         let left = self.check_expr(&args[0], env, None);
         let right = self.check_expr(&args[1], env, None);
-        let peeled = |ty: &Type| match ty {
+        let peeled = |ty: &Type| match ty.strip_lifetimes() {
             Type::Ref { inner, .. } => inner.as_ref().clone(),
-            other => other.clone(),
+            other => other,
         };
         let unified = match unify(&peeled(&left.ty), &peeled(&right.ty)) {
             Some(ty) => ty,
@@ -11304,9 +11374,9 @@ impl Checker {
         // types, so dereferencing a reference operand is a copy, never a
         // move. One layer peels per side before unification; emission
         // dereferences reference operands back to places.
-        let peeled = |ty: &Type| match ty {
+        let peeled = |ty: &Type| match ty.strip_lifetimes() {
             Type::Ref { inner, .. } => inner.as_ref().clone(),
-            other => other.clone(),
+            other => other,
         };
         let mut operand_type = peeled(&typed_args[0].ty);
         for argument in &typed_args[1..] {
@@ -11409,9 +11479,9 @@ impl Checker {
         // semantically here. Peel one reference layer per side before
         // unifying, mirroring the reference transparency of field access;
         // emission dereferences reference operands back to places.
-        let comparison_type = |ty: &Type| match ty {
+        let comparison_type = |ty: &Type| match ty.strip_lifetimes() {
             Type::Ref { inner, .. } => inner.as_ref().clone(),
-            other => other.clone(),
+            other => other,
         };
         let unified = match unify(&comparison_type(&left.ty), &comparison_type(&right.ty)) {
             Some(ty) => ty,

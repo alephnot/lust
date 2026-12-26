@@ -2,6 +2,7 @@ pub mod driver;
 pub mod fix;
 pub mod output;
 pub mod patch;
+pub mod test;
 
 use self::driver::{
     apply_library_emit, attach_backend_diagnostics, build_internal, build_internal_with_options,

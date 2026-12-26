@@ -10593,10 +10593,9 @@ fn graph_rename_covers_assoc_projections_defextern_and_lifetimes() {
 (defn main () unit
   (let ((v (View 'static) (make (View 'static) (text "hi")))
         (t (Tok 'static) (Word "yo")))
-    (let ((picked str (pick (field v text) "no" true)))
-      (assert (= picked "hi")))
+    (assert (= (pick (field v text) "no" true) "hi"))
     (match t
-      ((Word w) (let ((ws str w)) (assert (= ws "yo"))))
+      ((Word w) (assert (= w "yo")))
       ((Eof) (assert false)))))
 "#,
     );
@@ -10742,4 +10741,170 @@ fn graph_rename_covers_assoc_projections_defextern_and_lifetimes() {
             .status
             .success()
     );
+}
+
+#[test]
+fn lifetime_peeling_ops_and_lust_test_runner() {
+    let temp = tempfile::tempdir().unwrap();
+
+    // 1) Lifetime-annotated borrows work directly in =, <, +, and cmp.
+    let lt_ops = temp.path().join("lt_ops.lust");
+    write(
+        &lt_ops,
+        r#"(defn check-str ('a) ((s (str 'a))) bool
+  (and (= s "hello")
+       (and (< s "zzz")
+            (= (cmp s "hello") (Equal)))))
+
+(defn check-ref ('a) ((r (ref 'a i64))) bool
+  (and (= r 10)
+       (and (< r 20)
+            (= (cmp r 10) (Equal)))))
+
+(defn add-ref ('a) ((r (ref 'a i64)) (n i64)) i64
+  (+ r n))
+
+(defn main () unit
+  (assert (check-str "hello"))
+  (let ((x i64 40)
+        (ten i64 10))
+    (assert (= (add-ref (ref x) 2) 42))
+    (assert (check-ref (ref ten))))
+  (println "lt-ops-ok"))
+"#,
+    );
+    let out = run_lust(&["run", lt_ops.to_str().unwrap(), "--json"], temp.path());
+    let json = json_stdout(&out);
+    assert!(
+        out.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(json["stdout"], "lt-ops-ok\n");
+    assert!(
+        json["diagnostics"].as_array().unwrap().is_empty(),
+        "{}",
+        json["diagnostics"]
+    );
+
+    // 2) lust test: library file + module tests + failure isolation + --filter + dir discovery.
+    let suite_dir = temp.path().join("suite");
+    std::fs::create_dir_all(suite_dir.join("target")).unwrap();
+    std::fs::create_dir_all(suite_dir.join(".hidden")).unwrap();
+    write(
+        &suite_dir.join("target/ignored.lust"),
+        "(deftest should-not-run (assert false))\n",
+    );
+    write(
+        &suite_dir.join(".hidden/ignored.lust"),
+        "(deftest should-not-run-hidden (assert false))\n",
+    );
+    write(
+        &suite_dir.join("helper.lust"),
+        "(defn pub double ((x i64)) i64 (* x 2))\n(deftest mod-double (assert (= (double 5) 10)))\n",
+    );
+    let app_test = suite_dir.join("app_test.lust");
+    write(
+        &app_test,
+        r#"(mod helper)
+
+(deftest math-ok
+  (assert (= (+ 2 2) 4)))
+
+(deftest math-boom
+  (assert (= 1 2)))
+
+(deftest string-ok
+  (assert (= (slice "hello" 1 4) "ell")))
+
+(defn main () unit
+  (println "app-main"))
+"#,
+    );
+
+    // Normal check/inspect/fmt on a file with deftest
+    assert!(
+        run_lust(&["check", app_test.to_str().unwrap()], &suite_dir)
+            .status
+            .success()
+    );
+    let fmt_out = run_lust(&["fmt", app_test.to_str().unwrap(), "--write"], &suite_dir);
+    assert!(fmt_out.status.success());
+    assert!(
+        run_lust(&["fmt", app_test.to_str().unwrap(), "--check"], &suite_dir)
+            .status
+            .success()
+    );
+    let insp = json_stdout(&run_lust(
+        &["inspect", app_test.to_str().unwrap(), "--json"],
+        &suite_dir,
+    ));
+    let test_defs = insp["definitions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|d| d["kind"] == "test")
+        .count();
+    assert_eq!(test_defs, 4, "{insp}"); // 3 in app_test + 1 in helper
+
+    // Full file run: catch_unwind runs all 4 tests even though math-boom panics.
+    let run_all = run_lust(&["test", app_test.to_str().unwrap(), "--json"], &suite_dir);
+    assert!(!run_all.status.success());
+    let all_json = json_stdout(&run_all);
+    assert_eq!(all_json["schemaVersion"], 1);
+    assert_eq!(all_json["command"], "test");
+    assert_eq!(all_json["ok"], false);
+    assert_eq!(all_json["passed"], 3, "{all_json}");
+    assert_eq!(all_json["failed"], 1, "{all_json}");
+    assert_eq!(all_json["skipped"], 0, "{all_json}");
+
+    // Filtered run passes and records skipped tests.
+    let filtered = run_lust(
+        &[
+            "test",
+            app_test.to_str().unwrap(),
+            "--filter",
+            "ok",
+            "--json",
+        ],
+        &suite_dir,
+    );
+    assert!(
+        filtered.status.success(),
+        "{}",
+        String::from_utf8_lossy(&filtered.stdout)
+    );
+    let f_json = json_stdout(&filtered);
+    assert_eq!(f_json["ok"], true, "{f_json}");
+    assert_eq!(f_json["passed"], 2, "{f_json}");
+    assert_eq!(f_json["failed"], 0, "{f_json}");
+    assert_eq!(f_json["skipped"], 2, "{f_json}");
+
+    // Directory discovery skips target/ and .hidden/
+    let lib_only = suite_dir.join("lib_only.lust");
+    write(&lib_only, "(deftest solo-ok (assert true))\n");
+    let dir_out = run_lust(
+        &["test", suite_dir.to_str().unwrap(), "--filter", "solo"],
+        &suite_dir,
+    );
+    assert!(
+        dir_out.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&dir_out.stdout),
+        String::from_utf8_lossy(&dir_out.stderr)
+    );
+    let dir_stdout = String::from_utf8_lossy(&dir_out.stdout);
+    assert!(dir_stdout.contains("test solo-ok ... ok"), "{dir_stdout}");
+    assert!(dir_stdout.contains("1 passed; 0 failed"), "{dir_stdout}");
+
+    // Macro shadowing deftest fails with LST4006.
+    let shadow = temp.path().join("shadow_deftest.lust");
+    write(
+        &shadow,
+        "(defmacro deftest (x) (quasiquote (unquote x))) (defn main () unit pass)\n",
+    );
+    let sh_out = run_lust(&["check", shadow.to_str().unwrap(), "--json"], temp.path());
+    assert!(!sh_out.status.success());
+    assert_eq!(json_stdout(&sh_out)["diagnostics"][0]["code"], "LST4006");
 }

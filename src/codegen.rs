@@ -186,6 +186,52 @@ pub fn emit_rust_with_options(
     module_sources: &HashMap<String, String>,
     export_pub: bool,
 ) -> RustOutput {
+    emit_rust_internal(program, source_text, module_sources, export_pub, None)
+}
+
+/// Emit a standalone Rust test-runner crate executing all `(deftest ...)`
+/// functions matching `filter` via `catch_unwind`. Returns the generated Rust
+/// output plus the list of `(test_name, source_file)` skipped by `filter`.
+pub fn emit_test_runner_rust(
+    program: &CheckedProgram,
+    source_text: &str,
+    module_sources: &HashMap<String, String>,
+    filter: Option<&str>,
+) -> (RustOutput, Vec<(String, String)>, usize) {
+    let all_tests: Vec<&CheckedFunction> = program.functions.iter().filter(|f| f.is_test).collect();
+    let mut skipped = Vec::new();
+    let mut selected = 0usize;
+    for t in &all_tests {
+        let matches = filter.is_none_or(|needle| t.name.contains(needle));
+        if matches {
+            selected += 1;
+        } else {
+            let file = program
+                .modules
+                .iter()
+                .find(|m| m.name == t.module)
+                .map(|m| m.path.clone())
+                .unwrap_or_default();
+            skipped.push((t.name.clone(), file));
+        }
+    }
+    let output = emit_rust_internal(
+        program,
+        source_text,
+        module_sources,
+        false,
+        Some(filter.unwrap_or("")),
+    );
+    (output, skipped, selected)
+}
+
+fn emit_rust_internal(
+    program: &CheckedProgram,
+    source_text: &str,
+    module_sources: &HashMap<String, String>,
+    export_pub: bool,
+    test_filter: Option<&str>,
+) -> RustOutput {
     let mut emitter = Emitter {
         output: String::new(),
         segments: Vec::new(),
@@ -419,6 +465,12 @@ pub fn emit_rust_with_options(
             .functions
             .iter()
             .filter(|definition| &definition.module == module_name)
+            .filter(|definition| {
+                !(test_filter.is_some()
+                    && module_name == &program.root_module
+                    && !definition.is_test
+                    && definition.name == "main")
+            })
             .collect();
         emit_module_functions(&mut emitter, &program.root_module, &module_functions);
         for impl_def in program
@@ -448,6 +500,83 @@ pub fn emit_rust_with_options(
                 source_text: mod_source,
             });
         }
+    }
+    if let Some(filter) = test_filter {
+        emitter.writeln("#[allow(dead_code)]");
+        emitter.writeln("fn __lust_json_escape(s: &str) -> String {");
+        emitter.writeln("    let mut out = String::with_capacity(s.len());");
+        emitter.writeln("    for ch in s.chars() {");
+        emitter.writeln("        match ch {");
+        emitter.writeln("            '\"' => out.push_str(\"\\\\\\\"\"),");
+        emitter.writeln("            '\\\\' => out.push_str(\"\\\\\\\\\"),");
+        emitter.writeln("            '\\n' => out.push_str(\"\\\\n\"),");
+        emitter.writeln("            '\\r' => out.push_str(\"\\\\r\"),");
+        emitter.writeln("            '\\t' => out.push_str(\"\\\\t\"),");
+        emitter.writeln("            c if (c as u32) < 0x20 => out.push_str(&format!(\"\\\\u{:04x}\", c as u32)),");
+        emitter.writeln("            c => out.push(c),");
+        emitter.writeln("        }");
+        emitter.writeln("    }");
+        emitter.writeln("    out");
+        emitter.writeln("}");
+        emitter.writeln("fn main() {");
+        emitter.writeln("    let __lust_results_path = std::env::var(\"LUST_TEST_RESULTS\").unwrap_or_default();");
+        emitter.writeln("    let mut __lust_lines = String::new();");
+        emitter.writeln("    let mut __lust_failed = false;");
+        for func in program.functions.iter().filter(|f| f.is_test) {
+            if !filter.is_empty() && !func.name.contains(filter) {
+                continue;
+            }
+            let call_path = if func.module == program.root_module {
+                format!("crate::lust_test_{}()", rust_value_ident(&func.name))
+            } else {
+                format!(
+                    "crate::{}::lust_test_{}()",
+                    rust_module_ident(&func.module),
+                    rust_value_ident(&func.name)
+                )
+            };
+            let file_path = program
+                .modules
+                .iter()
+                .find(|m| m.name == func.module)
+                .map(|m| m.path.clone())
+                .unwrap_or_default();
+            emitter.writeln("    {");
+            emitter.writeln("        let __lust_t0 = std::time::Instant::now();");
+            emitter.writeln(&format!(
+                "        let __lust_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {{ {} }}));",
+                call_path
+            ));
+            emitter.writeln("        let __lust_ms = __lust_t0.elapsed().as_secs_f64() * 1000.0;");
+            let ok_prefix = format!(
+                "{{\"name\":{},\"file\":{},\"ok\":true,\"durationMs\":",
+                serde_json::to_string(&func.name).unwrap_or_else(|_| "\"\"".to_owned()),
+                serde_json::to_string(&file_path).unwrap_or_else(|_| "\"\"".to_owned()),
+            );
+            let err_prefix = format!(
+                "{{\"name\":{},\"file\":{},\"ok\":false,\"error\":\"",
+                serde_json::to_string(&func.name).unwrap_or_else(|_| "\"\"".to_owned()),
+                serde_json::to_string(&file_path).unwrap_or_else(|_| "\"\"".to_owned()),
+            );
+            emitter.writeln("        match __lust_res {");
+            emitter.writeln(&format!(
+                "            Ok(()) => {{ __lust_lines.push_str({:?}); __lust_lines.push_str(&format!(\"{{:.3}}\", __lust_ms)); __lust_lines.push_str(\"}}\\n\"); }}",
+                ok_prefix
+            ));
+            emitter.writeln("            Err(__lust_payload) => {");
+            emitter.writeln("                __lust_failed = true;");
+            emitter.writeln("                let __lust_msg = if let Some(s) = __lust_payload.downcast_ref::<&str>() { (*s).to_owned() } else if let Some(s) = __lust_payload.downcast_ref::<String>() { s.clone() } else { \"panic\".to_owned() };");
+            emitter.writeln(&format!(
+                "                __lust_lines.push_str({:?}); __lust_lines.push_str(&__lust_json_escape(&__lust_msg)); __lust_lines.push_str(\"\\\",\\\"durationMs\\\":\"); __lust_lines.push_str(&format!(\"{{:.3}}\", __lust_ms)); __lust_lines.push_str(\"}}\\n\");",
+                err_prefix
+            ));
+            emitter.writeln("            }");
+            emitter.writeln("        }");
+            emitter.writeln("    }");
+        }
+        emitter.writeln("    if !__lust_results_path.is_empty() { let _ = std::fs::write(&__lust_results_path, &__lust_lines); }");
+        emitter.writeln("    if __lust_failed { std::process::exit(1); }");
+        emitter.writeln("}");
     }
     let helper_types = emitter.box_helpers.clone();
     for (index, ty) in helper_types.iter().enumerate() {
@@ -922,6 +1051,14 @@ fn emit_impl(
 }
 
 fn fn_canonical_key(root_module: &str, function: &CheckedFunction) -> String {
+    if function.is_test {
+        let base = if function.module == root_module {
+            function.name.clone()
+        } else {
+            format!("{}/{}", function.module, function.name)
+        };
+        return format!("test/{}", base);
+    }
     if function.module == root_module {
         function.name.clone()
     } else {
@@ -937,7 +1074,7 @@ fn emit_module_functions(emitter: &mut Emitter, root_module: &str, functions: &[
         .collect();
     let mut tail_adj: Vec<Vec<usize>> = vec![Vec::new(); functions.len()];
     for (idx, func) in functions.iter().enumerate() {
-        if func.extern_path.is_some() {
+        if func.extern_path.is_some() || func.is_test {
             continue;
         }
         collect_tail_edges(&func.body, &mut tail_adj[idx], &|expr| match &expr.kind {
@@ -1162,9 +1299,17 @@ fn emit_function(emitter: &mut Emitter, function: &CheckedFunction, fn_key: &str
             _ => None,
         })
     };
+    if function.is_test {
+        emitter.writeln("#[allow(dead_code)]");
+    }
     emitter.write(vis_prefix(function.public, emitter.export_pub));
     emitter.write("fn ");
-    emitter.write_spanned(&rust_value_ident(&function.name), function.span);
+    let emitted_name = if function.is_test {
+        format!("lust_test_{}", rust_value_ident(&function.name))
+    } else {
+        rust_value_ident(&function.name)
+    };
+    emitter.write_spanned(&emitted_name, function.span);
     emitter.write(&generic_params_with_lifetimes(
         &function.lifetimes,
         &function.type_params,
@@ -2784,7 +2929,9 @@ impl Emitter {
                         | BinaryOp::Rem
                 );
                 let emit_operand = |emitter: &mut Self, operand: &TypedExpr| {
-                    if comparison && matches!(operand.ty, crate::types::Type::Ref { .. }) {
+                    if comparison
+                        && matches!(operand.ty.strip_lifetimes(), crate::types::Type::Ref { .. })
+                    {
                         emitter.write("(*");
                         emitter.emit_expr(operand);
                         emitter.write(")");
@@ -3055,7 +3202,7 @@ impl Emitter {
                 // already is a reference — str operands included, since
                 // Lust str is already &str in Rust.
                 self.write("match ");
-                if matches!(left.ty, crate::types::Type::Ref { .. }) {
+                if matches!(left.ty.strip_lifetimes(), crate::types::Type::Ref { .. }) {
                     self.write("(*");
                     self.emit_expr(left);
                     self.write(")");

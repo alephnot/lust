@@ -114,6 +114,17 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+    /// Discover and execute (deftest ...) test suites
+    Test {
+        /// File or directory to test (defaults to current directory)
+        #[arg(default_value = ".")]
+        path: PathBuf,
+        /// Only execute tests whose names contain this substring
+        #[arg(long)]
+        filter: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
     /// Inspect, prune, or clear the compiler cache
     Cache {
         /// status | prune | clear (defaults to status)
@@ -194,6 +205,9 @@ fn main() -> ExitCode {
             frontend_only,
             json,
         ),
+        Commands::Test { path, filter, json } => {
+            cli::test::test_command(&path, filter.as_deref(), json)
+        }
         Commands::Cache {
             action,
             dir,
