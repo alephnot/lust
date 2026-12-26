@@ -376,7 +376,10 @@ fn special_shape(items: &[Expr]) -> Option<usize> {
         "defstruct" | "defenum" if items.len() >= 2 => Some(2),
         "defmacro" if items.len() == 4 => Some(3),
         "if" if items.len() == 4 => Some(2),
-        "match" | "while" | "for" | "let" | "letrec" if items.len() >= 3 => Some(2),
+        "match" | "case" | "while" | "for" | "let" | "let*" | "letrec" if items.len() >= 3 => {
+            Some(2)
+        }
+        "define" if items.len() >= 4 && items[1].as_list().is_some() => Some(3),
         "do" if items.len() > 2 => Some(1),
         _ => None,
     }
@@ -464,10 +467,10 @@ fn format_special(items: &[Expr], indent: usize) -> Option<String> {
             }
             None
         }
-        "match" if items.len() >= 3 => {
+        "match" | "case" if items.len() >= 3 => {
             let scrutinee = format_expr(&items[1], indent + 1);
             if !scrutinee.contains('\n') {
-                let mut output = format!("(match {}", scrutinee);
+                let mut output = format!("({} {}", head, scrutinee);
                 for arm in &items[2..] {
                     output.push('\n');
                     output.push_str(&"  ".repeat(indent + 1));
@@ -516,11 +519,25 @@ fn format_special(items: &[Expr], indent: usize) -> Option<String> {
             output.push(')');
             Some(output)
         }
-        "let" if items.len() >= 3 => {
+        "let" | "let*" if items.len() >= 3 => {
             let bindings = format_expr(&items[1], indent + 1);
             if !bindings.contains('\n') {
-                let mut output = format!("(let {}", bindings);
+                let mut output = format!("({} {}", head, bindings);
                 for body in &items[2..] {
+                    output.push('\n');
+                    output.push_str(&"  ".repeat(indent + 1));
+                    output.push_str(&format_expr(body, indent + 1));
+                }
+                output.push(')');
+                return Some(output);
+            }
+            None
+        }
+        "define" if items.len() >= 4 && items[1].as_list().is_some() => {
+            let prefix = format!("(define {} {}", items[1].flat(), items[2].flat());
+            if prefix.len() + indent * 2 <= WIDTH {
+                let mut output = prefix;
+                for body in &items[3..] {
                     output.push('\n');
                     output.push_str(&"  ".repeat(indent + 1));
                     output.push_str(&format_expr(body, indent + 1));

@@ -130,6 +130,9 @@ pub fn guide_json() -> Value {
         "forms": {
             "do": "(do expr ...) evaluates in order and returns the final expression",
             "let": "(let ((name Type init) (mut name Type init) ...) body ...); bindings are sequential",
+            "let*": "alias of let with sequential bindings",
+            "define": "(define name Type init), (define mut name Type init), or (define (name (param Type) ...) ReturnType body ...); valid inside block sequences and must precede at least one expression; consecutive value defines lower to let and consecutive function defines lower to letrec (with mutual recursion and TCO)",
+            "case": "(case expr ((datum ...) body ...) ... (else body ...)); shorthand over literal match for integer/string/char/bool datums",
             "letrec": "(letrec ((name ((param Type) ...) ReturnType body ...) ...) body ...); local recursive and mutually-recursive helper functions lowered to zero-allocation Rust inner fn items with explicit capture forwarding (keyed by binding id so shadowing stays exact), proper tail-call lowering (loop/continue and enum state-machine dispatchers for mutual SCCs), per-binding return/try boundaries, hygienic macro support, formatting, inspect (letrec-function), and graph rename",
             "set!": "(set! place expr); place may be a mutable variable, (field place name), (at place index), or (deref mutable-reference)",
             "if": "(if condition then-expr else-expr); both branches required",
@@ -192,7 +195,7 @@ pub fn guide_json() -> Value {
                 "templates are data substitution, not arbitrary compile-time programs",
                 "recursive macros are capped at 128 expansion levels"
             ],
-            "hygiene": "template-introduced let/letrec/for/fn/match bindings are alpha-renamed to fresh identifiers before unquote substitution, preventing accidental capture across nested, recursive, and cross-module expansions",
+            "hygiene": "template-introduced let/let*/letrec/define/for/fn/match bindings are alpha-renamed to fresh identifiers before unquote substitution, preventing accidental capture across nested, recursive, and cross-module expansions",
             "provenance": "expansion keeps natural spans and records a full provenance stack: diagnostics expose expansion (innermost frame) and expansionStack (innermost to outermost) in JSON and one note line per frame in human output"
         },
         "ownership": {
@@ -262,7 +265,7 @@ pub fn guide_json() -> Value {
         "diagnosticRegistry": registry,
         "roadmap": [
             "v2.0 compiler: separate/incremental compilation database, ownership inference hints, effect/capability annotations, generic traits/supertraits/trait objects, bidirectional inference, package registry + lockfile, structured concurrency",
-            "v2.0 Scheme nice-to-haves: opt-in numeric tower (BigInt/Rational/Complex), procedural/pattern macros, first-class defn values, multi-arity/rest params, persistent collections, destructuring, value-level quasiquote, generators, dynamic-wind guards, let*/case/define, lust repl (shipped: letrec, proper tail-call lowering)",
+            "v2.0 Scheme nice-to-haves: opt-in numeric tower (BigInt/Rational/Complex), procedural/pattern macros, first-class defn values, multi-arity/rest params, persistent collections, destructuring, value-level quasiquote, generators, dynamic-wind guards, lust repl (shipped: letrec, proper tail-call lowering, let*, case, internal define)",
             "v2.0 tooling: LSP server, lust test runner, assoc-type projection rename, DWARF/PDB source mapping, header-comment special-form formatting, cache CLI"
         ]
     })
@@ -272,7 +275,7 @@ pub fn guide_human() -> String {
     format!(
         "Lust v{} — Rust-native agentic Lisp\n\
          \n\
-         Core forms: defn, defextern, defstruct, defenum, deftrait, impl, match, defmacro, let, letrec, if, while, for, vector, hashmap, hashset, make, field, ref, mutref, deref, clone, fmt.\n\
+         Core forms: defn, defextern, defstruct, defenum, deftrait, impl, match, case, defmacro, let, let*, letrec, define, if, while, for, vector, hashmap, hashset, make, field, ref, mutref, deref, clone, fmt.\n\
          Agent contract: frozen schemaVersion=1 JSON envelopes, MCP stdio (2025-06-18), canonical formatting, explicit types, hygienic macros, inspectable provenance stacks.\n\
          Run `lust guide --json` for the complete versioned machine-readable grammar and diagnostic registry.\n",
         env!("CARGO_PKG_VERSION")

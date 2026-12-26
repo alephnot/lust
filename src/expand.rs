@@ -524,6 +524,126 @@ fn hygienize_template(template: &Expr, hygiene_id: usize) -> Expr {
         }
     }
 
+    fn is_fn_define_expr(expr: &Expr) -> bool {
+        expr.as_list().is_some_and(|items| {
+            items.len() >= 2
+                && items[0].is_symbol("define")
+                && items.get(1).is_some_and(|head| head.as_list().is_some())
+        })
+    }
+
+    fn walk_sequence(
+        exprs: &[Expr],
+        hygiene_id: usize,
+        env: &HashMap<String, String>,
+    ) -> Vec<Expr> {
+        let mut local_env = env.clone();
+        let mut out = Vec::with_capacity(exprs.len());
+        let mut i = 0;
+        while i < exprs.len() {
+            if is_fn_define_expr(&exprs[i]) {
+                let mut end = i;
+                while end < exprs.len() && is_fn_define_expr(&exprs[end]) {
+                    end += 1;
+                }
+                let mut renamed_names = Vec::with_capacity(end - i);
+                for def_expr in &exprs[i..end] {
+                    let items = def_expr.as_list().unwrap();
+                    let header = items[1].as_list().unwrap();
+                    let renamed = if let Some(name) = header.first().and_then(Expr::as_symbol)
+                        && is_bindable_local(name)
+                    {
+                        let fresh = fresh_name(hygiene_id, name);
+                        local_env.insert(name.to_owned(), fresh.clone());
+                        Some(fresh)
+                    } else {
+                        None
+                    };
+                    renamed_names.push(renamed);
+                }
+                for (def_expr, renamed_name) in exprs[i..end].iter().zip(renamed_names) {
+                    let items = def_expr.as_list().unwrap();
+                    let header = items[1].as_list().unwrap();
+                    let mut fn_env = local_env.clone();
+                    let mut new_header = Vec::with_capacity(header.len());
+                    if let Some(first) = header.first() {
+                        let fn_name = match renamed_name {
+                            Some(fresh) => Expr::symbol(fresh, first.span),
+                            None => first.clone(),
+                        };
+                        new_header.push(fn_name);
+                    }
+                    for param in header.iter().skip(1) {
+                        if let Some(parts) = param.as_list()
+                            && parts.len() == 2
+                            && let Some(name) = parts[0].as_symbol()
+                        {
+                            let new_param = if is_bindable_local(name) {
+                                let fresh = fresh_name(hygiene_id, name);
+                                fn_env.insert(name.to_owned(), fresh.clone());
+                                Expr::symbol(fresh, parts[0].span)
+                            } else {
+                                parts[0].clone()
+                            };
+                            let mut p = Expr::new(
+                                ExprKind::List(vec![new_param, parts[1].clone()]),
+                                param.span,
+                            );
+                            p.provenance = param.provenance.clone();
+                            new_header.push(p);
+                        } else {
+                            new_header.push(param.clone());
+                        }
+                    }
+                    let mut header_list = Expr::new(ExprKind::List(new_header), items[1].span);
+                    header_list.provenance = items[1].provenance.clone();
+                    let mut rebuilt = vec![items[0].clone(), header_list];
+                    if items.len() >= 3 {
+                        rebuilt.push(items[2].clone());
+                    }
+                    if items.len() >= 4 {
+                        rebuilt.extend(walk_sequence(&items[3..], hygiene_id, &fn_env));
+                    }
+                    let mut res = Expr::new(ExprKind::List(rebuilt), def_expr.span);
+                    res.provenance = def_expr.provenance.clone();
+                    out.push(res);
+                }
+                i = end;
+                continue;
+            }
+            if let Some(items) = exprs[i].as_list()
+                && items.first().is_some_and(|head| head.is_symbol("define"))
+            {
+                let is_mut = items.get(1).is_some_and(|p| p.is_symbol("mut"));
+                let offset = 1 + usize::from(is_mut);
+                if items.len() == offset + 3
+                    && let Some(name) = items[offset].as_symbol()
+                {
+                    let new_init = walk(&items[offset + 2], hygiene_id, &local_env);
+                    let new_name = if is_bindable_local(name) {
+                        let fresh = fresh_name(hygiene_id, name);
+                        local_env.insert(name.to_owned(), fresh.clone());
+                        Expr::symbol(fresh, items[offset].span)
+                    } else {
+                        items[offset].clone()
+                    };
+                    let mut rebuilt = items[..offset].to_vec();
+                    rebuilt.push(new_name);
+                    rebuilt.push(items[offset + 1].clone());
+                    rebuilt.push(new_init);
+                    let mut res = Expr::new(ExprKind::List(rebuilt), exprs[i].span);
+                    res.provenance = exprs[i].provenance.clone();
+                    out.push(res);
+                    i += 1;
+                    continue;
+                }
+            }
+            out.push(walk(&exprs[i], hygiene_id, &local_env));
+            i += 1;
+        }
+        out
+    }
+
     fn walk(expr: &Expr, hygiene_id: usize, env: &HashMap<String, String>) -> Expr {
         let mut rebuilt = match &expr.kind {
             ExprKind::Symbol(name) => {
@@ -602,8 +722,8 @@ fn hygienize_template(template: &Expr, hygiene_id: usize) -> Expr {
                                 param_list.provenance = parts[1].provenance.clone();
                                 let mut rebuilt_binding =
                                     vec![fn_name, param_list, parts[2].clone()];
-                                for body in &parts[3..] {
-                                    rebuilt_binding.push(walk(body, hygiene_id, &fn_env));
+                                for body in walk_sequence(&parts[3..], hygiene_id, &fn_env) {
+                                    rebuilt_binding.push(body);
                                 }
                                 let mut b =
                                     Expr::new(ExprKind::List(rebuilt_binding), binding.span);
@@ -617,14 +737,12 @@ fn hygienize_template(template: &Expr, hygiene_id: usize) -> Expr {
                             Expr::new(ExprKind::List(new_bindings), items[1].span);
                         bindings_list.provenance = items[1].provenance.clone();
                         let mut out = vec![items[0].clone(), bindings_list];
-                        for body in &items[2..] {
-                            out.push(walk(body, hygiene_id, &letrec_env));
-                        }
+                        out.extend(walk_sequence(&items[2..], hygiene_id, &letrec_env));
                         let mut res = Expr::new(ExprKind::List(out), expr.span);
                         res.provenance = expr.provenance.clone();
                         return res;
                     }
-                    if head == "let"
+                    if matches!(head, "let" | "let*")
                         && items.len() >= 3
                         && let Some(bindings) = items[1].as_list()
                     {
@@ -665,9 +783,7 @@ fn hygienize_template(template: &Expr, hygiene_id: usize) -> Expr {
                             Expr::new(ExprKind::List(new_bindings), items[1].span);
                         bindings_list.provenance = items[1].provenance.clone();
                         let mut out = vec![items[0].clone(), bindings_list];
-                        for body in &items[2..] {
-                            out.push(walk(body, hygiene_id, &local_env));
-                        }
+                        out.extend(walk_sequence(&items[2..], hygiene_id, &local_env));
                         let mut res = Expr::new(ExprKind::List(out), expr.span);
                         res.provenance = expr.provenance.clone();
                         return res;
@@ -708,9 +824,7 @@ fn hygienize_template(template: &Expr, hygiene_id: usize) -> Expr {
                             Expr::new(ExprKind::List(vec![new_binding, new_iter]), items[1].span);
                         new_header.provenance = items[1].provenance.clone();
                         let mut out = vec![items[0].clone(), new_header];
-                        for body in &items[2..] {
-                            out.push(walk(body, hygiene_id, &local_env));
-                        }
+                        out.extend(walk_sequence(&items[2..], hygiene_id, &local_env));
                         let mut res = Expr::new(ExprKind::List(out), expr.span);
                         res.provenance = expr.provenance.clone();
                         return res;
@@ -756,9 +870,7 @@ fn hygienize_template(template: &Expr, hygiene_id: usize) -> Expr {
                                 out.push(items[body_idx + 1].clone());
                                 body_idx += 2;
                             }
-                            for body in &items[body_idx..] {
-                                out.push(walk(body, hygiene_id, &local_env));
-                            }
+                            out.extend(walk_sequence(&items[body_idx..], hygiene_id, &local_env));
                             let mut res = Expr::new(ExprKind::List(out), expr.span);
                             res.provenance = expr.provenance.clone();
                             return res;
@@ -784,9 +896,11 @@ fn hygienize_template(template: &Expr, hygiene_id: usize) -> Expr {
                                     new_arm.push(walk(&arm_items[2], hygiene_id, &local_env));
                                     body_idx = 3;
                                 }
-                                for body in &arm_items[body_idx..] {
-                                    new_arm.push(walk(body, hygiene_id, &local_env));
-                                }
+                                new_arm.extend(walk_sequence(
+                                    &arm_items[body_idx..],
+                                    hygiene_id,
+                                    &local_env,
+                                ));
                                 let mut rebuilt_arm = Expr::new(ExprKind::List(new_arm), arm.span);
                                 rebuilt_arm.provenance = arm.provenance.clone();
                                 out.push(rebuilt_arm);
@@ -794,6 +908,43 @@ fn hygienize_template(template: &Expr, hygiene_id: usize) -> Expr {
                                 out.push(walk(arm, hygiene_id, env));
                             }
                         }
+                        let mut res = Expr::new(ExprKind::List(out), expr.span);
+                        res.provenance = expr.provenance.clone();
+                        return res;
+                    }
+                    if head == "case" && items.len() >= 3 {
+                        let mut out = vec![items[0].clone(), walk(&items[1], hygiene_id, env)];
+                        for clause in &items[2..] {
+                            if let Some(clause_items) = clause.as_list()
+                                && clause_items.len() >= 2
+                            {
+                                let mut new_clause = vec![clause_items[0].clone()];
+                                new_clause.extend(walk_sequence(
+                                    &clause_items[1..],
+                                    hygiene_id,
+                                    env,
+                                ));
+                                let mut rc = Expr::new(ExprKind::List(new_clause), clause.span);
+                                rc.provenance = clause.provenance.clone();
+                                out.push(rc);
+                            } else {
+                                out.push(walk(clause, hygiene_id, env));
+                            }
+                        }
+                        let mut res = Expr::new(ExprKind::List(out), expr.span);
+                        res.provenance = expr.provenance.clone();
+                        return res;
+                    }
+                    if head == "do" && items.len() >= 2 {
+                        let mut out = vec![items[0].clone()];
+                        out.extend(walk_sequence(&items[1..], hygiene_id, env));
+                        let mut res = Expr::new(ExprKind::List(out), expr.span);
+                        res.provenance = expr.provenance.clone();
+                        return res;
+                    }
+                    if head == "while" && items.len() >= 3 {
+                        let mut out = vec![items[0].clone(), walk(&items[1], hygiene_id, env)];
+                        out.extend(walk_sequence(&items[2..], hygiene_id, env));
                         let mut res = Expr::new(ExprKind::List(out), expr.span);
                         res.provenance = expr.provenance.clone();
                         return res;
@@ -1030,7 +1181,10 @@ fn is_reserved_form(name: &str) -> bool {
             | "defmacro"
             | "do"
             | "let"
+            | "let*"
             | "letrec"
+            | "define"
+            | "case"
             | "set!"
             | "if"
             | "while"

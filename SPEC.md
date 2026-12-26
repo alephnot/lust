@@ -331,7 +331,9 @@ The parser is deliberately minimal (no external TOML dependency): sections, stri
 ## Expression forms
 
 - `(do expr ...)` — sequence; value of final expression
-- `(let ((name Type init) (mut name Type init) ...) body ...)` — sequential bindings
+- `(let ((name Type init) (mut name Type init) ...) body ...)` / `(let* ...)` — sequential bindings
+- `(define name Type init)` / `(define mut name Type init)` / `(define (name (param Type) ...) ReturnType body ...)` — internal Scheme-style definitions valid inside block sequences (`defn`, `fn`, `let`, `let*`, `letrec`, `do`, `while`, `for`, `match` arm, `case` clause); must be followed by at least one expression in the same block (`LST3003`). Consecutive value `define`s lower to `let`, and consecutive function `define`s lower to `letrec` (enabling mutual recursion, capture forwarding, and proper tail-call lowering). Top-level `define` is rejected (`LST2001` pointing to `defn`)
+- `(case expr ((datum ...) body ...) ... (else body ...))` — literal-dispatch shorthand lowered directly to `match` (supports integer, string, char, and bool literal datums; rejects empty datum lists with `LST3003` and non-literal/float datums with `LST3031`)
 - `(letrec ((name ((param Type) ...) ReturnType body ...) ...) body ...)` — local recursive and mutually-recursive helper functions lowered to Rust inner `fn` items with zero heap allocation; all binding names are in scope across every binding body and the `letrec` body. Outer locals captured by a binding are passed explicitly (by value for scalars/`str`/shared refs, `&T` for non-Copy reads, `&mut T` for mutated places, `&mut *T` reborrow for immutable `(mutref T)`, and `&LustLrFnN` for unboxed closures/function params), closed transitively across sibling calls and keyed by unique binding id so arbitrary lexical shadowing stays exact. Each binding introduces its own `return`/`try` boundary and resets loop depth (`break`/`continue` cannot cross it). Local `letrec` names are call-position only in v2.0 (`LST3001` in value position)
 - Proper tail-call lowering: self-tail-recursive `defn` and `letrec` functions lower to zero-allocation `loop`/`continue` with simultaneous temporary evaluation (and shadow-safe alpha-renaming for mutated parameters), and mutually tail-recursive SCCs (size >= 2 with matching return types, lifetimes, and type parameters) lower to a module-/block-local `enum LustTcoStateN` dispatcher loop with thin original-signature wrappers. Functions with unnameable/mutref parameter updates or non-parameter borrow arguments fall back transparently to ordinary recursion so `rustc` safety is preserved
 - `(set! place expr)` where place is a mutable variable, `(field place name)`, `(at place index)`, or `(deref mutable-reference)`
@@ -841,7 +843,7 @@ The single-clause form `(defmacro name (params) template)` is exactly the one-cl
 
 Expansion keeps **natural spans**: substituted argument copies point at the actual argument text in the invocation, and template skeleton nodes point at the defmacro body. Every expanded node carries a **provenance stack** recording the full chain of macros that produced it. Diagnostics expose `expansion` (innermost frame, for compatibility) and `expansionStack` (innermost to outermost) in JSON, and emit one `in expansion of macro 'name' invoked at ...` line per frame in human output.
 
-Template macros are **hygienic** over lexical bindings: before `unquote`/`unquote-splicing` substitution, every template-introduced binder (`let`, `letrec`, `for`, `fn`, and `match` pattern bindings) is alpha-renamed to a unique fresh identifier (`__hyg_<id>_<name>`). Caller arguments are never renamed, so nested expansions, recursive macros, and cross-module `pub` macros cannot accidentally capture caller variables or collide with each other (for example, `(let ((err string "ctx")) (expect res err))` works without capturing `err`).
+Template macros are **hygienic** over lexical bindings: before `unquote`/`unquote-splicing` substitution, every template-introduced binder (`let`, `let*`, `letrec`, internal `define`, `for`, `fn`, and `match` pattern bindings) is alpha-renamed to a unique fresh identifier (`__hyg_<id>_<name>`). Caller arguments are never renamed, so nested expansions, recursive macros, and cross-module `pub` macros cannot accidentally capture caller variables or collide with each other (for example, `(let ((err string "ctx")) (expect res err))` works without capturing `err`).
 
 Current limitations:
 
@@ -1035,7 +1037,7 @@ Tool-level failures (compile errors, invalid patches, missing files) arrive as `
 
 ## Canonical formatting
 
-The formatter emits one canonical parentheses-only layout. It currently understands common special forms (`defn`, `defstruct`, `defenum`, `defmacro`, `let`, `letrec`, `if`, `while`, `for`, `do`, `match`). `fmt --write` preserves comments in every position:
+The formatter emits one canonical parentheses-only layout. It currently understands common special forms (`defn`, `defstruct`, `defenum`, `defmacro`, `let`, `let*`, `letrec`, `define` function form, `if`, `while`, `for`, `do`, `match`, `case`). `fmt --write` preserves comments in every position:
 
 - whole-line comments take their own line at the indentation of the position they precede
 - trailing comments append to the line they follow, and force the next item onto a fresh line

@@ -9542,3 +9542,256 @@ fn proper_tail_call_lowering_runs_self_and_mutual_recursion_in_constant_stack() 
         json["diagnostics"]
     );
 }
+
+#[test]
+fn ergonomic_forms_let_star_case_and_internal_define() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("ergonomic.lust");
+    write(
+        &source,
+        r#"(defmacro with-def-and-case (v)
+  (quasiquote
+    (do
+      (define tmp i64 10)
+      (define (bump (k i64)) i64 (+ k tmp))
+      (case (unquote v)
+        ((1 2) (bump (unquote v)))
+        (else (bump 0))))))
+
+(defn classify-int ((n i64)) str
+  (case n
+    ((-1 -2) "neg")
+    ((0) "zero")
+    ((1 2 3) "small")
+    (else "big")))
+
+(defn is-vowel ((c char)) bool
+  (case c
+    (('a' 'e' 'i' 'o' 'u') true)
+    (else false)))
+
+(defn bool-case ((b bool)) i64
+  (case b
+    ((true) 1)
+    ((false) 0)))
+
+(defn str-lt-case ('a) ((s (str 'a))) i64
+  (case s
+    (("alpha" "beta") 10)
+    (("gamma") 20)
+    (else 0)))
+
+(defn compute-with-defines ((n i64)) i64
+  (define a i64 (+ n 1))
+  (define mut acc i64 (* a 2))
+  (define (scale (x i64)) i64 (+ x a))
+  (set! acc (scale acc))
+  acc)
+
+(defn mutual-define-tco ((n i64)) bool
+  (define step i64 1)
+  (define (ev (k i64)) bool
+    (if (= k 0) true (od (- k step))))
+  (define (od (k i64)) bool
+    (if (= k 0) false (ev (- k step))))
+  (ev n))
+
+(defn tail-case ((n i64)) i64
+  (case n
+    ((0) 42)
+    ((1 2) (tail-case 0))
+    (else (tail-case (- n 1)))))
+
+(defn main () unit
+  (let* ((a i64 3)
+         (mut b i64 (+ a 4))
+         (c i64 (* b 2)))
+    (set! b (+ b 1))
+    (assert (= (+ b c) 22)))
+  (let ((tmp i64 99)
+        (bump i64 77))
+    (assert (= (with-def-and-case 2) 12))
+    (assert (= (with-def-and-case 5) 10))
+    (assert (= tmp 99))
+    (assert (= bump 77)))
+  (assert (= (classify-int -1) "neg"))
+  (assert (= (classify-int -2) "neg"))
+  (assert (= (classify-int 0) "zero"))
+  (assert (= (classify-int 2) "small"))
+  (assert (= (classify-int 99) "big"))
+  (assert (is-vowel 'e'))
+  (assert (not (is-vowel 'z')))
+  (assert (= (bool-case true) 1))
+  (assert (= (bool-case false) 0))
+  (assert (= (str-lt-case "beta") 10))
+  (assert (= (str-lt-case "other") 0))
+  (assert (= (compute-with-defines 4) 15))
+  (assert (mutual-define-tco 400000))
+  (assert (not (mutual-define-tco 400001)))
+  (assert (= (tail-case 400000) 42))
+  (define mut total i64 0)
+  (for ((i i64) (range 0 3))
+    (define inc i64 (+ i 1))
+    (set! total (+ total inc)))
+  (assert (= total 6))
+  (define (zero-arg) i64 total)
+  (assert (= (zero-arg) 6))
+  (println "ergonomic-ok"))
+"#,
+    );
+    let output = run_lust(&["run", source.to_str().unwrap(), "--json"], temp.path());
+    let json = json_stdout(&output);
+    assert!(
+        output.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(json["exitCode"], 0, "stderr: {}", json["stderr"]);
+    assert_eq!(json["stdout"], "ergonomic-ok\n");
+    assert!(
+        json["diagnostics"].as_array().unwrap().is_empty(),
+        "unexpected diagnostics: {}",
+        json["diagnostics"]
+    );
+
+    let check_codes = |name: &str, src: &str, expected: &str| {
+        let path = temp.path().join(name);
+        write(&path, src);
+        let out = run_lust(&["check", path.to_str().unwrap(), "--json"], temp.path());
+        assert!(!out.status.success(), "expected failure for {}", name);
+        let j = json_stdout(&out);
+        let codes: Vec<&str> = j["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|d| d["code"].as_str())
+            .collect();
+        assert!(
+            codes.contains(&expected),
+            "expected {} for {}, got {:?}: {}",
+            expected,
+            name,
+            codes,
+            j
+        );
+    };
+    check_codes("top_define.lust", "(define x i64 1)", "LST2001");
+    check_codes(
+        "trailing_define.lust",
+        "(defn main () unit (define x i64 1))",
+        "LST3003",
+    );
+    check_codes(
+        "expr_define.lust",
+        "(defn main () i64 (+ (define x i64 1) 2))",
+        "LST3003",
+    );
+    check_codes(
+        "case_empty.lust",
+        "(defn main () i64 (case 1 (() 0) (else 1)))",
+        "LST3003",
+    );
+    check_codes(
+        "case_non_lit.lust",
+        "(defn main () i64 (let ((x i64 1)) (case 1 ((x) 0) (else 1))))",
+        "LST3031",
+    );
+    check_codes(
+        "case_float.lust",
+        "(defn main () i64 (case 1.0 ((1.5) 0) (else 1)))",
+        "LST3031",
+    );
+    check_codes(
+        "case_non_exhaustive.lust",
+        "(defn main () i64 (case 1 ((1) 0)))",
+        "LST3029",
+    );
+    check_codes(
+        "case_mismatch.lust",
+        "(defn main () i64 (case 1 ((\"a\") 0) (else 1)))",
+        "LST3004",
+    );
+    check_codes(
+        "shadow_letstar.lust",
+        "(defmacro let* (x) (quasiquote (unquote x))) (defn main () unit pass)",
+        "LST4006",
+    );
+    check_codes(
+        "shadow_case.lust",
+        "(defmacro case (x) (quasiquote (unquote x))) (defn main () unit pass)",
+        "LST4006",
+    );
+    check_codes(
+        "shadow_define.lust",
+        "(defmacro define (x) (quasiquote (unquote x))) (defn main () unit pass)",
+        "LST4006",
+    );
+
+    let tool_path = temp.path().join("ergonomic_tool.lust");
+    write(
+        &tool_path,
+        "(defn main () unit\n  (define (double (x i64)) i64 (* x 2))\n  (let* ((y i64 (double 3)))\n    (case y\n      ((6) pass)\n      (else (assert false)))))\n",
+    );
+    let fmt_out = run_lust(
+        &["fmt", tool_path.to_str().unwrap(), "--write"],
+        temp.path(),
+    );
+    assert!(fmt_out.status.success());
+    let formatted = std::fs::read_to_string(&tool_path).unwrap();
+    assert!(
+        formatted.contains("(let* ((y i64 (double 3)))"),
+        "{formatted}"
+    );
+    assert!(formatted.contains("(case y"), "{formatted}");
+    assert!(
+        formatted.contains("(define (double (x i64)) i64"),
+        "{formatted}"
+    );
+    assert!(
+        run_lust(
+            &["fmt", tool_path.to_str().unwrap(), "--check"],
+            temp.path()
+        )
+        .status
+        .success()
+    );
+
+    let insp = json_stdout(&run_lust(
+        &["inspect", tool_path.to_str().unwrap(), "--json"],
+        temp.path(),
+    ));
+    let double_id = insp["definitions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["kind"] == "letrec-function" && d["name"] == "double")
+        .and_then(|d| d["id"].as_str())
+        .expect("internal define function missing from inspect")
+        .to_owned();
+    let ops_path = temp.path().join("rename_def.json");
+    write(
+        &ops_path,
+        &serde_json::json!({
+            "schemaVersion": 1,
+            "operations": [{"op": "rename", "id": double_id, "newName": "twice"}]
+        })
+        .to_string(),
+    );
+    let patch_json = json_stdout(&run_lust(
+        &[
+            "patch",
+            tool_path.to_str().unwrap(),
+            "--ops",
+            ops_path.to_str().unwrap(),
+            "--json",
+        ],
+        temp.path(),
+    ));
+    assert_eq!(patch_json["ok"], true, "{}", patch_json);
+    assert!(
+        run_lust(&["run", tool_path.to_str().unwrap()], temp.path())
+            .status
+            .success()
+    );
+}

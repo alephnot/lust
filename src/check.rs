@@ -707,6 +707,11 @@ impl Checker {
                         }
                     }
                     Some(other) => {
+                        let help = if other == "define" {
+                            "use defn for top-level functions; define is only valid inside block sequences (defn, fn, let, let*, letrec, do, while, for, match, case)"
+                        } else {
+                            "defmacro forms are consumed during expansion; every runtime top-level form must define a type or function"
+                        };
                         self.diagnostics.push(
                             Diagnostic::error(
                                 "LST2001",
@@ -715,7 +720,7 @@ impl Checker {
                             )
                             .expected("defstruct, defenum, defn, or mod after macro expansion")
                             .actual(other)
-                            .help("defmacro forms are consumed during expansion; every runtime top-level form must define a type or function"),
+                            .help(help),
                         );
                     }
                     None => {
@@ -3770,7 +3775,14 @@ impl Checker {
                     .unwrap_or(fallback_span),
             );
         let mut typed = Vec::new();
-        for (index, expression) in expressions.iter().enumerate() {
+        let mut index = 0usize;
+        while index < expressions.len() {
+            if expressions[index].head_symbol() == Some("define") {
+                let tail = self.check_internal_defines(&expressions[index..], env, expected);
+                typed.push(tail);
+                break;
+            }
+            let expression = &expressions[index];
             let is_last = index + 1 == expressions.len();
             let item = self.check_expr(expression, env, if is_last { expected } else { None });
             if !is_last && !matches!(item.ty, Type::Unit | Type::Never | Type::Error) {
@@ -3784,6 +3796,7 @@ impl Checker {
                 );
             }
             typed.push(item);
+            index += 1;
         }
         let ty = typed
             .last()
@@ -3965,8 +3978,22 @@ impl Checker {
         };
         match head {
             "do" => self.check_sequence(args, env, expected, expression.span),
-            "let" => self.check_let(expression, args, env, expected),
+            "let" | "let*" => self.check_let(expression, args, env, expected),
             "letrec" => self.check_letrec(expression, args, env, expected),
+            "case" => self.check_case(expression, args, env, expected),
+            "define" => {
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        "LST3003",
+                        "define is only valid as a statement inside a block sequence",
+                        Some(expression.span),
+                    )
+                    .expected(
+                        "(define name Type init), (define mut name Type init), or (define (name (param Type) ...) ReturnType body ...)",
+                    ),
+                );
+                TypedExpr::error(expression.span)
+            }
             "set!" => self.check_assign(expression, args, env),
             "if" => self.check_if(expression, args, env, expected),
             "while" => self.check_while(expression, args, env),
@@ -4358,6 +4385,321 @@ impl Checker {
         }
     }
 
+    fn check_let_binding(
+        &mut self,
+        binding_expr: &Expr,
+        parts: &[Expr],
+        env: &mut Env,
+        form_name: &str,
+    ) -> Option<TypedBinding> {
+        let (mutable, offset) = if parts.first().is_some_and(|part| part.is_symbol("mut")) {
+            (true, 1)
+        } else {
+            (false, 0)
+        };
+        if parts.len() != offset + 3 {
+            let expected_shape = match (form_name, mutable) {
+                ("define", true) => "(define mut name Type init)",
+                ("define", false) => "(define name Type init)",
+                (_, true) => "(mut name Type init)",
+                (_, false) => "(name Type init)",
+            };
+            self.diagnostics.push(
+                Diagnostic::error(
+                    "LST3003",
+                    format!("malformed {} binding", form_name),
+                    Some(binding_expr.span),
+                )
+                .expected(expected_shape),
+            );
+            return None;
+        }
+        let Some(name) = parts[offset].as_symbol().map(str::to_owned) else {
+            self.diagnostics.push(Diagnostic::error(
+                "LST3003",
+                format!("{} binding name must be a symbol", form_name),
+                Some(parts[offset].span),
+            ));
+            return None;
+        };
+        if !is_value_ident(&name) {
+            self.diagnostics.push(Diagnostic::error(
+                "LST2008",
+                format!("invalid binding identifier '{}'", name),
+                Some(parts[offset].span),
+            ));
+        }
+        let declared = match self.parse_scoped_type(&parts[offset + 1]) {
+            Ok(ty) => ty,
+            Err(diagnostic) => {
+                self.diagnostics.push(diagnostic);
+                Type::Error
+            }
+        };
+        let mut value = self.check_expr(&parts[offset + 2], env, Some(&declared));
+        unify_or_report(
+            &mut self.diagnostics,
+            &value.ty,
+            &declared,
+            parts[offset + 2].span,
+            &format!("{} initializer", form_name),
+        );
+        force_type(&mut value, &declared);
+        default_inference(&mut value);
+        let fn_boxed = fn_value_is_boxed(&value, env);
+        let fn_generic_param = if matches!(declared, Type::Fn { .. }) {
+            match &value.kind {
+                TypedExprKind::Variable(name) => {
+                    env.lookup(name).and_then(|info| info.fn_generic_param)
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let var_id = self.alloc_var_id();
+        env.insert(
+            name.clone(),
+            VarInfo {
+                var_id,
+                ty: declared.clone(),
+                mutable,
+                decl_name_span: Some(parts[offset].span),
+                fn_boxed,
+                fn_generic_param,
+                local_fn: None,
+            },
+        );
+        Some(TypedBinding {
+            name,
+            var_id,
+            mutable,
+            ty: declared,
+            value,
+            span: binding_expr.span,
+            name_span: parts[offset].span,
+            type_span: parts[offset + 1].span,
+        })
+    }
+
+    fn is_fn_define(expr: &Expr) -> bool {
+        expr.as_list().is_some_and(|items| {
+            items.len() >= 2
+                && items[0].is_symbol("define")
+                && items.get(1).is_some_and(|head| head.as_list().is_some())
+        })
+    }
+
+    fn check_internal_defines(
+        &mut self,
+        expressions: &[Expr],
+        env: &mut Env,
+        expected: Option<&Type>,
+    ) -> TypedExpr {
+        let group_start = expressions[0].span;
+        if Self::is_fn_define(&expressions[0]) {
+            let mut run_end = 0usize;
+            while run_end < expressions.len() && Self::is_fn_define(&expressions[run_end]) {
+                run_end += 1;
+            }
+            let mut converted = Vec::new();
+            for expr in &expressions[..run_end] {
+                let items = expr.as_list().expect("define list");
+                if items.len() < 4 {
+                    self.diagnostics.push(
+                        Diagnostic::error("LST3003", "malformed define function", Some(expr.span))
+                            .expected("(define (name (param Type) ...) ReturnType body ...)"),
+                    );
+                    continue;
+                }
+                let header = items[1].as_list().expect("define fn header");
+                let Some(name) = header.first() else {
+                    self.diagnostics.push(
+                        Diagnostic::error(
+                            "LST3003",
+                            "define function header must start with a function name",
+                            Some(items[1].span),
+                        )
+                        .expected("(name (param Type) ...)"),
+                    );
+                    continue;
+                };
+                let mut params_expr =
+                    Expr::new(ExprKind::List(header[1..].to_vec()), items[1].span);
+                params_expr.provenance = items[1].provenance.clone();
+                let mut binding_items = vec![name.clone(), params_expr, items[2].clone()];
+                binding_items.extend_from_slice(&items[3..]);
+                let mut binding = Expr::new(ExprKind::List(binding_items), expr.span);
+                binding.provenance = expr.provenance.clone();
+                converted.push(binding);
+            }
+            if run_end == expressions.len() {
+                let end_span = expressions[run_end - 1].span;
+                self.diagnostics.push(Diagnostic::error(
+                    "LST3003",
+                    "define must be followed by at least one expression in the same block",
+                    Some(group_start.join(end_span)),
+                ));
+                return TypedExpr::error(group_start.join(end_span));
+            }
+            let rest = &expressions[run_end..];
+            let full_span = group_start.join(rest.last().map(|e| e.span).unwrap_or(group_start));
+            let bindings_span = group_start.join(expressions[run_end - 1].span);
+            let mut letrec_args = vec![Expr::new(ExprKind::List(converted), bindings_span)];
+            letrec_args.extend_from_slice(rest);
+            let synthetic = Expr::new(ExprKind::List(Vec::new()), full_span);
+            return self.check_letrec(&synthetic, &letrec_args, env, expected);
+        }
+
+        let mut run_end = 0usize;
+        while run_end < expressions.len()
+            && expressions[run_end].head_symbol() == Some("define")
+            && !Self::is_fn_define(&expressions[run_end])
+        {
+            run_end += 1;
+        }
+        env.push_scope();
+        let mut bindings = Vec::new();
+        for expr in &expressions[..run_end] {
+            let items = expr.as_list().expect("define list");
+            if let Some(binding) = self.check_let_binding(expr, &items[1..], env, "define") {
+                bindings.push(binding);
+            }
+        }
+        if run_end == expressions.len() {
+            let end_span = expressions[run_end - 1].span;
+            env.pop_scope();
+            self.diagnostics.push(Diagnostic::error(
+                "LST3003",
+                "define must be followed by at least one expression in the same block",
+                Some(group_start.join(end_span)),
+            ));
+            return TypedExpr::error(group_start.join(end_span));
+        }
+        let rest = &expressions[run_end..];
+        let full_span = group_start.join(rest.last().map(|e| e.span).unwrap_or(group_start));
+        let body = self.check_sequence(rest, env, expected, full_span);
+        env.pop_scope();
+        let ty = body.ty.clone();
+        TypedExpr {
+            kind: TypedExprKind::Let {
+                bindings,
+                body: Box::new(body),
+            },
+            ty,
+            span: full_span,
+        }
+    }
+
+    fn check_case(
+        &mut self,
+        expression: &Expr,
+        args: &[Expr],
+        env: &mut Env,
+        expected: Option<&Type>,
+    ) -> TypedExpr {
+        if args.len() < 2 {
+            self.diagnostics.push(
+                Diagnostic::error(
+                    "LST3003",
+                    "case requires a scrutinee and at least one clause",
+                    Some(expression.span),
+                )
+                .expected("(case expr ((datum ...) body ...) ... (else body ...))"),
+            );
+            return TypedExpr::error(expression.span);
+        }
+        let mut match_args = Vec::with_capacity(args.len());
+        match_args.push(args[0].clone());
+        for clause in &args[1..] {
+            let Some(clause_items) = clause.as_list() else {
+                self.diagnostics.push(
+                    Diagnostic::error("LST3003", "case clause must be a list", Some(clause.span))
+                        .expected("((datum ...) body ...) or (else body ...)"),
+                );
+                continue;
+            };
+            if clause_items.len() < 2 {
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        "LST3003",
+                        "case clause requires datums and at least one body expression",
+                        Some(clause.span),
+                    )
+                    .expected("((datum ...) body ...) or (else body ...)"),
+                );
+                continue;
+            }
+            let pattern = if clause_items[0].is_symbol("else") {
+                Expr::symbol("_", clause_items[0].span)
+            } else if let Some(datums) = clause_items[0].as_list() {
+                if datums.is_empty() {
+                    self.diagnostics.push(
+                        Diagnostic::error(
+                            "LST3003",
+                            "case clause must list at least one literal datum or else",
+                            Some(clause_items[0].span),
+                        )
+                        .expected("(datum ...) or else"),
+                    );
+                    continue;
+                }
+                let mut valid = Vec::with_capacity(datums.len());
+                for datum in datums {
+                    if matches!(
+                        datum.kind,
+                        ExprKind::Integer(_)
+                            | ExprKind::String(_)
+                            | ExprKind::Char(_)
+                            | ExprKind::Bool(_)
+                    ) {
+                        valid.push(datum.clone());
+                    } else {
+                        self.diagnostics.push(
+                            Diagnostic::error(
+                                "LST3031",
+                                "case datums must be literals (integer, string, char, or bool)",
+                                Some(datum.span),
+                            )
+                            .actual(datum.flat()),
+                        );
+                    }
+                }
+                if valid.is_empty() {
+                    continue;
+                }
+                if valid.len() == 1 {
+                    valid.pop().expect("len is 1")
+                } else {
+                    let mut or_items = Vec::with_capacity(valid.len() + 1);
+                    or_items.push(Expr::symbol("or", clause_items[0].span));
+                    or_items.extend(valid);
+                    Expr::new(ExprKind::List(or_items), clause_items[0].span)
+                }
+            } else {
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        "LST3003",
+                        "case clause key must be a list of literal datums or else",
+                        Some(clause_items[0].span),
+                    )
+                    .expected("(datum ...) or else"),
+                );
+                continue;
+            };
+            let mut arm_items = Vec::with_capacity(clause_items.len());
+            arm_items.push(pattern);
+            arm_items.extend_from_slice(&clause_items[1..]);
+            let mut arm = Expr::new(ExprKind::List(arm_items), clause.span);
+            arm.provenance = clause.provenance.clone();
+            match_args.push(arm);
+        }
+        if match_args.len() < 2 {
+            return TypedExpr::error(expression.span);
+        }
+        self.check_match(expression, &match_args, env, expected)
+    }
+
     fn check_let(
         &mut self,
         expression: &Expr,
@@ -4398,88 +4740,9 @@ impl Checker {
                 ));
                 continue;
             };
-            let (mutable, offset) = if parts.first().is_some_and(|part| part.is_symbol("mut")) {
-                (true, 1)
-            } else {
-                (false, 0)
-            };
-            if parts.len() != offset + 3 {
-                self.diagnostics.push(
-                    Diagnostic::error("LST3003", "malformed let binding", Some(binding_expr.span))
-                        .expected(if mutable {
-                            "(mut name Type init)"
-                        } else {
-                            "(name Type init)"
-                        }),
-                );
-                continue;
+            if let Some(binding) = self.check_let_binding(binding_expr, parts, env, "let") {
+                bindings.push(binding);
             }
-            let Some(name) = parts[offset].as_symbol().map(str::to_owned) else {
-                self.diagnostics.push(Diagnostic::error(
-                    "LST3003",
-                    "let binding name must be a symbol",
-                    Some(parts[offset].span),
-                ));
-                continue;
-            };
-            if !is_value_ident(&name) {
-                self.diagnostics.push(Diagnostic::error(
-                    "LST2008",
-                    format!("invalid binding identifier '{}'", name),
-                    Some(parts[offset].span),
-                ));
-            }
-            let declared = match self.parse_scoped_type(&parts[offset + 1]) {
-                Ok(ty) => ty,
-                Err(diagnostic) => {
-                    self.diagnostics.push(diagnostic);
-                    Type::Error
-                }
-            };
-            let mut value = self.check_expr(&parts[offset + 2], env, Some(&declared));
-            unify_or_report(
-                &mut self.diagnostics,
-                &value.ty,
-                &declared,
-                parts[offset + 2].span,
-                "let initializer",
-            );
-            force_type(&mut value, &declared);
-            default_inference(&mut value);
-            let fn_boxed = fn_value_is_boxed(&value, env);
-            let fn_generic_param = if matches!(declared, Type::Fn { .. }) {
-                match &value.kind {
-                    TypedExprKind::Variable(name) => {
-                        env.lookup(name).and_then(|info| info.fn_generic_param)
-                    }
-                    _ => None,
-                }
-            } else {
-                None
-            };
-            let var_id = self.alloc_var_id();
-            env.insert(
-                name.clone(),
-                VarInfo {
-                    var_id,
-                    ty: declared.clone(),
-                    mutable,
-                    decl_name_span: Some(parts[offset].span),
-                    fn_boxed,
-                    fn_generic_param,
-                    local_fn: None,
-                },
-            );
-            bindings.push(TypedBinding {
-                name,
-                var_id,
-                mutable,
-                ty: declared,
-                value,
-                span: binding_expr.span,
-                name_span: parts[offset].span,
-                type_span: parts[offset + 1].span,
-            });
         }
         let body = self.check_sequence(&args[1..], env, expected, expression.span);
         env.pop_scope();
