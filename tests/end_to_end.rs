@@ -4923,6 +4923,90 @@ fn prelude_maybe_composes_with_match_generics_and_combinator_shadowing() {
 }
 
 #[test]
+fn maybe_combinators_transform_chain_and_recover() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("maybecomb.lust");
+    write(
+        &source,
+        r#"(defn half ((n i64)) (Maybe i64)
+  (if (= (% n 2) 0)
+    (Some (/ n 2))
+    (None)))
+
+(defn main () unit
+  ;; map-some
+  (println (unwrap-or (map-some (index-of "abc" "b") (fn ((i usize)) (+ i 10))) (as 0 usize)))
+  (println (unwrap-or (map-some (index-of "abc" "z") (fn ((i usize)) (+ i 10))) (as 0 usize)))
+  ;; and-then
+  (println (unwrap-or (and-then (make (Maybe i64) (Some 8)) (fn ((n i64)) (half n))) -1))
+  (println (unwrap-or (and-then (make (Maybe i64) (Some 7)) (fn ((n i64)) (half n))) -1))
+  ;; or-else
+  (println (unwrap-or (or-else (make (Maybe i64) (None)) (fn () (make (Maybe i64) (Some 42)))) 0))
+  (println (unwrap-or (or-else (make (Maybe i64) (Some 5)) (fn () (make (Maybe i64) (Some 42)))) 0))
+  ;; unwrap-or-else
+  (println (unwrap-or-else (make (Maybe i64) (None)) (fn () 99)))
+  (println (unwrap-or-else (make (Maybe i64) (Some 3)) (fn () 99))))
+"#,
+    );
+    let output = run_lust(&["run", source.to_str().unwrap(), "--json"], temp.path());
+    let json = json_stdout(&output);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(json["stdout"], "11\n0\n4\n-1\n42\n5\n99\n3\n");
+}
+
+#[test]
+fn maybe_combinator_diagnostics_report_shape_mismatches() {
+    let temp = tempfile::tempdir().unwrap();
+    let bad_map_ok = temp.path().join("bad_map_ok.lust");
+    write(
+        &bad_map_ok,
+        r#"(defn main () unit
+  (println (map-ok (make (Maybe i64) (Some 1)) (fn ((x i64)) (+ x 1)))))
+"#,
+    );
+    let output = run_lust(
+        &["check", bad_map_ok.to_str().unwrap(), "--json"],
+        temp.path(),
+    );
+    assert!(!output.status.success());
+    let json = json_stdout(&output);
+    assert!(
+        json["diagnostics"].as_array().unwrap().iter().any(
+            |d| d["code"] == "LST3040" && d["help"].as_str().unwrap_or("").contains("map-some")
+        ),
+        "{}",
+        serde_json::to_string_pretty(&json["diagnostics"]).unwrap()
+    );
+
+    let bad_thunk = temp.path().join("bad_thunk.lust");
+    write(
+        &bad_thunk,
+        r#"(defn main () unit
+  (println (unwrap-or-else (make (Maybe i64) (None)) (fn ((x i64)) x))))
+"#,
+    );
+    let output = run_lust(
+        &["check", bad_thunk.to_str().unwrap(), "--json"],
+        temp.path(),
+    );
+    assert!(!output.status.success());
+    let json = json_stdout(&output);
+    assert!(
+        json["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["code"] == "LST3041"),
+        "{}",
+        serde_json::to_string_pretty(&json["diagnostics"]).unwrap()
+    );
+}
+
+#[test]
 fn slice_uses_character_indices_on_multibyte_text() {
     let temp = tempfile::tempdir().unwrap();
     let source = temp.path().join("slice.lust");

@@ -353,6 +353,7 @@ pub enum BuiltinOp {
 pub enum Combinator {
     MapOk,
     MapError,
+    MapSome,
     AndThen,
     OrElse,
     UnwrapOr,
@@ -406,6 +407,7 @@ pub enum TypedExprKind {
     /// performs every inference the deliberately-local frontend cannot.
     ResultCombinator {
         combinator: Combinator,
+        is_maybe: bool,
         result: Box<TypedExpr>,
         operand: Box<TypedExpr>,
     },

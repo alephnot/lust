@@ -407,7 +407,7 @@ Maybe joins the prelude because the identical shape was being hand-written acros
 
 Operands are never consumed, per the string-builtin invariant, and searching a temporary like `(index-of (trim x) "a")` compiles through the same crate-local-helper pattern as slice.
 
-### Result combinators
+### Result and Maybe combinators
 
 Six transformation forms compose Results without hand-written mirror matches — the shape constructor inference cannot yet handle on its own, because inference is deliberately local and each match arm only witnesses one type parameter:
 
@@ -418,6 +418,16 @@ Six transformation forms compose Results without hand-written mirror matches —
 (or-else result f)        ;; (Result T E) + (fn (E) (Result T F)) -> (Result T F)
 (unwrap-or result fallback)   ;; (Result T E) + T -> T
 (unwrap-or-else result f)     ;; (Result T E) + (fn (E) T) -> T
+```
+
+Five parallel forms compose `(Maybe T)` values:
+
+```lisp
+(map-some maybe f)            ;; (Maybe T) + (fn (T) U)         -> (Maybe U)
+(and-then maybe f)            ;; (Maybe T) + (fn (T) (Maybe U)) -> (Maybe U)
+(or-else maybe f)             ;; (Maybe T) + (fn () (Maybe T))  -> (Maybe T)
+(unwrap-or maybe fallback)    ;; (Maybe T) + T -> T
+(unwrap-or-else maybe f)      ;; (Maybe T) + (fn () T) -> T
 ```
 
 They are compiler forms rather than prelude source because that is what makes them correct: the checker decomposes operand types structurally (no inference variables exist), and emission is a plain Rust match so rustc performs whatever residual inference remains. Operands evaluate exactly once and eagerly, mirroring Rust argument semantics; error types must still match exactly for `and-then`, since implicit conversion remains a non-goal. `map-error` is the composition partner of `try`: convert at subsystem boundaries, propagate inside them.

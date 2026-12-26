@@ -934,6 +934,7 @@ impl Emitter {
             }
             TypedExprKind::ResultCombinator {
                 combinator,
+                is_maybe,
                 result,
                 operand,
             } => {
@@ -952,26 +953,46 @@ impl Emitter {
                 self.emit_expr(operand);
                 self.write("; match ");
                 self.emit_expr(result);
-                self.write(" { crate::Result::Ok(__lust_ok) => ");
-                match combinator {
-                    MapOk => self.write("crate::Result::Ok((__lust_comb)(__lust_ok))"),
-                    MapError | OrElse => self.write("crate::Result::Ok(__lust_ok)"),
-                    UnwrapOr | UnwrapOrElse => self.write("__lust_ok"),
-                    AndThen => self.write("(__lust_comb)(__lust_ok)"),
-                }
-                // unwrap-or never inspects the error payload, so its pattern
-                // binds nothing — a uniform binding would be dead code noise
-                // in every program that uses the most common combinator.
-                if matches!(combinator, UnwrapOr) {
-                    self.write(", crate::Result::Err(_) => ");
+                if *is_maybe {
+                    self.write(" { crate::Maybe::Some(__lust_some) => ");
+                    match combinator {
+                        MapSome => self.write("crate::Maybe::Some((__lust_comb)(__lust_some))"),
+                        AndThen => self.write("(__lust_comb)(__lust_some)"),
+                        OrElse => self.write("crate::Maybe::Some(__lust_some)"),
+                        UnwrapOr | UnwrapOrElse => self.write("__lust_some"),
+                        MapOk | MapError => unreachable!(),
+                    }
+                    self.write(", crate::Maybe::None => ");
+                    match combinator {
+                        MapSome | AndThen => self.write("crate::Maybe::None"),
+                        OrElse | UnwrapOrElse => self.write("(__lust_comb)()"),
+                        UnwrapOr => self.write("__lust_comb"),
+                        MapOk | MapError => unreachable!(),
+                    }
                 } else {
-                    self.write(", crate::Result::Err(__lust_err) => ");
-                }
-                match combinator {
-                    MapOk | AndThen => self.write("crate::Result::Err(__lust_err)"),
-                    MapError => self.write("crate::Result::Err((__lust_comb)(__lust_err))"),
-                    OrElse | UnwrapOrElse => self.write("(__lust_comb)(__lust_err)"),
-                    UnwrapOr => self.write("__lust_comb"),
+                    self.write(" { crate::Result::Ok(__lust_ok) => ");
+                    match combinator {
+                        MapOk => self.write("crate::Result::Ok((__lust_comb)(__lust_ok))"),
+                        MapError | OrElse => self.write("crate::Result::Ok(__lust_ok)"),
+                        UnwrapOr | UnwrapOrElse => self.write("__lust_ok"),
+                        AndThen => self.write("(__lust_comb)(__lust_ok)"),
+                        MapSome => unreachable!(),
+                    }
+                    // unwrap-or never inspects the error payload, so its pattern
+                    // binds nothing — a uniform binding would be dead code noise
+                    // in every program that uses the most common combinator.
+                    if matches!(combinator, UnwrapOr) {
+                        self.write(", crate::Result::Err(_) => ");
+                    } else {
+                        self.write(", crate::Result::Err(__lust_err) => ");
+                    }
+                    match combinator {
+                        MapOk | AndThen => self.write("crate::Result::Err(__lust_err)"),
+                        MapError => self.write("crate::Result::Err((__lust_comb)(__lust_err))"),
+                        OrElse | UnwrapOrElse => self.write("(__lust_comb)(__lust_err)"),
+                        UnwrapOr => self.write("__lust_comb"),
+                        MapSome => unreachable!(),
+                    }
                 }
                 self.write(" } }");
             }

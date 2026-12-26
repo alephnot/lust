@@ -3623,6 +3623,7 @@ impl Checker {
         let combinator = match head {
             "map-ok" => crate::typed::Combinator::MapOk,
             "map-error" => crate::typed::Combinator::MapError,
+            "map-some" => crate::typed::Combinator::MapSome,
             "and-then" => crate::typed::Combinator::AndThen,
             "or-else" => crate::typed::Combinator::OrElse,
             "unwrap-or" => crate::typed::Combinator::UnwrapOr,
@@ -3631,6 +3632,185 @@ impl Checker {
         };
         let result = self.check_expr(&args[0], env, None);
         let operand = self.check_expr(&args[1], env, None);
+        let maybe_inner = result.ty.named_parts().and_then(|(name, type_args)| {
+            (name == "Maybe" && type_args.len() == 1).then(|| type_args[0].clone())
+        });
+        if let Some(some_ty) = maybe_inner {
+            if matches!(
+                combinator,
+                crate::typed::Combinator::MapOk | crate::typed::Combinator::MapError
+            ) {
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        "LST3040",
+                        format!("{} requires a Result value, found {}", head, result.ty),
+                        Some(args[0].span),
+                    )
+                    .help("for (Maybe T), use map-some"),
+                );
+                return TypedExpr::error(expression.span);
+            }
+            let maybe_named = |inner: Type| Type::Generic {
+                name: "Maybe".to_owned(),
+                args: vec![inner],
+            };
+            let mut callable = || -> Option<(Vec<Type>, Box<Type>)> {
+                let extracted = callable_type(&operand.ty);
+                if extracted.is_none() && !matches!(operand.ty, Type::Error) {
+                    self.diagnostics.push(
+                        Diagnostic::error(
+                            "LST3041",
+                            format!(
+                                "{} expects a function as its second operand, found {}",
+                                head, operand.ty
+                            ),
+                            Some(args[1].span),
+                        )
+                        .help("pass a closure literal like (fn ((x i64)) ...)"),
+                    );
+                }
+                extracted
+            };
+            let ty = match combinator {
+                crate::typed::Combinator::MapSome => {
+                    let Some((params, ret)) = callable() else {
+                        return TypedExpr::error(expression.span);
+                    };
+                    if params.len() != 1 {
+                        self.combinator_arity_error(expression, head, &params);
+                        return TypedExpr::error(expression.span);
+                    }
+                    unify_or_report(
+                        &mut self.diagnostics,
+                        &params[0],
+                        &some_ty,
+                        args[1].span,
+                        "map-some function parameter",
+                    );
+                    maybe_named(*ret)
+                }
+                crate::typed::Combinator::AndThen => {
+                    let Some((params, ret)) = callable() else {
+                        return TypedExpr::error(expression.span);
+                    };
+                    if params.len() != 1 {
+                        self.combinator_arity_error(expression, head, &params);
+                        return TypedExpr::error(expression.span);
+                    }
+                    unify_or_report(
+                        &mut self.diagnostics,
+                        &params[0],
+                        &some_ty,
+                        args[1].span,
+                        "and-then function parameter",
+                    );
+                    let Some(next_some) = ret.named_parts().and_then(|(name, type_args)| {
+                        (name == "Maybe" && type_args.len() == 1).then(|| type_args[0].clone())
+                    }) else {
+                        self.diagnostics.push(
+                            Diagnostic::error(
+                                "LST3042",
+                                format!("and-then function must return a Maybe, found {}", ret),
+                                Some(args[1].span),
+                            )
+                            .help("chain with (fn ((x T)) maybe-producing-expression)"),
+                        );
+                        return TypedExpr::error(expression.span);
+                    };
+                    maybe_named(next_some)
+                }
+                crate::typed::Combinator::OrElse => {
+                    let Some((params, ret)) = callable() else {
+                        return TypedExpr::error(expression.span);
+                    };
+                    if !params.is_empty() {
+                        self.diagnostics.push(
+                            Diagnostic::error(
+                                "LST3041",
+                                format!(
+                                    "or-else on Maybe expects a zero-parameter function, found {} parameters",
+                                    params.len()
+                                ),
+                                Some(args[1].span),
+                            )
+                            .help("recover with (fn () maybe-producing-expression)"),
+                        );
+                        return TypedExpr::error(expression.span);
+                    }
+                    let Some(next_some) = ret.named_parts().and_then(|(name, type_args)| {
+                        (name == "Maybe" && type_args.len() == 1).then(|| type_args[0].clone())
+                    }) else {
+                        self.diagnostics.push(
+                            Diagnostic::error(
+                                "LST3042",
+                                format!("or-else function must return a Maybe, found {}", ret),
+                                Some(args[1].span),
+                            )
+                            .help("recover with (fn () maybe-producing-expression)"),
+                        );
+                        return TypedExpr::error(expression.span);
+                    };
+                    unify_or_report(
+                        &mut self.diagnostics,
+                        &next_some,
+                        &some_ty,
+                        args[1].span,
+                        "or-else value type",
+                    );
+                    maybe_named(some_ty)
+                }
+                crate::typed::Combinator::UnwrapOr => {
+                    unify_or_report(
+                        &mut self.diagnostics,
+                        &operand.ty,
+                        &some_ty,
+                        args[1].span,
+                        "unwrap-or fallback",
+                    );
+                    some_ty
+                }
+                crate::typed::Combinator::UnwrapOrElse => {
+                    let Some((params, ret)) = callable() else {
+                        return TypedExpr::error(expression.span);
+                    };
+                    if !params.is_empty() {
+                        self.diagnostics.push(
+                            Diagnostic::error(
+                                "LST3041",
+                                format!(
+                                    "unwrap-or-else on Maybe expects a zero-parameter function, found {} parameters",
+                                    params.len()
+                                ),
+                                Some(args[1].span),
+                            )
+                            .help("pass a thunk like (fn () ...)"),
+                        );
+                        return TypedExpr::error(expression.span);
+                    }
+                    unify_or_report(
+                        &mut self.diagnostics,
+                        &ret,
+                        &some_ty,
+                        args[1].span,
+                        "unwrap-or-else return type",
+                    );
+                    some_ty
+                }
+                crate::typed::Combinator::MapOk | crate::typed::Combinator::MapError => {
+                    unreachable!()
+                }
+            };
+            return TypedExpr {
+                kind: TypedExprKind::ResultCombinator {
+                    combinator,
+                    is_maybe: true,
+                    result: Box::new(result),
+                    operand: Box::new(operand),
+                },
+                ty,
+                span: expression.span,
+            };
+        }
         let result_parts = result.ty.named_parts().and_then(|(name, type_args)| {
             (name == "Result" && type_args.len() == 2)
                 .then(|| (type_args[0].clone(), type_args[1].clone()))
@@ -3673,6 +3853,7 @@ impl Checker {
             extracted
         };
         let ty = match combinator {
+            crate::typed::Combinator::MapSome => unreachable!(),
             crate::typed::Combinator::MapOk => {
                 let Some((params, ret)) = callable() else {
                     return TypedExpr::error(expression.span);
@@ -3821,6 +4002,7 @@ impl Checker {
         TypedExpr {
             kind: TypedExprKind::ResultCombinator {
                 combinator,
+                is_maybe: false,
                 result: Box::new(result),
                 operand: Box::new(operand),
             },
@@ -6814,7 +6996,13 @@ impl Checker {
             // for programs that never claim the names.
             } else if matches!(
                 name,
-                "map-ok" | "map-error" | "and-then" | "or-else" | "unwrap-or" | "unwrap-or-else"
+                "map-ok"
+                    | "map-error"
+                    | "map-some"
+                    | "and-then"
+                    | "or-else"
+                    | "unwrap-or"
+                    | "unwrap-or-else"
             ) {
                 return self.check_result_combinator(expression, args, env);
             } else if let Some(constructed) =
