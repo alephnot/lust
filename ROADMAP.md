@@ -73,7 +73,7 @@ Post-1.0 priorities keep Lust's core invariants intact: Rust owns safety and cod
 
 ### Tooling & Ecosystem
 
-- [ ] LSP server built directly on the frozen `inspect`, `check`, `fmt`, and `patch` engine
+- [x] LSP server (`lust lsp`) built directly on the frozen `inspect`, `check`, `fmt`, and `patch` engine (Content-Length stdio, live diagnostics, hover, definition, references, documentSymbol, prepareRename, rename, formatting)
 - [x] Built-in `lust test` runner (`(deftest name body ...)`, recursive file discovery, `--filter`, `catch_unwind` isolation, JSON/human output)
 - [ ] Property-based test helpers and doc-test extraction for `lust test`
 - [x] Graph-aware `rename` for `(assoc T Item)` / `(assoc T Trait Item)` projections, `defextern` symbols, and lifetime parameters (`defstruct`/`defenum`/`defn`)

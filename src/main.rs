@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 mod cli;
+mod lsp_server;
 mod mcp_server;
 
 #[derive(Parser)]
@@ -148,6 +149,8 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+    /// Run a Language Server Protocol (LSP) server over stdio
+    Lsp,
     /// Run a Model Context Protocol server over stdio
     Mcp,
     /// Emit the versioned language guide for humans or agents
@@ -224,6 +227,7 @@ fn main() -> ExitCode {
             max_entries,
             json,
         } => cli::cache_command(&action, dir.as_deref(), max_entries, json),
+        Commands::Lsp => lsp_server::serve(),
         Commands::Mcp => mcp_server::serve(),
         Commands::Guide { json } => {
             if json {

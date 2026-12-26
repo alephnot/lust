@@ -11350,3 +11350,257 @@ fn lust_repl_evaluates_defs_exprs_multiline_load_commands_and_json() {
     assert_eq!(rows[11]["kind"], "clear");
     assert_eq!(rows[12]["message"], "(no definitions)");
 }
+
+#[test]
+fn lust_lsp_serves_diagnostics_hover_definition_refs_symbols_rename_and_fmt() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    let temp = tempfile::tempdir().unwrap();
+    let mod_path = temp.path().join("math.lust");
+    let mod_text = "(defn pub double ((x i64)) i64 (* x 2))\n";
+    write(&mod_path, mod_text);
+    let main_path = temp.path().join("main.lust");
+    let main_text = "(mod math)\n(defn main () unit\n  (println (math/double 21)))\n";
+    write(&main_path, main_text);
+    let main_uri = format!("file://{}", main_path.display());
+    let mod_uri = format!("file://{}", mod_path.display());
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_lust"))
+        .current_dir(temp.path())
+        .arg("lsp")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+
+    let send = |stdin: &mut std::process::ChildStdin, value: serde_json::Value| {
+        let bytes = serde_json::to_vec(&value).unwrap();
+        write!(stdin, "Content-Length: {}\r\n\r\n", bytes.len()).unwrap();
+        stdin.write_all(&bytes).unwrap();
+        stdin.flush().unwrap();
+    };
+    let recv = |stdout: &mut BufReader<std::process::ChildStdout>| -> serde_json::Value {
+        let mut content_length = 0usize;
+        let mut line = String::new();
+        loop {
+            line.clear();
+            assert!(stdout.read_line(&mut line).unwrap() > 0, "unexpected EOF");
+            let trimmed = line.trim_end_matches(['\r', '\n']);
+            if trimmed.is_empty() {
+                break;
+            }
+            if let Some((k, v)) = trimmed.split_once(':')
+                && k.eq_ignore_ascii_case("content-length")
+            {
+                content_length = v.trim().parse().unwrap();
+            }
+        }
+        let mut body = vec![0u8; content_length];
+        stdout.read_exact(&mut body).unwrap();
+        serde_json::from_slice(&body).unwrap()
+    };
+
+    // initialize
+    send(
+        &mut stdin,
+        serde_json::json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} }),
+    );
+    let init = recv(&mut stdout);
+    assert_eq!(init["id"], 1);
+    assert_eq!(init["result"]["capabilities"]["hoverProvider"], true);
+    assert_eq!(
+        init["result"]["capabilities"]["renameProvider"]["prepareProvider"],
+        true
+    );
+
+    // didOpen triggers publishDiagnostics
+    send(
+        &mut stdin,
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didOpen",
+            "params": {
+                "textDocument": {
+                    "uri": main_uri,
+                    "languageId": "lust",
+                    "version": 1,
+                    "text": main_text
+                }
+            }
+        }),
+    );
+    let pub_diag = recv(&mut stdout);
+    assert_eq!(pub_diag["method"], "textDocument/publishDiagnostics");
+    assert_eq!(pub_diag["params"]["uri"], main_uri);
+    assert!(
+        pub_diag["params"]["diagnostics"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "{pub_diag}"
+    );
+
+    // documentSymbol
+    send(
+        &mut stdin,
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "textDocument/documentSymbol",
+            "params": { "textDocument": { "uri": main_uri } }
+        }),
+    );
+    let syms = recv(&mut stdout);
+    assert_eq!(syms["id"], 2);
+    assert!(
+        syms["result"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["name"] == "main"),
+        "{syms}"
+    );
+
+    // Cursor on `math/double` call site (line 2, char 14 -> inside `math/double`)
+    let call_pos = serde_json::json!({ "line": 2, "character": 17 });
+    send(
+        &mut stdin,
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "textDocument/hover",
+            "params": { "textDocument": { "uri": main_uri }, "position": call_pos }
+        }),
+    );
+    let hover = recv(&mut stdout);
+    assert!(
+        hover["result"]["contents"]["value"]
+            .as_str()
+            .unwrap_or("")
+            .contains("double"),
+        "{hover}"
+    );
+
+    // Cross-file definition jumps into math.lust!
+    send(
+        &mut stdin,
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "textDocument/definition",
+            "params": { "textDocument": { "uri": main_uri }, "position": call_pos }
+        }),
+    );
+    let def = recv(&mut stdout);
+    assert_eq!(def["result"]["uri"], mod_uri, "{def}");
+    assert_eq!(def["result"]["range"]["start"]["line"], 0);
+
+    // references finds both decl in math.lust and call in main.lust
+    send(
+        &mut stdin,
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "textDocument/references",
+            "params": {
+                "textDocument": { "uri": main_uri },
+                "position": call_pos,
+                "context": { "includeDeclaration": true }
+            }
+        }),
+    );
+    let refs = recv(&mut stdout);
+    assert_eq!(refs["result"].as_array().unwrap().len(), 2, "{refs}");
+
+    // prepareRename + cross-file rename returns WorkspaceEdit across both files
+    send(
+        &mut stdin,
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "textDocument/prepareRename",
+            "params": { "textDocument": { "uri": main_uri }, "position": call_pos }
+        }),
+    );
+    let prep = recv(&mut stdout);
+    assert!(prep["result"]["range"].is_object(), "{prep}");
+
+    send(
+        &mut stdin,
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "textDocument/rename",
+            "params": {
+                "textDocument": { "uri": main_uri },
+                "position": call_pos,
+                "newName": "twice"
+            }
+        }),
+    );
+    let ren = recv(&mut stdout);
+    let changes = ren["result"]["changes"].as_object().expect("changes map");
+    assert!(changes.contains_key(&mod_uri), "{ren}");
+    assert!(changes.contains_key(&main_uri), "{ren}");
+
+    // formatting returns a canonical TextEdit for unformatted input
+    send(
+        &mut stdin,
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didChange",
+            "params": {
+                "textDocument": { "uri": main_uri, "version": 2 },
+                "contentChanges": [{ "text": "(mod math)\n(defn main () unit (println (math/double 21)))\n" }]
+            }
+        }),
+    );
+    let _diag2 = recv(&mut stdout);
+    send(
+        &mut stdin,
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 8,
+            "method": "textDocument/formatting",
+            "params": { "textDocument": { "uri": main_uri }, "options": { "tabSize": 2, "insertSpaces": true } }
+        }),
+    );
+    let fmt = recv(&mut stdout);
+    let new_text = fmt["result"][0]["newText"].as_str().unwrap_or("");
+    assert!(new_text.contains("\n  (println"), "{fmt}");
+
+    // didChange with type error publishes diagnostic
+    send(
+        &mut stdin,
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didChange",
+            "params": {
+                "textDocument": { "uri": main_uri, "version": 3 },
+                "contentChanges": [{ "text": "(mod math)\n(defn main () unit (let ((x i64 \"bad\")) pass))\n" }]
+            }
+        }),
+    );
+    let err_diag = recv(&mut stdout);
+    assert_eq!(
+        err_diag["params"]["diagnostics"][0]["code"], "LST3004",
+        "{err_diag}"
+    );
+
+    // shutdown + exit
+    send(
+        &mut stdin,
+        serde_json::json!({ "jsonrpc": "2.0", "id": 9, "method": "shutdown", "params": null }),
+    );
+    let shut = recv(&mut stdout);
+    assert_eq!(shut["id"], 9);
+    send(
+        &mut stdin,
+        serde_json::json!({ "jsonrpc": "2.0", "method": "exit", "params": null }),
+    );
+    drop(stdin);
+    let status = child.wait().unwrap();
+    assert!(status.success(), "lsp exit status: {status}");
+}
