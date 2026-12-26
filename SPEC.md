@@ -937,6 +937,8 @@ Code families:
 
 The JSON envelope `schemaVersion` (`1`), MCP protocol version (`2025-06-18`), required envelope fields (`schemaVersion`, `tool`, `command`, `ok`, `diagnostics`), and the diagnostic code registry (`DIAGNOSTIC_CODES` in `src/diagnostic.rs`, also served at `diagnosticRegistry` in `lust guide --json`) are **frozen** as of `v1.0.0`. Additive optional fields remain compatible within `schemaVersion: 1`; breaking changes require incrementing `SCHEMA_VERSION`. A unit test scans `src/` so every emitted `LSTxxxx` code is guaranteed to be registered.
 
+The `lust` package version in `Cargo.toml` follows SemVer 2.0.0 (`MAJOR.MINOR.PATCH`) independently of `SCHEMA_VERSION` and `MCP_PROTOCOL_VERSION`: breaking language/CLI/code changes require a major bump, backwards-compatible additions a minor bump, and fixes/docs a patch bump. `scripts/generate_banner.py` derives `assets/banner.svg`'s version pill from `Cargo.toml` and `ROADMAP.md` (currently `v2.0-dev` while `v2.0` milestones are in flight), validated by `./verify`.
+
 ## Repair semantics
 
 `lust fix` distinguishes:

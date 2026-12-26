@@ -1,6 +1,6 @@
 # Lust Roadmap
 
-Grounded path from **`v0.1.0`** through **`v1.0.0`**, **`v2.0`**, and **`v3.0`** (browser WebGPU games). All `v0.2.x`–`v1.0.0` milestones, **all Scheme Nice-to-Haves**, and **all Tooling & Ecosystem** items are implemented; the 7 `v2.0` Language & Compiler Architecture items and `v3.0` WebGPU/library milestones remain open.
+Grounded path from **`v0.1.0`** through **`v1.0.0`**, **`v2.0`**, and **`v3.0`** (browser WebGPU games). `Cargo.toml` follows SemVer 2.0.0 (currently `1.0.0` for the frozen `v1.0` contract); section headings below track milestone series, and `scripts/generate_banner.py` automatically derives the `assets/banner.svg` pill (`v2.0-dev`) from `Cargo.toml` and these checklists. All `v0.2.x`–`v1.0.0` milestones, **all Scheme Nice-to-Haves**, and **all Tooling & Ecosystem** items are implemented; the 7 `v2.0` Language & Compiler Architecture items and `v3.0` WebGPU/library milestones remain open.
 
 ## `v0.2.x` — Compiler & Tooling Foundation
 

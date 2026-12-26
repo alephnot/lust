@@ -26,7 +26,7 @@ It is not merely parentheses around Rust syntax, and it does not reimplement a g
 2. Rust should own the hard parts of systems semantics — type checking, ownership, borrowing, drops, optimization, and native code generation;
 3. the compiler should expose a frozen machine protocol (JSON, MCP, LSP, source maps) rather than only human terminal text.
 
-Status: **`v1.0.0`** core contract frozen (`schemaVersion: 1`, MCP stdio `2025-06-18`, locked `LST0001`/`LST1xxx`–`LST8xxx` diagnostic registry, bidirectional Rust interop, reproducible builds, `examples/logtool/`), with **all `v2.0` Scheme nice-to-haves and tooling milestones shipped on `master`** (`letrec`, proper tail calls, `defsyntax`, `defproc`, `defgen`/`yield`, numeric tower, persistent collections, `sexpr`, `Condition`/`Restart`, `dynamic-wind`/`unwind-protect`, `lust lsp`, `lust repl`, `lust test` with property/doc-tests, `lust cache` + offline bundles, and `--source-map` + `lust map-trace`).
+Status: **`v1.0.0`** core contract frozen (`Cargo.toml` `1.0.0`, `schemaVersion: 1`, MCP stdio `2025-06-18`, locked `LST0001`/`LST1xxx`–`LST8xxx` diagnostic registry, bidirectional Rust interop, reproducible builds, `examples/logtool/`), with **all `v2.0` Scheme nice-to-haves and tooling milestones shipped on `master`** (`letrec`, proper tail calls, `defsyntax`, `defproc`, `defgen`/`yield`, numeric tower, persistent collections, `sexpr`, `Condition`/`Restart`, `dynamic-wind`/`unwind-protect`, `lust lsp`, `lust repl`, `lust test` with property/doc-tests, `lust cache` + offline bundles, and `--source-map` + `lust map-trace`). The banner (`assets/banner.svg`) reflects active `ROADMAP.md` status (`v2.0-dev`) via `scripts/generate_banner.py`.
 
 ## What works today
 
@@ -244,6 +244,20 @@ Full local validation and benchmark regression check:
 ./verify
 python3 bench/run.py --check
 ```
+
+## Versioning (SemVer)
+
+Lust follows [Semantic Versioning 2.0.0](https://semver.org/) for `Cargo.toml` (`MAJOR.MINOR.PATCH`):
+
+- **MAJOR** (`2.0.0`, `3.0.0`, …): breaking language syntax/semantics, CLI contract removals, or breaking changes to registered `LSTxxxx` diagnostic codes.
+- **MINOR** (`1.x.0`): backwards-compatible language features, builtins, or CLI subcommands.
+- **PATCH** (`1.0.x`): bug fixes, diagnostic span/wording fixes, performance improvements, and documentation updates.
+
+Protocol and roadmap versions are tracked separately:
+
+- **JSON envelope & source maps** use `schemaVersion` (`1`), which permits additive optional fields; breaking changes increment `SCHEMA_VERSION` in `src/diagnostic.rs`.
+- **MCP server** tracks `MCP_PROTOCOL_VERSION` (`2025-06-18`).
+- **Pre-release banner** (`assets/banner.svg`) is auto-generated from `Cargo.toml` and `ROADMAP.md` by `scripts/generate_banner.py` (showing `v2.0-dev` while `v2.0` roadmap milestones are in progress, and checked by `./verify`).
 
 ## Roadmap
 
