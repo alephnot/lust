@@ -68,7 +68,8 @@ pub fn guide_json() -> Value {
                 "(Name T ...)": "instantiated generic struct or enum type"
             },
             "preludeTypes": {
-                "Result": "(defenum (Result T E) (Ok T) (Err E)) is injected into every program; visible bare in every module with one shared type identity, and cannot be redefined"
+                "Result": "(defenum (Result T E) (Ok T) (Err E)) is injected into every program; visible bare in every module with one shared type identity, and cannot be redefined",
+                "Ordering": "(defenum Ordering (Less) (Equal) (Greater)) backs cmp/sort-by!; same injection and visibility rules as Result"
             },
             "inference": "integer literals default to i64 and float literals to f64 only when no surrounding type constrains them; generic call type arguments are inferred locally from arguments and expected result context",
             "functions": "(fn (T ...) R) is a closure type, valid in every position. defn parameters/returns emit impl Fn (borrow-friendly); storage positions (struct/enum fields, vector elements) and closure parameters/returns are boxed Box<dyn Fn> with automatic coercion. Borrowing closure signatures use conservative higher-ranked lifetimes internally. Stored closures must have 'static captures — write (fn move ...). defn parameters of function type that flow into storage (directly or via forwarding calls) automatically receive + 'static on their impl Fn bound; trait impl methods still reject storing them with LST2031. A closure cannot return a borrow captured from its environment in v0 — only one tied to its own call inputs, or a static literal"
@@ -122,6 +123,9 @@ pub fn guide_json() -> Value {
             "push!": "(push! mutable-vector-place value)",
             "pop!": "(pop! mutable-vector-place) removes and returns the last element; panics on empty",
             "swap!": "(swap! mutable-vector-place index index) exchanges two elements in place; the only way to reorder non-copy elements",
+            "cmp": "(cmp a b) three-way comparison of totally ordered operands into the prelude Ordering enum; inspects without consuming, peeling one reference layer per side; floats refused (PartialOrd only), type parameters need an Ord bound",
+            "sort!": "(sort! mutable-vector-place) ascending stable sort mirroring Vec::sort; floats refused in the frontend, generic elements need an Ord bound, user types do not derive Ord — ordering user types is explicit through sort-by!",
+            "sort-by!": "(sort-by! mutable-vector-place comparator) stable sort by a closure (fn ((a (ref T)) (b (ref T))) Ordering); exactly one comparator call per comparison; floats sort through explicit if-chain comparators so NaN policy is deliberate",
             "make": "(make Type (field value) ...) for structs; (make Enum (Variant value...)) for enums, or the shorthand (Variant value ...) directly — type arguments infer from payloads plus expected-type context like generic calls; unqualified resolution sees the current module's enums plus prelude Result, ambiguity across several visible enums errors unless the expected type names one, unsolved parameters error pointing at make (LST3039), and constructor sites participate in graph rename",
             "match": "(match value-or-ref ((pattern) body...) ...); patterns are recursive: bindings, _, integer/string/bool literals, (or pattern ...), (Variant nested...). Arms may guard: (pattern when bool-expr body...). bool pairs are exhaustive; integer/str matches need a catch-all; guards never count toward coverage",
             "field": "(field struct-or-ref field-name)",

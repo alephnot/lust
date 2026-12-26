@@ -498,6 +498,29 @@ pub enum TypedExprKind {
         first: Box<TypedExpr>,
         second: Box<TypedExpr>,
     },
+    /// `(cmp a b)` — three-way comparison of `Ord`-capable scalar operands,
+    /// yielding the prelude `Ordering` enum. Operands inspect and never
+    /// consume, mirroring the comparison operators; floats are rejected
+    /// because they implement only `PartialOrd`, so NaN handling is never
+    /// silently decided by the language.
+    Cmp {
+        left: Box<TypedExpr>,
+        right: Box<TypedExpr>,
+    },
+    /// `(sort! vector-place)` — ascending in-place sort of `Ord`-capable
+    /// elements, mirroring `Vec::sort` exactly: stable, O(n log n).
+    Sort {
+        vector: Box<TypedExpr>,
+    },
+    /// `(sort-by! vector-place comparator)` — stable in-place sort by a
+    /// user comparator `(fn ((a (ref T)) (b (ref T))) Ordering)`. Emission
+    /// wraps the comparator in a closure converting the prelude `Ordering`
+    /// into `std::cmp::Ordering` — exactly one comparator call per
+    /// comparison, so the cost model is honest.
+    SortBy {
+        vector: Box<TypedExpr>,
+        comparator: Box<TypedExpr>,
+    },
     /// Widen an integer expression to usize at an index boundary. Vector
     /// indexing is usize in Rust while the language's numeric default is
     /// i64; the conversion is mechanical, so indices of any integer type

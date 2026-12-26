@@ -662,6 +662,17 @@ fn inspect_expr(
             inspect_expr(first, owner, file, scopes, inspection);
             inspect_expr(second, owner, file, scopes, inspection);
         }
+        TypedExprKind::Cmp { left, right } => {
+            inspect_expr(left, owner, file, scopes, inspection);
+            inspect_expr(right, owner, file, scopes, inspection);
+        }
+        TypedExprKind::Sort { vector } => {
+            inspect_expr(vector, owner, file, scopes, inspection);
+        }
+        TypedExprKind::SortBy { vector, comparator } => {
+            inspect_expr(vector, owner, file, scopes, inspection);
+            inspect_expr(comparator, owner, file, scopes, inspection);
+        }
         TypedExprKind::Range { lo, hi } => {
             inspect_expr(lo, owner, file, scopes, inspection);
             inspect_expr(hi, owner, file, scopes, inspection);

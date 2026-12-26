@@ -6779,3 +6779,244 @@ fn hashmap_derives_reach_through_user_types() {
         stderr
     );
 }
+
+#[test]
+fn vector_sorting_runs_correctly() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("sorting.lust");
+    write(
+        &source,
+        r#"(defstruct Count
+  (word string)
+  (n i64))
+
+;; Generic three-way comparison: the Ord bound enables cmp.
+(defn max-of ((T Ord)) ((a T) (b T)) T
+  (match (cmp a b)
+    ((Less) b)
+    ((Equal) a)
+    ((Greater) a)))
+
+(defn sort-generic ((T Ord)) ((values (mutref (vec T)))) unit
+  (sort! (deref values)))
+
+(defn main () unit
+  ;; primitive ascending sorts
+  (let ((mut nums (vec i64) (vector i64 3 1 4 1 5 9 2 6)))
+    (sort! nums)
+    (println nums))
+  (let ((mut words (vec string) (vector string "pear" "apple" "banana")))
+    (sort! words)
+    (println words))
+  (let ((mut chars (vec char) (vector char 'z' 'a' 'm')))
+    (sort-generic (mutref chars))
+    (println chars))
+  (let ((mut bools (vec bool) (vector bool true false true)))
+    (sort! bools)
+    (println bools))
+  ;; generic cmp on integers and strings
+  (println (max-of 3 7))
+  (println (max-of "xyz" "abc"))
+  ;; cmp peels references transparently
+  (let ((x i64 5) (y i64 9))
+    (println (match (cmp (ref x) (ref y))
+      ((Less) "less") ((Equal) "eq") ((Greater) "gt"))))
+  ;; struct comparator: frequency descending, word ascending on ties
+  (let ((mut entries (vec Count)
+         (vector Count (make Count (word "pear") (n 2))
+                       (make Count (word "apple") (n 2))
+                       (make Count (word "fig") (n 7)))))
+    (sort-by! entries (fn ((a (ref Count)) (b (ref Count)))
+      (match (cmp (field (deref b) n) (field (deref a) n))
+        ((Equal) (cmp (field (deref a) word) (field (deref b) word)))
+        ((Less) (Less))
+        ((Greater) (Greater)))))
+    (for ((entry Count) entries)
+      (println (field entry word))))
+  ;; comparator capturing the environment
+  (let ((ascending bool false)
+        (mut nums (vec i64) (vector i64 1 8 3)))
+    (sort-by! nums (fn ((a (ref i64)) (b (ref i64)))
+      (if ascending (cmp (deref a) (deref b)) (cmp (deref b) (deref a)))))
+    (println nums))
+  ;; the float escape hatch: NaN policy is the user's explicit choice
+  (let ((mut floats (vec f64) (vector f64 2.5 1.5 3.0)))
+    (sort-by! floats (fn ((a (ref f64)) (b (ref f64)))
+      (if (< (deref a) (deref b)) (Less)
+        (if (> (deref a) (deref b)) (Greater) (Equal)))))
+    (println floats))
+  ;; stability: equal keys keep insertion order
+  (let ((mut pairs (vec Count)
+        (vector Count (make Count (word "first") (n 1))
+                      (make Count (word "second") (n 1))
+                      (make Count (word "third") (n 1)))))
+    (sort-by! pairs (fn ((a (ref Count)) (b (ref Count)))
+      (cmp (field (deref a) n) (field (deref b) n))))
+    (for ((entry Count) pairs)
+      (println (field entry word))))
+  ;; field places and empty vectors sort fine
+  (let ((mut empty (vec i64) (vector i64)))
+    (sort! empty)
+    (println (len empty))))
+"#,
+    );
+    let output = run_lust(&["run", source.to_str().unwrap(), "--json"], temp.path());
+    let json = json_stdout(&output);
+    assert_eq!(json["exitCode"], 0, "program failed: {}", json);
+    let stdout = json["stdout"].as_str().unwrap();
+    assert_eq!(
+        stdout,
+        concat!(
+            "[1, 1, 2, 3, 4, 5, 6, 9]\n",
+            "[\"apple\", \"banana\", \"pear\"]\n",
+            "['a', 'm', 'z']\n",
+            "[false, true, true]\n",
+            "7\n",
+            "xyz\n",
+            "less\n",
+            "fig\n",
+            "apple\n",
+            "pear\n",
+            "[8, 3, 1]\n",
+            "[1.5, 2.5, 3.0]\n",
+            "first\n",
+            "second\n",
+            "third\n",
+            "0\n",
+        ),
+        "unexpected stdout: {}",
+        stdout
+    );
+}
+
+#[test]
+fn vector_sorting_diagnostics_cover_floats_bounds_and_shapes() {
+    let temp = tempfile::tempdir().unwrap();
+    let check_fails = |name: &str, source_text: &str, needle: &str| {
+        let path = temp.path().join(name);
+        write(&path, source_text);
+        let output = run_lust(&["check", path.to_str().unwrap()], temp.path());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !output.status.success() && stderr.contains(needle),
+            "expected '{}' in diagnostics for {}, got: {}",
+            needle,
+            name,
+            stderr
+        );
+    };
+
+    // Floats are only partially ordered: the frontend refuses cmp and
+    // plain sorts so NaN handling is never silently decided.
+    check_fails(
+        "floatsort.lust",
+        r#"(defn main () unit
+  (let ((mut floats (vec f64) (vector f64 2.5 1.5)))
+    (sort! floats)))
+"#,
+        "partially ordered",
+    );
+    check_fails(
+        "floatcmp.lust",
+        r#"(defn main () unit
+  (println (cmp 1.5 2.5)))
+"#,
+        "partially ordered",
+    );
+    // Missing Ord bounds on type parameters are frontend errors.
+    check_fails(
+        "nobound.lust",
+        r#"(defn no-bound (T) ((a T) (b T)) Ordering
+  (cmp a b))
+(defn main () unit
+  (println (no-bound 1 2)))
+"#,
+        "requires an Ord bound",
+    );
+    check_fails(
+        "noboundsort.lust",
+        r#"(defn sort-it (T) ((values (mutref (vec T)))) unit
+  (sort! (deref values)))
+(defn main () unit
+  (let ((mut nums (vec i64) (vector i64 3 1 2)))
+    (sort-it (mutref nums))))
+"#,
+        "requires an Ord bound",
+    );
+    // Mutation discipline: shared references and immutable bindings refuse.
+    check_fails(
+        "sharedsort.lust",
+        r#"(defn sort-shared ((values (ref (vec i64)))) unit
+  (sort! values))
+(defn main () unit
+  (let ((mut nums (vec i64) (vector i64 3 1 2)))
+    (sort-shared (ref nums))))
+"#,
+        "shared vector reference",
+    );
+    check_fails(
+        "immutablesort.lust",
+        r#"(defn main () unit
+  (let ((nums (vec i64) (vector i64 3 1 2)))
+    (sort! nums)))
+"#,
+        "immutable binding",
+    );
+    // Comparator shape validation: shared reference parameters only, and
+    // the return must be the prelude Ordering.
+    check_fails(
+        "ownedparams.lust",
+        r#"(defstruct Count
+  (word string)
+  (n i64))
+(defn main () unit
+  (let ((mut entries (vec Count) (vector Count (make Count (word "a") (n 1)))))
+    (sort-by! entries (fn ((a Count) (b Count)) (cmp 1 2)))))
+"#,
+        "comparator first parameter",
+    );
+    check_fails(
+        "boolreturn.lust",
+        r#"(defn main () unit
+  (let ((mut nums (vec i64) (vector i64 3 1 2)))
+    (sort-by! nums (fn ((a (ref i64)) (b (ref i64))) true))))
+"#,
+        "comparator return",
+    );
+    check_fails(
+        "nonfn.lust",
+        r#"(defn main () unit
+  (let ((mut nums (vec i64) (vector i64 3 1 2)))
+    (sort-by! nums 42)))
+"#,
+        "expects a function",
+    );
+    check_fails(
+        "badcmp.lust",
+        r#"(defn main () unit
+  (println (cmp "a" 1)))
+"#,
+        "incompatible types",
+    );
+    // User structs do not derive Ord: ordering of user types is explicit
+    // through comparators, and rustc is the instantiation authority.
+    check_fails(
+        "structsort.lust",
+        r#"(defstruct Count
+  (word string)
+  (n i64))
+(defn main () unit
+  (let ((mut entries (vec Count) (vector Count (make Count (word "a") (n 1)))))
+    (sort! entries)))
+"#,
+        "Ord` is not satisfied",
+    );
+    // A constructor temporary is not a mutable place.
+    check_fails(
+        "tempsort.lust",
+        r#"(defn main () unit
+  (sort! (vector i64 3 1 2)))
+"#,
+        "unsupported assignment target",
+    );
+}

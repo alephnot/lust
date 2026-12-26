@@ -610,9 +610,9 @@ fn emit_enum(
     eq_blocked: &std::collections::HashSet<String>,
     hash_blocked: &std::collections::HashSet<String>,
 ) {
-    // The injected prelude type exists whether or not a program uses it;
-    // compiler infrastructure must not surface as dead-code warnings.
-    if matches!(enum_def.name.as_str(), "Result" | "Maybe") {
+    // The injected prelude types exist whether or not a program uses
+    // them; compiler infrastructure must not surface as dead-code warnings.
+    if matches!(enum_def.name.as_str(), "Result" | "Maybe" | "Ordering") {
         emitter.writeln("#[allow(dead_code)]");
     }
     if !fn_types.contains(&enum_def.name) {
@@ -1777,6 +1777,45 @@ impl Emitter {
                 self.write(", ");
                 self.emit_expr(second);
                 self.write(")");
+            }
+            TypedExprKind::Cmp { left, right } => {
+                // cmp(&self, other: &Self) borrows both sides. The receiver
+                // auto-borrows (peeled references emit dereferenced back to
+                // places, exactly like the comparison operators); the
+                // argument emits borrowed when owned, directly when it
+                // already is a reference — str operands included, since
+                // Lust str is already &str in Rust.
+                self.write("match ");
+                if matches!(left.ty, crate::types::Type::Ref { .. }) {
+                    self.write("(*");
+                    self.emit_expr(left);
+                    self.write(")");
+                } else {
+                    self.emit_expr(left);
+                }
+                // The argument position is exactly the inspect-without-
+                // consuming shape lookup keys use: str operands are already
+                // references, (ref str) peels one layer, other references
+                // pass through, owned operands borrow.
+                self.write(".cmp(");
+                self.emit_lookup_key(right);
+                self.write(") { std::cmp::Ordering::Less => crate::Ordering::Less, std::cmp::Ordering::Equal => crate::Ordering::Equal, std::cmp::Ordering::Greater => crate::Ordering::Greater }");
+            }
+            TypedExprKind::Sort { vector } => {
+                self.write("(");
+                self.emit_expr(vector);
+                self.write(").sort()");
+            }
+            TypedExprKind::SortBy { vector, comparator } => {
+                // Exactly one comparator call per comparison: the wrapper
+                // closure only converts the prelude Ordering into
+                // std::cmp::Ordering. Wrapper parameters stay unannotated
+                // so rustc infers the borrow lifetimes sort_by requires.
+                self.write("(");
+                self.emit_expr(vector);
+                self.write(").sort_by(|__lust_a, __lust_b| match (");
+                self.emit_expr(comparator);
+                self.write(")(__lust_a, __lust_b) { crate::Ordering::Less => std::cmp::Ordering::Less, crate::Ordering::Equal => std::cmp::Ordering::Equal, crate::Ordering::Greater => std::cmp::Ordering::Greater })");
             }
             TypedExprKind::Make {
                 struct_name,

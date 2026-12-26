@@ -97,7 +97,7 @@ fn bounds_satisfy(bounds: &[String], capability: &str) -> bool {
 /// Types the compiler injects before user code: one canonical definition
 /// visible bare in every module, so fallible builtins have a shared type to
 /// return and values cross module boundaries without conversion.
-pub const PRELUDE_TYPE_NAMES: &[&str] = &["Result", "ProcessOutput", "Pair", "Maybe"];
+pub const PRELUDE_TYPE_NAMES: &[&str] = &["Result", "ProcessOutput", "Pair", "Maybe", "Ordering"];
 
 /// The shared prelude `(Result ok err)` type as instantiated by fallible
 /// builtins. Bare-keyed: one canonical identity in every module.
@@ -387,6 +387,11 @@ impl Checker {
 (defenum (Maybe T)
   (None)
   (Some T))
+
+(defenum Ordering
+  (Less)
+  (Equal)
+  (Greater))
 "#;
         let source = crate::source::SourceFile::new("<prelude>", prelude);
         let parsed = crate::parser::parse_source(&source);
@@ -2806,6 +2811,9 @@ impl Checker {
             "push!" => self.check_push(expression, args, env),
             "pop!" => self.check_pop(expression, args, env),
             "swap!" => self.check_swap(expression, args, env),
+            "cmp" => self.check_cmp(expression, args, env),
+            "sort!" => self.check_sort(expression, args, env),
+            "sort-by!" => self.check_sort_by(expression, args, env),
             "range" => self.check_range(expression, args, env),
             "make" => self.check_make(expression, args, env),
             "match" => self.check_match(expression, args, env, expected),
@@ -4871,6 +4879,226 @@ impl Checker {
                 vector: Box::new(vector),
                 first: Box::new(first),
                 second: Box::new(second),
+            },
+            ty: Type::Unit,
+            span: expression.span,
+        }
+    }
+
+    /// `(cmp a b)` — three-way comparison for `Ord`-capable operands,
+    /// returning the prelude `Ordering` enum. Operands inspect and never
+    /// consume: one reference layer peels per side exactly like the
+    /// comparison operators. Floats are refused in the frontend because
+    /// they implement only `PartialOrd` — NaN must never be silently
+    /// ordered by the language. Everything else concrete stays with
+    /// rustc, the instantiation authority.
+    fn check_cmp(&mut self, expression: &Expr, args: &[Expr], env: &mut Env) -> TypedExpr {
+        if args.len() != 2 {
+            return self.arity_error(expression, "cmp", 2, args.len());
+        }
+        let left = self.check_expr(&args[0], env, None);
+        let right = self.check_expr(&args[1], env, None);
+        let peeled = |ty: &Type| match ty {
+            Type::Ref { inner, .. } => inner.as_ref().clone(),
+            other => other.clone(),
+        };
+        let unified = match unify(&peeled(&left.ty), &peeled(&right.ty)) {
+            Some(ty) => ty,
+            None => {
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        "LST3004",
+                        "cmp received incompatible types",
+                        Some(expression.span),
+                    )
+                    .expected(left.ty.to_string())
+                    .actual(right.ty.to_string()),
+                );
+                Type::Error
+            }
+        };
+        self.gate_ord(&unified, expression.span, "cmp");
+        TypedExpr {
+            kind: TypedExprKind::Cmp {
+                left: Box::new(left),
+                right: Box::new(right),
+            },
+            ty: Type::Struct("Ordering".to_owned()),
+            span: expression.span,
+        }
+    }
+
+    /// The shared `Ord` enforcement for `cmp` operands and `sort!`
+    /// elements. Type parameters need an explicit Ord bound in the
+    /// capability lattice; floats are refused because they are only
+    /// partially ordered; every other concrete type defers to rustc.
+    fn gate_ord(&mut self, ty: &Type, span: Span, context: &str) {
+        if matches!(ty, Type::Error) {
+            return;
+        }
+        if matches!(ty, Type::F32 | Type::F64 | Type::InferFloat) {
+            self.diagnostics.push(
+                Diagnostic::error(
+                    "LST3004",
+                    format!(
+                        "{} requires totally ordered types; floats are only partially ordered",
+                        context
+                    ),
+                    Some(span),
+                )
+                .help(
+                    "write an explicit comparator with sort-by! so NaN handling is a deliberate choice",
+                ),
+            );
+            return;
+        }
+        if contains_type_param(ty) && !self.capability_satisfied(ty, "Ord") {
+            self.diagnostics.push(
+                Diagnostic::error(
+                    "LST3034",
+                    format!(
+                        "{} requires an Ord bound on the type parameter in {}",
+                        context, ty
+                    ),
+                    Some(span),
+                )
+                .help("declare the bound on the function: (defn name ((T Ord)) ...)"),
+            );
+        }
+    }
+
+    /// Validate a mutable vector place shared by `sort!` and `sort-by!`:
+    /// place shape, vector element extraction, and mutable access exactly
+    /// as `swap!` validates them.
+    fn check_sort_place(
+        &mut self,
+        args: &[Expr],
+        env: &mut Env,
+        name: &str,
+    ) -> Option<(TypedExpr, Type)> {
+        let vector = self.check_place(&args[0], env)?;
+        let Some(element_type) = vector_element_type(&vector.ty) else {
+            self.diagnostics.push(
+                Diagnostic::error(
+                    "LST3004",
+                    format!("{} requires a vector place or reference", name),
+                    Some(args[0].span),
+                )
+                .actual(vector.ty.to_string()),
+            );
+            return None;
+        };
+        let mutable_access = match &vector.ty {
+            Type::Ref { mutable: true, .. } => true,
+            Type::Ref { mutable: false, .. } => {
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        "LST3005",
+                        format!("cannot {} through a shared vector reference", name),
+                        Some(args[0].span),
+                    )
+                    .help("use mutref at the original call site when mutation is intentional"),
+                );
+                false
+            }
+            _ => self.validate_mutable_place(&vector, env),
+        };
+        if !mutable_access {
+            return None;
+        }
+        Some((vector, element_type))
+    }
+
+    /// `(sort! vector-place)` — ascending stable sort of `Ord`-capable
+    /// elements, mirroring `Vec::sort` exactly.
+    fn check_sort(&mut self, expression: &Expr, args: &[Expr], env: &mut Env) -> TypedExpr {
+        if args.len() != 1 {
+            return self.arity_error(expression, "sort!", 1, args.len());
+        }
+        let Some((vector, element_type)) = self.check_sort_place(args, env, "sort!") else {
+            return TypedExpr::error(expression.span);
+        };
+        self.gate_ord(&element_type, args[0].span, "sort!");
+        TypedExpr {
+            kind: TypedExprKind::Sort {
+                vector: Box::new(vector),
+            },
+            ty: Type::Unit,
+            span: expression.span,
+        }
+    }
+
+    /// `(sort-by! vector-place comparator)` — stable sort by a user
+    /// comparator `(fn ((a (ref T)) (b (ref T))) Ordering)`. Element access
+    /// is shared-only: mutation during a comparison would corrupt the
+    /// ordering, and Rust's sort_by passes shared borrows for the same
+    /// reason.
+    fn check_sort_by(&mut self, expression: &Expr, args: &[Expr], env: &mut Env) -> TypedExpr {
+        if args.len() != 2 {
+            return self.arity_error(expression, "sort-by!", 2, args.len());
+        }
+        let Some((vector, element_type)) = self.check_sort_place(args, env, "sort-by!") else {
+            return TypedExpr::error(expression.span);
+        };
+        let comparator = self.check_expr(&args[1], env, None);
+        let Some((params, ret)) = callable_type(&comparator.ty) else {
+            if !matches!(comparator.ty, Type::Error) {
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        "LST3041",
+                        format!(
+                            "sort-by! expects a function as its second operand, found {}",
+                            comparator.ty
+                        ),
+                        Some(args[1].span),
+                    )
+                    .help("pass a closure like (fn ((a (ref T)) (b (ref T))) (cmp ...))"),
+                );
+            }
+            return TypedExpr::error(expression.span);
+        };
+        if params.len() != 2 {
+            self.diagnostics.push(
+                Diagnostic::error(
+                    "LST3003",
+                    format!(
+                        "sort-by! comparator must take exactly two parameters, found {}",
+                        params.len()
+                    ),
+                    Some(args[1].span),
+                )
+                .expected("(fn ((a (ref T)) (b (ref T))) Ordering)"),
+            );
+            return TypedExpr::error(expression.span);
+        }
+        let shared_element = || Type::Ref {
+            mutable: false,
+            inner: Box::new(element_type.clone()),
+        };
+        for (index, param) in params.iter().enumerate() {
+            unify_or_report(
+                &mut self.diagnostics,
+                param,
+                &shared_element(),
+                args[1].span,
+                if index == 0 {
+                    "sort-by! comparator first parameter"
+                } else {
+                    "sort-by! comparator second parameter"
+                },
+            );
+        }
+        unify_or_report(
+            &mut self.diagnostics,
+            &ret,
+            &Type::Struct("Ordering".to_owned()),
+            args[1].span,
+            "sort-by! comparator return",
+        );
+        TypedExpr {
+            kind: TypedExprKind::SortBy {
+                vector: Box::new(vector),
+                comparator: Box::new(comparator),
             },
             ty: Type::Unit,
             span: expression.span,
@@ -9707,6 +9935,17 @@ fn default_inference(expression: &mut TypedExpr) {
             default_inference(vector);
             default_inference(first);
             default_inference(second);
+        }
+        TypedExprKind::Cmp { left, right } => {
+            default_inference(left);
+            default_inference(right);
+        }
+        TypedExprKind::Sort { vector } => {
+            default_inference(vector);
+        }
+        TypedExprKind::SortBy { vector, comparator } => {
+            default_inference(vector);
+            default_inference(comparator);
         }
         TypedExprKind::Range { lo, hi } => {
             default_inference(lo);

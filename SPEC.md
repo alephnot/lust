@@ -309,6 +309,9 @@ Current module limitations:
 - `(push! mutable-vector-place value)`
 - `(pop! mutable-vector-place)` — remove and return the last element; panics on empty, mirroring `at` out-of-bounds semantics
 - `(swap! mutable-vector-place index index)` — exchange two elements in place; the only way to reorder non-copy elements, mirroring `Vec::swap`
+- `(sort! mutable-vector-place)` — ascending stable sort of totally ordered elements; see sorting
+- `(sort-by! mutable-vector-place comparator)` — stable sort by a user comparator returning the prelude `Ordering`; see sorting
+- `(cmp a b)` — three-way comparison of totally ordered operands, yielding `Ordering`
 - `(hashmap K V)` / `(hashset T)` — construct empty hash tables
 - `(map-insert! mutable-map-place key value)`, `(map-remove! mutable-map-place key)`, `(map-get map key)` / `(map-get-ref ...)` / `(map-get-mut ...)`, `(map-contains? map key)` — hash map operations; see hash maps and sets
 - `(set-insert! mutable-set-place element)`, `(set-remove! mutable-set-place element)`, `(set-contains? set element)` — hash set operations
@@ -519,6 +522,32 @@ Iteration consumes or borrows with the same ownership-shape rules as vectors. Ha
 ```
 
 Sets yield `T`/`(ref T)` elements directly. A mutable set reference is **not** iterable — `HashSet` has no `iter_mut` for the same key-invariant reason. Iteration order is nondeterministic in principle; aggregate order-insensitively or collect-then-sort. Recursive types may nest through hashmap fields (the table is heap indirection, like `vec`), and hashmaps/hashsets clone, compare structurally, and debug-print.
+
+### Sorting: `cmp`, `sort!`, and `sort-by!`
+
+Sorting is explicit about ordering semantics. The prelude injects a plain enum `(defenum Ordering (Less) (Equal) (Greater))` — constructed and matched like any enum — and three forms build on it:
+
+- `(cmp a b)` → `Ordering` — three-way comparison mirroring Rust's `Ord::cmp`. Operands inspect and never consume, peeling one reference layer per side exactly like the comparison operators. Because `cmp` requires total ordering, floats are refused in the frontend (`f64` implements only `PartialOrd`) and so are unbounded type parameters (`LST3034` — declare `((T Ord))`). Every other concrete type defers to rustc, the instantiation authority.
+- `(sort! mutable-vector-place)` — ascending stable sort, mirroring `Vec::sort` exactly: O(n log n) comparisons, and equal elements keep their relative order. Place discipline is shared with `push!`/`swap!` — mutable variables, field/index places, or `(deref mutable-reference)`. Element ordering follows the same rules as `cmp`: floats are a frontend error pointing at `sort-by!`, generic elements need an `Ord` bound, and user structs/enums do not derive `Ord` — ordering of user types is always explicit, because field-order lexicographic comparison rarely matches intent.
+- `(sort-by! mutable-vector-place comparator)` — stable sort by a user comparator `(fn ((a (ref T)) (b (ref T))) Ordering)`. Parameters must be shared references — mutation during a comparison would corrupt the ordering, which is why Rust's `sort_by` passes shared borrows too. Emission performs exactly one comparator call per comparison, so the cost model is honest.
+
+```lisp
+(sort-by! entries
+  (fn ((a (ref Count)) (b (ref Count)))
+    ;; frequency descending, word ascending on ties
+    (match (cmp (field (deref b) n) (field (deref a) n))
+      ((Equal) (cmp (field (deref a) word) (field (deref b) word)))
+      ((Less) (Less))
+      ((Greater) (Greater)))))
+```
+
+Floats sort through the deliberate escape hatch — an explicit comparator built from `<`/`>` chains — so NaN policy is the user's own choice rather than a silent language default:
+
+```lisp
+(sort-by! floats (fn ((a (ref f64)) (b (ref f64)))
+  (if (< (deref a) (deref b)) (Less)
+    (if (> (deref a) (deref b)) (Greater) (Equal)))))
+```
 
 `and`/`or` evaluate as Rust boolean operators; do not assume Scheme truthiness. Only `bool` is a condition.
 

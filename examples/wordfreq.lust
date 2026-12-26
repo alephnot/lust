@@ -21,17 +21,6 @@
           (when (> (len word) 0) (count-word (mutref counts) word)))))
     counts))
 
-;; quicksort over Count structs by frequency, descending
-(defn sort-counts ((counts (mutref (vec Count))) (lo i64) (hi i64)) unit
-  (when (< lo hi)
-    (let ((pivot i64 (field (at-ref counts hi) n)) (mut store i64 lo))
-      (for ((i i64) (range lo hi))
-        (when (> (field (at-ref counts i) n) pivot) (swap! counts i store)
-          (set! store (+ store 1))))
-      (swap! counts store hi)
-      (sort-counts counts lo (- store 1))
-      (sort-counts counts (+ store 1) hi))))
-
 (defn main () unit
   (let ((argv (vec string) (args)))
     (when (< (len argv) 2) (panic "usage: wordfreq <path>"))
@@ -43,8 +32,9 @@
           ;; owned iteration moves keys and values straight into the entries
           (for ((p (Pair string i64)) counts)
             (push! entries (make Count (word (field p first)) (n (field p second)))))
-          (let ((entry-count i64 (as (len entries) i64)))
-            (sort-counts (mutref entries) 0 (- entry-count 1)))
+          ;; frequency descending — the comparator keys on the n field
+          (sort-by! entries
+            (fn ((a (ref Count)) (b (ref Count))) (cmp (field (deref b) n) (field (deref a) n))))
           (let ((mut shown i64 0) (mut j i64 0))
             (while (and (< j (as (len entries) i64)) (< shown 10))
               (let ((entry (ref Count) (at-ref entries j)))

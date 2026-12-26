@@ -22,7 +22,8 @@ Grounded path from **`v0.1.0`** to a production-ready **`v1.0.0`**.
 - [ ] Trait associated types
 - [x] `Result` / `Maybe` bridge helpers (`ok-or`, `ok`) and `try` on `(Maybe T)`
 - [x] `HashMap`/`HashSet` with `Hash` capability, derivation lattice, and ownership-shaped iteration
-- [ ] Expanded stdlib: env/time/path primitives, threads, buffered streaming I/O, vector sorting
+- [x] Vector sorting: `cmp`/`sort!`/`sort-by!` with the prelude `Ordering` enum and honest float semantics
+- [ ] Expanded stdlib: env/time/path primitives, threads, buffered streaming I/O
 
 ## `v0.4.x` — Macro Hygiene & Diagnostics
 
