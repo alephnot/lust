@@ -1,13 +1,17 @@
 use serde_json::{Value, json};
 
 pub fn guide_json() -> Value {
+    let registry: serde_json::Map<String, Value> = crate::diagnostic::DIAGNOSTIC_CODES
+        .iter()
+        .map(|(code, desc)| ((*code).to_owned(), json!(desc)))
+        .collect();
     json!({
-        "schemaVersion": 1,
+        "schemaVersion": crate::diagnostic::SCHEMA_VERSION,
         "language": {
             "name": "Lust",
-            "version": "0.1.0",
+            "version": env!("CARGO_PKG_VERSION"),
             "fileExtension": ".lust",
-            "status": "experimental vertical slice"
+            "status": "stable v1.0.0"
         },
         "agentContract": {
             "principles": [
@@ -30,9 +34,10 @@ pub fn guide_json() -> Value {
                 "guide": "emit this versioned machine-readable language guide"
             },
             "jsonEnvelope": {
-                "schemaVersion": 1,
+                "schemaVersion": crate::diagnostic::SCHEMA_VERSION,
+                "frozen": true,
                 "requiredFields": ["schemaVersion", "tool", "command", "ok", "diagnostics"],
-                "diagnosticFields": ["severity", "code", "message", "span", "expected", "actual", "help", "backendCode", "fixes"]
+                "diagnosticFields": ["severity", "code", "message", "span", "expected", "actual", "help", "backendCode", "fixes", "expansion", "expansionStack"]
             }
         },
         "grammar": {
@@ -230,7 +235,8 @@ pub fn guide_json() -> Value {
         "mcp": {
             "command": "lust mcp",
             "transport": "newline-delimited JSON-RPC 2.0 over stdio (MCP stdio binding); one message per line, no embedded newlines",
-            "protocolVersion": "2025-06-18",
+            "protocolVersion": crate::diagnostic::MCP_PROTOCOL_VERSION,
+            "frozen": true,
             "tools": ["check", "inspect", "expand", "run", "patch", "fmt", "guide"],
             "notes": [
                 "every tool returns the same envelope as the CLI in both text content and structuredContent",
@@ -249,6 +255,7 @@ pub fn guide_json() -> Value {
             "closures": "(defn map (T U) ((f (fn (T) U)) (xs (vec T))) (vec U)\n  (let ((mut out (vec U) (vector U)))\n    (for ((x T) xs)\n      (push! out (f x)))\n    out))",
             "closureStorage": "(defstruct Handler\n  (callback (fn (i64) i64)))\n\n(defn main () unit\n  (println ((field (make Handler (callback (fn ((x i64)) (* x 2)))) callback) 21)))"
         },
+        "diagnosticRegistry": registry,
         "roadmap": [
             "incremental compilation database and content-addressed definitions",
             "ownership inference above the rustc safety floor",
@@ -258,9 +265,12 @@ pub fn guide_json() -> Value {
 }
 
 pub fn guide_human() -> String {
-    "Lust v0.1 — Rust-native agentic Lisp\n\
-     \n\
-     Core forms: defn, defstruct, defenum, match, defmacro, let, if, while, for, vector, make, field, ref, clone, fmt.\n\
-     Agent contract: stable JSON diagnostics, canonical formatting, explicit types, inspectable macro expansion.\n\
-     Run `lust guide --json` for the complete versioned machine-readable grammar.\n".to_owned()
+    format!(
+        "Lust v{} — Rust-native agentic Lisp\n\
+         \n\
+         Core forms: defn, defextern, defstruct, defenum, deftrait, impl, match, defmacro, let, if, while, for, vector, hashmap, hashset, make, field, ref, mutref, deref, clone, fmt.\n\
+         Agent contract: frozen schemaVersion=1 JSON envelopes, MCP stdio (2025-06-18), canonical formatting, explicit types, hygienic macros, inspectable provenance stacks.\n\
+         Run `lust guide --json` for the complete versioned machine-readable grammar and diagnostic registry.\n",
+        env!("CARGO_PKG_VERSION")
+    )
 }

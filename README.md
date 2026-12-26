@@ -3,10 +3,10 @@
 </p>
 
 <p align="center">
-  <a href="Cargo.toml"><img alt="Version" src="https://img.shields.io/badge/version-v0.1.0-f97316?style=flat-square"></a>
-  <img alt="Status" src="https://img.shields.io/badge/status-experimental%20v0-38bdf8?style=flat-square">
+  <a href="Cargo.toml"><img alt="Version" src="https://img.shields.io/badge/version-v1.0.0-f97316?style=flat-square"></a>
+  <img alt="Status" src="https://img.shields.io/badge/status-v1.0.0-38bdf8?style=flat-square">
   <img alt="Backend" src="https://img.shields.io/badge/backend-rustc%20(native)-1e293b?style=flat-square">
-  <img alt="Tests" src="https://img.shields.io/badge/tests-123%20unit%20%2B%20200%20e2e-22c55e?style=flat-square">
+  <img alt="Tests" src="https://img.shields.io/badge/tests-124%20unit%20%2B%20209%20e2e-22c55e?style=flat-square">
 </p>
 
 <p align="center">
@@ -23,7 +23,7 @@ It is not a Scheme implementation and it is not merely parentheses around Rust s
 2. Rust should own the hard parts of systems semantics — type checking, ownership, borrowing, drops, optimization, and native code generation;
 3. the compiler should expose a machine protocol rather than only human terminal text.
 
-Status: **working v0 vertical slice**. It is useful for experiments and design iteration, not production software.
+Status: **`v1.0.0`** — frozen `schemaVersion: 1` JSON envelope, frozen MCP stdio contract (`2025-06-18`), locked diagnostic code registry (`LST0001`, `LST1xxx`–`LST8xxx`), bidirectional Rust interop, reproducible builds, and the multi-file `examples/logtool/` CLI.
 
 ## What works today
 
@@ -63,6 +63,8 @@ The examples in `examples/` compile and run. Implemented language features inclu
 - variant constructor shorthand: `(Ok x)` in call position constructs the enum with type arguments inferred from payloads and expected-type context, ambiguity and visibility errors naming candidates and qualified paths — interpreter-shaped code reads like the ML it is, and `examples/interp.lust`, a lexically-scoped Lisp interpreter with closures and environments, never writes a make-wrapped enum
 - explicit lifetimes: `'a`/`'static`/`'_` on `defstruct`/`defenum`/`defn` and `(str 'a)`/`(ref 'a T)`/`(mutref 'a T)` unblock reference-typed struct and enum fields (`View<'a>`, `Slice<'a, T>`, `MutSlot<'a>`) while keeping unannotated borrows ergonomic and `rustc` as the lifetime authority
 - trait associated types: `(type Item)` in `deftrait`, `(type Item Type)` in `impl`, and `(assoc T Item)` / `(assoc T Trait Item)` projections with eager normalization at concrete types
+- bidirectional Rust interop: call external Rust `.rlib` crates via `[extern]` in `lust.toml` + `(defextern ...)` (SHA-256 cache-tracked), and export Lust libraries via `lust build --lib` / `lust emit --lib` with `pub` Rust visibility
+- real-world multi-file dogfood CLI: `examples/logtool/` combines `lust.toml`, modules, explicit lifetimes, trait associated types and default methods, streaming I/O, hash maps, `sort-by!`, threads + `arc-mut`, `Result`/`Maybe` + `try`, and hygienic macros
 - canonical formatting
 - native binaries through `rustc`
 
@@ -138,8 +140,8 @@ A key detail: backend suggestions are translated back to Lust rather than copied
 | --- | --- |
 | `lust check FILE [--json] [--frontend-only]` | parse, expand, type-check, and rustc-check |
 | `lust expand FILE [--json]` | print macro-expanded Lust |
-| `lust emit FILE [-o OUT] [--json]` | print or write generated Rust |
-| `lust build FILE [-o BIN] [--release] [--json]` | build native binary |
+| `lust emit FILE [-o OUT] [--lib] [--json]` | print or write generated Rust (`--lib` exports `pub` items) |
+| `lust build FILE [-o BIN] [--release] [--lib] [--json]` | build native binary or linkable Rust `.rlib` |
 | `lust run FILE [--release] [--json]` | build and execute |
 | `lust fmt FILE [--check] [--write] [--json]` | canonical formatting |
 | `lust fix FILE [--dry-run] [--fix-id ID] [--apply-reviewed] [--json]` | structured repair and verification |

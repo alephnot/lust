@@ -482,19 +482,19 @@ pub fn emit_rust_with_options(
         // newline, then a trailing carriage return when one precedes it.
         // Error payloads name the operation like the file builtins do.
         emitter.writeln(
-            "#[allow(dead_code)]\nfn __lust_read_line(reader: &mut (dyn std::io::BufRead + Send)) -> crate::Result<crate::Maybe<String>, String> {\n    use std::io::BufRead;\n    let mut buf = String::new();\n    match reader.read_line(&mut buf) {\n        Ok(0) => crate::Result::Ok(crate::Maybe::None),\n        Ok(_) => {\n            if buf.ends_with('\\n') {\n                buf.pop();\n                if buf.ends_with('\\r') {\n                    buf.pop();\n                }\n            }\n            crate::Result::Ok(crate::Maybe::Some(buf))\n        }\n        Err(e) => crate::Result::Err(format!(\"read-line!: {}\", e)),\n    }\n}\n",
+            "#[allow(dead_code)]\nfn __lust_read_line(reader: &mut (dyn std::io::BufRead + Send)) -> crate::Result<crate::Maybe<String>, String> {\n    let mut buf = String::new();\n    match reader.read_line(&mut buf) {\n        Ok(0) => crate::Result::Ok(crate::Maybe::None),\n        Ok(_) => {\n            if buf.ends_with('\\n') {\n                buf.pop();\n                if buf.ends_with('\\r') {\n                    buf.pop();\n                }\n            }\n            crate::Result::Ok(crate::Maybe::Some(buf))\n        }\n        Err(e) => crate::Result::Err(format!(\"read-line!: {}\", e)),\n    }\n}\n",
         );
         emitter.writeln(
-            "#[allow(dead_code)]\nfn __lust_read_rest(reader: &mut (dyn std::io::BufRead + Send)) -> crate::Result<String, String> {\n    use std::io::Read;\n    let mut buf = String::new();\n    match reader.read_to_string(&mut buf) {\n        Ok(_) => crate::Result::Ok(buf),\n        Err(e) => crate::Result::Err(format!(\"read-rest!: {}\", e)),\n    }\n}\n",
+            "#[allow(dead_code)]\nfn __lust_read_rest(reader: &mut (dyn std::io::BufRead + Send)) -> crate::Result<String, String> {\n    let mut buf = String::new();\n    match reader.read_to_string(&mut buf) {\n        Ok(_) => crate::Result::Ok(buf),\n        Err(e) => crate::Result::Err(format!(\"read-rest!: {}\", e)),\n    }\n}\n",
         );
         emitter.writeln(
-            "#[allow(dead_code)]\nfn __lust_write_string(writer: &mut (dyn std::io::Write + Send), s: &str) -> crate::Result<(), String> {\n    use std::io::Write;\n    match writer.write_all(s.as_bytes()) {\n        Ok(()) => crate::Result::Ok(()),\n        Err(e) => crate::Result::Err(format!(\"write-string!: {}\", e)),\n    }\n}\n",
+            "#[allow(dead_code)]\nfn __lust_write_string(writer: &mut (dyn std::io::Write + Send), s: &str) -> crate::Result<(), String> {\n    match writer.write_all(s.as_bytes()) {\n        Ok(()) => crate::Result::Ok(()),\n        Err(e) => crate::Result::Err(format!(\"write-string!: {}\", e)),\n    }\n}\n",
         );
         emitter.writeln(
-            "#[allow(dead_code)]\nfn __lust_write_line(writer: &mut (dyn std::io::Write + Send), s: &str) -> crate::Result<(), String> {\n    use std::io::Write;\n    match writer.write_all(s.as_bytes()).and_then(|()| writer.write_all(b\"\\n\")) {\n        Ok(()) => crate::Result::Ok(()),\n        Err(e) => crate::Result::Err(format!(\"write-line!: {}\", e)),\n    }\n}\n",
+            "#[allow(dead_code)]\nfn __lust_write_line(writer: &mut (dyn std::io::Write + Send), s: &str) -> crate::Result<(), String> {\n    match writer.write_all(s.as_bytes()).and_then(|()| writer.write_all(b\"\\n\")) {\n        Ok(()) => crate::Result::Ok(()),\n        Err(e) => crate::Result::Err(format!(\"write-line!: {}\", e)),\n    }\n}\n",
         );
         emitter.writeln(
-            "#[allow(dead_code)]\nfn __lust_flush(writer: &mut (dyn std::io::Write + Send)) -> crate::Result<(), String> {\n    use std::io::Write;\n    match writer.flush() {\n        Ok(()) => crate::Result::Ok(()),\n        Err(e) => crate::Result::Err(format!(\"flush!: {}\", e)),\n    }\n}\n",
+            "#[allow(dead_code)]\nfn __lust_flush(writer: &mut (dyn std::io::Write + Send)) -> crate::Result<(), String> {\n    match writer.flush() {\n        Ok(()) => crate::Result::Ok(()),\n        Err(e) => crate::Result::Err(format!(\"flush!: {}\", e)),\n    }\n}\n",
         );
     }
     if emitter.run_program_helper_used {

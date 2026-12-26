@@ -2629,6 +2629,79 @@ fn user_traits_cross_module_dispatch() {
 }
 
 #[test]
+fn frozen_protocol_contract_and_diagnostic_registry_hold() {
+    let temp = tempfile::tempdir().unwrap();
+    let guide_out = run_lust(&["guide", "--json"], temp.path());
+    let guide = json_stdout(&guide_out);
+    assert!(guide_out.status.success());
+    assert_eq!(guide["schemaVersion"], 1);
+    assert_eq!(guide["language"]["version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(guide["agentContract"]["jsonEnvelope"]["frozen"], true);
+    assert_eq!(guide["mcp"]["protocolVersion"], "2025-06-18");
+    assert_eq!(guide["mcp"]["frozen"], true);
+    let registry = guide["diagnosticRegistry"].as_object().unwrap();
+    assert!(
+        registry.len() >= 119,
+        "unexpected registry size: {}",
+        registry.len()
+    );
+    for code in [
+        "LST0001", "LST1001", "LST2017", "LST2046", "LST3004", "LST4001", "LST5001", "LST6020",
+        "LST7001", "LST8013",
+    ] {
+        assert!(
+            registry.contains_key(code),
+            "missing {code} in guide registry"
+        );
+    }
+
+    // Verify logtool dogfood CLI in both stdin and parallel multi-file modes.
+    let logtool = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/logtool");
+    let check = run_lust(&["check", logtool.to_str().unwrap(), "--json"], temp.path());
+    let check_json = json_stdout(&check);
+    assert!(check.status.success(), "{check_json}");
+    assert_eq!(check_json["schemaVersion"], 1);
+    assert!(
+        check_json["diagnostics"].as_array().unwrap().is_empty(),
+        "{check_json}"
+    );
+
+    let stdin_run = run_lust_with_stdin(
+        &["run", logtool.to_str().unwrap(), "--json"],
+        temp.path(),
+        "INFO: start\nWARN: slow\nINFO: ok\nERROR: fail\n",
+    );
+    let stdin_json = json_stdout(&stdin_run);
+    assert!(stdin_run.status.success(), "{stdin_json}");
+    assert_eq!(
+        stdin_json["stdout"],
+        "total: 4\nINFO: 2\nERROR: 1\nWARN: 1\n"
+    );
+
+    let log_a = temp.path().join("a.log");
+    let log_b = temp.path().join("b.log");
+    write(&log_a, "INFO: one\nERROR: two\n");
+    write(&log_b, "INFO: three\nWARN: four\nERROR: five\n");
+    let files_run = run_lust(
+        &[
+            "run",
+            logtool.to_str().unwrap(),
+            "--json",
+            "--",
+            log_a.to_str().unwrap(),
+            log_b.to_str().unwrap(),
+        ],
+        temp.path(),
+    );
+    let files_json = json_stdout(&files_run);
+    assert!(files_run.status.success(), "{files_json}");
+    assert_eq!(
+        files_json["stdout"],
+        "total: 5\nERROR: 2\nINFO: 2\nWARN: 1\n"
+    );
+}
+
+#[test]
 fn run_program_handles_large_stdin_and_broken_pipe() {
     let temp = tempfile::tempdir().unwrap();
     let source = temp.path().join("big_pipe.lust");

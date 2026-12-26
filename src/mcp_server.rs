@@ -12,7 +12,7 @@
 use crate::cli::driver::{attach_backend_diagnostics, build_internal, compile_file};
 use crate::cli::output::command_json_value;
 use crate::cli::patch::patch_execute;
-use lust::diagnostic::Severity;
+use lust::diagnostic::{MCP_PROTOCOL_VERSION, Severity};
 use lust::expand::expand_program;
 use lust::format::{format_program, format_program_with_comments};
 use lust::guide::guide_json;
@@ -25,7 +25,7 @@ use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-const PROTOCOL_VERSION: &str = "2025-06-18";
+const PROTOCOL_VERSION: &str = MCP_PROTOCOL_VERSION;
 
 pub fn serve() -> ExitCode {
     let stdin = std::io::stdin();

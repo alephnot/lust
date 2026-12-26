@@ -12,6 +12,7 @@ Emits a table and bench/results.json. Not part of verify: benchmarks
 measure, they do not gate.
 """
 
+import argparse
 import json
 import subprocess
 import sys
@@ -125,9 +126,57 @@ def compile_latency(lust, workdir):
         })
     return results
 
+def check_regressions(parity, latency, baseline_path, max_ratio, max_ratio_delta):
+    failures = []
+    for row in parity:
+        if not row["outputsAgree"]:
+            failures.append(f"{row['kernel']}: output mismatch against handwritten Rust")
+        if row["ratio"] is not None and row["ratio"] > max_ratio:
+            failures.append(
+                f"{row['kernel']}: parity ratio {row['ratio']:.3f} exceeds max {max_ratio:.3f}"
+            )
+    if baseline_path.exists():
+        baseline = json.loads(baseline_path.read_text())
+        base_parity = {row["kernel"]: row for row in baseline.get("runtimeParity", [])}
+        for row in parity:
+            prev = base_parity.get(row["kernel"])
+            if prev and prev.get("ratio") is not None and row["ratio"] is not None:
+                if row["ratio"] > prev["ratio"] + max_ratio_delta:
+                    failures.append(
+                        f"{row['kernel']}: parity ratio regressed from {prev['ratio']:.3f} to {row['ratio']:.3f} (allowed +{max_ratio_delta:.3f})"
+                    )
+    return failures
+
+
 def main():
+    parser = argparse.ArgumentParser(description="Lust benchmark suite")
+    parser.add_argument(
+        "--check",
+        action="store_true",
+        help="fail if any kernel output diverges or parity ratio regresses beyond threshold",
+    )
+    parser.add_argument(
+        "--write",
+        action="store_true",
+        help="update bench/results.json with fresh measurements",
+    )
+    parser.add_argument(
+        "--max-ratio",
+        type=float,
+        default=2.0,
+        help="maximum allowed Lust/Rust runtime ratio in --check mode",
+    )
+    parser.add_argument(
+        "--max-ratio-delta",
+        type=float,
+        default=0.75,
+        help="maximum allowed parity ratio increase over bench/results.json in --check mode",
+    )
+    args = parser.parse_args()
+
     print("building lust release binary...")
     lust = build_lust()
+    baseline_path = REPO / "bench" / "results.json"
     with tempfile.TemporaryDirectory() as tmp:
         workdir = Path(tmp)
         print("runtime parity (release, best of 5, process wall time):")
@@ -149,9 +198,22 @@ def main():
             "runtimeParity": parity,
             "compileLatency": latency,
         }
-        (REPO / "bench" / "results.json").write_text(json.dumps(out, indent=2) + "\n")
-        print()
-        print("wrote bench/results.json")
+        if args.check:
+            failures = check_regressions(
+                parity, latency, baseline_path, args.max_ratio, args.max_ratio_delta
+            )
+            if len(parity) != len(list(KERNELS.glob("*.lust"))):
+                failures.append("one or more benchmark kernels failed to build")
+            if failures:
+                print("\nbenchmark regression check FAILED:")
+                for failure in failures:
+                    print(f"  - {failure}")
+                return 1
+            print("\nbenchmark regression check ok")
+        if args.write or not args.check:
+            baseline_path.write_text(json.dumps(out, indent=2) + "\n")
+            print()
+            print("wrote bench/results.json")
     return 0
 
 if __name__ == "__main__":

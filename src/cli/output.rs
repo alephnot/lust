@@ -114,7 +114,10 @@ fn command_json_value_in(
         })
         .collect::<Vec<_>>();
     let mut object = Map::new();
-    object.insert("schemaVersion".to_owned(), json!(1));
+    object.insert(
+        "schemaVersion".to_owned(),
+        json!(lust::diagnostic::SCHEMA_VERSION),
+    );
     object.insert(
         "tool".to_owned(),
         json!({ "name": "lust", "version": env!("CARGO_PKG_VERSION") }),

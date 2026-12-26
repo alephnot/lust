@@ -1,0 +1,7 @@
+[package]
+name = "logtool"
+version = "1.0.0"
+entry = "src/main.lust"
+
+[build]
+edition = "2024"

@@ -1,6 +1,183 @@
 use crate::source::{SourceFile, Span};
 use serde::{Deserialize, Serialize};
 
+/// Frozen JSON envelope schema version for CLI and MCP responses.
+/// Additive optional fields remain compatible within version 1; breaking
+/// changes to required fields or semantics require bumping this constant.
+pub const SCHEMA_VERSION: u32 = 1;
+
+/// Frozen Model Context Protocol stdio transport version.
+pub const MCP_PROTOCOL_VERSION: &str = "2025-06-18";
+
+/// Canonical registry of every diagnostic code emitted by the compiler.
+/// Locked by a unit test scanning `src/` so new codes cannot ship undocumented.
+pub const DIAGNOSTIC_CODES: &[(&str, &str)] = &[
+    ("LST0001", "I/O or toolchain invocation failure"),
+    ("LST1001", "unclosed list delimiter"),
+    ("LST1002", "mismatched opening and closing delimiters"),
+    ("LST1003", "unexpected closing delimiter"),
+    ("LST1006", "unsupported reader character"),
+    ("LST1007", "unknown string escape sequence"),
+    ("LST1008", "unterminated string literal"),
+    ("LST1009", "invalid character literal"),
+    ("LST2001", "invalid top-level form"),
+    ("LST2002", "invalid or unknown type syntax"),
+    ("LST2003", "malformed declaration header or signature"),
+    ("LST2004", "duplicate struct definition"),
+    ("LST2005", "duplicate function definition"),
+    ("LST2006", "duplicate top-level value or type name"),
+    ("LST2007", "type or variant name is not UpperCamelCase"),
+    ("LST2008", "invalid value/field/parameter identifier"),
+    ("LST2009", "duplicate struct field"),
+    ("LST2010", "duplicate function parameter"),
+    ("LST2011", "unknown user-defined type"),
+    ("LST2013", "invalid main entrypoint signature"),
+    ("LST2014", "missing main entrypoint for build or run"),
+    ("LST2015", "duplicate enum definition"),
+    ("LST2016", "duplicate enum variant"),
+    ("LST2017", "unannotated reference field in struct or enum"),
+    ("LST2018", "infinite-size recursive type definition"),
+    ("LST2019", "invalid type parameter"),
+    ("LST2020", "duplicate type or lifetime parameter"),
+    ("LST2021", "wrong number of type arguments"),
+    ("LST2022", "missing type arguments for generic type"),
+    ("LST2023", "unused type or lifetime parameter on data type"),
+    ("LST2024", "type parameter shadows user-defined type"),
+    ("LST2025", "type parameter used as type constructor"),
+    ("LST2026", "unused function type parameter"),
+    ("LST2027", "invalid, duplicate, or unknown trait bound"),
+    ("LST2028", "trait bound placed on data type definition"),
+    (
+        "LST2031",
+        "cannot store function-typed parameter in trait impl method",
+    ),
+    ("LST2032", "duplicate trait definition"),
+    ("LST2033", "malformed deftrait declaration"),
+    ("LST2034", "trait method missing Self receiver parameter"),
+    ("LST2035", "malformed impl block"),
+    ("LST2036", "unknown trait or implementing type in impl"),
+    ("LST2037", "impl targeting generic type instantiation"),
+    ("LST2038", "duplicate impl of trait for type"),
+    ("LST2039", "impl missing required method or associated type"),
+    ("LST2040", "undeclared or duplicate item in impl"),
+    ("LST2041", "impl method signature mismatch"),
+    (
+        "LST2042",
+        "type does not implement trait or associated type",
+    ),
+    (
+        "LST2043",
+        "missing or ambiguous trait bound or associated type",
+    ),
+    ("LST2044", "trait is private to another module"),
+    ("LST2045", "attempt to redefine prelude type"),
+    (
+        "LST2046",
+        "invalid, ordered, undeclared, or missing lifetime parameter",
+    ),
+    ("LST3001", "unknown variable"),
+    ("LST3002", "unknown function or builtin"),
+    ("LST3003", "form arity or structural syntax mismatch"),
+    ("LST3004", "type mismatch"),
+    (
+        "LST3005",
+        "mutation of immutable binding or shared reference",
+    ),
+    ("LST3006", "unknown struct field"),
+    ("LST3007", "duplicate struct field initializer"),
+    ("LST3008", "missing struct field initializer"),
+    ("LST3009", "empty list is not a value"),
+    ("LST3010", "calling non-function value"),
+    ("LST3012", "return or try used inside closure"),
+    ("LST3018", "break or continue used outside loop"),
+    ("LST3019", "implicit copy of non-Copy element"),
+    ("LST3021", "unsupported as cast"),
+    ("LST3022", "fmt template is not a string literal"),
+    ("LST3023", "fmt template placeholder mismatch"),
+    ("LST3024", "unsupported assignment target"),
+    ("LST3025", "unsupported reference depth or target in match"),
+    ("LST3026", "unknown enum variant in pattern or constructor"),
+    ("LST3028", "unreachable match arm"),
+    ("LST3029", "non-exhaustive match"),
+    ("LST3030", "invalid iterable in for loop"),
+    ("LST3031", "unsupported match pattern"),
+    (
+        "LST3032",
+        "uninferrable generic argument or float match pattern",
+    ),
+    (
+        "LST3033",
+        "conflicting generic inference or inconsistent or-pattern bindings",
+    ),
+    (
+        "LST3034",
+        "type parameter missing required builtin trait bound",
+    ),
+    ("LST3035", "try operand is neither Result nor Maybe"),
+    ("LST3036", "try error type mismatch"),
+    (
+        "LST3037",
+        "try container mismatch with enclosing function return",
+    ),
+    ("LST3038", "ambiguous unqualified enum variant constructor"),
+    (
+        "LST3039",
+        "unsolved type parameter in variant constructor shorthand",
+    ),
+    ("LST3040", "Result/Maybe combinator container mismatch"),
+    (
+        "LST3041",
+        "expected callable argument in combinator or callback",
+    ),
+    ("LST3042", "combinator callback return type mismatch"),
+    ("LST3043", "hash key type parameter missing Hash bound"),
+    ("LST3501", "warning: discarding non-unit value"),
+    ("LST4001", "malformed defmacro definition"),
+    ("LST4002", "duplicate macro definition"),
+    ("LST4003", "macro arity mismatch"),
+    ("LST4004", "macro expansion exceeded recursion depth limit"),
+    (
+        "LST4005",
+        "invalid quasiquote/unquote/unquote-splicing usage",
+    ),
+    ("LST4006", "macro attempts to shadow core form"),
+    ("LST5001", "rustc backend error"),
+    ("LST5501", "rustc backend warning"),
+    ("LST5801", "rustc backend note"),
+    (
+        "LST6001",
+        "unreadable module file or non-canonical formatting",
+    ),
+    ("LST6003", "malformed mod declaration"),
+    ("LST6004", "invalid module name"),
+    ("LST6005", "duplicate module declaration"),
+    ("LST6006", "malformed qualified reference"),
+    ("LST6007", "reference to undeclared module"),
+    ("LST6008", "cross-module access to private definition"),
+    ("LST6020", "invalid lust.toml manifest entry"),
+    (
+        "LST6021",
+        "active rustc does not match manifest rustc_version pin",
+    ),
+    ("LST7001", "no applicable fix available"),
+    ("LST7002", "selected fixes overlap"),
+    ("LST8001", "patch produced no result"),
+    ("LST8002", "patch base hash mismatch"),
+    ("LST8003", "unknown patch operation"),
+    (
+        "LST8004",
+        "patch span out of bounds, inverted, or mid-character",
+    ),
+    ("LST8005", "overlapping patch edits"),
+    ("LST8006", "unknown graph definition id in patch"),
+    ("LST8007", "definition kind cannot be renamed"),
+    ("LST8008", "imprecise reference span during rename"),
+    ("LST8009", "invalid replacement identifier in rename"),
+    ("LST8010", "conflicting patch operation arguments"),
+    ("LST8011", "graph or definitions unavailable for patch"),
+    ("LST8013", "patch write-time staleness or write failure"),
+];
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Severity {
@@ -292,5 +469,62 @@ pub fn fix(id: &str, summary: &str, safety: FixSafety, edits: Vec<TextEdit>) -> 
         summary: summary.to_owned(),
         safety,
         edits,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeSet;
+    use std::path::Path;
+
+    #[test]
+    fn diagnostic_registry_covers_all_emitted_codes() {
+        let mut seen = BTreeSet::new();
+        let mut prev: Option<&str> = None;
+        for (code, desc) in DIAGNOSTIC_CODES {
+            assert!(!desc.is_empty(), "empty description for {code}");
+            assert!(seen.insert(*code), "duplicate code {code}");
+            if let Some(p) = prev {
+                assert!(p < *code, "registry out of order: {p} >= {code}");
+            }
+            prev = Some(code);
+        }
+
+        fn scan_dir(dir: &Path, registry: &BTreeSet<&str>, missing: &mut Vec<String>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    scan_dir(&path, registry, missing);
+                } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
+                    let text = std::fs::read_to_string(&path).unwrap();
+                    let bytes = text.as_bytes();
+                    let mut i = 0;
+                    while i + 8 < bytes.len() {
+                        if bytes[i] == b'"'
+                            && &bytes[i + 1..i + 4] == b"LST"
+                            && bytes[i + 4..i + 8].iter().all(u8::is_ascii_digit)
+                            && bytes[i + 8] == b'"'
+                        {
+                            let code = std::str::from_utf8(&bytes[i + 1..i + 8]).unwrap();
+                            if !registry.contains(code) {
+                                missing.push(format!("{}: {}", path.display(), code));
+                            }
+                            i += 9;
+                        } else {
+                            i += 1;
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut missing = Vec::new();
+        scan_dir(Path::new("src"), &seen, &mut missing);
+        assert!(
+            missing.is_empty(),
+            "unregistered diagnostic codes: {:?}",
+            missing
+        );
     }
 }

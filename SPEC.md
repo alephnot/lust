@@ -902,7 +902,7 @@ Code families:
 | `LST7xxx` | repair orchestration |
 | `LST8xxx` | patch transactions |
 
-The schema is versioned, but v0 is experimental; additions are more likely than removals, and consumers should ignore unknown fields.
+The JSON envelope `schemaVersion` (`1`), MCP protocol version (`2025-06-18`), required envelope fields (`schemaVersion`, `tool`, `command`, `ok`, `diagnostics`), and the diagnostic code registry (`DIAGNOSTIC_CODES` in `src/diagnostic.rs`, also served at `diagnosticRegistry` in `lust guide --json`) are **frozen** as of `v1.0.0`. Additive optional fields remain compatible within `schemaVersion: 1`; breaking changes require incrementing `SCHEMA_VERSION`. A unit test scans `src/` so every emitted `LSTxxxx` code is guaranteed to be registered.
 
 ## Repair semantics
 
