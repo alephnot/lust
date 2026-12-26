@@ -583,10 +583,11 @@ fn emit_function(emitter: &mut Emitter, function: &crate::typed::CheckedFunction
         }
         emitter.write_spanned(&rust_value_ident(&param.name), param.name_span);
         emitter.write(": ");
-        emitter.write_spanned(
-            &param.ty.rust_impl_fn_name_with_lifetime(input_mode.clone()),
-            param.type_span,
-        );
+        let mut rendered = param.ty.rust_impl_fn_name_with_lifetime(input_mode.clone());
+        if param.static_fn {
+            rendered.push_str(" + 'static");
+        }
+        emitter.write_spanned(&rendered, param.type_span);
     }
     emitter.write(") -> ");
     emitter.write_spanned(

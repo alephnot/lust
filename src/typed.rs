@@ -160,6 +160,10 @@ pub struct CheckedParam {
     pub span: Span,
     pub name_span: Span,
     pub type_span: Span,
+    /// True when a function-typed `defn` parameter flows into boxed storage
+    /// (directly or via forwarding to another function that stores it), so
+    /// emission adds `+ 'static` to its `impl Fn` bound.
+    pub static_fn: bool,
 }
 
 #[derive(Clone, Debug)]

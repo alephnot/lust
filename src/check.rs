@@ -176,10 +176,11 @@ struct VarInfo {
     /// representation. Determines where Box::new coercions must be inserted;
     /// irrelevant for non-function types.
     fn_boxed: bool,
-    /// Whether a function-typed value is an unboxed generic parameter. Such
-    /// values cannot be proven 'static, so Rust rejects boxing them; the
-    /// checker refuses the storage coercion with a frontend error instead.
-    fn_generic: bool,
+    /// Tracks which enclosing `defn` parameter this binding aliases when
+    /// it holds an unboxed `impl Fn` value. When such a binding flows into
+    /// boxed storage, that parameter receives `+ 'static` (and call-graph
+    /// propagation forwards the requirement to callers).
+    fn_generic_param: Option<usize>,
 }
 
 #[derive(Default)]
@@ -239,6 +240,12 @@ struct Checker {
     pending_impls: Vec<PendingImpl>,
     diagnostics: Vec<Diagnostic>,
     current_return: Option<Type>,
+    current_fn_key: Option<String>,
+    in_impl_method: bool,
+    stored_fn_params: Vec<bool>,
+    /// `(caller_key, caller_param, callee_key, callee_param)` edges for
+    /// propagating `+ 'static` requirements across forwarding functions.
+    fn_param_edges: Vec<(String, usize, String, usize)>,
     /// Nonzero inside closure bodies, where `return` is unsupported because
     /// the closure return type is inferred from the final expression.
     closure_depth: usize,
@@ -269,6 +276,10 @@ impl Checker {
             pending_impls: Vec::new(),
             diagnostics: Vec::new(),
             current_return: None,
+            current_fn_key: None,
+            in_impl_method: false,
+            stored_fn_params: Vec::new(),
+            fn_param_edges: Vec::new(),
             closure_depth: 0,
             current_type_params: Vec::new(),
             current_type_bounds: HashMap::new(),
@@ -659,6 +670,8 @@ impl Checker {
                 self.stamp_file(batch, multi_file);
             }
         }
+
+        self.propagate_static_fn_params(&root, &mut checked_functions);
 
         CheckOutput {
             program: CheckedProgram {
@@ -1661,7 +1674,10 @@ impl Checker {
                 );
                 continue;
             }
-            if let Some(checked) = self.check_function(&signature) {
+            self.in_impl_method = true;
+            let checked = self.check_function(&signature);
+            self.in_impl_method = false;
+            if let Some(checked) = checked {
                 methods.push(checked);
             }
         }
@@ -1887,6 +1903,7 @@ impl Checker {
                         type_span: parts[1].span,
                         ty: canonicalize_type(&qualified, &root, &module),
                         span: param_expr.span,
+                        static_fn: false,
                     });
                 }
                 Err(diagnostic) => self.diagnostics.push(diagnostic),
@@ -2051,6 +2068,7 @@ impl Checker {
                     span: param_expr.span,
                     name_span: parts[0].span,
                     type_span: parts[1].span,
+                    static_fn: false,
                 }),
                 Err(diagnostic) => self.diagnostics.push(diagnostic),
             }
@@ -2340,23 +2358,59 @@ impl Checker {
         self.diagnostics.extend(diagnostics);
     }
 
+    fn propagate_static_fn_params(&self, root: &str, functions: &mut [CheckedFunction]) {
+        if self.fn_param_edges.is_empty() {
+            return;
+        }
+        let fn_indices: HashMap<String, usize> = functions
+            .iter()
+            .enumerate()
+            .map(|(index, function)| (canonical_key(root, &function.module, &function.name), index))
+            .collect();
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for (caller_key, caller_param, callee_key, callee_param) in &self.fn_param_edges {
+                let (Some(&caller_index), Some(&callee_index)) =
+                    (fn_indices.get(caller_key), fn_indices.get(callee_key))
+                else {
+                    continue;
+                };
+                let callee_static = functions[callee_index]
+                    .params
+                    .get(*callee_param)
+                    .is_some_and(|param| param.static_fn);
+                if callee_static
+                    && let Some(param) = functions[caller_index].params.get_mut(*caller_param)
+                    && !param.static_fn
+                {
+                    param.static_fn = true;
+                    changed = true;
+                }
+            }
+        }
+    }
+
     fn check_function(&mut self, signature: &FunctionSig) -> Option<CheckedFunction> {
         let mut env = Env::default();
         env.push_scope();
-        for param in &signature.params {
+        for (index, param) in signature.params.iter().enumerate() {
             env.insert(
                 param.name.clone(),
                 VarInfo {
                     ty: param.ty.clone(),
                     mutable: false,
-                    // defn parameters emit as impl Fn: unboxed, and generic
-                    // in the 'static sense — they cannot enter storage.
+                    // defn parameters emit as impl Fn: unboxed, and tracked by
+                    // parameter index so storing them adds `+ 'static`.
                     fn_boxed: false,
-                    fn_generic: matches!(param.ty, Type::Fn { .. }),
+                    fn_generic_param: matches!(param.ty, Type::Fn { .. }).then_some(index),
                 },
             );
         }
         self.current_return = Some(signature.return_type.clone());
+        self.current_fn_key = (!self.in_impl_method)
+            .then(|| canonical_key(&self.root_module, &signature.module, &signature.name));
+        self.stored_fn_params = vec![false; signature.params.len()];
         self.current_type_params = signature
             .type_params
             .iter()
@@ -2393,15 +2447,23 @@ impl Checker {
         force_type(&mut body, &signature.return_type);
         default_inference(&mut body);
         self.current_return = None;
+        self.current_fn_key = None;
+        let stored_flags = std::mem::take(&mut self.stored_fn_params);
         self.current_type_params.clear();
         self.current_type_bounds.clear();
+        let mut params = signature.params.clone();
+        for (param, stored) in params.iter_mut().zip(stored_flags) {
+            if stored {
+                param.static_fn = true;
+            }
+        }
         Some(CheckedFunction {
             name: signature.name.clone(),
             name_span: signature.name_span,
             module: signature.module.clone(),
             public: signature.public,
             type_params: signature.type_params.clone(),
-            params: signature.params.clone(),
+            params,
             return_type: signature.return_type.clone(),
             body,
             span: signature.span,
@@ -2747,6 +2809,7 @@ impl Checker {
                 span: param_expr.span,
                 name_span: parts[0].span,
                 type_span: parts[1].span,
+                static_fn: false,
             });
         }
 
@@ -2797,7 +2860,7 @@ impl Checker {
                     // representation, which is what makes closure-typed
                     // closure parameters valid Rust at all.
                     fn_boxed: matches!(param.ty, Type::Fn { .. }),
-                    fn_generic: false,
+                    fn_generic_param: None,
                 },
             );
         }
@@ -2820,7 +2883,13 @@ impl Checker {
         }
         // closure return types emit as Box<dyn Fn>: a body producing a
         // closure value must land in boxed representation.
-        box_coerce(&mut body, env, &mut self.diagnostics);
+        box_coerce(
+            &mut body,
+            env,
+            &mut self.stored_fn_params,
+            self.in_impl_method,
+            &mut self.diagnostics,
+        );
         self.closure_depth -= 1;
         env.pop_scope();
 
@@ -2897,7 +2966,13 @@ impl Checker {
                 );
                 force_type(&mut typed, param_ty);
                 default_inference(&mut typed);
-                box_coerce(&mut typed, env, &mut self.diagnostics);
+                box_coerce(
+                    &mut typed,
+                    env,
+                    &mut self.stored_fn_params,
+                    self.in_impl_method,
+                    &mut self.diagnostics,
+                );
                 typed_args.push(typed);
             } else {
                 let mut typed = self.check_expr(argument, env, None);
@@ -3004,15 +3079,23 @@ impl Checker {
             force_type(&mut value, &declared);
             default_inference(&mut value);
             let fn_boxed = fn_value_is_boxed(&value, env);
-            let fn_generic = matches!(declared, Type::Fn { .. })
-                && matches!(&value.kind, TypedExprKind::Variable(name) if env.lookup(name).is_some_and(|info| info.fn_generic));
+            let fn_generic_param = if matches!(declared, Type::Fn { .. }) {
+                match &value.kind {
+                    TypedExprKind::Variable(name) => {
+                        env.lookup(name).and_then(|info| info.fn_generic_param)
+                    }
+                    _ => None,
+                }
+            } else {
+                None
+            };
             env.insert(
                 name.clone(),
                 VarInfo {
                     ty: declared.clone(),
                     mutable,
                     fn_boxed,
-                    fn_generic,
+                    fn_generic_param,
                 },
             );
             bindings.push(TypedBinding {
@@ -3055,7 +3138,13 @@ impl Checker {
         );
         force_type(&mut value, &target_type);
         default_inference(&mut value);
-        box_coerce(&mut value, env, &mut self.diagnostics);
+        box_coerce(
+            &mut value,
+            env,
+            &mut self.stored_fn_params,
+            self.in_impl_method,
+            &mut self.diagnostics,
+        );
         TypedExpr {
             kind: TypedExprKind::Assign {
                 target: Box::new(target),
@@ -3397,8 +3486,20 @@ impl Checker {
         // function type must therefore agree in representation, which means
         // boxing every unboxed branch.
         if matches!(unified, Type::Fn { .. }) {
-            box_coerce(&mut then_branch, env, &mut self.diagnostics);
-            box_coerce(&mut else_branch, env, &mut self.diagnostics);
+            box_coerce(
+                &mut then_branch,
+                env,
+                &mut self.stored_fn_params,
+                self.in_impl_method,
+                &mut self.diagnostics,
+            );
+            box_coerce(
+                &mut else_branch,
+                env,
+                &mut self.stored_fn_params,
+                self.in_impl_method,
+                &mut self.diagnostics,
+            );
         }
         TypedExpr {
             kind: TypedExprKind::If {
@@ -3552,7 +3653,7 @@ impl Checker {
                 mutable,
                 // iterating a vector of closures yields boxed storage values
                 fn_boxed: matches!(declared, Type::Fn { .. }),
-                fn_generic: false,
+                fn_generic_param: None,
             },
         );
         self.loop_depth += 1;
@@ -4322,7 +4423,13 @@ impl Checker {
             );
             force_type(&mut element, &element_type);
             default_inference(&mut element);
-            box_coerce(&mut element, env, &mut self.diagnostics);
+            box_coerce(
+                &mut element,
+                env,
+                &mut self.stored_fn_params,
+                self.in_impl_method,
+                &mut self.diagnostics,
+            );
             elements.push(element);
         }
         TypedExpr {
@@ -4711,7 +4818,13 @@ impl Checker {
         );
         force_type(&mut value, &element_type);
         default_inference(&mut value);
-        box_coerce(&mut value, env, &mut self.diagnostics);
+        box_coerce(
+            &mut value,
+            env,
+            &mut self.stored_fn_params,
+            self.in_impl_method,
+            &mut self.diagnostics,
+        );
         TypedExpr {
             kind: TypedExprKind::Push {
                 vector: Box::new(vector),
@@ -4956,7 +5069,13 @@ impl Checker {
         // representation: box every unboxed arm body.
         if matches!(unified, Type::Fn { .. }) {
             for arm in &mut arms {
-                box_coerce(&mut arm.body, env, &mut self.diagnostics);
+                box_coerce(
+                    &mut arm.body,
+                    env,
+                    &mut self.stored_fn_params,
+                    self.in_impl_method,
+                    &mut self.diagnostics,
+                );
             }
         }
 
@@ -5052,7 +5171,7 @@ impl Checker {
                     mutable: false,
                     // variant fields live in storage representation
                     fn_boxed: matches!(ty, Type::Fn { .. }),
-                    fn_generic: false,
+                    fn_generic_param: None,
                 },
             );
             return Some(TypedPattern::Binding(TypedPatternBinding {
@@ -5479,7 +5598,13 @@ impl Checker {
             );
             force_type(&mut value, &field_type);
             default_inference(&mut value);
-            box_coerce(&mut value, env, &mut self.diagnostics);
+            box_coerce(
+                &mut value,
+                env,
+                &mut self.stored_fn_params,
+                self.in_impl_method,
+                &mut self.diagnostics,
+            );
             fields.push((field_name, value));
         }
         for required in expected_fields.keys() {
@@ -5732,7 +5857,13 @@ impl Checker {
                 );
                 force_type(typed, &field_type);
                 default_inference(typed);
-                box_coerce(typed, env, &mut self.diagnostics);
+                box_coerce(
+                    typed,
+                    env,
+                    &mut self.stored_fn_params,
+                    self.in_impl_method,
+                    &mut self.diagnostics,
+                );
             } else {
                 default_inference(typed);
             }
@@ -5860,7 +5991,13 @@ impl Checker {
                 );
                 force_type(&mut value, &field_type);
                 default_inference(&mut value);
-                box_coerce(&mut value, env, &mut self.diagnostics);
+                box_coerce(
+                    &mut value,
+                    env,
+                    &mut self.stored_fn_params,
+                    self.in_impl_method,
+                    &mut self.diagnostics,
+                );
                 values.push(value);
             } else {
                 let mut value = self.check_expr(value_expr, env, None);
@@ -6005,7 +6142,13 @@ impl Checker {
         }
         let mut base = self.check_expr(&args[0], env, None);
         default_inference(&mut base);
-        box_coerce(&mut base, env, &mut self.diagnostics);
+        box_coerce(
+            &mut base,
+            env,
+            &mut self.stored_fn_params,
+            self.in_impl_method,
+            &mut self.diagnostics,
+        );
         if matches!(base.ty, Type::Never | Type::Error) {
             self.diagnostics.push(Diagnostic::error(
                 "LST3004",
@@ -7295,6 +7438,18 @@ impl Checker {
                     );
                     force_type(&mut typed, &param.ty);
                     default_inference(&mut typed);
+                    if let TypedExprKind::Variable(var_name) = &typed.kind
+                        && let Some(caller_param) =
+                            env.lookup(var_name).and_then(|info| info.fn_generic_param)
+                        && let Some(caller_key) = &self.current_fn_key
+                    {
+                        self.fn_param_edges.push((
+                            caller_key.clone(),
+                            caller_param,
+                            canonical.clone(),
+                            index,
+                        ));
+                    }
                     typed_args.push(typed);
                 } else {
                     let mut typed = self.check_expr(argument, env, None);
@@ -7426,6 +7581,18 @@ impl Checker {
                 );
                 force_type(typed, &expected_type);
                 default_inference(typed);
+                if let TypedExprKind::Variable(var_name) = &typed.kind
+                    && let Some(caller_param) =
+                        env.lookup(var_name).and_then(|info| info.fn_generic_param)
+                    && let Some(caller_key) = &self.current_fn_key
+                {
+                    self.fn_param_edges.push((
+                        caller_key.clone(),
+                        caller_param,
+                        canonical.clone(),
+                        index,
+                    ));
+                }
             }
         }
 
@@ -7551,10 +7718,17 @@ fn fn_value_is_boxed(expression: &TypedExpr, env: &Env) -> bool {
 
 /// Insert a Box::new coercion around a function-typed value when it is not
 /// already boxed, recursing into tail positions of branches and sequences so
-/// the conversion lands exactly on the producing expression. Values whose
-/// type is a generic parameter position (defn parameters of function type)
-/// cannot be proven 'static, so Rust rejects boxing them; refuse honestly.
-fn box_coerce(expression: &mut TypedExpr, env: &Env, diagnostics: &mut Vec<Diagnostic>) {
+/// the conversion lands exactly on the producing expression. When a
+/// function-typed `defn` parameter flows into storage, mark that parameter
+/// so emission adds `+ 'static` to its `impl Fn` bound (impl methods still
+/// report `LST2031` because their signatures must match the trait verbatim).
+fn box_coerce(
+    expression: &mut TypedExpr,
+    env: &Env,
+    stored_fn_params: &mut [bool],
+    in_impl_method: bool,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
     if !matches!(expression.ty, Type::Fn { .. }) {
         return;
     }
@@ -7564,39 +7738,64 @@ fn box_coerce(expression: &mut TypedExpr, env: &Env, diagnostics: &mut Vec<Diagn
             else_branch,
             ..
         } => {
-            box_coerce(then_branch, env, diagnostics);
-            box_coerce(else_branch, env, diagnostics);
+            box_coerce(
+                then_branch,
+                env,
+                stored_fn_params,
+                in_impl_method,
+                diagnostics,
+            );
+            box_coerce(
+                else_branch,
+                env,
+                stored_fn_params,
+                in_impl_method,
+                diagnostics,
+            );
         }
         TypedExprKind::Match { arms, .. } => {
             for arm in arms {
-                box_coerce(&mut arm.body, env, diagnostics);
+                box_coerce(
+                    &mut arm.body,
+                    env,
+                    stored_fn_params,
+                    in_impl_method,
+                    diagnostics,
+                );
             }
         }
         TypedExprKind::Do(items) => {
             if let Some(last) = items.last_mut() {
-                box_coerce(last, env, diagnostics);
+                box_coerce(last, env, stored_fn_params, in_impl_method, diagnostics);
             }
         }
-        TypedExprKind::Let { body, .. } => box_coerce(body, env, diagnostics),
+        TypedExprKind::Let { body, .. } => {
+            box_coerce(body, env, stored_fn_params, in_impl_method, diagnostics);
+        }
         _ => {
             if fn_value_is_boxed(expression, env) {
                 return;
             }
             if let TypedExprKind::Variable(name) = &expression.kind
-                && env.lookup(name).is_some_and(|info| info.fn_generic)
+                && let Some(param_index) = env.lookup(name).and_then(|info| info.fn_generic_param)
             {
-                diagnostics.push(
-                    Diagnostic::error(
-                        "LST2031",
-                        format!(
-                            "closure parameter '{}' cannot be stored in v0",
-                            name
-                        ),
-                        Some(expression.span),
-                    )
-                    .help("parameter types are not 'static in the caller's lifetime; store closures created or returned inside the function instead"),
-                );
-                return;
+                if in_impl_method {
+                    diagnostics.push(
+                        Diagnostic::error(
+                            "LST2031",
+                            format!(
+                                "closure parameter '{}' cannot be stored inside a trait impl method",
+                                name
+                            ),
+                            Some(expression.span),
+                        )
+                        .help("trait method signatures do not yet carry + 'static bounds"),
+                    );
+                    return;
+                }
+                if let Some(flag) = stored_fn_params.get_mut(param_index) {
+                    *flag = true;
+                }
             }
             let inner = std::mem::replace(expression, TypedExpr::error(expression.span));
             let ty = inner.ty.clone();
@@ -9343,20 +9542,29 @@ mod tests {
     }
 
     #[test]
-    fn closure_parameters_cannot_enter_storage() {
+    fn closure_parameters_can_enter_storage_with_static_bound() {
         let output = check(
             "(defstruct Handler (callback (fn (i64) i64)))
              (defn wrap ((f (fn (i64) i64))) Handler
-               (make Handler (callback f)))",
+               (make Handler (callback f)))
+             (defn forward ((g (fn (i64) i64))) Handler
+               (wrap g))",
         );
-        assert!(
-            output
-                .diagnostics
-                .iter()
-                .any(|diagnostic| diagnostic.code == "LST2031"),
-            "{:?}",
-            output.diagnostics
-        );
+        assert!(output.diagnostics.is_empty(), "{:?}", output.diagnostics);
+        let wrap = output
+            .program
+            .functions
+            .iter()
+            .find(|f| f.name == "wrap")
+            .unwrap();
+        assert!(wrap.params[0].static_fn);
+        let forward = output
+            .program
+            .functions
+            .iter()
+            .find(|f| f.name == "forward")
+            .unwrap();
+        assert!(forward.params[0].static_fn);
     }
 
     #[test]

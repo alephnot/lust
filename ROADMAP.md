@@ -16,7 +16,7 @@ Grounded path from **`v0.1.0`** to a production-ready **`v1.0.0`**.
 
 - [ ] Explicit lifetimes / scoped borrow syntax (unblock reference-typed struct/enum fields, `LST2017`)
 - [ ] Mutable shared ownership (`RefCell` / `Arc` / `Mutex` equivalents)
-- [ ] Stored function-typed parameters (`defn` params entering storage via automatic boxing)
+- [x] Stored function-typed parameters (`defn` params entering storage via automatic boxing)
 - [ ] Trait completeness (associated types, default methods)
 - [x] `Result` / `Maybe` bridge helpers (`ok-or`, `ok`) and `try` on `(Maybe T)`
 - [ ] Expanded stdlib: `HashMap`/`HashSet`, env/time/path primitives, threads, buffered streaming I/O

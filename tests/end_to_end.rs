@@ -2150,22 +2150,128 @@ fn closure_capture_lifetime_escape_suggests_move() {
 }
 
 #[test]
-fn closure_parameter_storage_refusal_is_frontend() {
+fn closure_parameters_store_with_static_bound() {
     let temp = tempfile::tempdir().unwrap();
+    let helper = temp.path().join("store.lust");
     let source = temp.path().join("positions.lust");
     write(
-        &source,
-        "(defstruct Handler\n  (callback (fn (i64) i64)))\n\n(defn wrap ((f (fn (i64) i64))) Handler\n  (make Handler (callback f)))\n\n(defn main () unit pass)\n",
+        &helper,
+        r#"(defstruct pub Handler
+  (callback (fn (i64) i64)))
+
+(defn pub wrap ((f (fn (i64) i64))) Handler
+  (make Handler (callback f)))
+
+(defn pub wrap-aliased ((f (fn (i64) i64))) Handler
+  (let ((g (fn (i64) i64) f))
+    (make Handler (callback g))))
+
+(defn pub wrap-vec ((f (fn (i64) i64))) (vec (fn (i64) i64))
+  (vector (fn (i64) i64) f))
+
+(defn pub wrap-str ((f (fn (str) str))) (vec (fn (str) str))
+  (vector (fn (str) str) f))
+"#,
     );
-    let output = run_lust(&["check", source.to_str().unwrap(), "--json"], temp.path());
+    write(
+        &source,
+        r#"(mod store)
+
+(defstruct (GenBox T)
+  (mapper (fn (T) T)))
+
+(defn forward ((g (fn (i64) i64))) store/Handler
+  (store/wrap g))
+
+(defn make-gen-box (T) ((f (fn (T) T))) (GenBox T)
+  (make (GenBox T) (mapper f)))
+
+(defn apply-only ((f (fn (i64) i64)) (x i64)) i64
+  (f x))
+
+(defn main () unit
+  (let ((offset i64 10))
+    ;; Non-storing defn parameters still accept borrow-capturing closures.
+    (println (apply-only (fn ((x i64)) (+ x offset)) 5))
+    ;; Storing defn parameters accept move closures directly and through
+    ;; aliases, forwarding calls, vectors, generics, and HRTB signatures.
+    (let ((h1 store/Handler (store/wrap (fn move ((x i64)) (+ x offset))))
+          (h2 store/Handler (store/wrap-aliased (fn move ((x i64)) (* x offset))))
+          (h3 store/Handler (forward (fn move ((x i64)) (- x offset))))
+          (vs (vec (fn (i64) i64)) (store/wrap-vec (fn move ((x i64)) (+ x offset))))
+          (gb (GenBox i64) (make-gen-box (fn move ((x i64)) (+ x offset))))
+          (ss (vec (fn (str) str)) (store/wrap-str (fn ((s str)) s))))
+      (println ((field h1 callback) 2))
+      (println ((field h2 callback) 3))
+      (println ((field h3 callback) 25))
+      (println ((at-ref vs 0) 7))
+      (println ((field gb mapper) 4))
+      (println ((at-ref ss 0) "ok")))))
+"#,
+    );
+    let output = run_lust(&["run", source.to_str().unwrap(), "--json"], temp.path());
+    let json = json_stdout(&output);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(json["stdout"], "15\n12\n30\n15\n17\n14\nok\n");
+
+    // Passing a borrow-capturing closure into a storing parameter is still
+    // caught by rustc with a move suggestion.
+    let escape = temp.path().join("escape.lust");
+    write(
+        &escape,
+        r#"(defstruct Handler (callback (fn (i64) i64)))
+(defn wrap ((f (fn (i64) i64))) Handler
+  (make Handler (callback f)))
+(defn main () unit
+  (let ((offset i64 10))
+    (let ((h Handler (wrap (fn ((x i64)) (+ x offset)))))
+      (println ((field h callback) 1)))))
+"#,
+    );
+    let output = run_lust(&["check", escape.to_str().unwrap(), "--json"], temp.path());
     assert!(!output.status.success());
     let json = json_stdout(&output);
-    let diagnostics = json["diagnostics"].as_array().unwrap();
-    let refusal = diagnostics
-        .iter()
-        .find(|diagnostic| diagnostic["code"] == "LST2031")
-        .expect("LST2031 diagnostic");
-    assert!(refusal["span"]["line"].as_u64().unwrap() >= 1);
+    assert!(
+        json["diagnostics"].as_array().unwrap().iter().any(|d| {
+            d["code"].as_str().is_some_and(|c| c.starts_with("LST5"))
+                || d["help"].as_str().unwrap_or("").contains("move")
+        }),
+        "{}",
+        serde_json::to_string_pretty(&json["diagnostics"]).unwrap()
+    );
+
+    // Trait impl methods still refuse storing function parameters (LST2031).
+    let impl_err = temp.path().join("impl_store.lust");
+    write(
+        &impl_err,
+        r#"(defstruct Handler (callback (fn (i64) i64)))
+(deftrait Builder
+  (build ((self (ref Self)) (f (fn (i64) i64))) Handler))
+(defstruct Factory (id i64))
+(impl Builder for Factory
+  (build ((self (ref Factory)) (f (fn (i64) i64))) Handler
+    (make Handler (callback f))))
+"#,
+    );
+    let output = run_lust(
+        &["check", impl_err.to_str().unwrap(), "--json"],
+        temp.path(),
+    );
+    assert!(!output.status.success());
+    let json = json_stdout(&output);
+    assert!(
+        json["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["code"] == "LST2031"),
+        "{}",
+        serde_json::to_string_pretty(&json["diagnostics"]).unwrap()
+    );
 }
 
 #[test]

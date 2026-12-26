@@ -516,7 +516,7 @@ Branching joins unify representation automatically: `if`/`match` arms of functio
 
 v0 limits, enforced as frontend `LST2031`/`LST3012` diagnostics or rustc remapping:
 
-- defn *parameters* of function type cannot enter storage (`LST2031`): a parameter's concrete type is generic at the callee, so Rust cannot prove it `'static`. Return-position and literal closures store freely because their types are concrete
+- defn *parameters* of function type may enter storage directly: the checker marks any parameter that flows into a boxed position (including through `let` aliases and forwarding calls to other functions that store it), and emission adds `+ 'static` to that parameter's `impl Fn` bound. Non-storing parameters keep bare `impl Fn`, so borrow-capturing closures remain zero-cost. Trait impl methods still refuse storing function parameters (`LST2031`) because their signatures must match the trait verbatim
 - stored closures must satisfy the boxed `'static` object lifetime: captures must move or be owned. rustc reports escapes with a suggestion to write `(fn move ...)`
 - `return` and `try` are not supported inside closure bodies; the final expression is the value
 - a function-typed local variable shadows a same-named function in callee position; non-function variables do not
