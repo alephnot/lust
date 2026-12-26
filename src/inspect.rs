@@ -146,42 +146,85 @@ pub fn inspect_program(program: &CheckedProgram) -> Inspection {
             });
         }
     }
+    let mut overload_base_map: HashMap<String, String> = HashMap::new();
+    let mut overload_signatures: HashMap<String, Vec<String>> = HashMap::new();
+    let mut emitted_overload_defs: std::collections::HashSet<String> =
+        std::collections::HashSet::new();
     for function in &program.functions {
-        let function_id = format!(
-            "function/{}",
-            qualified(root, &function.module, &function.name)
-        );
-        let joined_params = function
-            .params
-            .iter()
-            .map(|param| format!("({} {})", param.name, param.ty))
-            .collect::<Vec<_>>()
-            .join(" ");
-        let params_text = if joined_params.is_empty() {
-            "()".to_owned()
-        } else {
-            format!("({})", joined_params)
-        };
-        let signature = format!(
-            "{}{} {}",
-            type_params_text(&function.type_params),
-            params_text,
-            function.return_type
-        );
-        inspection.definitions.push(DefinitionInfo {
-            id: function_id.clone(),
-            kind: "function",
-            name: function.name.clone(),
-            owner: None,
-            signature: Some(signature),
-            span: function.span,
-            name_span: Some(function.name_span),
-            file: file_of(&function.module),
-        });
+        if let Some((base_name, _)) = &function.overload_group {
+            let clause_key = qualified(root, &function.module, &function.name);
+            let base_key = qualified(root, &function.module, base_name);
+            overload_base_map.insert(clause_key, base_key.clone());
+            let joined_params = function
+                .params
+                .iter()
+                .map(|param| format!("({} {})", param.name, param.ty))
+                .collect::<Vec<_>>()
+                .join(" ");
+            let params_text = if joined_params.is_empty() {
+                "()".to_owned()
+            } else {
+                format!("({})", joined_params)
+            };
+            overload_signatures
+                .entry(base_key)
+                .or_default()
+                .push(format!("{} {}", params_text, function.return_type));
+        }
+    }
+    for function in &program.functions {
+        let (function_id, def_name, signature) =
+            if let Some((base_name, _)) = &function.overload_group {
+                let base_key = qualified(root, &function.module, base_name);
+                let base_id = format!("function/{}", base_key);
+                let sig = overload_signatures
+                    .get(&base_key)
+                    .map(|parts| parts.join(" | "))
+                    .unwrap_or_default();
+                (base_id, base_name.clone(), sig)
+            } else {
+                let function_id = format!(
+                    "function/{}",
+                    qualified(root, &function.module, &function.name)
+                );
+                let joined_params = function
+                    .params
+                    .iter()
+                    .map(|param| format!("({} {})", param.name, param.ty))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let params_text = if joined_params.is_empty() {
+                    "()".to_owned()
+                } else {
+                    format!("({})", joined_params)
+                };
+                let signature = format!(
+                    "{}{} {}",
+                    type_params_text(&function.type_params),
+                    params_text,
+                    function.return_type
+                );
+                (function_id, function.name.clone(), signature)
+            };
+        if function.overload_group.is_none() || emitted_overload_defs.insert(function_id.clone()) {
+            inspection.definitions.push(DefinitionInfo {
+                id: function_id.clone(),
+                kind: "function",
+                name: def_name,
+                owner: None,
+                signature: Some(signature),
+                span: function.span,
+                name_span: Some(function.name_span),
+                file: file_of(&function.module),
+            });
+        }
         let mut scopes = ScopeStack::default();
         scopes.push();
         for param in &function.params {
-            let id = format!("{}/param/{}", function_id, param.name);
+            let id = match &function.overload_group {
+                Some((_, arity)) => format!("{}/arity/{}/param/{}", function_id, arity, param.name),
+                None => format!("{}/param/{}", function_id, param.name),
+            };
             inspection.definitions.push(DefinitionInfo {
                 id: id.clone(),
                 kind: "parameter",
@@ -453,6 +496,18 @@ pub fn inspect_program(program: &CheckedProgram) -> Inspection {
             span: reference.span,
             file: file_of(&reference.module),
         });
+    }
+    // Normalize multi-arity clause keys back to their base function id/name so
+    // graph rename rewrites the base definition and every arity call site.
+    for reference in &mut inspection.references {
+        if matches!(reference.kind, "call" | "fn-value")
+            && let Some(target) = &reference.target
+            && let Some(clause_key) = target.strip_prefix("function/")
+            && let Some(base_key) = overload_base_map.get(clause_key)
+        {
+            reference.target = Some(format!("function/{}", base_key));
+            reference.name = base_key.clone();
+        }
     }
     // Macro expansion duplicates annotations and expressions at identical
     // spans; exact duplicate references carry no additional information.
@@ -956,6 +1011,9 @@ fn inspect_binding(
     inspection: &mut Inspection,
 ) {
     inspect_expr(&binding.value, owner, file, scopes, inspection);
+    if binding.name.starts_with("__lust_d_") {
+        return;
+    }
     let id = format!("{}/local/{}@{}", owner, binding.name, binding.span.start);
     inspection.definitions.push(DefinitionInfo {
         id: id.clone(),

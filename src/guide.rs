@@ -46,7 +46,7 @@ pub fn guide_json() -> Value {
             "defextern": "(defextern pub? name \"crate::path\" ((param Type) ...) ReturnType) — bind an external Rust function from a crate listed under [extern] in lust.toml",
             "defstruct": "(defstruct TypeName (field Type) ...) or (defstruct (TypeName T ...) (field Type) ...)",
             "defenum": "(defenum TypeName (Variant Type...) ...) or (defenum (TypeName T ...) (Variant Type...) ...)",
-            "defn": "(defn name ((param Type) ...) ReturnType body ...) or (defn name (T ...) ((param Type) ...) ReturnType body ...)",
+            "defn": "(defn name ((param Type) ...) ReturnType body ...), generic (defn name (T ...) ((param Type) ...) ReturnType body ...), or multi-arity (defn pub? name (((param Type) ...) ReturnType body ...) ...)",
             "defmacro": "(defmacro name (param rest-param ...) (quasiquote template)) or multi-clause (defmacro name ((param ...) template) ((param rest ...) template) ...) — clauses discriminate by arity, first match wins, enabling recursive variadic macros with base cases. (defmacro pub name ...) exports the macro for module-qualified invocation from importing files; templates are copied to the use site, so module-local references inside templates should be written self-qualified",
             "mod": "(mod name) — loads name.lust beside this file; reference its pub definitions as name/item, including in type positions; pub macros are invocable as (name/macro args...) and expand at the use site",
             "deftrait": "(deftrait pub? Name (method ((receiver (ref Self)) (param Type) ...) ReturnType body?...) ...) — omit body for required methods, supply it for default methods; see the traits block",
@@ -129,7 +129,7 @@ pub fn guide_json() -> Value {
         },
         "forms": {
             "do": "(do expr ...) evaluates in order and returns the final expression",
-            "let": "(let ((name Type init) (mut name Type init) ...) body ...); bindings are sequential",
+            "let": "(let ((name Type init) (mut name Type init) ...) body ...); bindings are sequential and support irrefutable destructuring patterns (pair a b) and (Struct field (mut f) (f pat) _) including nested patterns",
             "let*": "alias of let with sequential bindings",
             "define": "(define name Type init), (define mut name Type init), or (define (name (param Type) ...) ReturnType body ...); valid inside block sequences and must precede at least one expression; consecutive value defines lower to let and consecutive function defines lower to letrec (with mutual recursion and TCO)",
             "case": "(case expr ((datum ...) body ...) ... (else body ...)); shorthand over literal match for integer/string/char/bool datums",
@@ -265,7 +265,7 @@ pub fn guide_json() -> Value {
         "diagnosticRegistry": registry,
         "roadmap": [
             "v2.0 compiler: separate/incremental compilation database, ownership inference hints, effect/capability annotations, generic traits/supertraits/trait objects, bidirectional inference, package registry + lockfile, structured concurrency",
-            "v2.0 Scheme nice-to-haves: opt-in numeric tower (BigInt/Rational/Complex), procedural/pattern macros, multi-arity/rest params, persistent collections, destructuring, value-level quasiquote, generators, dynamic-wind guards, lust repl (shipped: letrec, proper tail-call lowering, let*, case, internal define, first-class defn values)",
+            "v2.0 Scheme nice-to-haves: opt-in numeric tower (BigInt/Rational/Complex), procedural/pattern macros, optional/default/rest params, persistent collections, value-level quasiquote, generators, dynamic-wind guards, lust repl (shipped: letrec, proper tail-call lowering, let*, case, internal define, first-class defn values, destructuring, multi-arity defn)",
             "v2.0 tooling: LSP server, lust test runner, assoc-type projection rename, DWARF/PDB source mapping, header-comment special-form formatting, cache CLI"
         ]
     })

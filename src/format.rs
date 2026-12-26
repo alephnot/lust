@@ -355,7 +355,15 @@ impl Formatter<'_> {
 fn special_shape(items: &[Expr]) -> Option<usize> {
     let head = items.first()?.as_symbol()?;
     match head {
-        "defn" if items.len() >= 5 => {
+        "defn" if items.len() >= 3 => {
+            let public = items.get(1).is_some_and(|item| item.is_symbol("pub"));
+            let base = usize::from(public);
+            if items.len() >= 3 + base && is_multi_arity_clause_fmt(&items[2 + base]) {
+                return Some(2 + base);
+            }
+            if items.len() < 5 {
+                return None;
+            }
             let has_type_params = items
                 .get(2)
                 .and_then(Expr::as_list)
@@ -385,10 +393,57 @@ fn special_shape(items: &[Expr]) -> Option<usize> {
     }
 }
 
+fn is_multi_arity_clause_fmt(expr: &Expr) -> bool {
+    expr.as_list().is_some_and(|clause| {
+        clause.len() >= 3
+            && clause[0].as_list().is_some_and(|params| {
+                params.is_empty()
+                    || params
+                        .iter()
+                        .all(|p| p.as_list().is_some_and(|pp| pp.len() == 2))
+            })
+    })
+}
+
 fn format_special(items: &[Expr], indent: usize) -> Option<String> {
     let head = items.first()?.as_symbol()?;
     match head {
-        "defn" if items.len() >= 5 => {
+        "defn" if items.len() >= 3 => {
+            let public = items.get(1).is_some_and(|item| item.is_symbol("pub"));
+            let base = usize::from(public);
+            if items.len() >= 3 + base && is_multi_arity_clause_fmt(&items[2 + base]) {
+                let prefix = if public {
+                    format!("(defn pub {}", items[2].flat())
+                } else {
+                    format!("(defn {}", items[1].flat())
+                };
+                let mut output = prefix;
+                for clause in &items[2 + base..] {
+                    output.push('\n');
+                    output.push_str(&"  ".repeat(indent + 1));
+                    if let Some(clause_items) = clause.as_list()
+                        && clause_items.len() >= 3
+                    {
+                        let cp = format!("({} {}", clause_items[0].flat(), clause_items[1].flat());
+                        if cp.len() + (indent + 1) * 2 <= WIDTH {
+                            output.push_str(&cp);
+                            for body in &clause_items[2..] {
+                                output.push('\n');
+                                output.push_str(&"  ".repeat(indent + 2));
+                                output.push_str(&format_expr(body, indent + 2));
+                            }
+                            output.push(')');
+                            continue;
+                        }
+                    }
+                    output.push_str(&format_expr(clause, indent + 1));
+                }
+                output.push(')');
+                return Some(output);
+            }
+            if items.len() < 5 {
+                return None;
+            }
             let has_type_params = items
                 .get(2)
                 .and_then(Expr::as_list)

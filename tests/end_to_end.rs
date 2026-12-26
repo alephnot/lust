@@ -9964,3 +9964,247 @@ fn first_class_defn_values_work_across_higher_order_storage_modules_and_rename()
             .success()
     );
 }
+
+#[test]
+fn destructuring_bindings_and_multi_arity_defn_work_end_to_end() {
+    let temp = tempfile::tempdir().unwrap();
+    let multi_mod = temp.path().join("greetmod.lust");
+    write(
+        &multi_mod,
+        r#"(defn pub greet
+  (() string
+    (greet "world"))
+  (((name str)) string
+    (greet name "!"))
+  (((name str) (punct str)) string
+    (fmt "hello, {}{}" name punct)))
+
+(defn secret
+  (() i64 1)
+  (((x i64)) i64 (+ x 1)))
+
+(defn pub use-secret () i64
+  (+ (secret) (secret 10)))
+"#,
+    );
+    let source = temp.path().join("destr_multi.lust");
+    write(
+        &source,
+        r#"(mod greetmod)
+(defstruct Point (x i64) (y i64))
+(defstruct Segment (start Point) (end Point))
+
+(defmacro with-pair (p)
+  (quasiquote
+    (let (((pair a b) (Pair i64 i64) (unquote p)))
+      (+ a b))))
+
+(defmacro with-point (pt)
+  (quasiquote
+    (do
+      (define (Point x y) Point (unquote pt))
+      (+ x y))))
+
+(defn range-sum
+  (((n i64)) i64
+    (range-sum n 0))
+  (((n i64) (acc i64)) i64
+    (if (<= n 0) acc (range-sum (- n 1) (+ acc n)))))
+
+(defn main () unit
+  (assert (= (greetmod/greet) "hello, world!"))
+  (assert (= (greetmod/greet "lust") "hello, lust!"))
+  (assert (= (greetmod/greet "lust" "?") "hello, lust?"))
+  (assert (= (greetmod/use-secret) 12))
+  (assert (= (range-sum 400000) 80000200000))
+  (let ((g0 (fn () string) greetmod/greet)
+        (g1 (fn (str) string) greetmod/greet)
+        (g2 (fn (str str) string) greetmod/greet))
+    (assert (= (g0) "hello, world!"))
+    (assert (= (g1 "a") "hello, a!"))
+    (assert (= (g2 "a" ".") "hello, a.")))
+
+  (let (((pair k v) (Pair string i64) (make (Pair string i64) (first "ok") (second 7))))
+    (assert (= k "ok"))
+    (assert (= v 7)))
+  (let (((pair (mut a) _) (Pair i64 i64) (make (Pair i64 i64) (first 3) (second 9))))
+    (set! a (+ a 4))
+    (assert (= a 7)))
+  (let (((Point x y) Point (make Point (x 2) (y 5))))
+    (assert (= (+ x y) 7)))
+  (let (((Point (x (mut px)) (y _)) Point (make Point (x 10) (y 20))))
+    (set! px (+ px 1))
+    (assert (= px 11)))
+  (let (((Segment (start (Point (x x1) (y y1))) (end (Point (x x2) (y y2)))) Segment
+          (make Segment (start (make Point (x 1) (y 2))) (end (make Point (x 3) (y 4))))))
+    (assert (= (+ (+ x1 y1) (+ x2 y2)) 10)))
+
+  (let ((a i64 100)
+        (b i64 200)
+        (x i64 300)
+        (y i64 400))
+    (assert (= (with-pair (make (Pair i64 i64) (first 4) (second 6))) 10))
+    (assert (= (with-point (make Point (x 8) (y 9))) 17))
+    (assert (= (+ (+ a b) (+ x y)) 1000)))
+
+  (define (pair s1 s2) (Pair string string)
+    (make (Pair string string) (first "hi") (second "there")))
+  (assert (= (fmt "{} {}" s1 s2) "hi there"))
+
+  (let ((names (vec string) (vector string "alpha" "beta")))
+    (let ((mut sum usize 0))
+      (for (((pair i name) (Pair usize string)) (enumerate names))
+        (set! sum (+ sum (+ i (len name)))))
+      (assert (= sum 10))))
+
+  (let ((mut counts (hashmap string i64) (hashmap string i64)))
+    (map-insert! counts "a" 2)
+    (map-insert! counts "b" 5)
+    (let ((mut total i64 0))
+      (for (((pair _k v) (Pair (ref string) (ref i64))) (ref counts))
+        (set! total (+ total (deref v))))
+      (assert (= total 7))))
+
+  (println "destr-multi-ok"))
+"#,
+    );
+    let output = run_lust(&["run", source.to_str().unwrap(), "--json"], temp.path());
+    let json = json_stdout(&output);
+    assert!(
+        output.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(json["exitCode"], 0, "stderr: {}", json["stderr"]);
+    assert_eq!(json["stdout"], "destr-multi-ok\n");
+    assert!(
+        json["diagnostics"].as_array().unwrap().is_empty(),
+        "unexpected diagnostics: {}",
+        json["diagnostics"]
+    );
+
+    let check_code = |name: &str, src: &str, expected: &str| {
+        let p = temp.path().join(name);
+        write(&p, src);
+        let out = run_lust(&["check", p.to_str().unwrap(), "--json"], temp.path());
+        assert!(!out.status.success(), "expected failure for {}", name);
+        let j = json_stdout(&out);
+        let codes: Vec<&str> = j["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|d| d["code"].as_str())
+            .collect();
+        assert!(
+            codes.contains(&expected),
+            "expected {} for {}, got {:?}: {}",
+            expected,
+            name,
+            codes,
+            j
+        );
+    };
+    check_code(
+        "dup_arity.lust",
+        "(defn f (((x i64)) i64 x) (((y i64)) i64 y))\n(defn main () unit pass)",
+        "LST2005",
+    );
+    check_code(
+        "bad_arity.lust",
+        "(defn f (() i64 0) (((x i64)) i64 x))\n(defn main () unit (println (f 1 2)))",
+        "LST3003",
+    );
+    check_code(
+        "unannotated_multi_fnval.lust",
+        "(defn f (() i64 0) (((x i64)) i64 x))\n(defn main () unit (println f))",
+        "LST3003",
+    );
+    check_code(
+        "priv_multi.lust",
+        "(mod greetmod)\n(defn main () unit (println (greetmod/secret)))",
+        "LST6008",
+    );
+    check_code(
+        "pair_wrong_type.lust",
+        "(defn main () unit (let (((pair a b) i64 5)) pass))",
+        "LST3004",
+    );
+    check_code(
+        "pair_bad_arity.lust",
+        "(defn main () unit (let (((pair a) (Pair i64 i64) (make (Pair i64 i64) (first 1) (second 2)))) pass))",
+        "LST3003",
+    );
+    check_code(
+        "dup_destr.lust",
+        "(defn main () unit (let (((pair a a) (Pair i64 i64) (make (Pair i64 i64) (first 1) (second 2)))) pass))",
+        "LST2010",
+    );
+    check_code(
+        "unknown_field_destr.lust",
+        "(defstruct Point (x i64) (y i64))\n(defn main () unit (let (((Point z) Point (make Point (x 1) (y 2)))) pass))",
+        "LST3006",
+    );
+
+    // Format idempotence + graph rename of multi-arity defn and destructured struct field
+    let tool_path = temp.path().join("dm_tool.lust");
+    write(
+        &tool_path,
+        "(defstruct Point (x i64) (y i64))\n(defn add (() i64 (add 1 2)) (((a i64)) i64 (add a 10)) (((a i64) (b i64)) i64 (+ a b)))\n(defn main () unit\n  (let (((Point x y) Point (make Point (x 1) (y 2))))\n    (assert (= (+ (add) (add x y)) 6))))\n",
+    );
+    let fmt_out = run_lust(
+        &["fmt", tool_path.to_str().unwrap(), "--write"],
+        temp.path(),
+    );
+    assert!(fmt_out.status.success());
+    let formatted = std::fs::read_to_string(&tool_path).unwrap();
+    assert!(
+        formatted.contains("  (() i64\n    (add 1 2))"),
+        "{formatted}"
+    );
+    assert!(
+        run_lust(
+            &["fmt", tool_path.to_str().unwrap(), "--check"],
+            temp.path()
+        )
+        .status
+        .success()
+    );
+
+    let insp = json_stdout(&run_lust(
+        &["inspect", tool_path.to_str().unwrap(), "--json"],
+        temp.path(),
+    ));
+    let add_defs = insp["definitions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|d| d["id"] == "function/add")
+        .count();
+    assert_eq!(add_defs, 1, "{}", insp);
+    let ops_path = temp.path().join("rename_multi.json");
+    write(
+        &ops_path,
+        &serde_json::json!({
+            "schemaVersion": 1,
+            "operations": [{"op": "rename", "id": "function/add", "newName": "sum-vals"}]
+        })
+        .to_string(),
+    );
+    let patch_json = json_stdout(&run_lust(
+        &[
+            "patch",
+            tool_path.to_str().unwrap(),
+            "--ops",
+            ops_path.to_str().unwrap(),
+            "--json",
+        ],
+        temp.path(),
+    ));
+    assert_eq!(patch_json["ok"], true, "{}", patch_json);
+    assert!(
+        run_lust(&["run", tool_path.to_str().unwrap()], temp.path())
+            .status
+            .success()
+    );
+}

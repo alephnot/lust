@@ -59,9 +59,10 @@ Post-1.0 priorities keep Lust's core invariants intact: Rust owns safety and cod
 - [ ] Opt-in numeric tower stdlib (`BigInt`, `Rational`, `Complex`) with explicit constructors and conversions — no implicit promotion or silent boxing
 - [ ] Procedural / compile-time macro hooks and richer `syntax-rules`-style pattern matching (beyond arity-discriminated quasiquote templates)
 - [x] First-class `defn` values (zero-overhead bare function references in higher-order, combinator, `sort-by!`, and storage positions, with expected-type generic inference and `fn-value` graph `rename`)
-- [ ] Multi-arity `defn` clauses plus optional, default, and rest parameters (mirroring `defmacro` clause dispatch)
+- [x] Multi-arity `defn` clauses (zero-overhead per-arity compilation with `pub`/cross-module privacy, TCO, expected-type `FnValue`, formatting, and unified graph `rename`)
+- [ ] Optional, default, and rest parameters on `defn`
 - [ ] Persistent immutable collections (`List`, HAMT map/set, persistent vector) alongside mutable `vec`/`hashmap`/`hashset`
-- [ ] Destructuring bindings in `let`, `fn`, and `for` (tuples, pairs, structs, and list shapes)
+- [x] Destructuring bindings in `let`, `let*`, internal `define`, and `for` (`(pair a b)`, `(Struct field (field pat) (mut f) _)`, nested patterns, hygiene, and field `rename`)
 - [ ] Quasiquote as a value-level s-expression builder (for scripts and code-generating tools outside `defmacro`)
 - [ ] Generators / lazy iterators (`yield` lowered to explicit state machines with zero heap allocation)
 - [ ] `dynamic-wind`-style scoped unwind/cleanup guards and structured condition/restart conventions layered over `Result`

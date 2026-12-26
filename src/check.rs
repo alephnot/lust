@@ -209,6 +209,7 @@ struct FunctionSig {
     return_type: Type,
     body: Vec<Expr>,
     extern_path: Option<String>,
+    overload_group: Option<(String, usize)>,
     span: Span,
 }
 
@@ -316,6 +317,8 @@ struct Checker {
     structs: HashMap<String, CheckedStruct>,
     enums: HashMap<String, CheckedEnum>,
     functions: HashMap<String, FunctionSig>,
+    multi_arity_fns: HashMap<String, Vec<(usize, String)>>,
+    multi_arity_public: HashMap<String, bool>,
     traits: HashMap<String, CheckedTrait>,
     /// Canonical method key (module/method) → (canonical trait key, method index).
     trait_methods: HashMap<String, (String, usize)>,
@@ -363,6 +366,8 @@ impl Checker {
             structs: HashMap::new(),
             enums: HashMap::new(),
             functions: HashMap::new(),
+            multi_arity_fns: HashMap::new(),
+            multi_arity_public: HashMap::new(),
             traits: HashMap::new(),
             trait_methods: HashMap::new(),
             impl_registry: HashSet::new(),
@@ -657,7 +662,55 @@ impl Checker {
                         }
                     }
                     Some("defn") => {
-                        if let Some(function) = self.parse_function_signature(expression) {
+                        if let Some(clauses) = self.try_parse_multi_arity_defn(expression) {
+                            let Some(first) = clauses.first() else {
+                                continue;
+                            };
+                            let (base_name, _) = first
+                                .overload_group
+                                .clone()
+                                .expect("multi-arity overload group");
+                            let base_key = canonical_key(&root, &module.name, &base_name);
+                            if !value_names.insert(base_key.clone()) {
+                                self.diagnostics.push(Diagnostic::error(
+                                    "LST2006",
+                                    format!("duplicate top-level value/type name '{}'", base_key),
+                                    Some(expression.span),
+                                ));
+                            }
+                            if self.multi_arity_fns.contains_key(&base_key) {
+                                self.diagnostics.push(Diagnostic::error(
+                                    "LST2005",
+                                    format!("duplicate function '{}'", base_key),
+                                    Some(expression.span),
+                                ));
+                                continue;
+                            }
+                            let mut seen_arities = HashSet::new();
+                            let mut overloads = Vec::new();
+                            let public = first.public;
+                            for clause in clauses {
+                                let arity = clause.params.len();
+                                if !seen_arities.insert(arity) {
+                                    self.diagnostics.push(Diagnostic::error(
+                                        "LST2005",
+                                        format!(
+                                            "duplicate arity {} in multi-arity defn '{}'",
+                                            arity, base_name
+                                        ),
+                                        Some(clause.span),
+                                    ));
+                                    continue;
+                                }
+                                let key = canonical_key(&root, &module.name, &clause.name);
+                                self.functions.insert(key.clone(), clause);
+                                function_order.push(key.clone());
+                                overloads.push((arity, key));
+                            }
+                            overloads.sort_by_key(|(arity, _)| *arity);
+                            self.multi_arity_fns.insert(base_key.clone(), overloads);
+                            self.multi_arity_public.insert(base_key, public);
+                        } else if let Some(function) = self.parse_function_signature(expression) {
                             let key = canonical_key(&root, &module.name, &function.name);
                             if !value_names.insert(key.clone()) {
                                 self.diagnostics.push(Diagnostic::error(
@@ -3205,8 +3258,178 @@ impl Checker {
             return_type,
             body: items[body_index..].to_vec(),
             extern_path: None,
+            overload_group: None,
             span: expression.span,
         })
+    }
+
+    fn is_multi_arity_clause(expr: &Expr) -> bool {
+        expr.as_list().is_some_and(|clause| {
+            clause.len() >= 3
+                && clause[0].as_list().is_some_and(|params| {
+                    params.is_empty()
+                        || params
+                            .iter()
+                            .all(|p| p.as_list().is_some_and(|pp| pp.len() == 2))
+                })
+        })
+    }
+
+    fn try_parse_multi_arity_defn(&mut self, expression: &Expr) -> Option<Vec<FunctionSig>> {
+        let items = expression.as_list()?;
+        let public = items.get(1).and_then(Expr::as_symbol) == Some("pub");
+        let base = usize::from(public);
+        if items.len() < 3 + base || !Self::is_multi_arity_clause(&items[2 + base]) {
+            return None;
+        }
+        let Some(base_name) = items[1 + base].as_symbol().map(str::to_owned) else {
+            self.diagnostics.push(
+                Diagnostic::error(
+                    "LST2003",
+                    "function name must be a symbol",
+                    Some(items[1 + base].span),
+                )
+                .expected("a lowercase snake-case or kebab-case identifier"),
+            );
+            return Some(Vec::new());
+        };
+        if !is_value_ident(&base_name) {
+            self.diagnostics.push(Diagnostic::error(
+                "LST2008",
+                format!("invalid function identifier '{}'", base_name),
+                Some(items[1 + base].span),
+            ));
+        }
+        let name_span = items[1 + base].span;
+        let mut clauses = Vec::new();
+        for clause_expr in &items[2 + base..] {
+            let Some(clause_items) = clause_expr.as_list() else {
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        "LST2003",
+                        "multi-arity defn clause must be (((param Type) ...) ReturnType body ...)",
+                        Some(clause_expr.span),
+                    )
+                    .expected("(((param Type) ...) ReturnType body ...)"),
+                );
+                continue;
+            };
+            if clause_items.len() < 3 {
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        "LST2003",
+                        "multi-arity defn clause requires parameters, return type, and body",
+                        Some(clause_expr.span),
+                    )
+                    .expected("(((param Type) ...) ReturnType body ...)"),
+                );
+                continue;
+            }
+            let Some(param_items) = clause_items[0].as_list() else {
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        "LST2003",
+                        "clause parameters must form a list",
+                        Some(clause_items[0].span),
+                    )
+                    .expected("((param Type) ...)"),
+                );
+                continue;
+            };
+            let mut params = Vec::new();
+            let mut seen = HashSet::new();
+            for param_expr in param_items {
+                let Some(parts) = param_expr.as_list() else {
+                    self.diagnostics.push(Diagnostic::error(
+                        "LST2003",
+                        "parameter must be a (name Type) list",
+                        Some(param_expr.span),
+                    ));
+                    continue;
+                };
+                if parts.len() != 2 {
+                    self.diagnostics.push(
+                        Diagnostic::error(
+                            "LST2003",
+                            "parameter must contain exactly a name and a type",
+                            Some(param_expr.span),
+                        )
+                        .expected("(name Type)"),
+                    );
+                    continue;
+                }
+                let Some(param_name) = parts[0].as_symbol().map(str::to_owned) else {
+                    self.diagnostics.push(Diagnostic::error(
+                        "LST2003",
+                        "parameter name must be a symbol",
+                        Some(parts[0].span),
+                    ));
+                    continue;
+                };
+                if !is_value_ident(&param_name) {
+                    self.diagnostics.push(Diagnostic::error(
+                        "LST2008",
+                        format!("invalid parameter identifier '{}'", param_name),
+                        Some(parts[0].span),
+                    ));
+                }
+                if !seen.insert(param_name.clone()) {
+                    self.diagnostics.push(Diagnostic::error(
+                        "LST2010",
+                        format!("duplicate parameter '{}'", param_name),
+                        Some(parts[0].span),
+                    ));
+                }
+                let ref_start = self.type_references.len();
+                match parse_type_with_refs(&parts[1], &mut self.type_references) {
+                    Ok(ty) => {
+                        self.canonicalize_refs(ref_start, &[]);
+                        let root = self.root_module.clone();
+                        let module = self.current_module.clone();
+                        params.push(CheckedParam {
+                            name: param_name,
+                            var_id: 0,
+                            ty: canonicalize_type(&ty, &root, &module),
+                            span: param_expr.span,
+                            name_span: parts[0].span,
+                            type_span: parts[1].span,
+                            static_fn: false,
+                        });
+                    }
+                    Err(diagnostic) => self.diagnostics.push(diagnostic),
+                }
+            }
+            let ref_start = self.type_references.len();
+            let return_type =
+                match parse_type_with_refs(&clause_items[1], &mut self.type_references) {
+                    Ok(ty) => {
+                        self.canonicalize_refs(ref_start, &[]);
+                        let root = self.root_module.clone();
+                        let module = self.current_module.clone();
+                        canonicalize_type(&ty, &root, &module)
+                    }
+                    Err(diagnostic) => {
+                        self.diagnostics.push(diagnostic);
+                        Type::Error
+                    }
+                };
+            let arity = params.len();
+            clauses.push(FunctionSig {
+                name: format!("{}_arity_{}", base_name, arity),
+                name_span,
+                module: self.current_module.clone(),
+                public,
+                lifetimes: Vec::new(),
+                type_params: Vec::new(),
+                params,
+                return_type,
+                body: clause_items[2..].to_vec(),
+                extern_path: None,
+                overload_group: Some((base_name.clone(), arity)),
+                span: clause_expr.span,
+            });
+        }
+        Some(clauses)
     }
 
     /// Parse `(defextern pub? name "rust::path" ((param Type) ...) ReturnType)`.
@@ -3354,6 +3577,7 @@ impl Checker {
             return_type,
             body: Vec::new(),
             extern_path: Some(rust_path.clone()),
+            overload_group: None,
             span: expression.span,
         })
     }
@@ -3660,6 +3884,7 @@ impl Checker {
                     span: signature.span,
                 },
                 extern_path: signature.extern_path.clone(),
+                overload_group: signature.overload_group.clone(),
                 span: signature.span,
             });
         }
@@ -3746,6 +3971,7 @@ impl Checker {
             return_type: signature.return_type.clone(),
             body,
             extern_path: None,
+            overload_group: signature.overload_group.clone(),
             span: signature.span,
         })
     }
@@ -4388,13 +4614,14 @@ impl Checker {
         }
     }
 
-    fn check_let_binding(
+    fn check_let_binding_list(
         &mut self,
         binding_expr: &Expr,
         parts: &[Expr],
         env: &mut Env,
         form_name: &str,
-    ) -> Option<TypedBinding> {
+        out: &mut Vec<TypedBinding>,
+    ) {
         let (mutable, offset) = if parts.first().is_some_and(|part| part.is_symbol("mut")) {
             (true, 1)
         } else {
@@ -4415,7 +4642,58 @@ impl Checker {
                 )
                 .expected(expected_shape),
             );
-            return None;
+            return;
+        }
+        if !mutable && parts[offset].as_list().is_some() {
+            let declared = match self.parse_scoped_type(&parts[offset + 1]) {
+                Ok(ty) => ty,
+                Err(diagnostic) => {
+                    self.diagnostics.push(diagnostic);
+                    Type::Error
+                }
+            };
+            let mut value = self.check_expr(&parts[offset + 2], env, Some(&declared));
+            unify_or_report(
+                &mut self.diagnostics,
+                &value.ty,
+                &declared,
+                parts[offset + 2].span,
+                &format!("{} initializer", form_name),
+            );
+            force_type(&mut value, &declared);
+            default_inference(&mut value);
+            let temp_var_id = self.alloc_var_id();
+            let temp_name = format!("__lust_d_{}", temp_var_id);
+            env.insert(
+                temp_name.clone(),
+                VarInfo {
+                    var_id: temp_var_id,
+                    ty: declared.clone(),
+                    mutable: false,
+                    decl_name_span: None,
+                    fn_boxed: false,
+                    fn_generic_param: None,
+                    local_fn: None,
+                },
+            );
+            out.push(TypedBinding {
+                name: temp_name.clone(),
+                var_id: temp_var_id,
+                mutable: false,
+                ty: declared.clone(),
+                value,
+                span: binding_expr.span,
+                name_span: parts[offset].span,
+                type_span: parts[offset + 1].span,
+            });
+            let mut seen = HashSet::new();
+            let temp_expr = TypedExpr {
+                kind: TypedExprKind::Variable(temp_name),
+                ty: declared,
+                span: parts[offset].span,
+            };
+            self.emit_destr_bindings(&parts[offset], temp_expr, env, &mut seen, out);
+            return;
         }
         let Some(name) = parts[offset].as_symbol().map(str::to_owned) else {
             self.diagnostics.push(Diagnostic::error(
@@ -4423,7 +4701,7 @@ impl Checker {
                 format!("{} binding name must be a symbol", form_name),
                 Some(parts[offset].span),
             ));
-            return None;
+            return;
         };
         if !is_value_ident(&name) {
             self.diagnostics.push(Diagnostic::error(
@@ -4473,7 +4751,7 @@ impl Checker {
                 local_fn: None,
             },
         );
-        Some(TypedBinding {
+        out.push(TypedBinding {
             name,
             var_id,
             mutable,
@@ -4482,14 +4760,314 @@ impl Checker {
             span: binding_expr.span,
             name_span: parts[offset].span,
             type_span: parts[offset + 1].span,
-        })
+        });
+    }
+
+    fn emit_destr_bindings(
+        &mut self,
+        pattern: &Expr,
+        source_expr: TypedExpr,
+        env: &mut Env,
+        seen: &mut HashSet<String>,
+        out: &mut Vec<TypedBinding>,
+    ) {
+        if let Some(sym) = pattern.as_symbol() {
+            if sym == "_" {
+                return;
+            }
+            if !is_value_ident(sym) {
+                self.diagnostics.push(Diagnostic::error(
+                    "LST2008",
+                    format!("invalid binding identifier '{}'", sym),
+                    Some(pattern.span),
+                ));
+            }
+            if !seen.insert(sym.to_owned()) {
+                self.diagnostics.push(Diagnostic::error(
+                    "LST2010",
+                    format!("duplicate destructuring binding '{}'", sym),
+                    Some(pattern.span),
+                ));
+                return;
+            }
+            let var_id = self.alloc_var_id();
+            let ty = source_expr.ty.clone();
+            let fn_boxed = fn_value_is_boxed(&source_expr, env);
+            env.insert(
+                sym.to_owned(),
+                VarInfo {
+                    var_id,
+                    ty: ty.clone(),
+                    mutable: false,
+                    decl_name_span: Some(pattern.span),
+                    fn_boxed,
+                    fn_generic_param: None,
+                    local_fn: None,
+                },
+            );
+            out.push(TypedBinding {
+                name: sym.to_owned(),
+                var_id,
+                mutable: false,
+                ty,
+                value: source_expr,
+                span: pattern.span,
+                name_span: pattern.span,
+                type_span: pattern.span,
+            });
+            return;
+        }
+        let Some(items) = pattern.as_list() else {
+            self.diagnostics.push(
+                Diagnostic::error(
+                    "LST3003",
+                    "destructuring pattern must be a binding, _, (mut name), (pair a b), or (Struct field ...)",
+                    Some(pattern.span),
+                )
+                .expected("name | _ | (mut name) | (pair a b) | (Struct field ...)"),
+            );
+            return;
+        };
+        if items.is_empty() {
+            self.diagnostics.push(
+                Diagnostic::error("LST3003", "empty destructuring pattern", Some(pattern.span))
+                    .expected("(pair a b) or (Struct field ...)"),
+            );
+            return;
+        }
+        let Some(head) = items[0].as_symbol() else {
+            self.diagnostics.push(Diagnostic::error(
+                "LST3003",
+                "destructuring pattern head must be a symbol",
+                Some(items[0].span),
+            ));
+            return;
+        };
+        if head == "mut" {
+            if items.len() != 2 {
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        "LST3003",
+                        "malformed mut binding pattern",
+                        Some(pattern.span),
+                    )
+                    .expected("(mut name)"),
+                );
+                return;
+            }
+            let Some(name) = items[1].as_symbol().map(str::to_owned) else {
+                self.diagnostics.push(Diagnostic::error(
+                    "LST3003",
+                    "mut binding name must be a symbol",
+                    Some(items[1].span),
+                ));
+                return;
+            };
+            if !is_value_ident(&name) {
+                self.diagnostics.push(Diagnostic::error(
+                    "LST2008",
+                    format!("invalid binding identifier '{}'", name),
+                    Some(items[1].span),
+                ));
+            }
+            if !seen.insert(name.clone()) {
+                self.diagnostics.push(Diagnostic::error(
+                    "LST2010",
+                    format!("duplicate destructuring binding '{}'", name),
+                    Some(items[1].span),
+                ));
+                return;
+            }
+            let var_id = self.alloc_var_id();
+            let ty = source_expr.ty.clone();
+            let fn_boxed = fn_value_is_boxed(&source_expr, env);
+            env.insert(
+                name.clone(),
+                VarInfo {
+                    var_id,
+                    ty: ty.clone(),
+                    mutable: true,
+                    decl_name_span: Some(items[1].span),
+                    fn_boxed,
+                    fn_generic_param: None,
+                    local_fn: None,
+                },
+            );
+            out.push(TypedBinding {
+                name,
+                var_id,
+                mutable: true,
+                ty,
+                value: source_expr,
+                span: pattern.span,
+                name_span: items[1].span,
+                type_span: pattern.span,
+            });
+            return;
+        }
+        if head == "pair" {
+            if items.len() != 3 {
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        "LST3003",
+                        "pair destructuring expects exactly two elements",
+                        Some(pattern.span),
+                    )
+                    .expected("(pair first second)"),
+                );
+                return;
+            }
+            let base_ty = peel_read_indirections(&source_expr.ty);
+            if !matches!(base_ty.named_parts(), Some(("Pair", _)))
+                && !matches!(base_ty, Type::Error)
+            {
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        "LST3004",
+                        format!(
+                            "pair destructuring requires a Pair value, found {}",
+                            source_expr.ty
+                        ),
+                        Some(pattern.span),
+                    )
+                    .expected("(Pair A B)")
+                    .actual(source_expr.ty.to_string()),
+                );
+                return;
+            }
+            let first_expr = self.check_field_from_base(
+                source_expr.clone(),
+                "first",
+                items[1].span,
+                items[1].span,
+            );
+            let second_expr =
+                self.check_field_from_base(source_expr, "second", items[2].span, items[2].span);
+            self.emit_destr_bindings(&items[1], first_expr, env, seen, out);
+            self.emit_destr_bindings(&items[2], second_expr, env, seen, out);
+            return;
+        }
+
+        let base_ty = peel_read_indirections(&source_expr.ty);
+        let expected_key = canonical_key(&self.root_module, &self.current_module, head);
+        let resolved_struct = match base_ty.named_parts() {
+            Some((name, _)) => {
+                let simple = name.rsplit('/').next().unwrap_or(name);
+                if name == head || name == expected_key || simple == head {
+                    Some(name.to_owned())
+                } else {
+                    self.diagnostics.push(
+                        Diagnostic::error(
+                            "LST3004",
+                            format!(
+                                "struct destructuring pattern '{}' does not match type {}",
+                                head, source_expr.ty
+                            ),
+                            Some(items[0].span),
+                        )
+                        .expected(name)
+                        .actual(head),
+                    );
+                    None
+                }
+            }
+            None if matches!(base_ty, Type::Error) => None,
+            None => {
+                self.diagnostics.push(Diagnostic::error(
+                    "LST3004",
+                    format!(
+                        "struct destructuring '{}' requires a struct value or reference, found {}",
+                        head, source_expr.ty
+                    ),
+                    Some(pattern.span),
+                ));
+                None
+            }
+        };
+        let Some(_) = resolved_struct else {
+            return;
+        };
+        for spec in &items[1..] {
+            if let Some(field_name) = spec.as_symbol() {
+                let field_expr = self.check_field_from_base(
+                    source_expr.clone(),
+                    field_name,
+                    spec.span,
+                    spec.span,
+                );
+                self.emit_destr_bindings(spec, field_expr, env, seen, out);
+            } else if let Some(spec_items) = spec.as_list() {
+                if spec_items.len() == 2 && spec_items[0].is_symbol("mut") {
+                    let Some(field_name) = spec_items[1].as_symbol() else {
+                        self.diagnostics.push(Diagnostic::error(
+                            "LST3003",
+                            "mut field binding name must be a symbol",
+                            Some(spec_items[1].span),
+                        ));
+                        continue;
+                    };
+                    let field_expr = self.check_field_from_base(
+                        source_expr.clone(),
+                        field_name,
+                        spec_items[1].span,
+                        spec.span,
+                    );
+                    self.emit_destr_bindings(spec, field_expr, env, seen, out);
+                } else if spec_items.len() == 2 {
+                    let Some(field_name) = spec_items[0].as_symbol() else {
+                        self.diagnostics.push(Diagnostic::error(
+                            "LST3003",
+                            "struct destructuring field name must be a symbol",
+                            Some(spec_items[0].span),
+                        ));
+                        continue;
+                    };
+                    let field_expr = self.check_field_from_base(
+                        source_expr.clone(),
+                        field_name,
+                        spec_items[0].span,
+                        spec.span,
+                    );
+                    self.emit_destr_bindings(&spec_items[1], field_expr, env, seen, out);
+                } else {
+                    self.diagnostics.push(
+                        Diagnostic::error(
+                            "LST3003",
+                            "malformed struct destructuring field",
+                            Some(spec.span),
+                        )
+                        .expected("field | (mut field) | (field pattern)"),
+                    );
+                }
+            } else {
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        "LST3003",
+                        "malformed struct destructuring field",
+                        Some(spec.span),
+                    )
+                    .expected("field | (mut field) | (field pattern)"),
+                );
+            }
+        }
     }
 
     fn is_fn_define(expr: &Expr) -> bool {
         expr.as_list().is_some_and(|items| {
             items.len() >= 2
                 && items[0].is_symbol("define")
-                && items.get(1).is_some_and(|head| head.as_list().is_some())
+                && items[1].as_list().is_some_and(|header| {
+                    header
+                        .first()
+                        .and_then(Expr::as_symbol)
+                        .is_some_and(|head| {
+                            head != "pair"
+                                && !crate::types::is_type_reference_name(head)
+                                && header[1..]
+                                    .iter()
+                                    .all(|p| p.as_list().is_some_and(|pp| pp.len() == 2))
+                        })
+                })
         })
     }
 
@@ -4565,9 +5143,7 @@ impl Checker {
         let mut bindings = Vec::new();
         for expr in &expressions[..run_end] {
             let items = expr.as_list().expect("define list");
-            if let Some(binding) = self.check_let_binding(expr, &items[1..], env, "define") {
-                bindings.push(binding);
-            }
+            self.check_let_binding_list(expr, &items[1..], env, "define", &mut bindings);
         }
         if run_end == expressions.len() {
             let end_span = expressions[run_end - 1].span;
@@ -4743,9 +5319,7 @@ impl Checker {
                 ));
                 continue;
             };
-            if let Some(binding) = self.check_let_binding(binding_expr, parts, env, "let") {
-                bindings.push(binding);
-            }
+            self.check_let_binding_list(binding_expr, parts, env, "let", &mut bindings);
         }
         let body = self.check_sequence(&args[1..], env, expected, expression.span);
         env.pop_scope();
@@ -5718,6 +6292,92 @@ impl Checker {
                 ),
             );
             return TypedExpr::error(expression.span);
+        }
+        if !mutable && binding[offset].as_list().is_some() {
+            let declared = match self.parse_scoped_type(&binding[offset + 1]) {
+                Ok(ty) => ty,
+                Err(diagnostic) => {
+                    self.diagnostics.push(diagnostic);
+                    Type::Error
+                }
+            };
+            let iterable = self.check_expr(&spec[1], env, None);
+            let Some(item_type) = iteration_item_type(&iterable.ty) else {
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        "LST3030",
+                        "for requires a vector, hashmap, hashset, or range",
+                        Some(spec[1].span),
+                    )
+                    .expected(
+                        "(vec T), (hashmap K V), (hashset T), references to those, or (range lo hi)",
+                    )
+                    .actual(iterable.ty.to_string()),
+                );
+                return TypedExpr::error(expression.span);
+            };
+            unify_or_report(
+                &mut self.diagnostics,
+                &item_type,
+                &declared,
+                binding[offset + 1].span,
+                "for binding",
+            );
+            env.push_scope();
+            let binding_var_id = self.alloc_var_id();
+            let temp_name = format!("__lust_d_{}", binding_var_id);
+            env.insert(
+                temp_name.clone(),
+                VarInfo {
+                    var_id: binding_var_id,
+                    ty: declared.clone(),
+                    mutable: false,
+                    decl_name_span: None,
+                    fn_boxed: matches!(declared, Type::Fn { .. }),
+                    fn_generic_param: None,
+                    local_fn: None,
+                },
+            );
+            let mut destr_bindings = Vec::new();
+            let mut seen = HashSet::new();
+            let temp_expr = TypedExpr {
+                kind: TypedExprKind::Variable(temp_name.clone()),
+                ty: declared.clone(),
+                span: binding[offset].span,
+            };
+            self.emit_destr_bindings(
+                &binding[offset],
+                temp_expr,
+                env,
+                &mut seen,
+                &mut destr_bindings,
+            );
+            self.loop_depth += 1;
+            let inner_body =
+                self.check_sequence(&args[1..], env, Some(&Type::Unit), expression.span);
+            self.loop_depth -= 1;
+            env.pop_scope();
+            let body = TypedExpr {
+                kind: TypedExprKind::Let {
+                    bindings: destr_bindings,
+                    body: Box::new(inner_body),
+                },
+                ty: Type::Unit,
+                span: expression.span,
+            };
+            return TypedExpr {
+                kind: TypedExprKind::For {
+                    binding: temp_name,
+                    binding_var_id,
+                    mutable: false,
+                    binding_type: declared,
+                    binding_span: binding[offset].span,
+                    iterable: Box::new(iterable),
+                    body: Box::new(body),
+                },
+                ty: Type::Unit,
+                span: expression.span,
+            };
         }
         let Some(name) = binding[offset].as_symbol().map(str::to_owned) else {
             self.diagnostics.push(Diagnostic::error(
@@ -8910,6 +9570,16 @@ impl Checker {
             ));
             return TypedExpr::error(expression.span);
         };
+        self.check_field_from_base(base, &field_name, args[1].span, expression.span)
+    }
+
+    fn check_field_from_base(
+        &mut self,
+        base: TypedExpr,
+        field_name: &str,
+        field_span: Span,
+        full_span: Span,
+    ) -> TypedExpr {
         // References and shared ownership both read through indirection at
         // field access: Rust autoderefs rc.field exactly like (&s).field,
         // so the type resolution peels both layers uniformly.
@@ -8922,19 +9592,19 @@ impl Checker {
                 Diagnostic::error(
                     "LST3004",
                     "field access requires a struct value or reference",
-                    Some(args[0].span),
+                    Some(base.span),
                 )
                 .actual(base.ty.to_string()),
             );
-            return TypedExpr::error(expression.span);
+            return TypedExpr::error(full_span);
         };
         let Some(struct_def) = self.structs.get(&struct_name).cloned() else {
             self.diagnostics.push(Diagnostic::error(
                 "LST3006",
                 format!("unknown struct '{}'", struct_name),
-                Some(args[0].span),
+                Some(base.span),
             ));
-            return TypedExpr::error(expression.span);
+            return TypedExpr::error(full_span);
         };
         let substitutions = instantiate_type_arguments(&struct_def.type_params, &type_args);
         let Some(field) = struct_def
@@ -8945,24 +9615,24 @@ impl Checker {
             self.diagnostics.push(Diagnostic::error(
                 "LST3006",
                 format!("struct '{}' has no field '{}'", struct_name, field_name),
-                Some(args[1].span),
+                Some(field_span),
             ));
-            return TypedExpr::error(expression.span);
+            return TypedExpr::error(full_span);
         };
         self.member_references.push(MemberReference {
             kind: MemberReferenceKind::Field,
-            name: field_name.clone(),
+            name: field_name.to_owned(),
             owner_type: struct_name,
-            span: args[1].span,
+            span: field_span,
             module: self.current_module.clone(),
         });
         TypedExpr {
             kind: TypedExprKind::Field {
                 base: Box::new(base),
-                field: field_name,
+                field: field_name.to_owned(),
             },
             ty: substitute_type(&field.ty, &substitutions),
-            span: expression.span,
+            span: full_span,
         }
     }
 
@@ -10572,9 +11242,12 @@ impl Checker {
                 return None;
             }
             let key = canonical_key(&self.root_module, module, simple);
-            if let Some(signature) = self.functions.get(&key)
-                && !signature.public
-            {
+            let is_private = self.functions.get(&key).is_some_and(|sig| !sig.public)
+                || self
+                    .multi_arity_public
+                    .get(&key)
+                    .is_some_and(|public| !public);
+            if is_private {
                 self.diagnostics.push(
                     Diagnostic::error(
                         "LST6008",
@@ -10604,9 +11277,12 @@ impl Checker {
                 canonical_key(&self.root_module, &self.current_module, simple)
             } else if self.current_imports.iter().any(|import| import == module) {
                 let key = canonical_key(&self.root_module, module, simple);
-                if let Some(signature) = self.functions.get(&key)
-                    && !signature.public
-                {
+                let is_private = self.functions.get(&key).is_some_and(|sig| !sig.public)
+                    || self
+                        .multi_arity_public
+                        .get(&key)
+                        .is_some_and(|public| !public);
+                if is_private {
                     self.diagnostics.push(
                         Diagnostic::error(
                             "LST6008",
@@ -10623,6 +11299,46 @@ impl Checker {
             }
         } else {
             canonical_key(&self.root_module, &self.current_module, name)
+        };
+        let canonical = if let Some(overloads) = self.multi_arity_fns.get(&canonical).cloned() {
+            let wanted_arity = match expected.map(Type::strip_lifetimes) {
+                Some(Type::Fn { params, .. }) => Some(params.len()),
+                _ => None,
+            };
+            if let Some(arity) = wanted_arity
+                && let Some((_, clause_key)) = overloads.iter().find(|(a, _)| *a == arity)
+            {
+                clause_key.clone()
+            } else {
+                let arities = overloads
+                    .iter()
+                    .map(|(a, _)| a.to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        "LST3003",
+                        match wanted_arity {
+                            Some(arity) => format!(
+                                "multi-arity function '{}' has no clause for {} argument(s) (available arities: {})",
+                                name, arity, arities
+                            ),
+                            None => format!(
+                                "cannot select arity for multi-arity function '{}' in value position (available arities: {})",
+                                name, arities
+                            ),
+                        },
+                        Some(span),
+                    )
+                    .help(format!(
+                        "add a function type annotation or wrap '{}' in (fn ...)",
+                        name
+                    )),
+                );
+                return Some(TypedExpr::error(span));
+            }
+        } else {
+            canonical
         };
         let signature = self.functions.get(&canonical)?.clone();
         if signature
@@ -10938,6 +11654,35 @@ impl Checker {
     ) -> TypedExpr {
         let Some(canonical) = self.resolve_function_name(name, expression.span) else {
             return TypedExpr::error(expression.span);
+        };
+        let canonical = if let Some(overloads) = self.multi_arity_fns.get(&canonical).cloned() {
+            if let Some((_, clause_key)) = overloads.iter().find(|(arity, _)| *arity == args.len())
+            {
+                clause_key.clone()
+            } else {
+                let arities = overloads
+                    .iter()
+                    .map(|(a, _)| a.to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        "LST3003",
+                        format!(
+                            "function '{}' expects one of [{}] arguments but received {}",
+                            name,
+                            arities,
+                            args.len()
+                        ),
+                        Some(expression.span),
+                    )
+                    .expected(arities)
+                    .actual(args.len().to_string()),
+                );
+                return TypedExpr::error(expression.span);
+            }
+        } else {
+            canonical
         };
         let Some(signature) = self.functions.get(&canonical).cloned() else {
             // Names that are not functions may be trait methods; dispatch is

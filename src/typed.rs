@@ -176,6 +176,9 @@ pub struct CheckedFunction {
     /// When `Some`, this function is a `(defextern ...)` binding to an
     /// external Rust function path (e.g. `"mycrate::add"`).
     pub extern_path: Option<String>,
+    /// When `Some`, this function is one arity clause `(base_name, arity)` of
+    /// a multi-arity `defn`.
+    pub overload_group: Option<(String, usize)>,
     pub span: Span,
 }
 

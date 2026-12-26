@@ -524,11 +524,126 @@ fn hygienize_template(template: &Expr, hygiene_id: usize) -> Expr {
         }
     }
 
+    fn hygienize_destr_pattern(
+        pattern: &Expr,
+        hygiene_id: usize,
+        env: &mut HashMap<String, String>,
+    ) -> Expr {
+        if let Some(name) = pattern.as_symbol() {
+            if is_bindable_local(name) {
+                let fresh = fresh_name(hygiene_id, name);
+                env.insert(name.to_owned(), fresh.clone());
+                let mut rebuilt = Expr::symbol(fresh, pattern.span);
+                rebuilt.provenance = pattern.provenance.clone();
+                return rebuilt;
+            }
+            return pattern.clone();
+        }
+        let Some(items) = pattern.as_list() else {
+            return pattern.clone();
+        };
+        let Some(head) = items.first().and_then(Expr::as_symbol) else {
+            return pattern.clone();
+        };
+        if head == "mut" && items.len() == 2 {
+            let new_name = hygienize_destr_pattern(&items[1], hygiene_id, env);
+            let mut rebuilt = Expr::new(
+                ExprKind::List(vec![items[0].clone(), new_name]),
+                pattern.span,
+            );
+            rebuilt.provenance = pattern.provenance.clone();
+            return rebuilt;
+        }
+        if head == "pair" {
+            let mut out = vec![items[0].clone()];
+            for elem in &items[1..] {
+                out.push(hygienize_destr_pattern(elem, hygiene_id, env));
+            }
+            let mut rebuilt = Expr::new(ExprKind::List(out), pattern.span);
+            rebuilt.provenance = pattern.provenance.clone();
+            return rebuilt;
+        }
+        // Struct destructuring: keep struct name and field names intact; rewrite
+        // shorthand punning `field` -> `(field __hyg_N_field)` and `(mut field)`
+        // -> `(field (mut __hyg_N_field))` so field resolution stays untouched.
+        let mut out = vec![items[0].clone()];
+        for spec in &items[1..] {
+            if let Some(field_name) = spec.as_symbol() {
+                if is_bindable_local(field_name) {
+                    let fresh = fresh_name(hygiene_id, field_name);
+                    env.insert(field_name.to_owned(), fresh.clone());
+                    let mut pair = Expr::new(
+                        ExprKind::List(vec![spec.clone(), Expr::symbol(fresh, spec.span)]),
+                        spec.span,
+                    );
+                    pair.provenance = spec.provenance.clone();
+                    out.push(pair);
+                } else {
+                    out.push(spec.clone());
+                }
+            } else if let Some(spec_items) = spec.as_list()
+                && spec_items.len() == 2
+                && spec_items[0].is_symbol("mut")
+            {
+                if let Some(field_name) = spec_items[1].as_symbol()
+                    && is_bindable_local(field_name)
+                {
+                    let fresh = fresh_name(hygiene_id, field_name);
+                    env.insert(field_name.to_owned(), fresh.clone());
+                    let mut mut_bind = Expr::new(
+                        ExprKind::List(vec![
+                            spec_items[0].clone(),
+                            Expr::symbol(fresh, spec_items[1].span),
+                        ]),
+                        spec.span,
+                    );
+                    mut_bind.provenance = spec.provenance.clone();
+                    let mut pair = Expr::new(
+                        ExprKind::List(vec![spec_items[1].clone(), mut_bind]),
+                        spec.span,
+                    );
+                    pair.provenance = spec.provenance.clone();
+                    out.push(pair);
+                } else {
+                    out.push(spec.clone());
+                }
+            } else if let Some(spec_items) = spec.as_list()
+                && spec_items.len() == 2
+            {
+                let mut pair = Expr::new(
+                    ExprKind::List(vec![
+                        spec_items[0].clone(),
+                        hygienize_destr_pattern(&spec_items[1], hygiene_id, env),
+                    ]),
+                    spec.span,
+                );
+                pair.provenance = spec.provenance.clone();
+                out.push(pair);
+            } else {
+                out.push(spec.clone());
+            }
+        }
+        let mut rebuilt = Expr::new(ExprKind::List(out), pattern.span);
+        rebuilt.provenance = pattern.provenance.clone();
+        rebuilt
+    }
+
     fn is_fn_define_expr(expr: &Expr) -> bool {
         expr.as_list().is_some_and(|items| {
             items.len() >= 2
                 && items[0].is_symbol("define")
-                && items.get(1).is_some_and(|head| head.as_list().is_some())
+                && items[1].as_list().is_some_and(|header| {
+                    header
+                        .first()
+                        .and_then(Expr::as_symbol)
+                        .is_some_and(|head| {
+                            head != "pair"
+                                && !crate::types::is_type_reference_name(head)
+                                && header[1..]
+                                    .iter()
+                                    .all(|p| p.as_list().is_some_and(|pp| pp.len() == 2))
+                        })
+                })
         })
     }
 
@@ -616,11 +731,13 @@ fn hygienize_template(template: &Expr, hygiene_id: usize) -> Expr {
             {
                 let is_mut = items.get(1).is_some_and(|p| p.is_symbol("mut"));
                 let offset = 1 + usize::from(is_mut);
-                if items.len() == offset + 3
-                    && let Some(name) = items[offset].as_symbol()
-                {
+                if items.len() == offset + 3 {
                     let new_init = walk(&items[offset + 2], hygiene_id, &local_env);
-                    let new_name = if is_bindable_local(name) {
+                    let new_name = if !is_mut && items[offset].as_list().is_some() {
+                        hygienize_destr_pattern(&items[offset], hygiene_id, &mut local_env)
+                    } else if let Some(name) = items[offset].as_symbol()
+                        && is_bindable_local(name)
+                    {
                         let fresh = fresh_name(hygiene_id, name);
                         local_env.insert(name.to_owned(), fresh.clone());
                         Expr::symbol(fresh, items[offset].span)
@@ -752,11 +869,17 @@ fn hygienize_template(template: &Expr, hygiene_id: usize) -> Expr {
                             if let Some(parts) = binding.as_list() {
                                 let is_mut = parts.first().is_some_and(|p| p.is_symbol("mut"));
                                 let offset = usize::from(is_mut);
-                                if parts.len() == 3 + offset
-                                    && let Some(name) = parts[offset].as_symbol()
-                                {
+                                if parts.len() == 3 + offset {
                                     let new_init = walk(&parts[offset + 2], hygiene_id, &local_env);
-                                    let new_name = if is_bindable_local(name) {
+                                    let new_name = if !is_mut && parts[offset].as_list().is_some() {
+                                        hygienize_destr_pattern(
+                                            &parts[offset],
+                                            hygiene_id,
+                                            &mut local_env,
+                                        )
+                                    } else if let Some(name) = parts[offset].as_symbol()
+                                        && is_bindable_local(name)
+                                    {
                                         let fresh = fresh_name(hygiene_id, name);
                                         local_env.insert(name.to_owned(), fresh.clone());
                                         Expr::symbol(fresh, parts[offset].span)
@@ -798,10 +921,16 @@ fn hygienize_template(template: &Expr, hygiene_id: usize) -> Expr {
                         let mut local_env = env.clone();
                         let is_mut = binding_parts.first().is_some_and(|p| p.is_symbol("mut"));
                         let offset = usize::from(is_mut);
-                        let new_binding = if binding_parts.len() == 2 + offset
-                            && let Some(name) = binding_parts[offset].as_symbol()
-                        {
-                            let new_name = if is_bindable_local(name) {
+                        let new_binding = if binding_parts.len() == 2 + offset {
+                            let new_name = if !is_mut && binding_parts[offset].as_list().is_some() {
+                                hygienize_destr_pattern(
+                                    &binding_parts[offset],
+                                    hygiene_id,
+                                    &mut local_env,
+                                )
+                            } else if let Some(name) = binding_parts[offset].as_symbol()
+                                && is_bindable_local(name)
+                            {
                                 let fresh = fresh_name(hygiene_id, name);
                                 local_env.insert(name.to_owned(), fresh.clone());
                                 Expr::symbol(fresh, binding_parts[offset].span)
