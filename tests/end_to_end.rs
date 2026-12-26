@@ -4937,6 +4937,123 @@ fn rc_of_reference_fields_are_rejected_in_named_types() {
 }
 
 #[test]
+fn rc_mut_shares_mutates_and_builds_recursive_nodes() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("rcmut.lust");
+    write(
+        &source,
+        r#"(defstruct Node
+  (value i64)
+  (next (Maybe (rc-mut Node))))
+
+(defn read-i64 ((cell (ref (rc-mut i64)))) i64
+  (with-ref cell (fn ((x (ref i64))) (deref x))))
+
+(defn main () unit
+  (let ((cell (rc-mut i64) (rc-mut 10))
+        (alias (rc-mut i64) (clone cell)))
+    (with-mut alias (fn ((x (mutref i64)))
+      (set! (deref x) (+ (deref x) 5))))
+    (println (read-i64 (ref cell)))
+    ;; Self-referential rc-set! evaluates value before taking borrow_mut.
+    (rc-set! cell (+ (read-i64 (ref alias)) 1))
+    (println (read-i64 (ref cell)))
+    ;; String coercion flows through rc-set!.
+    (let ((label (rc-mut string) (rc-mut (string "init"))))
+      (rc-set! label "updated")
+      (println (with-ref label (fn ((s (ref string))) (clone s)))))
+    ;; Interior mutability on a shared vector.
+    (let ((items (rc-mut (vec i64)) (rc-mut (vector i64 1)))
+          (items-alias (rc-mut (vec i64)) (clone items)))
+      (with-mut items-alias (fn ((xs (mutref (vec i64))))
+        (push! xs 2)
+        (push! xs 3)))
+      (println (with-ref items (fn ((xs (ref (vec i64)))) (len xs)))))
+    ;; Recursive node linking through (rc-mut Node).
+    (let ((tail (rc-mut Node) (rc-mut (make Node (value 2) (next (None)))))
+          (head (rc-mut Node) (rc-mut (make Node (value 1) (next (None))))))
+      (with-mut head (fn ((n (mutref Node)))
+        (set! (field (deref n) next) (Some (clone tail)))))
+      (with-mut tail (fn ((n (mutref Node)))
+        (set! (field (deref n) value) 20)))
+      (println (with-ref head (fn ((n (ref Node)))
+        (match (ref (field (deref n) next))
+          ((Some next-node) (with-ref next-node (fn ((m (ref Node))) (field (deref m) value))))
+          ((None) -1))))))))
+"#,
+    );
+    let output = run_lust(&["run", source.to_str().unwrap(), "--json"], temp.path());
+    let json = json_stdout(&output);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(json["stdout"], "15\n16\nupdated\n3\n20\n");
+}
+
+#[test]
+fn rc_mut_diagnostics_and_dynamic_borrow_panic() {
+    let temp = tempfile::tempdir().unwrap();
+    let bad = temp.path().join("bad_rcmut.lust");
+    write(
+        &bad,
+        r#"(defstruct Bad (holds (rc-mut (ref i64))))
+
+(defn main () unit
+  (let ((cell (rc-mut i64) (rc-mut 1)))
+    (with-mut cell (fn ((x (ref i64))) (deref x)))
+    (with-ref 1 (fn ((x (ref i64))) (deref x)))
+    (rc-set! cell "wrong")))
+"#,
+    );
+    let output = run_lust(&["check", bad.to_str().unwrap(), "--json"], temp.path());
+    assert!(!output.status.success());
+    let json = json_stdout(&output);
+    let diagnostics = json["diagnostics"].as_array().unwrap();
+    assert!(
+        diagnostics.iter().any(|d| d["code"] == "LST2017"),
+        "{}",
+        serde_json::to_string_pretty(diagnostics).unwrap()
+    );
+    assert!(
+        diagnostics
+            .iter()
+            .filter(|d| d["code"] == "LST3004")
+            .count()
+            >= 3,
+        "{}",
+        serde_json::to_string_pretty(diagnostics).unwrap()
+    );
+
+    let conflict = temp.path().join("conflict_rcmut.lust");
+    write(
+        &conflict,
+        r#"(defn main () unit
+  (let ((cell (rc-mut i64) (rc-mut 1)))
+    (with-ref cell (fn ((x (ref i64)))
+      (with-mut cell (fn ((y (mutref i64)))
+        (set! (deref y) (+ (deref x) 1))))))))
+"#,
+    );
+    let output = run_lust(&["run", conflict.to_str().unwrap(), "--json"], temp.path());
+    let json = json_stdout(&output);
+    assert_ne!(
+        json["exitCode"], 0,
+        "expected runtime panic exit code: {}",
+        json
+    );
+    assert!(
+        json["stderr"]
+            .as_str()
+            .unwrap_or("")
+            .contains("already borrowed"),
+        "expected RefCell BorrowMutError panic, got: {}",
+        json
+    );
+}
+
+#[test]
 fn result_combinators_transform_and_chain() {
     let temp = tempfile::tempdir().unwrap();
     let source = temp.path().join("combinators.lust");

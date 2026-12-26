@@ -133,6 +133,7 @@ fn canonicalize_type(ty: &Type, root: &str, module: &str) -> Type {
         Type::Struct(name) => Type::Struct(canonical_name(name)),
         Type::Vec(inner) => Type::Vec(Box::new(canonicalize_type(inner, root, module))),
         Type::Rc(inner) => Type::Rc(Box::new(canonicalize_type(inner, root, module))),
+        Type::RcMut(inner) => Type::RcMut(Box::new(canonicalize_type(inner, root, module))),
         Type::Ref { mutable, inner } => Type::Ref {
             mutable: *mutable,
             inner: Box::new(canonicalize_type(inner, root, module)),
@@ -786,6 +787,15 @@ impl Checker {
                 if capability == "Clone" {
                     true
                 } else if capability == "Copy" {
+                    false
+                } else {
+                    self.capability_satisfied(inner, capability)
+                }
+            }
+            Type::RcMut(inner) => {
+                if capability == "Clone" {
+                    true
+                } else if matches!(capability, "Copy" | "Display") {
                     false
                 } else {
                     self.capability_satisfied(inner, capability)
@@ -2775,6 +2785,10 @@ impl Checker {
             "deref" => self.check_deref(expression, args, env),
             "clone" => self.check_clone(expression, args, env),
             "rc" => self.check_rc(expression, args, env),
+            "rc-mut" => self.check_rc_mut(expression, args, env),
+            "rc-set!" => self.check_rc_set(expression, args, env),
+            "with-ref" => self.check_rc_with(expression, args, env, false),
+            "with-mut" => self.check_rc_with(expression, args, env, true),
             "as" => self.check_cast(expression, args, env),
             "fmt" => self.check_format(expression, args, env),
             "print" => self.check_print(expression, args, env, false),
@@ -6266,6 +6280,157 @@ impl Checker {
         }
     }
 
+    fn check_rc_mut(&mut self, expression: &Expr, args: &[Expr], env: &mut Env) -> TypedExpr {
+        if args.len() != 1 {
+            return self.arity_error(expression, "rc-mut", 1, args.len());
+        }
+        let mut base = self.check_expr(&args[0], env, None);
+        default_inference(&mut base);
+        box_coerce(
+            &mut base,
+            env,
+            &mut self.stored_fn_params,
+            self.in_impl_method,
+            &mut self.diagnostics,
+        );
+        if matches!(base.ty, Type::Never | Type::Error) {
+            self.diagnostics.push(Diagnostic::error(
+                "LST3004",
+                format!("type {} cannot be shared in rc-mut", base.ty),
+                Some(args[0].span),
+            ));
+        }
+        let ty = Type::RcMut(Box::new(base.ty.clone()));
+        TypedExpr {
+            kind: TypedExprKind::RcMutNew(Box::new(base)),
+            ty,
+            span: expression.span,
+        }
+    }
+
+    fn check_rc_set(&mut self, expression: &Expr, args: &[Expr], env: &mut Env) -> TypedExpr {
+        if args.len() != 2 {
+            return self.arity_error(expression, "rc-set!", 2, args.len());
+        }
+        let cell = self.check_expr(&args[0], env, None);
+        let Some(inner_ty) = rc_mut_inner(&cell.ty) else {
+            if !matches!(cell.ty, Type::Error) {
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        "LST3004",
+                        format!("rc-set! expects an (rc-mut T) cell, found {}", cell.ty),
+                        Some(args[0].span),
+                    )
+                    .expected("(rc-mut T)")
+                    .actual(cell.ty.to_string()),
+                );
+            }
+            return TypedExpr::error(expression.span);
+        };
+        let mut value = self.check_expr(&args[1], env, Some(&inner_ty));
+        unify_or_report(
+            &mut self.diagnostics,
+            &value.ty,
+            &inner_ty,
+            args[1].span,
+            "rc-set! value",
+        );
+        force_type(&mut value, &inner_ty);
+        default_inference(&mut value);
+        box_coerce(
+            &mut value,
+            env,
+            &mut self.stored_fn_params,
+            self.in_impl_method,
+            &mut self.diagnostics,
+        );
+        TypedExpr {
+            kind: TypedExprKind::RcMutSet {
+                cell: Box::new(cell),
+                value: Box::new(value),
+            },
+            ty: Type::Unit,
+            span: expression.span,
+        }
+    }
+
+    fn check_rc_with(
+        &mut self,
+        expression: &Expr,
+        args: &[Expr],
+        env: &mut Env,
+        mutable: bool,
+    ) -> TypedExpr {
+        let name = if mutable { "with-mut" } else { "with-ref" };
+        if args.len() != 2 {
+            return self.arity_error(expression, name, 2, args.len());
+        }
+        let cell = self.check_expr(&args[0], env, None);
+        let Some(inner_ty) = rc_mut_inner(&cell.ty) else {
+            if !matches!(cell.ty, Type::Error) {
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        "LST3004",
+                        format!("{} expects an (rc-mut T) cell, found {}", name, cell.ty),
+                        Some(args[0].span),
+                    )
+                    .expected("(rc-mut T)")
+                    .actual(cell.ty.to_string()),
+                );
+            }
+            return TypedExpr::error(expression.span);
+        };
+        let callback = self.check_expr(&args[1], env, None);
+        let Some((params, ret)) = callable_type(&callback.ty) else {
+            if !matches!(callback.ty, Type::Error) {
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        "LST3041",
+                        format!(
+                            "{} expects a function as its second operand, found {}",
+                            name, callback.ty
+                        ),
+                        Some(args[1].span),
+                    )
+                    .help(if mutable {
+                        "pass a closure like (fn ((x (mutref T))) ...)"
+                    } else {
+                        "pass a closure like (fn ((x (ref T))) ...)"
+                    }),
+                );
+            }
+            return TypedExpr::error(expression.span);
+        };
+        if params.len() != 1 {
+            self.combinator_arity_error(expression, name, &params);
+            return TypedExpr::error(expression.span);
+        }
+        let expected_param = Type::Ref {
+            mutable,
+            inner: Box::new(inner_ty),
+        };
+        unify_or_report(
+            &mut self.diagnostics,
+            &params[0],
+            &expected_param,
+            args[1].span,
+            if mutable {
+                "with-mut callback parameter"
+            } else {
+                "with-ref callback parameter"
+            },
+        );
+        TypedExpr {
+            kind: TypedExprKind::RcMutWith {
+                cell: Box::new(cell),
+                callback: Box::new(callback),
+                mutable,
+            },
+            ty: *ret,
+            span: expression.span,
+        }
+    }
+
     fn check_clone(&mut self, expression: &Expr, args: &[Expr], env: &mut Env) -> TypedExpr {
         if args.len() != 1 {
             return self.arity_error(expression, "clone", 1, args.len());
@@ -7750,6 +7915,7 @@ fn default_type_inference(ty: &Type) -> Type {
         Type::InferFloat => Type::F64,
         Type::Vec(inner) => Type::Vec(Box::new(default_type_inference(inner))),
         Type::Rc(inner) => Type::Rc(Box::new(default_type_inference(inner))),
+        Type::RcMut(inner) => Type::RcMut(Box::new(default_type_inference(inner))),
         Type::Ref { mutable, inner } => Type::Ref {
             mutable: *mutable,
             inner: Box::new(default_type_inference(inner)),
@@ -8099,7 +8265,7 @@ fn validate_named_type_usage_in(
                 root_module,
             );
         }
-        Type::Rc(inner) => validate_named_type_usage_in(
+        Type::Rc(inner) | Type::RcMut(inner) => validate_named_type_usage_in(
             inner,
             span,
             structs,
@@ -8163,6 +8329,12 @@ fn infer_type_arguments(
         },
         Type::Rc(parameter_inner) => match actual_type {
             Type::Rc(actual_inner) => {
+                infer_type_arguments(parameter_inner, actual_inner, substitutions)
+            }
+            _ => false,
+        },
+        Type::RcMut(parameter_inner) => match actual_type {
+            Type::RcMut(actual_inner) => {
                 infer_type_arguments(parameter_inner, actual_inner, substitutions)
             }
             _ => false,
@@ -8635,9 +8807,17 @@ fn peel_read_indirections(ty: &Type) -> Type {
     }
 }
 
+fn rc_mut_inner(ty: &Type) -> Option<Type> {
+    match ty {
+        Type::RcMut(inner) => Some((**inner).clone()),
+        Type::Ref { inner, .. } => rc_mut_inner(inner),
+        _ => None,
+    }
+}
+
 fn contains_reference(ty: &Type) -> bool {
     match ty {
-        Type::Vec(inner) | Type::Rc(inner) => contains_reference(inner),
+        Type::Vec(inner) | Type::Rc(inner) | Type::RcMut(inner) => contains_reference(inner),
         Type::Ref { .. } => true,
         Type::Generic { args, .. } => args.iter().any(contains_reference),
         _ => false,
@@ -8651,6 +8831,7 @@ fn substitute_self(ty: &Type, concrete: &Type) -> Type {
         Type::Param(name) if name == "Self" => concrete.clone(),
         Type::Vec(inner) => Type::Vec(Box::new(substitute_self(inner, concrete))),
         Type::Rc(inner) => Type::Rc(Box::new(substitute_self(inner, concrete))),
+        Type::RcMut(inner) => Type::RcMut(Box::new(substitute_self(inner, concrete))),
         Type::Ref { mutable, inner } => Type::Ref {
             mutable: *mutable,
             inner: Box::new(substitute_self(inner, concrete)),
@@ -8866,8 +9047,16 @@ fn default_inference(expression: &mut TypedExpr) {
         TypedExprKind::StringCoerce { expr } | TypedExprKind::StrBorrowCoerce { expr } => {
             default_inference(expr);
         }
-        TypedExprKind::RcNew(inner) => {
+        TypedExprKind::RcNew(inner) | TypedExprKind::RcMutNew(inner) => {
             default_inference(inner);
+        }
+        TypedExprKind::RcMutSet { cell, value } => {
+            default_inference(cell);
+            default_inference(value);
+        }
+        TypedExprKind::RcMutWith { cell, callback, .. } => {
+            default_inference(cell);
+            default_inference(callback);
         }
         TypedExprKind::Push { vector, value } => {
             default_inference(vector);

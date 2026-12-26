@@ -672,6 +672,7 @@ fn inspect_expr(
         | TypedExprKind::Deref(inner)
         | TypedExprKind::Clone(inner)
         | TypedExprKind::RcNew(inner)
+        | TypedExprKind::RcMutNew(inner)
         | TypedExprKind::ToString(inner)
         | TypedExprKind::Assert(inner)
         | TypedExprKind::Panic(inner)
@@ -680,6 +681,14 @@ fn inspect_expr(
             for element in elements {
                 inspect_expr(element, owner, file, scopes, inspection);
             }
+        }
+        TypedExprKind::RcMutSet { cell, value } => {
+            inspect_expr(cell, owner, file, scopes, inspection);
+            inspect_expr(value, owner, file, scopes, inspection);
+        }
+        TypedExprKind::RcMutWith { cell, callback, .. } => {
+            inspect_expr(cell, owner, file, scopes, inspection);
+            inspect_expr(callback, owner, file, scopes, inspection);
         }
         TypedExprKind::Index { vector, index } | TypedExprKind::IndexRef { vector, index } => {
             inspect_expr(vector, owner, file, scopes, inspection);

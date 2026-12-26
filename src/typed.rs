@@ -537,6 +537,16 @@ pub enum TypedExprKind {
     Clone(Box<TypedExpr>),
     /// Shared-ownership construction `(rc value)` — std::rc::Rc::new.
     RcNew(Box<TypedExpr>),
+    RcMutNew(Box<TypedExpr>),
+    RcMutSet {
+        cell: Box<TypedExpr>,
+        value: Box<TypedExpr>,
+    },
+    RcMutWith {
+        cell: Box<TypedExpr>,
+        callback: Box<TypedExpr>,
+        mutable: bool,
+    },
     ToString(Box<TypedExpr>),
     Format {
         template: String,

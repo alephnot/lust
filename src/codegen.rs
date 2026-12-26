@@ -402,7 +402,7 @@ fn type_reaches_fn(ty: &crate::types::Type, fn_types: &std::collections::HashSet
     match ty {
         Type::Fn { .. } => true,
         Type::Vec(inner) => type_reaches_fn(inner, fn_types),
-        Type::Rc(inner) => type_reaches_fn(inner, fn_types),
+        Type::Rc(inner) | Type::RcMut(inner) => type_reaches_fn(inner, fn_types),
         Type::Ref { inner, .. } => type_reaches_fn(inner, fn_types),
         Type::Struct(name) => fn_types.contains(name),
         Type::Generic { name, args } => {
@@ -1572,6 +1572,39 @@ impl Emitter {
                 self.write("std::rc::Rc::new(");
                 self.emit_expr(inner);
                 self.write(")");
+            }
+            TypedExprKind::RcMutNew(inner) => {
+                self.write("std::rc::Rc::new(std::cell::RefCell::new(");
+                self.emit_expr(inner);
+                self.write("))");
+            }
+            TypedExprKind::RcMutSet { cell, value } => {
+                // Evaluate the replacement value before taking borrow_mut so
+                // `(rc-set! c (+ (with-ref c ...) 1))` does not trip RefCell.
+                self.write("{ let __lust_val = ");
+                self.emit_expr(value);
+                self.write("; *(");
+                self.emit_expr(cell);
+                self.write(").borrow_mut() = __lust_val; }");
+            }
+            TypedExprKind::RcMutWith {
+                cell,
+                callback,
+                mutable,
+            } => {
+                if *mutable {
+                    self.write("{ let mut __lust_guard = (");
+                    self.emit_expr(cell);
+                    self.write(").borrow_mut(); let __lust_f = ");
+                    self.emit_expr(callback);
+                    self.write("; (__lust_f)(&mut *__lust_guard) }");
+                } else {
+                    self.write("{ let __lust_guard = (");
+                    self.emit_expr(cell);
+                    self.write(").borrow(); let __lust_f = ");
+                    self.emit_expr(callback);
+                    self.write("; (__lust_f)(&*__lust_guard) }");
+                }
             }
             TypedExprKind::Clone(base) => {
                 if matches!(base.ty, Type::Ref { .. }) {

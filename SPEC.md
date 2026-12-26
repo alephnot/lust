@@ -460,6 +460,23 @@ Direct recursion through rc is finite-sized — linked lists, trees, and DAGs be
 
 Reading is transparent where Rust autoderef is: field access and match both read through rc (matching binds exactly as it does through a shared reference — nothing can move out of shared contents), equality compares contents, and Debug printing delegates. Ownership-sensitive paths are deliberately not transparent: an rc is an owned value, so `peel`-style coercions that apply to references do not silently apply to it.
 
+### Mutable shared ownership: `(rc-mut T)`
+
+`(rc-mut value)` moves a value into single-threaded interior-mutable shared ownership, mirroring `std::rc::Rc<std::cell::RefCell<T>>`. `(clone cell)` bumps the refcount so aliases observe each other's mutations. Because `RefCell` guards cannot escape without lifetimes, borrows are scoped through closures:
+
+```lisp
+(let ((cell (rc-mut i64) (rc-mut 10))
+      (alias (rc-mut i64) (clone cell)))
+  (with-mut alias (fn ((x (mutref i64))) (set! (deref x) (+ (deref x) 5))))
+  (println (with-ref cell (fn ((x (ref i64))) (deref x))))   ;; => 15
+  (rc-set! cell (+ (with-ref cell (fn ((x (ref i64))) (deref x))) 1)))
+```
+
+- `(with-ref cell f)` borrows `(&T)` inside `cell.borrow()`, calls `f` with `(ref T)`, and returns `f`'s result without consuming `cell` (accepts `(rc-mut T)`, `(ref (rc-mut T))`, or `(mutref (rc-mut T))`).
+- `(with-mut cell f)` borrows `(&mut T)` inside `cell.borrow_mut()`, calls `f` with `(mutref T)`, and returns `f`'s result without consuming `cell`.
+- `(rc-set! cell value)` evaluates `value` first (so `value` may borrow `cell` without triggering a re-entrant `BorrowMutError`), then replaces the cell's contents and returns `unit`.
+- `(rc-mut T)` is an owned `'static` type valid in struct/enum fields (enabling recursive mutable graphs/lists) and generics; `(rc-mut (ref T))` inside named types remains rejected (`LST2017`). Conflicting active borrows panic dynamically via `RefCell`.
+
 
 `and`/`or` evaluate as Rust boolean operators; do not assume Scheme truthiness. Only `bool` is a condition.
 

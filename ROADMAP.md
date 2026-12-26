@@ -15,7 +15,8 @@ Grounded path from **`v0.1.0`** to a production-ready **`v1.0.0`**.
 ## `v0.3.x` — Language Expressiveness & Ownership
 
 - [ ] Explicit lifetimes / scoped borrow syntax (unblock reference-typed struct/enum fields, `LST2017`)
-- [ ] Mutable shared ownership (`RefCell` / `Arc` / `Mutex` equivalents)
+- [x] Single-threaded mutable shared ownership (`(rc-mut T)` / `Rc<RefCell<T>>` with `with-ref`, `with-mut`, `rc-set!`)
+- [ ] Thread-safe shared ownership (`Arc` / `Mutex` alongside threads)
 - [x] Stored function-typed parameters (`defn` params entering storage via automatic boxing)
 - [x] Trait default methods in `deftrait` (inherited or overridden by `impl`)
 - [ ] Trait associated types
