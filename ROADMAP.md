@@ -1,6 +1,6 @@
 # Lust Roadmap
 
-Grounded path from **`v0.1.0`** to **`v1.0.0`** and **`v2.0`**. All `v0.2.x`–`v1.0.0` milestones, **all Scheme Nice-to-Haves**, and **all Tooling & Ecosystem** items are implemented; only the 7 long-horizon Language & Compiler Architecture items remain open.
+Grounded path from **`v0.1.0`** through **`v1.0.0`**, **`v2.0`**, and **`v3.0`** (browser WebGPU games). All `v0.2.x`–`v1.0.0` milestones, **all Scheme Nice-to-Haves**, and **all Tooling & Ecosystem** items are implemented; the 7 `v2.0` Language & Compiler Architecture items and `v3.0` WebGPU/library milestones remain open.
 
 ## `v0.2.x` — Compiler & Tooling Foundation
 
@@ -82,3 +82,45 @@ Post-1.0 priorities keep Lust's core invariants intact: Rust owns safety and cod
 - [x] Formatter upgrade preserving special-form layout even with comments between header items
 - [x] `lust cache` management CLI (`status`, `prune`, `clear`, `--dir` and `LUST_CACHE_DIR`, JSON output)
 - [x] `lust cache` offline bundle export/import (`export`/`import`, deterministic `LUSTCACHE1` format with per-entry SHA-256 verification and path-safety checks)
+
+## `v3.0` — Browser WebGPU Games, Library System & WASM Platform
+
+Goal: author, type-check, bundle, and run real 60 FPS **WebGPU games in the browser** directly in `.lust` — still obeying Lust's core contract: Rust owns memory safety, layout, and codegen; zero hidden GC; explicit GPU/allocation costs; and machine-readable diagnostics for both host and shader code.
+
+### Library & Package System
+
+- [ ] Cargo-backed `[crates]` dependencies in `lust.toml` (auto-generating a build graph for crates like `wgpu`, `winit`, `web-sys`, `wasm-bindgen`, `bytemuck`, `glam` — replacing manual `.rlib` paths)
+- [ ] Versioned library packages with semver resolution, git/registry/path sources, and reproducible `lust.lock` lockfiles
+- [ ] Module re-exports (`(pub use mod/item)` / prelude packs), hierarchical namespaces, and library packaging templates (`lust new --lib`, `lust new --webgpu`)
+- [ ] Conditional compilation & target-gated modules (`#[cfg(target_arch = "wasm32")]`, native desktop vs browser backends from one codebase)
+- [ ] Compile-time asset embedding (`(include-bytes "path")`, `(include-str "path")`) and tracked build inputs in the cache key
+
+### WASM Target & Browser Build Pipeline
+
+- [ ] First-class `--target wasm32-unknown-unknown` across `check`, `emit`, `build`, and `test` (plus `rustc` target/feature detection)
+- [ ] `lust build --web` pipeline emitting a self-contained browser bundle (`.wasm`, `wasm-bindgen` JS glue, optional `wasm-opt` pass, `index.html`, and `.lustmap.json`)
+- [ ] `lust serve` local dev server with correct `application/wasm` MIME types, COOP/COEP headers, file watching, and live browser reload
+- [ ] WASM-safe stdlib audit (explicit browser adapters for `time`/`mono-time-ms` via `performance.now()`, `println`/`eprintln` via `console.log`/`console.error`, `env-var`/`fs` honestly gated or backed by `fetch` / `localStorage`)
+- [ ] Browser panic hook wiring WASM stack traces through `lust map-trace` back to `.lust` files and macro stacks
+
+### Rust/WebGPU FFI & Data Layout
+
+- [ ] Expanded `defextern`: opaque external handle types, methods & associated functions, generic extern functions, extern trait impls, and `extern "C"` / JS callback bridges (`wasm-bindgen` exports & imports)
+- [ ] Memory-layout attributes for GPU buffers: `#[repr(C)]` / `#[repr(transparent)]` structs and opt-in `bytemuck` (`Pod`/`Zeroable`) derive propagation with frontend validation
+- [ ] Fixed-size arrays (`(array T N)` -> `[T; N]`) and contiguous byte/typed slices (`(slice-bytes ...)` / `&[u8]`) for zero-copy vertex, index, and uniform buffer uploads
+- [ ] Async/await & browser futures (required by WebGPU's `request_adapter` / `request_device` and asset `fetch`, lowered cleanly to Rust futures + `wasm-bindgen-futures::spawn_local`)
+- [ ] Safe callback lifetime/closure handles (`Arc`/arena/slab indices or `'static move` closures) for `requestAnimationFrame` and DOM/input event listeners
+
+### Game Runtime, Math & WGSL Shader Story
+
+- [ ] `f32`/`f64` math stdlib (`sin`, `cos`, `tan`, `atan2`, `sqrt`, `pow`, `exp`, `log`, `floor`, `ceil`, `round`, `min`, `max`, `clamp`, `abs`, `lerp`, `PI`, `TAU`) plus zero-alloc `vec2`/`vec3`/`vec4`/`mat4`/`quat` math library
+- [ ] WebGPU graphics library (`lust/wgpu`): device/surface/swapchain init, render & compute pipelines, bind groups, textures/samplers, vertex/index/uniform/storage buffers, and WebGL2 fallback configuration
+- [ ] Typed WGSL shader workflow: external `.wgsl` files validated at build time via `naga` (surfacing shader errors as structured `LST....` diagnostics with spans), plus an optional homoiconic Lisp-to-WGSL DSL macro library built on `defproc`/`defsyntax`
+- [ ] Browser game loop & platform library (`lust/game`): `requestAnimationFrame` fixed-timestep simulation loop, keyboard/mouse/pointer/touch/gamepad input state, window resize & DPR scaling, Web Audio API sound/music playback, and async `fetch` texture/mesh/audio loading
+- [ ] Deterministic arena / slab / generational-handle ECS helper library (explicit allocation, cache-friendly SoA/Vec storage, zero GC pauses)
+
+### Verification & Reference Dogfood Game
+
+- [ ] Headless WebGPU / software-adapter integration tests (CI shader validation via `naga` + `wasm32-unknown-unknown` build verification in `./verify` / GitHub Actions)
+- [ ] Frame-time & allocation profiler hooks (browser `performance.mark` / structured JSON frame telemetry matching Lust's machine-first ethos)
+- [ ] Real runnable `examples/webgpu_game/` browser demo written in `.lust` (fixed-timestep loop, input, textures/sprites or 3D mesh, custom WGSL shader, audio, built via `lust build --web` and played via `lust serve`)

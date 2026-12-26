@@ -246,6 +246,6 @@ python3 bench/run.py --check
 
 ## Roadmap
 
-All **`v0.2.x`–`v1.0.0`** milestones, **100% of `v2.0` Scheme Nice-to-Haves**, and **100% of `v2.0` Tooling & Ecosystem** items are implemented on `master`. Remaining **`v2.0` Language & Compiler Architecture** work covers separate/incremental compilation databases, ownership inference hints, effect/capability annotations, generic traits/supertraits/trait objects, broader bidirectional inference, a package registry + `lust.lock`, and native `async`/structured concurrency.
+All **`v0.2.x`–`v1.0.0`** milestones, **100% of `v2.0` Scheme Nice-to-Haves**, and **100% of `v2.0` Tooling & Ecosystem** items are implemented on `master`. Remaining **`v2.0` Language & Compiler Architecture** work covers separate/incremental compilation databases, ownership inference hints, effect/capability annotations, generic traits/supertraits/trait objects, broader bidirectional inference, a package registry + `lust.lock`, and native `async`/structured concurrency. **`v3.0`** targets **browser WebGPU games** in `.lust` via Cargo-backed `[crates]` libraries, `wasm32-unknown-unknown` + `lust build --web` / `lust serve`, `#[repr(C)]` / `(array T N)` / opaque-handle FFI, `f32` math + `naga`-validated WGSL shaders, and a reference `examples/webgpu_game/` demo.
 
 See `ROADMAP.md` for the full checklist and `SPEC.md` for the frozen `v1.0.0` contract plus implemented `v2.0` extensions.
