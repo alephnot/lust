@@ -24,8 +24,12 @@ Primitive types:
 - signed integers `i8`, `i16`, `i32`, `i64`, `i128`, `isize`
 - unsigned integers `u8`, `u16`, `u32`, `u64`, `u128`, `usize`
 - floats `f32`, `f64`
+- `char` (Unicode scalar value, mirroring Rust's `char`)
 - `str` (borrowed string slice; lifetimes are implicit in v0 and enforced by rustc)
 - `string` (owned Rust `String`)
+- `never` (the bottom type of diverging expressions — `panic`, `exit`, `break`; annotating a diverging helper's return as `never` lets it compose into any expected type)
+- `reader` (move-only buffered input stream; see streaming I/O)
+- `writer` (move-only buffered output stream; see streaming I/O)
 
 Constructors:
 
@@ -34,6 +38,9 @@ Constructors:
 - `(hashset T)` — owned hash set (`std::collections::HashSet`)
 - `(rc T)` — shared immutable ownership (`std::rc::Rc`)
 - `(rc-mut T)` — shared interior-mutable ownership (`Rc<RefCell<T>>`)
+- `(arc T)` — thread-safe shared immutable ownership (`std::sync::Arc`); see threads
+- `(arc-mut T)` — thread-safe shared mutable ownership (`Arc<Mutex<T>>`); see threads
+- `(thread T)` — a thread join handle (`std::thread::JoinHandle`); see threads
 - `(ref T)` — shared reference
 - `(mutref T)` — mutable reference
 - `(Name T ...)` — an instantiated generic struct or enum type
@@ -242,13 +249,13 @@ Direct struct/enum recursion without indirection is rejected with `LST2018` beca
 
 ## Modules
 
-A program can span multiple files in one directory. A file brings a sibling module into scope with a declaration at the top level:
+A program can span multiple files in one directory tree. A file brings a sibling module into scope with a declaration at the top level:
 
 ```lisp
 (mod geometry)
 ```
 
-`(mod geometry)` loads `geometry.lust` from the same directory, relative to the file containing the declaration. Loading is transitive and circular imports are tolerated: modules are loaded once each and definitions are checked against the whole graph.
+`(mod geometry)` loads `geometry.lust` relative to the file containing the declaration; subdirectory paths load deeper files — `(mod math/vec2)` loads `math/vec2.lust`. Explicit `.lust` extensions and invalid segments (`.`, `..`, leading or trailing slashes) are rejected. Loading is transitive and circular imports are tolerated: modules are loaded once each and definitions are checked against the whole graph.
 
 Namespacing and visibility:
 
@@ -290,6 +297,30 @@ Current module limitations:
 - Macros cross module boundaries when marked `pub`: after `(mod helper)`, invocations of `(helper/macro-name ...)` expand using helper's definition. Visibility mirrors functions exactly — private macros expand only within their defining file. Registration is project-wide and completes before any expansion, so circular imports cannot make macro visibility order-dependent. Two honesty notes: macro names themselves never contain `/` (the slash is the qualifier), and templates are copied to the use site — references to module-local functions or other macros travel correctly only when written self-qualified (`helper/helper-fn` inside helper's own templates), since the template resolves in the importing file's context.
 - `expand` shows the expansion of the entry file only.
 
+## Projects: `lust.toml` and path dependencies
+
+Single files need no manifest — every command accepts a `.lust` path directly. Larger programs optionally declare a `lust.toml` at the project root, and commands then accept the project directory or the manifest path itself in place of a source file:
+
+```toml
+[package]
+name = "my-app"
+version = "0.1.0"
+entry = "src/main.lust"
+
+[build]
+edition = "2024"
+release = false
+
+[dependencies]
+util = { path = "../util" }
+```
+
+- `[package]` — `name` (the output binary is `target/lust/<name>`), `version`, and `entry`, the program's root source file. Without an `entry` key the resolution order is `src/main.lust`, `main.lust`, `src/lib.lust`, `lib.lust`.
+- `[build]` — `edition` (default `"2024"`, the Rust edition of the generated crate), `release` (optimized build), and `rustc_version`, a substring pin checked against the active toolchain so version-sensitive programs fail loudly (`LST6021`) rather than miscompiling.
+- `[dependencies]` — local Lust packages by path. `(mod util)` inside the dependent resolves the dependency's own manifest entry as a module, and its subdirectory modules are reachable as `(mod util/internal)`. Dependency modules share the whole-program single-crate compilation — there is no separate compilation boundary, so the dependency graph is source composition, not linking.
+
+The parser is deliberately minimal (no external TOML dependency): sections, string/integer/boolean keys, and inline tables — enough for the shape above, and nothing more.
+
 ## Expression forms
 
 - `(do expr ...)` — sequence; value of final expression
@@ -303,7 +334,7 @@ Current module limitations:
 - `(try result-expr)` — unwrap the Ok value or return the Err early from the enclosing `Result`-returning function; see Result and error handling
 - `break`, `continue`, `pass`
 - `(vector T element ...)`
-- `(len vector-or-string)`
+- `(len vector-or-string)` — also extends to hash maps and hash sets as the entry count
 - `(at vector index)` — copy element types only when read as a value; usable as a mutable assignment place for any element type
 - `(at-ref vector index)` — shared reference to an element
 - `(push! mutable-vector-place value)`
@@ -322,7 +353,13 @@ Current module limitations:
 - `(ref expr)`, `(mutref expr)`, `(deref expr)`, `(clone expr)`
 - `(as numeric-expr numeric-type)`
 - `(fmt "template with {} holes" arg ...)`
-- `(print expr)`, `(println expr)`
+- `(print expr)`, `(println expr)` — stdout; `(eprint expr)`, `(eprintln expr)` — stderr
+- `(rc value)`, `(rc-mut value)`, `(arc value)`, `(arc-mut value)` — shared-ownership construction; see shared ownership and threads
+- `(with-ref cell f)`, `(with-mut cell f)`, `(rc-set! cell value)` — scoped rc-mut access
+- `(with-lock cell f)`, `(arc-set! cell value)` — scoped mutex access
+- `(thread-spawn f)`, `(thread-join handle)` — thread lifecycle; see threads
+- `(open-reader path)`, `(open-writer path)`, `(open-appender path)`, `(stdin-reader)` — stream construction
+- `(read-line! rdr)`, `(read-rest! rdr)`, `(write-string! wtr s)`, `(write-line! wtr s)`, `(flush! wtr)` — streaming mutations; see streaming I/O
 - `(assert bool-expr)`, `(panic display-expr)`
 - arithmetic `+ - * / %`
 - comparison `= != < <= > >=`
@@ -860,8 +897,9 @@ Code families:
 | `LST3xxx` | expression/type semantics, including match correctness |
 | `LST4xxx` | macro definition/expansion |
 | `LST5xxx` | rustc backend diagnostics (`5001` error, `5501` warning, `5801` note) |
-| `LST6xxx` | canonical formatting |
+| `LST6xxx` | modules, projects, and canonical formatting |
 | `LST7xxx` | repair orchestration |
+| `LST8xxx` | patch transactions |
 
 The schema is versioned, but v0 is experimental; additions are more likely than removals, and consumers should ignore unknown fields.
 

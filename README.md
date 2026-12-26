@@ -6,7 +6,7 @@
   <a href="Cargo.toml"><img alt="Version" src="https://img.shields.io/badge/version-v0.1.0-f97316?style=flat-square"></a>
   <img alt="Status" src="https://img.shields.io/badge/status-experimental%20v0-38bdf8?style=flat-square">
   <img alt="Backend" src="https://img.shields.io/badge/backend-rustc%20(native)-1e293b?style=flat-square">
-  <img alt="Tests" src="https://img.shields.io/badge/tests-123%20unit%20%2B%20173%20e2e-22c55e?style=flat-square">
+  <img alt="Tests" src="https://img.shields.io/badge/tests-123%20unit%20%2B%20200%20e2e-22c55e?style=flat-square">
 </p>
 
 <p align="center">
@@ -42,18 +42,19 @@ The examples in `examples/` compile and run. Implemented language features inclu
 - a shared prelude `Result` type with compiler-builtin `try` propagation — the analogue of Rust's `?` — so recoverable errors move through types instead of panic-driven control flow
 - multi-file modules: `(mod geometry)` imports sibling files, `pub` controls visibility, qualified references like `geometry/distance-from-origin`, circular imports tolerated, per-file diagnostic attribution
 - trait bounds on function type parameters: `(defn same ((T PartialEq)) ...)`, with structural capability propagation and instantiation-site validation
-- user-defined traits with static dispatch: `(deftrait Measurable (area ((value (ref Self))) f64))`, per-type impls, generic functions bounded by user traits, and transactional cross-file method rename
+- user-defined traits with static dispatch: `(deftrait Measurable (area ((value (ref Self))) f64))`, per-type impls, generic functions bounded by user traits, default methods inherited or overridden per impl, and transactional cross-file method rename
 - ergonomic coercions at mechanical boundaries: any integer type indexes vectors (widening to usize), `str` allocates into owned `string` positions, and explicit references to owned strings borrow freely into `str` — so user inspection functions accept both literals and `(ref owned)` without consuming; borrow-through returns use conservative implicit lifetimes, and `examples/sx.lust` uses `str` at its text/operator inspection boundaries
 - reference transparency at operator boundaries: arithmetic and comparisons peel one reference layer per side, and mutable references coerce into shared-reference expectations — match-through-reference bindings compute directly without `deref` ceremony
 - `(range lo hi)` numeric iteration — half-open Rust ranges in `for` loops, so counting loops need no manual counter-increment ceremony and `(range 0 (len xs))` loop variables index vectors directly
 - standard-library surface for real programs: string manipulation (`lines`, `split`, `split-whitespace`, `join`, `trim`, `replace`, `contains`, `starts-with`, `ends-with`, `uppercase`, `lowercase`, `parse-int`, `int-parses?`) that never consumes its operands, character access (`char` literals, `chars`, `digit?`/`alphabetic?`/`whitespace?` classification, `push!` into strings) with the byte/character distinction kept explicit, file and process I/O (`read-file`, `write-file`, `file-exists?`, `args`, `exit`) with `Result`-returning failure semantics, and `swap!` for reordering non-copy vector elements — validated by `examples/wordfreq.lust` and `examples/sx.lust`, an s-expression parser and evaluator whose char-accurate lexer handles string literals with spaces and escapes and whose parse/evaluate pipeline propagates errors with `try`
-- closures: `(fn ((x i64)) (+ x 1))` literals with lexical captures, `(fn (T ...) R)` types in parameter/return position, optional `(fn move ...)` capture and `-> Type` return annotations that seed constructor inference, and user-definable higher-order generics like `map` and `fold`
+- closures: `(fn ((x i64)) (+ x 1))` literals with lexical captures, `(fn (T ...) R)` types in parameter/return position, optional `(fn move ...)` capture and `-> Type` return annotations that seed constructor inference, user-definable higher-order generics like `map` and `fold`, and storage of function-typed `defn` parameters through automatic `+ 'static` inference — forwarding functions inherit the bound across modules while non-storing parameters keep borrow-friendly bare `impl Fn`
 - pairwise iteration: `(zip a b)` and `(enumerate v)` consume vectors into prelude `(Pair A B)` elements that move rather than clone — eliminating the clone-through-ref gymnastics parallel index iteration forced
 - process execution: `(run-program program args [stdin])` captures status/stdout/stderr into the prelude `ProcessOutput` struct (with optional piped stdin) — nonzero exit is data, spawn failure is Err — and `examples/harness.lust` dogfoods it as a meta-circular test harness written in Lust that tests Lust programs
 - text slicing: `(slice s lo [hi])` extracts character-indexed substrings as borrowing `str` — never splitting multi-byte characters — with `(char-len s)` as the coherent length unit
 - substring search: `(index-of haystack needle)` returns `(Maybe usize)` character indices coherent with slice — find-then-slice composes — with `(Maybe T)` joining the prelude types and Maybe combinators (`map-some`, `and-then`, `or-else`, `unwrap-or`, `unwrap-or-else`)
-- Result combinators: `map-ok`, `map-error`, `and-then`, `or-else`, `unwrap-or`, `unwrap-or-else` — compiler forms that decompose operand types structurally, so transformation chains never hit the mirror-match inference wall
+- Result combinators: `map-ok`, `map-error`, `and-then`, `or-else`, `unwrap-or`, `unwrap-or-else` — compiler forms that decompose operand types structurally, so transformation chains never hit the mirror-match inference wall — plus `ok`/`ok-or` bridges between `Result` and `Maybe` and `try` propagation on `(Maybe T)`, so the two optional types compose instead of parallel-matching everywhere
 - shared ownership: `(rc value)` moves values into immutable refcounted sharing — clone is a bump, recursion through rc indirection makes linked structures finite-sized, match/field access read transparently — and `examples/interp.lust` runs its lexical environments as persistent rc chains where capture is O(1)
+- mutable shared ownership: `(rc-mut T)` is single-threaded `Rc<RefCell<T>>` interior mutability — `(with-ref cell f)` / `(with-mut cell f)` scope the borrows inside callbacks so no guard types or lifetimes leak into the language, `(rc-set! cell value)` evaluates the replacement before borrowing so self-referential updates never trip the `RefCell`, and conflicting borrows panic dynamically exactly like Rust
 - streaming I/O: `reader`/`writer` are move-only buffered stream handles — `open-reader`/`open-writer`/`open-appender`/`stdin-reader` compose files and pipes in one type, `read-line!`/`write-line!`/`flush!` mutate in the `push!` place discipline with honest nested `Result`s, invalid UTF-8 is an `Err` rather than a panic, and handles are `Send` so worker threads can own them
 - threads: `(arc T)` / `(arc-mut T)` / `(thread T)` mirror `Arc`/`Mutex`/`JoinHandle` exactly — `thread-spawn` runs a `move` closure, `thread-join` consumes the handle for `(Result T string)` with panic payloads extracted, `with-lock` scopes the guard inside a callback, poisoned mutexes panic rather than reading inconsistent state, and rustc remains the `Send` authority so capturing single-threaded `rc` cells in a thread is the compiler error it should be
 - hash maps and sets: `(hashmap K V)` / `(hashset T)` with move-in insertion, copy-or-borrow lookups (`map-get` / `map-get-ref` / `map-get-mut` into the prelude `Maybe`), zero-cost `str` lookup keys against `string`-keyed tables, and ownership-shaped iteration yielding `(Pair K V)` — user structs/enums derive `Eq`/`Hash` exactly when their contents admit them, so user types work as keys, and `examples/wordfreq.lust` counts with the insert-or-increment loop instead of sort-then-scan gymnastics
@@ -163,7 +164,7 @@ The benchmark suite in `bench/` (`python3 bench/run.py`, results in `bench/resul
 | 100 | ~39 ms | ~34 ms | ~5–6 ms |
 | 500 | ~110 ms | ~74 ms | ~26–36 ms |
 
-rustc dominates end-to-end latency as expected; the frontend adds single-digit-millisecond overhead for typical agent-sized files.
+rustc dominates end-to-end latency as expected; the frontend adds single-digit-millisecond overhead for typical agent-sized files. Repeat checks hit a content-hash cache keyed on the program, flags, and `rustc --version` — warm no-change checks skip the rustc invocation entirely (measured ~7.9× on 500-function programs), so agent edit-check loops mostly measure the frontend alone.
 
 ## Advantages
 
@@ -183,8 +184,8 @@ rustc dominates end-to-end latency as expected; the frontend adds single-digit-m
 - Rust ownership errors are inherently difficult to map back through macros and generated Rust perfectly
 - explicit annotations are safer for agents but more verbose than inference-first Lisp designs
 - template macros are currently unhygienic and cannot run arbitrary compile-time code
-- modules are single-directory, whole-program compilations; no nested module trees, separate compilation, or package manager yet
-- user traits are non-generic with concrete-type impls only (no supertraits, associated types, or trait objects); no user-visible lifetime syntax; defn parameters of function type cannot escape into storage; generic inference is deliberately local
+- modules are whole-program compilations with local path dependencies (`lust.toml`); no separate compilation or published-package registry yet
+- user traits are non-generic with concrete-type impls only (no supertraits, associated types, or trait objects); no user-visible lifetime syntax; generic inference is deliberately local
 - reading with `at` requires copyable element types; non-copy reads use `at-ref` plus explicit `clone`
 - the formatter preserves comments in every position, with generic-layout degradation for comments between special-form header items
 - macro expansion is unhygienic; provenance is single-slot (one expansion context per node) rather than a full chain
@@ -200,6 +201,9 @@ rustc dominates end-to-end latency as expected; the frontend adds single-digit-m
 - `src/inspect.rs` — resolved symbol/reference graph
 - `src/format.rs` — canonical formatter
 - `src/guide.rs` — embedded machine-readable language guide
+- `src/project.rs`, `src/manifest.rs` — module-graph loading and `lust.toml` project/dependency resolution
+- `src/patch.rs` — transactional patch engine (byte-exact spans, definition operations, graph-aware rename)
+- `src/mcp_server.rs` — MCP stdio server exposing every compiler surface as tools
 - `src/main.rs`, `src/cli/` — `lust` CLI dispatch, command handlers, driver orchestration, and envelopes
 - `tests/end_to_end.rs` — end-to-end compiler/repair tests
 - `examples/` — runnable language examples

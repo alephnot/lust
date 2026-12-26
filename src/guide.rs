@@ -37,17 +37,19 @@ pub fn guide_json() -> Value {
         },
         "grammar": {
             "program": "topLevelForm*",
-            "topLevelForm": "mod | defstruct | defenum | defn | defmacro",
+            "topLevelForm": "mod | defstruct | defenum | defn | defmacro | deftrait | impl",
             "defstruct": "(defstruct TypeName (field Type) ...) or (defstruct (TypeName T ...) (field Type) ...)",
             "defenum": "(defenum TypeName (Variant Type...) ...) or (defenum (TypeName T ...) (Variant Type...) ...)",
             "defn": "(defn name ((param Type) ...) ReturnType body ...) or (defn name (T ...) ((param Type) ...) ReturnType body ...)",
             "defmacro": "(defmacro name (param rest-param ...) (quasiquote template)) or multi-clause (defmacro name ((param ...) template) ((param rest ...) template) ...) — clauses discriminate by arity, first match wins, enabling recursive variadic macros with base cases. (defmacro pub name ...) exports the macro for module-qualified invocation from importing files; templates are copied to the use site, so module-local references inside templates should be written self-qualified",
             "mod": "(mod name) — loads name.lust beside this file; reference its pub definitions as name/item, including in type positions; pub macros are invocable as (name/macro args...) and expand at the use site",
+            "deftrait": "(deftrait pub? Name (method ((receiver (ref Self)) (param Type) ...) ReturnType body?...) ...) — omit body for required methods, supply it for default methods; see the traits block",
+            "impl": "(impl Name for Type (method ((receiver (ref Type)) ...) ReturnType body ...) ...) — required methods exactly once, default methods optionally overridden",
             "expression": "literal | variable | (operator operand ...)",
             "pattern": "binding | _ | (Variant pattern ...)"
         },
         "types": {
-            "primitives": ["unit", "bool", "i8", "i16", "i32", "i64", "i128", "isize", "u8", "u16", "u32", "u64", "u128", "usize", "f32", "f64"],
+            "primitives": ["unit", "bool", "char", "i8", "i16", "i32", "i64", "i128", "isize", "u8", "u16", "u32", "u64", "u128", "usize", "f32", "f64", "never"],
             "stringTypes": {
                 "str": "borrowed string slice; literals are static, lifetimes are implicit in v0 and enforced by rustc",
                 "string": "owned Rust String",
@@ -76,6 +78,9 @@ pub fn guide_json() -> Value {
             },
             "preludeTypes": {
                 "Result": "(defenum (Result T E) (Ok T) (Err E)) is injected into every program; visible bare in every module with one shared type identity, and cannot be redefined",
+                "Maybe": "(defenum (Maybe T) (None) (Some T)) backs index-of/map-get/env-var and try-on-Maybe; same injection and visibility rules as Result",
+                "Pair": "(defstruct (Pair A B) (first A) (second B)) — the zip/enumerate and hashmap-iteration element type",
+                "ProcessOutput": "(defstruct ProcessOutput (status i64) (stdout string) (stderr string)) — the run-program result payload",
                 "Ordering": "(defenum Ordering (Less) (Equal) (Greater)) backs cmp/sort-by!; same injection and visibility rules as Result"
             },
             "inference": "integer literals default to i64 and float literals to f64 only when no surrounding type constrains them; generic call type arguments are inferred locally from arguments and expected result context",
@@ -106,7 +111,7 @@ pub fn guide_json() -> Value {
         },
         "traits": {
             "define": "(deftrait Name (method ((receiver (ref Self)) (param Type) ...) ReturnType [body ...]) ...); omit body for required methods, supply body for default methods",
-            "implement": "(impl Name for Type (method ((receiver (ref Type)) ...) ReturnType body ...) ...); every method exactly once, signatures must match with Self substituted",
+            "implement": "(impl Name for Type (method ((receiver (ref Type)) ...) ReturnType body ...) ...); every required method exactly once, default methods may be omitted (inherited) or overridden, no extra methods; signatures must match with Self substituted",
             "receiver": "every method's first parameter must be exactly Self, (ref Self), or (mutref Self); dispatch is static on that receiver type",
             "invocation": "ordinary function-call syntax with explicit receivers: (area (ref shape)), (increment (mutref tally))",
             "bounds": "user trait names are valid type-parameter bounds, optionally module-qualified: ((T Measurable)) or ((T geometry/Measurable)); user trait bounds do not propagate structurally",
@@ -146,6 +151,9 @@ pub fn guide_json() -> Value {
             "fmt": "(fmt \"literal {} template\" arg ...) returns string",
             "print": "(print expr)",
             "println": "(println expr)",
+            "eprint": "(eprint expr) — stderr",
+            "eprintln": "(eprintln expr) — stderr",
+            "len": "(len collection) — vector/hashmap/hashset element count or string byte length (never characters — use char-len)",
             "assert": "(assert bool-expr)",
             "panic": "(panic display-expr)",
             "arithmetic": ["+", "-", "*", "/", "%"],
@@ -160,6 +168,7 @@ pub fn guide_json() -> Value {
                 "ops": ["(read-file path) -> (Result string string)", "(read-dir path) -> (Result (vec string) string), sorted entry names", "(write-file path contents) -> (Result unit string)", "(create-dir-all path) -> (Result unit string), recursive mkdir -p succeeding when present", "(remove-file path) -> (Result unit string), files/symlinks only", "(file-exists? path) -> bool", "(is-dir? path)/(is-file? path) -> bool, kind predicates", "(args) -> (vec string), program name at index 0", "(exit integer-code)"],
                 "paths": "(path-join base name) -> string; (path-parent/(path-file-name/(path-stem/(path-extension path) -> (Maybe string) — textual std::path mirroring, None at root/dotfile/non-Unicode edges; never touches the filesystem",
                 "envTime": "(env-var name) -> (Maybe string), owned, None absent or non-Unicode — no mutation form by design (env::set_var is unsafe in Rust 2024); (unix-time-ms) -> i64 wall clock; (mono-time-ms) -> i64 monotonic, meaningful only as differences; (sleep-ms n) clamps negative to zero — remaining-time arithmetic semantics",
+                "streaming": "(open-reader path)/(open-writer path)/(open-appender path) -> (Result reader/writer string); (stdin-reader) -> reader; (read-line! r) -> (Result (Maybe string) string), (read-rest! r) -> (Result string string), (write-string! w s)/(write-line! w s)/(flush! w) -> (Result unit string) — see types.streamingIo for the full contract",
                 "contract": "I/O failure is an Err value whose owned string carries the operation, path, and OS error; file-exists? is a predicate, not a race-free substitute for handling the Result",
                 "forwarding": "lust run file.lust -- arg ... forwards trailing arguments to the program"
             }
@@ -230,7 +239,7 @@ pub fn guide_json() -> Value {
         "examples": {
             "hello": "(defn main () unit\n  (println \"hello\"))",
             "fibonacci": "(defn fib ((n i64)) i64\n  (if (< n 2)\n    n\n    (+ (fib (- n 1)) (fib (- n 2)))))",
-            "enumMatch": "(defenum Maybe\n  (None)\n  (Some i64))\n\n(defn unwrap-or ((value Maybe) (default i64)) i64\n  (match value\n    ((Some x) x)\n    ((None) default)))",
+            "enumMatch": "(defenum Color\n  (Red)\n  (Rgb i64 i64 i64))\n\n(defn red-channel ((c Color)) i64\n  (match c\n    ((Red) 255)\n    ((Rgb r g b) r)))",
             "generics": "(defenum (Maybe T)\n  (None)\n  (Some T))\n\n(defn unwrap-or (T) ((value (Maybe T)) (default T)) T\n  (match value\n    ((Some x) x)\n    ((None) default)))",
             "result": "(defn read-count ((path string)) (Result i64 string)\n  (let ((text string (try (read-file path))))\n    (make (Result i64 string) (Ok (try (parse-int (trim text)))))))",
             "traitBounds": "(defn first-or ((T Copy)) ((xs (vec T)) (fallback T)) T\n  (if (> (len xs) 0)\n    (at xs 0)\n    fallback))",
