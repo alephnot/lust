@@ -2969,6 +2969,7 @@ impl Checker {
         );
         force_type(&mut value, &target_type);
         default_inference(&mut value);
+        box_coerce(&mut value, env, &mut self.diagnostics);
         TypedExpr {
             kind: TypedExprKind::Assign {
                 target: Box::new(target),
@@ -4054,6 +4055,7 @@ impl Checker {
         );
         force_type(&mut value, &element_type);
         default_inference(&mut value);
+        box_coerce(&mut value, env, &mut self.diagnostics);
         TypedExpr {
             kind: TypedExprKind::Push {
                 vector: Box::new(vector),
@@ -5179,8 +5181,8 @@ impl Checker {
     /// Check a standard-library builtin form. All string operations accept
     /// str, string, or a reference of either — emission is method-call
     /// style, which auto-borrows in Rust, so receivers are never consumed.
-    /// Results are always owned because the language has no lifetimes to
-    /// express borrowing results.
+    /// Text-constructing results are owned; the v0 stdlib does not expose
+    /// substring-style borrowing results.
     fn check_builtin(
         &mut self,
         expression: &Expr,
@@ -7077,7 +7079,14 @@ fn unify_or_report(
     span: Span,
     context: &str,
 ) -> bool {
-    if unify(actual, expected).is_some() {
+    if matches!(actual, Type::Error) || matches!(expected, Type::Error) {
+        return true;
+    }
+    // Unification is a join, but these call sites are directional coercion
+    // boundaries. The join must land exactly on the expected type; otherwise
+    // the symmetric rule would incorrectly accept the reverse direction of a
+    // one-way coercion (for example owned string where str is expected).
+    if unify(actual, expected).is_some_and(|joined| joined == *expected) {
         true
     } else {
         diagnostics.push(
@@ -7173,6 +7182,22 @@ fn force_type(expression: &mut TypedExpr, target: &Type) {
         || matches!(expression.ty, Type::InferFloat) && target.is_float()
     {
         expression.ty = target.clone();
+    }
+    // References to strings borrow into string-slice positions at every
+    // type-driven boundary. This direction is free; the source borrow stays
+    // explicit at the call site because the owned string itself does not
+    // coerce. str-to-string below remains the allocating opposite direction.
+    if matches!(target, Type::Str)
+        && (crate::types::reference_to_string(&expression.ty)
+            || crate::types::reference_to_str(&expression.ty))
+    {
+        let span = expression.span;
+        let inner = std::mem::replace(expression, TypedExpr::error(span));
+        expression.kind = TypedExprKind::StrBorrowCoerce {
+            expr: Box::new(inner),
+        };
+        expression.ty = Type::Str;
+        return;
     }
     // Borrowed strings coerce into owned positions at every type-driven
     // boundary; force_type is the funnel those boundaries already use.
@@ -7334,7 +7359,7 @@ fn default_inference(expression: &mut TypedExpr) {
         TypedExprKind::IndexCoerce { expr } => {
             default_inference(expr);
         }
-        TypedExprKind::StringCoerce { expr } => {
+        TypedExprKind::StringCoerce { expr } | TypedExprKind::StrBorrowCoerce { expr } => {
             default_inference(expr);
         }
         TypedExprKind::Push { vector, value } => {
@@ -7700,6 +7725,36 @@ mod tests {
         );
         assert!(output.diagnostics.is_empty(), "{:?}", output.diagnostics);
     }
+    #[test]
+    fn borrowed_str_coercion_is_directional() {
+        let accepted = check(
+            "(defn use-text ((s str)) usize (len s))
+             (defn main () unit
+               (let ((owned string (string \"abc\")))
+                 (println (use-text (ref owned)))))",
+        );
+        assert!(
+            accepted.diagnostics.is_empty(),
+            "{:?}",
+            accepted.diagnostics
+        );
+
+        let rejected = check(
+            "(defn use-text ((s str)) usize (len s))
+             (defn main () unit
+               (let ((owned string (string \"abc\")))
+                 (println (use-text owned))))",
+        );
+        assert!(
+            rejected
+                .diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.code == "LST3004"),
+            "{:?}",
+            rejected.diagnostics
+        );
+    }
+
     #[test]
     fn checks_generic_types_functions_and_nested_patterns() {
         let output = check(

@@ -665,7 +665,7 @@ fn inspect_expr(
         TypedExprKind::IndexCoerce { expr } => {
             inspect_expr(expr, owner, file, scopes, inspection);
         }
-        TypedExprKind::StringCoerce { expr } => {
+        TypedExprKind::StringCoerce { expr } | TypedExprKind::StrBorrowCoerce { expr } => {
             inspect_expr(expr, owner, file, scopes, inspection);
         }
         TypedExprKind::Make { fields, .. } => {

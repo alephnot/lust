@@ -49,9 +49,9 @@ pub fn guide_json() -> Value {
         "types": {
             "primitives": ["unit", "bool", "i8", "i16", "i32", "i64", "i128", "isize", "u8", "u16", "u32", "u64", "u128", "usize", "f32", "f64"],
             "stringTypes": {
-                "str": "borrowed static string slice in v0",
+                "str": "borrowed string slice; literals are static, lifetimes are implicit in v0 and enforced by rustc",
                 "string": "owned Rust String",
-                "coercion": "str coerces into string positions automatically (function arguments, let annotations, vector elements, if/match branch joins) with a mechanical allocation; one-way only — string never coerces to str"
+                "coercion": "str coerces into string positions automatically with a mechanical allocation; references ending at string coerce freely into str, but owned string never coerces or moves implicitly — write (ref owned). References around str also peel mechanically. Function returns of str use conservative implicit lifetime tying; named-type str fields are static-only storage in v0"
             },
             "constructors": {
                 "(vec T)": "owned Vec<T>",
@@ -63,7 +63,7 @@ pub fn guide_json() -> Value {
                 "Result": "(defenum (Result T E) (Ok T) (Err E)) is injected into every program; visible bare in every module with one shared type identity, and cannot be redefined"
             },
             "inference": "integer literals default to i64 and float literals to f64 only when no surrounding type constrains them; generic call type arguments are inferred locally from arguments and expected result context",
-            "functions": "(fn (T ...) R) is a closure type, valid in every position. defn parameters/returns emit impl Fn (borrow-friendly); storage positions (struct/enum fields, vector elements) and closure parameters/returns are boxed Box<dyn Fn> with automatic coercion. Stored closures must have 'static captures — write (fn move ...). defn parameters of function type cannot enter storage because they are not 'static"
+            "functions": "(fn (T ...) R) is a closure type, valid in every position. defn parameters/returns emit impl Fn (borrow-friendly); storage positions (struct/enum fields, vector elements) and closure parameters/returns are boxed Box<dyn Fn> with automatic coercion. Borrowing closure signatures use conservative higher-ranked lifetimes internally. Stored closures must have 'static captures — write (fn move ...). defn parameters of function type cannot enter storage because they are not 'static. A closure cannot return a borrow captured from its environment in v0 — only one tied to its own call inputs, or a static literal"
         },
         "generics": {
             "typeDefinition": "(defstruct (Pair2 A B) (first A) (second B)); enum syntax is analogous",
@@ -83,7 +83,7 @@ pub fn guide_json() -> Value {
                 "userTraits": "user-defined traits (see the traits block) are valid bounds; they do not propagate structurally through vec or user types"
             },
             "limitations": [
-                "user traits are non-generic and impls target concrete named types only; no higher-ranked types, associated types, variance controls, or type constructor parameters",
+                "user traits are non-generic and impls target concrete named types only; no higher-kinded type parameters, associated types, variance controls, or user-written lifetime bounds",
                 "struct/enum type parameters must be used by a field/variant; function type parameters must occur in the signature",
                 "operations on type parameters require the declared bounds listed in traitBounds"
             ]
@@ -135,7 +135,7 @@ pub fn guide_json() -> Value {
             "numeric": ["sqrt"],
             "strings": {
                 "ops": ["(lines s)", "(split s sep)", "(split-whitespace s)", "(join parts sep)", "(trim s)", "(replace s from to)", "(contains s sub)", "(starts-with s prefix)", "(ends-with s suffix)", "(uppercase s)", "(lowercase s)", "(parse-int s) -> (Result i64 string)", "(int-parses? s)", "(chars s)", "(digit? c)", "(alphabetic? c)", "(whitespace? c)", "char literals: 'a' with escapes \\n \\t \\r \\0 \\\\ \\'", "(push! string-place c) appends a char, mirroring String::push"],
-                "contract": "operands accept str, string, or references of either and are never consumed; results are always owned because the language has no lifetimes to express borrowing"
+                "contract": "operands accept str, string, or references of either and are never consumed; results that construct text are owned, while user functions can inspect through str without consuming"
             },
             "io": {
                 "ops": ["(read-file path) -> (Result string string)", "(write-file path contents) -> (Result unit string)", "(file-exists? path) -> bool", "(args) -> (vec string), program name at index 0", "(exit integer-code)"],
@@ -159,7 +159,7 @@ pub fn guide_json() -> Value {
         "ownership": {
             "model": "Rust ownership, moves, borrowing, lifetimes, and drops are enforced by rustc on generated Rust",
             "visibleCosts": "clone is explicit; vector at requires copy data; use (clone (at-ref xs i)) for intentional copies",
-            "currentLimitation": "Lust does not yet implement ownership inference or lifetime annotations; named structs/enums cannot directly declare reference fields in v0, and direct infinitely sized type recursion is rejected"
+            "currentLimitation": "Lust does not yet implement ownership inference or explicit lifetime annotations; named structs/enums cannot directly declare reference fields in v0, named-type str fields are static-only, and direct infinitely sized type recursion is rejected"
         },
         "patching": {
             "document": {

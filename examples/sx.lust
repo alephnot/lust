@@ -6,7 +6,8 @@
 ;; can never see that "hello world" is one token — which is exactly the
 ;; pressure that shaped the char primitives. Lexing, parsing, evaluation,
 ;; and file input all return the shared Result type; try propagates errors
-;; without panic-driven control flow.
+;; without panic-driven control flow. Text inspection APIs take str, so owned
+;; input and literals borrow through one function shape without copying.
 (defenum Tok
   (Open)
   (Close)
@@ -39,7 +40,7 @@
 
 ;; char-accurate lexing: whitespace separates, parens are singleton tokens,
 ;; double quotes enter string mode where everything accumulates literally
-(defn lex ((text (ref string))) (Result (vec Tok) string)
+(defn lex ((text str)) (Result (vec Tok) string)
   (let
     ((mut tokens (vec Tok) (vector Tok)) (mut current string (string ""))
       (mut in-string bool false) (mut in-atom bool false) (mut escaped bool false))
@@ -125,7 +126,7 @@
           (_ (err (string "list head is not an operator"))))))))
 
 ;; arithmetic folds over the argument children
-(defn eval-apply ((op (ref string)) (children (ref (vec Sx)))) (Result Value string)
+(defn eval-apply ((op str) (children (ref (vec Sx)))) (Result Value string)
   (cond
     ((= op "+")
       (ok (make Value (Int (try (fold-values children 0 (fn ((a i64) (b i64)) (+ a b))))))))
@@ -186,7 +187,7 @@
     ((Text s) (println s))))
 
 ;; parse and evaluate every expression in the file as one token stream
-(defn eval-text ((text (ref string))) (Result unit string)
+(defn eval-text ((text str)) (Result unit string)
   (let ((mut parser Parser (make Parser (tokens (try (lex text))) (pos 0))))
     (while (< (field parser pos) (as (len (field parser tokens)) i64))
       (let ((sx Sx (try (parse-sx (mutref parser)))))
@@ -199,7 +200,7 @@
     (println message)
     (exit 1)))
 
-(defn eval-or-report ((text (ref string))) unit
+(defn eval-or-report ((text str)) unit
   (match (eval-text text)
     ((Ok _) pass)
     ((Err message) (report-error message))))

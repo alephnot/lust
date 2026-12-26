@@ -24,7 +24,7 @@ Primitive types:
 - signed integers `i8`, `i16`, `i32`, `i64`, `i128`, `isize`
 - unsigned integers `u8`, `u16`, `u32`, `u64`, `u128`, `usize`
 - floats `f32`, `f64`
-- `str` (currently a borrowed static string slice)
+- `str` (borrowed string slice; lifetimes are implicit in v0 and enforced by rustc)
 - `string` (owned Rust `String`)
 
 Constructors:
@@ -39,7 +39,11 @@ Function parameters, return types, struct fields, and let bindings are explicitl
 
 There are no implicit numeric conversions, with one boundary exception: vector indices of any integer type widen to `usize` mechanically, so indexed loops over `i64` counters need no per-index ceremony. Use `(as expr type)` for numeric casts everywhere else.
 
-Borrowed strings coerce into owned positions: where a value of type `string` is expected, a `str` value converts with a mechanical `.to_string()` allocation. This applies at every type-driven boundary — function arguments, let annotations, vector elements, and the join of `if`/`match` branches — so string literals and `fmt` output mix freely. The coercion is one-way; owned strings never borrow implicitly because their lifetimes are not static.
+String coercions are directional and cost-visible. Where a value of type `string` is expected, a `str` value converts with a mechanical `.to_string()` allocation. This applies at every type-driven boundary — function arguments, let annotations, vector elements, constructor fields, return values, and the join of `if`/`match` branches — so string literals and `fmt` output mix freely.
+
+The reverse borrowing direction is free but explicit about ownership: a reference chain ending at an owned `string` coerces into `str`, as does a reference chain around an existing `str`. Write `(ref owned)` at the boundary; the owned `string` itself never coerces or moves implicitly. Thus one user function taking `(s str)` accepts both a string literal and `(ref owned)` without cloning or consuming the owner.
+
+Surface types erase lifetimes in v0, while rustc remains the authority on whether a borrow lives long enough. When a function return type contains a borrow and an input does too, emission ties the visible input/output borrows with one conservative implicit lifetime; this is less precise than user-written lifetimes but sound for common borrow-through functions. When no input can provide a borrow, a returned `str` is emitted as static. Named struct/enum fields annotated `str` remain static-only storage in v0 because type definitions cannot yet declare lifetime parameters; rustc rejects attempts to store shorter-lived borrows there.
 
 ## Generics
 
@@ -108,7 +112,7 @@ v0 limits:
 
 - bounds exist only on function type parameters, not on struct/enum definitions; generated data types already derive every supported trait, and conditional-impl rejection is deferred to rustc
 - `PartialEq`/`PartialOrd` are the practical requirements; `Eq`/`Ord` act as shorthands implying the weaker traits
-- user-defined traits are non-generic and impls target concrete types only; there are no higher-ranked types, associated types, variance controls, or user-written lifetimes
+- user-defined traits are non-generic and impls target concrete types only; there are no higher-kinded type parameters, associated types, variance controls, or user-written lifetimes/higher-ranked lifetime bounds
 
 v0 generics are Rust-like parametric generics, not full type inference or trait polymorphism:
 
@@ -309,7 +313,7 @@ Current module limitations:
 
 ### Strings
 
-String operations accept `str`, `string`, or a reference of either, and never consume their operands — emission is method-call style, which auto-borrows in Rust. Results are always owned because the language has no lifetimes to express borrowing results; the allocation cost is the deliberate price of the ownership model.
+String operations accept `str`, `string`, or a reference of either, and never consume their operands — emission is method-call style, which auto-borrows in Rust. Results that construct text are always owned; the allocation cost is explicit in the operation contract. The borrowed-slice type now lets user functions inspect strings without consuming them, but the v0 stdlib still does not expose substring-style borrowing results.
 
 - `(lines s)` / `(split s sep)` — `(vec string)` of pieces
 - `(split-whitespace s)` — split on Unicode whitespace runs, skipping empty pieces — the tokenization primitive, mirroring `str::split_whitespace`
@@ -376,7 +380,9 @@ Function-typed values are callable wherever they appear in callee position — t
 Closure types may nest freely: in struct fields, enum variants, vector elements, closure parameters, and closure return types. The representation is positional, mirroring what Rust accepts:
 
 - defn parameter and return positions emit `impl Fn`, keeping borrow-capturing closures zero-cost at call boundaries
-- every other position — storage, closure parameters and returns, vector elements — is boxed `Box<dyn Fn>`, and the compiler inserts `Box::new` coercions with type ascriptions where unboxed values flow into boxed positions
+- every other position — storage, closure parameters and returns, vector elements — is boxed `Box<dyn Fn>`, and the compiler inserts boxing coercions where unboxed values flow into boxed positions
+
+Borrowing closure signatures receive Rust higher-ranked lifetimes. For example, `(fn (str str) str)` emits a `for<'a>`-style callable whose output borrow is tied conservatively to its visible input borrows; `(fn () str)` is static because no input can supply a borrow. This is part of the erased-lifetime model rather than user-visible lifetime syntax. When such closures are boxed, emission uses small generic coercion helpers because rustc often cannot infer higher-ranked closure signatures through a direct `Box::new` cast. The consequence is a deliberate v0 boundary: a closure cannot return a borrow captured from its environment — only one derived from its own call inputs, or a `'static` literal. No erased-lifetime signature can express capture-tied returns, so rustc rejects the shape.
 
 The boxing is mostly invisible: constructing with a closure literal just writes the literal, values move out of storage through field access and match bindings, and shared references to stored closures are callable directly. Because boxed closures are trait objects, they are neither `Clone` nor `Debug` nor `PartialEq`; structs and enums storing closures derive nothing.
 
@@ -536,7 +542,7 @@ Lust does not implement a separate borrow checker. It emits typed Rust and invok
 - lifetimes needed by generated code
 - drops and ownership of vectors/strings/structs
 
-Named struct/enum type definitions cannot directly declare reference-typed fields in v0 because user-defined lifetime parameters do not exist yet. The frontend reports `LST2017` for such fields instead of emitting Rust that cannot compile. References remain valid in local variables, function parameters, and iteration. A reference may instantiate a generic type parameter, as in `(Box (ref i64))`; rustc then tracks the lifetime inside that concrete type argument, although returning such borrowed structures can still require explicit lifetime syntax that v0 does not have.
+Named struct/enum type definitions cannot directly declare reference-typed fields in v0 because user-defined lifetime parameters do not exist yet. The frontend reports `LST2017` for such fields instead of emitting Rust that cannot compile. References remain valid in local variables, function parameters, and iteration. A reference may instantiate a generic type parameter, as in `(Box (ref i64))`; rustc then tracks the lifetime inside that concrete type argument. Function signatures use conservative implicit lifetimes for visible borrow input/output relationships, but precision remains lower than explicit lifetime syntax. Named-type `str` fields are the one transitional exception: they render as static string slices so existing static-label data remains expressible, and rustc rejects shorter-lived stores.
 
 Costs are explicit:
 

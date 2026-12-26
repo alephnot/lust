@@ -15,6 +15,13 @@ pub struct TypeNameRef {
     pub module: String,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RustLifetimeMode {
+    Elided,
+    Unified(String),
+    Static,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Type {
     Unit,
@@ -37,8 +44,10 @@ pub enum Type {
     Usize,
     F32,
     F64,
-    /// A borrowed static string slice. Keeping this static in v0 avoids a
-    /// user-facing lifetime system while still making string literals zero-copy.
+    /// A borrowed string slice. Lifetimes are erased in the surface type
+    /// system in v0 and enforced by rustc on the generated Rust; string
+    /// literals remain zero-copy because &'static str coerces into any
+    /// shorter borrow.
     Str,
     /// An owned Rust String.
     String,
@@ -152,6 +161,18 @@ impl Type {
     }
 
     pub fn rust_name(&self) -> String {
+        self.rust_name_with_lifetime(RustLifetimeMode::Elided)
+    }
+
+    /// Render the type for a position whose lifetimes participate in a
+    /// function signature. `Unified` ties every syntactically visible borrow
+    /// to the synthetic lifetime a function emits; `Static` is the
+    /// conservative return mode when no input could provide a borrow.
+    pub fn rust_name_with_lifetime(&self, lifetime: RustLifetimeMode) -> String {
+        self.rust_name_at_lifetime_depth(lifetime, 0)
+    }
+
+    fn rust_name_at_lifetime_depth(&self, lifetime: RustLifetimeMode, depth: usize) -> String {
         match self {
             Type::Unit => "()".to_owned(),
             Type::Bool => "bool".to_owned(),
@@ -170,15 +191,31 @@ impl Type {
             Type::Usize => "usize".to_owned(),
             Type::F32 => "f32".to_owned(),
             Type::F64 => "f64".to_owned(),
-            Type::Str => "&'static str".to_owned(),
+            Type::Str => match lifetime {
+                RustLifetimeMode::Elided => "&str".to_owned(),
+                RustLifetimeMode::Unified(name) => format!("&{} str", name),
+                RustLifetimeMode::Static => "&'static str".to_owned(),
+            },
             Type::String => "String".to_owned(),
-            Type::Vec(inner) => format!("Vec<{}>", inner.rust_name()),
-            Type::Range(inner) => format!("std::ops::Range<{}>", inner.rust_name()),
+            Type::Vec(inner) => format!(
+                "Vec<{}>",
+                inner.rust_name_at_lifetime_depth(lifetime.clone(), depth)
+            ),
+            Type::Range(inner) => format!(
+                "std::ops::Range<{}>",
+                inner.rust_name_at_lifetime_depth(lifetime.clone(), depth)
+            ),
             Type::Ref { mutable, inner } => {
-                if *mutable {
-                    format!("&mut {}", inner.rust_name())
-                } else {
-                    format!("&{}", inner.rust_name())
+                let inner_name = inner.rust_name_at_lifetime_depth(lifetime.clone(), depth);
+                match (lifetime, mutable) {
+                    (RustLifetimeMode::Elided, true) => format!("&mut {}", inner_name),
+                    (RustLifetimeMode::Elided, false) => format!("&{}", inner_name),
+                    (RustLifetimeMode::Unified(name), true) => {
+                        format!("&{} mut {}", name, inner_name)
+                    }
+                    (RustLifetimeMode::Unified(name), false) => format!("&{} {}", name, inner_name),
+                    (RustLifetimeMode::Static, true) => format!("&'static mut {}", inner_name),
+                    (RustLifetimeMode::Static, false) => format!("&'static {}", inner_name),
                 }
             }
             Type::Struct(name) => crate::ident::rust_type_path(name),
@@ -186,7 +223,7 @@ impl Type {
                 "{}<{}>",
                 crate::ident::rust_type_path(name),
                 args.iter()
-                    .map(Type::rust_name)
+                    .map(|arg| arg.rust_name_at_lifetime_depth(lifetime.clone(), depth))
                     .collect::<Vec<_>>()
                     .join(", ")
             ),
@@ -196,15 +233,7 @@ impl Type {
             // and return positions on defns emit `impl Fn` instead — those
             // are the only positions where Rust accepts it, and they keep
             // borrow-capturing closures zero-cost at call boundaries.
-            Type::Fn { params, ret } => format!(
-                "Box<dyn Fn({}) -> {}>",
-                params
-                    .iter()
-                    .map(Type::rust_name)
-                    .collect::<Vec<_>>()
-                    .join(", "),
-                ret.rust_name()
-            ),
+            Type::Fn { params, ret } => render_fn_type(params, ret, depth, "Box<dyn "),
             Type::Never => "!".to_owned(),
             Type::InferInt => "i64".to_owned(),
             Type::InferFloat => "f64".to_owned(),
@@ -216,17 +245,51 @@ impl Type {
     /// Unlike the boxed form it needs no allocation and places no 'static
     /// requirement on captures, so borrow-capturing closures pass freely.
     pub fn rust_impl_fn_name(&self) -> String {
+        self.rust_impl_fn_name_with_lifetime(RustLifetimeMode::Elided)
+    }
+
+    /// The `impl Fn` rendering valid in defn parameter and return position,
+    /// using the same lifetime mode as the enclosing signature.
+    pub fn rust_impl_fn_name_with_lifetime(&self, lifetime: RustLifetimeMode) -> String {
+        self.rust_impl_fn_name_at_lifetime_depth(lifetime, 0)
+    }
+
+    fn rust_impl_fn_name_at_lifetime_depth(
+        &self,
+        lifetime: RustLifetimeMode,
+        depth: usize,
+    ) -> String {
         match self {
-            Type::Fn { params, ret } => format!(
-                "impl Fn({}) -> {}",
-                params
-                    .iter()
-                    .map(Type::rust_name)
-                    .collect::<Vec<_>>()
-                    .join(", "),
-                ret.rust_name()
-            ),
-            _ => self.rust_name(),
+            Type::Fn { params, ret } => render_fn_type(params, ret, depth, "impl "),
+            _ => self.rust_name_at_lifetime_depth(lifetime, depth),
+        }
+    }
+
+    /// Render the bare callable trait reference for a closure type, suitable
+    /// for a where-clause bound. Unlike rust_name this omits the Box<dyn ...>
+    /// storage wrapper.
+    pub fn rust_fn_trait_name(&self) -> String {
+        match self {
+            Type::Fn { params, ret } => render_fn_type(params, ret, 0, ""),
+            _ => unreachable!("rust_fn_trait_name requires a closure type"),
+        }
+    }
+
+    /// Whether the type syntactically contains a lifetime-carrying borrow.
+    /// Surface lifetimes are erased in v0, so this is an emission/test
+    /// predicate rather than a precise ownership proof; rustc remains the
+    /// authority for whether a particular use is valid.
+    pub fn contains_borrow(&self) -> bool {
+        match self {
+            Type::Str | Type::Ref { .. } => true,
+            Type::Vec(inner) | Type::Range(inner) => inner.contains_borrow(),
+            Type::Generic { args, .. } => args.iter().any(Type::contains_borrow),
+            // A closure type's own parameter/return borrows belong to the
+            // closure's calling convention, not to the outer value that
+            // carries the closure. render_fn_type gives those inner borrows
+            // their own elided, static, or higher-ranked lifetimes.
+            Type::Fn { .. } => false,
+            _ => false,
         }
     }
 
@@ -293,6 +356,76 @@ impl fmt::Display for Type {
     }
 }
 
+fn fn_type_lifetime_mode(params: &[Type], ret: &Type, depth: usize) -> RustLifetimeMode {
+    if !ret.contains_borrow() {
+        RustLifetimeMode::Elided
+    } else if params.iter().any(Type::contains_borrow) {
+        let name = if depth == 0 {
+            "'__lustfn".to_owned()
+        } else {
+            format!("'__lustfn{}", depth)
+        };
+        RustLifetimeMode::Unified(name)
+    } else {
+        RustLifetimeMode::Static
+    }
+}
+
+/// Render a closure type. Borrowing closure inputs/outputs use a local
+/// higher-ranked lifetime rather than the enclosing function's lifetime:
+/// `impl Fn(&str) -> &str` means "for any input borrow", not "borrowed from
+/// the outer function's caller". Depth-numbered names avoid lifetime
+/// shadowing in curried/nested closure types.
+fn render_fn_type(params: &[Type], ret: &Type, depth: usize, prefix: &str) -> String {
+    let mode = fn_type_lifetime_mode(params, ret, depth);
+    let quantifier = match &mode {
+        RustLifetimeMode::Unified(name) => format!("for<{}> ", name),
+        RustLifetimeMode::Elided | RustLifetimeMode::Static => String::new(),
+    };
+    let rendered_params = params
+        .iter()
+        .map(|param| param.rust_name_at_lifetime_depth(mode.clone(), depth + 1))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let rendered_ret = ret.rust_name_at_lifetime_depth(mode, depth + 1);
+    let suffix = format!("Fn({}) -> {}", rendered_params, rendered_ret);
+    match prefix {
+        "impl " => format!("impl {}{}", quantifier, suffix),
+        "Box<dyn " => format!("Box<dyn {}{}>", quantifier, suffix),
+        "" => format!("{}{}", quantifier, suffix),
+        _ => unreachable!("unknown fn rendering prefix"),
+    }
+}
+
+/// Peel outer surface references and return the terminal type. Type::Str is
+/// already a borrowed slice rather than a Type::Ref layer, so it remains
+/// terminal here.
+fn reference_terminal(ty: &Type) -> &Type {
+    match ty {
+        Type::Ref { inner, .. } => reference_terminal(inner),
+        other => other,
+    }
+}
+
+/// Whether a type is a surface reference chain ending at owned string.
+pub fn reference_to_string(ty: &Type) -> bool {
+    matches!(ty, Type::Ref { .. }) && matches!(reference_terminal(ty), Type::String)
+}
+
+/// Whether a type is a surface reference chain ending at a string slice.
+pub fn reference_to_str(ty: &Type) -> bool {
+    matches!(ty, Type::Ref { .. }) && matches!(reference_terminal(ty), Type::Str)
+}
+
+/// Count the surface reference layers around a value. Type::Str itself is
+/// not counted: it is already the slice type those layers may dereference to.
+pub fn surface_reference_depth(ty: &Type) -> usize {
+    match ty {
+        Type::Ref { inner, .. } => 1 + surface_reference_depth(inner),
+        _ => 0,
+    }
+}
+
 pub fn unify(left: &Type, right: &Type) -> Option<Type> {
     if left == right {
         return Some(left.clone());
@@ -310,6 +443,16 @@ pub fn unify(left: &Type, right: &Type) -> Option<Type> {
         // borrowed side coerces with a mechanical allocation, mirroring how
         // Rust's own String/&str boundary resolves at owned positions.
         (Type::Str, Type::String) | (Type::String, Type::Str) => Some(Type::String),
+        // A reference to an owned string dereferences into a string slice,
+        // exactly as &String coerces to &str in Rust. References to str peel
+        // one mechanical layer as well. The owned value itself is not part of
+        // this coercion: callers write (ref value) explicitly, keeping the
+        // borrow visible rather than silently moving or borrowing it.
+        (Type::Str, other) | (other, Type::Str)
+            if reference_to_string(other) || reference_to_str(other) =>
+        {
+            Some(Type::Str)
+        }
         // A mutable reference joins into the shared-reference expectation:
         // rustc reborrows &mut as & automatically and the source stays
         // usable, so this coercion is total and free. The reverse direction

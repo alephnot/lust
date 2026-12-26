@@ -440,6 +440,13 @@ pub enum TypedExprKind {
     StringCoerce {
         expr: Box<TypedExpr>,
     },
+    /// Borrow a string slice from a reference chain ending at String, or
+    /// peel surface references around an existing str. This is the free
+    /// reverse-direction boundary counterpart to StringCoerce; the owned
+    /// value itself must already have been borrowed explicitly with ref.
+    StrBorrowCoerce {
+        expr: Box<TypedExpr>,
+    },
     Make {
         struct_name: String,
         type_args: Vec<Type>,
