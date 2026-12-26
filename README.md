@@ -1,4 +1,19 @@
-# Lust
+<p align="center">
+  <img src="assets/banner.svg" alt="Lust — A Rust-native, agent-first Lisp" width="100%">
+</p>
+
+<p align="center">
+  <a href="Cargo.toml"><img alt="Version" src="https://img.shields.io/badge/version-v0.1.0-f97316?style=flat-square"></a>
+  <img alt="Status" src="https://img.shields.io/badge/status-experimental%20v0-38bdf8?style=flat-square">
+  <img alt="Backend" src="https://img.shields.io/badge/backend-rustc%20(native)-1e293b?style=flat-square">
+  <img alt="Tests" src="https://img.shields.io/badge/tests-123%20unit%20%2B%20173%20e2e-22c55e?style=flat-square">
+</p>
+
+<p align="center">
+  <b>Homoiconic Lisp syntax</b> &middot; <b>Rust ownership &amp; native codegen</b> &middot; <b>Versioned JSON &amp; MCP compiler protocol</b>
+</p>
+
+---
 
 Lust is an experimental **Rust-native, agent-first Lisp**. Source files use `.lust` and the compiler binary is `lust`.
 
@@ -57,20 +72,12 @@ Example:
   (println (fmt "fib(20) = {}" (fib 20))))
 ```
 
-Generic types and functions use explicit type parameters while inferring call-site arguments structurally:
+Generic types and functions use explicit type parameters while inferring call-site arguments structurally (and `(Maybe T)` is built into the prelude):
 
 ```lisp
-(defenum (Maybe T)
-  (None)
-  (Some T))
-
-(defn unwrap-or (T) ((value (Maybe T)) (default T)) T
-  (match value
-    ((Some x) x)
-    ((None) default)))
-
 (defn main () unit
-  (println (unwrap-or (make (Maybe i64) (Some 9)) 3)))
+  (println (unwrap-or (index-of "hello world" "world") 0))
+  (println (unwrap-or (map-some (index-of "abc" "b") (fn ((i usize)) (+ i 10))) 0)))
 ```
 
 ## Why this is different
