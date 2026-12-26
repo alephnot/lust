@@ -239,16 +239,37 @@ pub fn inspect_program(program: &CheckedProgram) -> Inspection {
             file: file_of(&trait_def.module),
         });
         for method in &trait_def.methods {
+            let method_id = format!("{}/method/{}", trait_id, method.name);
+            let file = file_of(&trait_def.module);
             inspection.definitions.push(DefinitionInfo {
-                id: format!("{}/method/{}", trait_id, method.name),
+                id: method_id.clone(),
                 kind: "trait-method",
                 name: method.name.clone(),
                 owner: Some(trait_id.clone()),
                 signature: Some(method.return_type.to_string()),
                 span: method.span,
                 name_span: Some(method.name_span),
-                file: file_of(&trait_def.module),
+                file: file.clone(),
             });
+            if let Some(body) = &method.default_body {
+                let mut scopes = ScopeStack::default();
+                scopes.push();
+                for param in &method.params {
+                    let param_id = format!("{}/param/{}", method_id, param.name);
+                    inspection.definitions.push(DefinitionInfo {
+                        id: param_id.clone(),
+                        kind: "parameter",
+                        name: param.name.clone(),
+                        owner: Some(method_id.clone()),
+                        signature: Some(param.ty.to_string()),
+                        span: param.span,
+                        name_span: Some(param.name_span),
+                        file: file.clone(),
+                    });
+                    scopes.insert(param.name.clone(), param_id);
+                }
+                inspect_expr(body, &method_id, &file, &mut scopes, &mut inspection);
+            }
         }
     }
 

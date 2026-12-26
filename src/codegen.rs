@@ -515,11 +515,22 @@ fn emit_trait(emitter: &mut Emitter, trait_def: &crate::typed::CheckedTrait) {
                 param.ty.rust_impl_fn_name_with_lifetime(input_mode.clone())
             ));
         }
-        emitter.write(&format!(
-            ") -> {};
-",
-            method.return_type.rust_impl_fn_name_with_lifetime(lifetime)
-        ));
+        if let Some(body) = &method.default_body {
+            emitter.write(&format!(
+                ") -> {} {{\n",
+                method.return_type.rust_impl_fn_name_with_lifetime(lifetime)
+            ));
+            emitter.indent += 1;
+            emitter.emit_function_body(body);
+            emitter.indent -= 1;
+            emitter.write_indent();
+            emitter.writeln("}");
+        } else {
+            emitter.write(&format!(
+                ") -> {};\n",
+                method.return_type.rust_impl_fn_name_with_lifetime(lifetime)
+            ));
+        }
     }
     emitter.indent -= 1;
     emitter.writeln("}");

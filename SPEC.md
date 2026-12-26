@@ -190,9 +190,9 @@ Traits define named interfaces with static dispatch. A trait is a collection of 
 
 Rules:
 
-- `deftrait` takes an UpperCamelCase name (optionally after `pub`) followed by method signatures of shape `(name ((param Type) ...) ReturnType)`. Methods declare signatures only; bodies live in impls.
+- `deftrait` takes an UpperCamelCase name (optionally after `pub`) followed by method declarations of shape `(name ((param Type) ...) ReturnType [body ...])`. Omitting the body declares a required method; supplying body expressions declares a default method that can call sibling methods on `Self`.
 - every method must take at least one parameter, and the first must be the receiver of type exactly `Self`, `(ref Self)`, or `(mutref Self)`. `Self` is the only type parameter in scope inside a trait. Dispatch resolves statically from the receiver type.
-- `impl` forms are `(impl TraitName for TypeName (name ((param Type) ...) ReturnType body ...) ...)`. The implementing type must be a concrete struct or enum, the impl signature must match the trait exactly with `Self` substituted, every method must be implemented exactly once, and no extra methods are allowed.
+- `impl` forms are `(impl TraitName for TypeName (name ((param Type) ...) ReturnType body ...) ...)`. The implementing type must be a concrete struct or enum, the impl signature must match the trait exactly with `Self` substituted, every required method must be implemented exactly once (default methods may be omitted or overridden), and no extra methods are allowed.
 - trait methods are invoked with ordinary function-call syntax: `(area (ref circle))`. Receivers pass explicitly — `(ref x)` for `(ref Self)`, `(mutref x)` for `(mutref Self)`, or the value itself for by-value receivers — consistent with the language's explicit reference discipline.
 - traits share the value namespace with functions; method names must be unique across a module's functions, traits, and methods. Trait methods are not first-class values.
 - user trait names are valid bounds on function type parameters: `(defn total-area ((T Measurable)) ...)`. Inside the generic function, calling the trait method requires the bound — the checker reports the missing bound with the exact declaration syntax. Unlike the builtin marker traits, user trait bounds do not propagate structurally through `(vec T)` or user types: Rust only implements a trait for the types that declare it.
@@ -201,7 +201,7 @@ Rules:
 
 Limitations, deliberately:
 
-- no generic traits, no impls for generic type instantiations, no supertraits, associated types, default methods, or trait objects — each requires coherence design over type parameters that is not yet designed
+- no generic traits, no impls for generic type instantiations, no supertraits, associated types, or trait objects — each requires coherence design over type parameters that is not yet designed
 - the receiver is the only dispatch input; multi-parameter methods type-check their remaining arguments ordinarily
 - because everything compiles as one crate, orphan rules are vacuous
 

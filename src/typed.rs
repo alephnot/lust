@@ -124,6 +124,8 @@ pub struct CheckedTraitMethod {
     pub name: String,
     pub params: Vec<CheckedParam>,
     pub return_type: Type,
+    pub has_default: bool,
+    pub default_body: Option<TypedExpr>,
     pub span: Span,
     pub name_span: Span,
 }

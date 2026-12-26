@@ -227,6 +227,15 @@ struct PendingImpl {
     span: Span,
 }
 
+#[derive(Clone)]
+struct PendingTraitDefault {
+    trait_key: String,
+    method_index: usize,
+    module: String,
+    body_exprs: Vec<Expr>,
+    span: Span,
+}
+
 struct Checker {
     structs: HashMap<String, CheckedStruct>,
     enums: HashMap<String, CheckedEnum>,
@@ -238,6 +247,8 @@ struct Checker {
     impl_registry: HashSet<(String, String)>,
     /// Parsed impl forms awaiting body checking, in module order.
     pending_impls: Vec<PendingImpl>,
+    /// Default trait method bodies awaiting body checking after registration.
+    pending_trait_defaults: Vec<PendingTraitDefault>,
     diagnostics: Vec<Diagnostic>,
     current_return: Option<Type>,
     current_fn_key: Option<String>,
@@ -274,6 +285,7 @@ impl Checker {
             trait_methods: HashMap::new(),
             impl_registry: HashSet::new(),
             pending_impls: Vec::new(),
+            pending_trait_defaults: Vec::new(),
             diagnostics: Vec::new(),
             current_return: None,
             current_fn_key: None,
@@ -447,7 +459,7 @@ impl Checker {
                 match expression.head_symbol() {
                     Some("mod") | Some("defmacro") => {}
                     Some("deftrait") => {
-                        if let Some(trait_def) = self.parse_trait(expression) {
+                        if let Some((trait_def, defaults)) = self.parse_trait(expression) {
                             let key = canonical_key(&root, &module.name, &trait_def.name);
                             if !value_names.insert(key.clone()) {
                                 self.diagnostics.push(Diagnostic::error(
@@ -478,6 +490,7 @@ impl Checker {
                                     }
                                     self.trait_methods.insert(method_key, (key.clone(), index));
                                 }
+                                self.pending_trait_defaults.extend(defaults);
                             }
                         }
                     }
@@ -653,6 +666,18 @@ impl Checker {
                 {
                     checked_functions.push(function);
                 }
+                self.stamp_file(batch, multi_file);
+            }
+            let pending_defaults: Vec<usize> = self
+                .pending_trait_defaults
+                .iter()
+                .enumerate()
+                .filter(|(_, pending)| pending.module == module.name)
+                .map(|(index, _)| index)
+                .collect();
+            for index in pending_defaults {
+                let batch = self.diagnostics.len();
+                self.check_trait_default_body(index);
                 self.stamp_file(batch, multi_file);
             }
             let pending: Vec<usize> = self
@@ -1410,7 +1435,7 @@ impl Checker {
                     .expected("(impl TraitName for TypeName (method-name ((param Type) ...) ReturnType body ...) ...)")
             );
         };
-        if items.len() < 5 || items.get(2).and_then(Expr::as_symbol) != Some("for") {
+        if items.len() < 4 || items.get(2).and_then(Expr::as_symbol) != Some("for") {
             malformed(self);
             return;
         }
@@ -1510,21 +1535,9 @@ impl Checker {
             return;
         }
         // Method coverage and signature agreement are validated lazily in
-        // the body pass, where substitution machinery is available.
+        // the body pass, where substitution machinery and default-method flags
+        // are available.
         let method_exprs: Vec<Expr> = items[4..].to_vec();
-        if method_exprs.is_empty() {
-            self.diagnostics.push(
-                Diagnostic::error(
-                    "LST2039",
-                    format!(
-                        "impl of trait '{}' for type '{}' implements no methods",
-                        trait_name, type_name
-                    ),
-                    Some(expression.span),
-                )
-                .help("every trait method must be implemented"),
-            );
-        }
         self.pending_impls.push(PendingImpl {
             trait_key,
             type_key,
@@ -1682,7 +1695,7 @@ impl Checker {
             }
         }
         for declared in &trait_def.methods {
-            if !covered.contains(&declared.name) {
+            if !declared.has_default && !covered.contains(&declared.name) {
                 self.diagnostics.push(
                     Diagnostic::error(
                         "LST2039",
@@ -1692,7 +1705,7 @@ impl Checker {
                         ),
                         Some(span),
                     )
-                    .help("every trait method must be implemented"),
+                    .help("every required trait method must be implemented"),
                 );
             }
         }
@@ -1705,18 +1718,87 @@ impl Checker {
         })
     }
 
-    /// Parse `(deftrait Name (method ((param Type) ...) ReturnType) ...)`.
+    fn check_trait_default_body(&mut self, index: usize) {
+        let pending = self.pending_trait_defaults[index].clone();
+        let Some(trait_def) = self.traits.get(&pending.trait_key) else {
+            return;
+        };
+        let Some(method) = trait_def.methods.get(pending.method_index).cloned() else {
+            return;
+        };
+        let mut env = Env::default();
+        env.push_scope();
+        for param in &method.params {
+            env.insert(
+                param.name.clone(),
+                VarInfo {
+                    ty: param.ty.clone(),
+                    mutable: false,
+                    fn_boxed: false,
+                    fn_generic_param: None,
+                },
+            );
+        }
+        let saved_return = self.current_return.replace(method.return_type.clone());
+        let saved_fn_key = self.current_fn_key.take();
+        let saved_impl_flag = std::mem::replace(&mut self.in_impl_method, true);
+        let saved_stored = std::mem::take(&mut self.stored_fn_params);
+        let saved_params =
+            std::mem::replace(&mut self.current_type_params, vec!["Self".to_owned()]);
+        let saved_bounds = std::mem::replace(
+            &mut self.current_type_bounds,
+            HashMap::from([("Self".to_owned(), vec![pending.trait_key.clone()])]),
+        );
+        let saved_loop = std::mem::replace(&mut self.loop_depth, 0);
+
+        let mut body = self.check_sequence(
+            &pending.body_exprs,
+            &mut env,
+            Some(&method.return_type),
+            pending.span,
+        );
+        unify_or_report(
+            &mut self.diagnostics,
+            &body.ty,
+            &method.return_type,
+            body.span,
+            "default trait method result",
+        );
+        force_type(&mut body, &method.return_type);
+        default_inference(&mut body);
+
+        self.current_return = saved_return;
+        self.current_fn_key = saved_fn_key;
+        self.in_impl_method = saved_impl_flag;
+        self.stored_fn_params = saved_stored;
+        self.current_type_params = saved_params;
+        self.current_type_bounds = saved_bounds;
+        self.loop_depth = saved_loop;
+
+        if let Some(trait_def) = self.traits.get_mut(&pending.trait_key)
+            && let Some(target) = trait_def.methods.get_mut(pending.method_index)
+        {
+            target.default_body = Some(body);
+        }
+    }
+
+    /// Parse `(deftrait Name (method ((param Type) ...) ReturnType [body ...]) ...)`.
     /// `Self` is the only type parameter in scope; every method must take a
     /// `Self` receiver as its first parameter.
-    fn parse_trait(&mut self, expression: &Expr) -> Option<CheckedTrait> {
+    fn parse_trait(
+        &mut self,
+        expression: &Expr,
+    ) -> Option<(CheckedTrait, Vec<PendingTraitDefault>)> {
         let items = expression.as_list()?;
         let public = items.get(1).and_then(Expr::as_symbol) == Some("pub");
         let base = if public { 1 } else { 0 };
         if items.len() < 3 + base {
             self.diagnostics.push(
                 Diagnostic::error("LST2033", "malformed deftrait", Some(expression.span))
-                    .expected("(deftrait Name (method ((param Type) ...) ReturnType) ...)")
-                    .help("a trait requires at least one method signature"),
+                    .expected(
+                        "(deftrait Name (method ((param Type) ...) ReturnType [body ...]) ...)",
+                    )
+                    .help("a trait requires at least one method declaration"),
             );
             return None;
         }
@@ -1741,6 +1823,7 @@ impl Checker {
         }
         let name_span = items[1 + base].span;
         let mut methods = Vec::new();
+        let mut defaults = Vec::new();
         let mut seen_methods = HashSet::new();
         let saved_params =
             std::mem::replace(&mut self.current_type_params, vec!["Self".to_owned()]);
@@ -1748,20 +1831,22 @@ impl Checker {
             let Some(method_items) = method_expr.as_list() else {
                 self.diagnostics.push(Diagnostic::error(
                     "LST2033",
-                    "trait method must be a (name ((param Type) ...) ReturnType) list",
+                    "trait method must be a (name ((param Type) ...) ReturnType [body ...]) list",
                     Some(method_expr.span),
                 ));
                 continue;
             };
-            if method_items.len() != 3 {
+            if method_items.len() < 3 {
                 self.diagnostics.push(
                     Diagnostic::error(
                         "LST2033",
-                        "trait method must contain exactly a name, parameter list, and return type",
+                        "trait method requires a name, parameter list, and return type",
                         Some(method_expr.span),
                     )
-                    .expected("(method-name ((param Type) ...) ReturnType)")
-                    .help("trait methods declare signatures only; bodies live in impl forms"),
+                    .expected("(method-name ((param Type) ...) ReturnType [body ...])")
+                    .help(
+                        "omit the body for a required method, or supply one for a default method",
+                    ),
                 );
                 continue;
             }
@@ -1805,27 +1890,44 @@ impl Checker {
                     }
                 };
             if let (Some(params), Some(return_type)) = (params, return_type) {
+                let has_default = method_items.len() >= 4;
+                let method_index = methods.len();
                 methods.push(CheckedTraitMethod {
                     name: method_name,
                     name_span: method_items[0].span,
                     params,
                     return_type,
+                    has_default,
+                    default_body: None,
                     span: method_expr.span,
                 });
+                if has_default {
+                    let trait_key = canonical_key(&self.root_module, &self.current_module, &name);
+                    defaults.push(PendingTraitDefault {
+                        trait_key,
+                        method_index,
+                        module: self.current_module.clone(),
+                        body_exprs: method_items[3..].to_vec(),
+                        span: method_expr.span,
+                    });
+                }
             }
         }
         self.current_type_params = saved_params;
         if methods.is_empty() {
             return None;
         }
-        Some(CheckedTrait {
-            name,
-            name_span,
-            module: self.current_module.clone(),
-            public,
-            methods,
-            span: expression.span,
-        })
+        Some((
+            CheckedTrait {
+                name,
+                name_span,
+                module: self.current_module.clone(),
+                public,
+                methods,
+                span: expression.span,
+            },
+            defaults,
+        ))
     }
 
     /// Parse a trait method parameter list with `Self` in scope, enforcing

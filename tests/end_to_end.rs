@@ -2609,6 +2609,109 @@ fn user_traits_cross_module_dispatch() {
 }
 
 #[test]
+fn user_traits_default_methods_inherit_override_and_diagnose() {
+    let temp = tempfile::tempdir().unwrap();
+    let shapes = temp.path().join("shapes.lust");
+    let main = temp.path().join("main.lust");
+    write(
+        &shapes,
+        r#"(deftrait pub Measurable
+  (area ((value (ref Self))) i64)
+  (is-large ((value (ref Self))) bool
+    (> (area value) 10))
+  (label ((value (ref Self))) string
+    (if (is-large value)
+      "large"
+      "small")))
+"#,
+    );
+    write(
+        &main,
+        r#"(mod shapes)
+
+(defstruct Tile (a i64))
+(defstruct Plaza (a i64))
+
+(impl shapes/Measurable for Tile
+  (area ((value (ref Tile))) i64
+    (field (deref value) a)))
+
+(impl shapes/Measurable for Plaza
+  (area ((value (ref Plaza))) i64
+    (field (deref value) a))
+  (label ((value (ref Plaza))) string
+    "plaza"))
+
+(deftrait AllDefault
+  (tag ((value (ref Self))) string "default-tag"))
+
+(defstruct Plain (v i64))
+(impl AllDefault for Plain)
+
+(defn describe ((T shapes/Measurable)) ((item (ref T))) string
+  (label item))
+
+(defn main () unit
+  (let ((t Tile (make Tile (a 4)))
+        (b Tile (make Tile (a 20)))
+        (p Plaza (make Plaza (a 25)))
+        (pl Plain (make Plain (v 0))))
+    (println (is-large (ref t)))
+    (println (is-large (ref b)))
+    (println (describe (ref t)))
+    (println (describe (ref b)))
+    (println (describe (ref p)))
+    (println (tag (ref pl)))))
+"#,
+    );
+    let output = run_lust(&["run", main.to_str().unwrap()], temp.path());
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "false\ntrue\nsmall\nlarge\nplaza\ndefault-tag\n"
+    );
+
+    // Default body type mismatch is a frontend LST3004; omitting a required
+    // method still reports LST2039.
+    let bad = temp.path().join("bad_default.lust");
+    write(
+        &bad,
+        r#"(deftrait Bad
+  (size ((value (ref Self))) i64)
+  (broken ((value (ref Self))) bool
+    (size value)))
+(defstruct Boxed (n i64))
+(impl Bad for Boxed)
+"#,
+    );
+    let output = run_lust(&["check", bad.to_str().unwrap(), "--json"], temp.path());
+    assert!(!output.status.success());
+    let json = json_stdout(&output);
+    let diagnostics = json["diagnostics"].as_array().unwrap();
+    assert!(
+        diagnostics.iter().any(|d| d["code"] == "LST3004"
+            && d["message"]
+                .as_str()
+                .unwrap_or("")
+                .contains("default trait method")),
+        "{}",
+        serde_json::to_string_pretty(diagnostics).unwrap()
+    );
+    assert!(
+        diagnostics
+            .iter()
+            .any(|d| d["code"] == "LST2039"
+                && d["message"].as_str().unwrap_or("").contains("size")),
+        "{}",
+        serde_json::to_string_pretty(diagnostics).unwrap()
+    );
+}
+
+#[test]
 fn trait_method_rename_rewrites_trait_impl_and_calls() {
     let temp = tempfile::tempdir().unwrap();
     let source = temp.path().join("t.lust");
