@@ -1,7 +1,7 @@
 use crate::codegen::RustOutput;
 use crate::diagnostic::{Diagnostic, FixSafety, Severity, TextEdit, fix};
 use crate::ident::rust_value_ident;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::path::Path;
 use std::process::{Command, Output};
@@ -12,6 +12,12 @@ pub struct RustcResult {
     pub diagnostics: Vec<Diagnostic>,
     pub stdout: String,
     pub stderr: String,
+}
+
+#[derive(Serialize, Deserialize)]
+struct CachedCheckResult {
+    success: bool,
+    diagnostics: Vec<Diagnostic>,
 }
 
 fn cache_key(rust_code: &str, is_build: bool, release: bool, library: bool) -> String {
@@ -47,13 +53,18 @@ pub fn rustc_check_or_build(
                 stderr: String::new(),
             });
         }
-    } else if cache_dir.join(format!("{}.ok", key)).exists() {
-        return Ok(RustcResult {
-            success: true,
-            diagnostics: Vec::new(),
-            stdout: String::new(),
-            stderr: String::new(),
-        });
+    } else {
+        let check_path = cache_dir.join(format!("{}.ok", key));
+        if let Ok(bytes) = std::fs::read(&check_path)
+            && let Ok(cached) = serde_json::from_slice::<CachedCheckResult>(&bytes)
+        {
+            return Ok(RustcResult {
+                success: cached.success,
+                diagnostics: cached.diagnostics,
+                stdout: String::new(),
+                stderr: String::new(),
+            });
+        }
     }
 
     let mut command = Command::new("rustc");
@@ -91,8 +102,14 @@ pub fn rustc_check_or_build(
     if result.success && std::fs::create_dir_all(&cache_dir).is_ok() {
         if output_binary.is_some() {
             let _ = std::fs::write(cache_dir.join(format!("{}.bin", key)), b"");
-        } else if result.diagnostics.is_empty() {
-            let _ = std::fs::write(cache_dir.join(format!("{}.ok", key)), b"");
+        } else {
+            let cached = CachedCheckResult {
+                success: result.success,
+                diagnostics: result.diagnostics.clone(),
+            };
+            if let Ok(json) = serde_json::to_vec(&cached) {
+                let _ = std::fs::write(cache_dir.join(format!("{}.ok", key)), json);
+            }
         }
     }
 
