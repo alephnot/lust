@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")"
+python3 scripts/generate_banner.py --check
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 cargo test

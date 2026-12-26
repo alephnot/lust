@@ -224,7 +224,8 @@ rustc dominates end-to-end latency as expected; the frontend adds single-digit-m
 - `tests/end_to_end.rs` — end-to-end compiler, interop, MCP, and repair tests
 - `examples/` — runnable language examples, including the multi-file `examples/logtool/` CLI
 - `bench/` — runtime parity and compile-latency benchmark suite (`python3 bench/run.py --check`)
-- `verify` — full local verification gate (fmt, clippy, tests, examples, bench kernels, `examples/logtool`)
+- `scripts/generate_banner.py` — auto-generates and XML-validates `assets/banner.svg` from `Cargo.toml` and `ROADMAP.md` (`--check` runs in `./verify`)
+- `verify` — full local verification gate (banner, fmt, clippy, tests, examples, bench kernels, `examples/logtool`)
 
 ## Verification
 
