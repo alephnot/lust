@@ -4790,3 +4790,112 @@ fn user_defined_unwrap_or_shadows_the_builtin_combinator() {
         serde_json::to_string_pretty(&json["diagnostics"]).unwrap()
     );
 }
+
+#[test]
+fn slice_uses_character_indices_on_multibyte_text() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("slice.lust");
+    write(
+        &source,
+        r#"(defn main () unit
+  (println (slice "héllo wörld" 0 5))
+  (println (slice "héllo wörld" 6))
+  (println (char-len "héllo"))
+  (println (len "héllo"))
+  (println (slice "héllo" 1 2)))
+"#,
+    );
+    let output = run_lust(&["run", source.to_str().unwrap(), "--json"], temp.path());
+    let json = json_stdout(&output);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    // char indices count scalars, never bytes: é is one index despite
+    // being two bytes, and len stays byte length — distinct coherent units
+    assert_eq!(json["stdout"], "héllo\nwörld\n5\n6\né\n");
+}
+
+#[test]
+fn slice_of_temporary_borrows_for_the_enclosing_statement() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("slicetemp.lust");
+    write(
+        &source,
+        r#"(defn main () unit
+  (println (slice (trim "  padded  ") 0 6)))
+"#,
+    );
+    let output = run_lust(&["run", source.to_str().unwrap(), "--json"], temp.path());
+    let json = json_stdout(&output);
+    assert!(
+        output.status.success(),
+        "slicing a temporary must compile — the helper boundary is what makes it legal: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(json["stdout"], "padded\n");
+}
+
+#[test]
+fn slice_does_not_consume_its_operand() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("slicenconsume.lust");
+    write(
+        &source,
+        r#"(defn main () unit
+  (let ((s string (string "hello world")))
+    (println (string (slice s 6)))
+    (println s)))
+"#,
+    );
+    let output = run_lust(&["run", source.to_str().unwrap(), "--json"], temp.path());
+    let json = json_stdout(&output);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(json["stdout"], "world\nhello world\n");
+}
+
+#[test]
+fn slice_out_of_range_panics_with_range_and_length() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("slicepanic.lust");
+    write(
+        &source,
+        "(defn main () unit\n  (println (slice \"hello\" 3 99)))\n",
+    );
+    let output = run_lust(&["run", source.to_str().unwrap()], temp.path());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("slice: invalid range 3..99 for string of 5 characters"),
+        "panic must name the range and the character length: {stderr}"
+    );
+}
+
+#[test]
+fn slice_indices_accept_any_integer_type() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("slicetypes.lust");
+    write(
+        &source,
+        r#"(defn grab ((s str) (i i64)) str
+  (slice s i))
+(defn grab-range ((s str) (lo usize) (hi u32)) str
+  (slice s lo hi))
+(defn main () unit
+  (println (grab "abcdef" 2))
+  (println (grab-range "abcdef" 1 3)))
+"#,
+    );
+    let output = run_lust(&["run", source.to_str().unwrap(), "--json"], temp.path());
+    let json = json_stdout(&output);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(json["stdout"], "cdef\nbc\n");
+}

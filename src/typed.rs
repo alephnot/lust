@@ -288,6 +288,14 @@ pub enum BuiltinOp {
     StartsWith,
     /// `(ends-with s suffix)`.
     EndsWith,
+    /// `(slice s lo)` / `(slice s lo hi)` — character-indexed substring,
+    /// borrowing: indices count Unicode scalar values, never bytes, so a
+    /// slice can never split inside a multi-byte character. The result
+    /// borrows the operand as str — the first borrowing builtin result.
+    Slice,
+    /// `(char-len s)` — character count, the coherent length unit for
+    /// slice indices; `len` remains byte length, matching Rust exactly.
+    CharLen,
     /// `(uppercase s)`.
     Uppercase,
     /// `(lowercase s)`.

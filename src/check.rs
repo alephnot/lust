@@ -2593,9 +2593,9 @@ impl Checker {
             "print" => self.check_print(expression, args, env, false),
             "println" => self.check_print(expression, args, env, true),
             "lines" | "split" | "split-whitespace" | "join" | "trim" | "replace" | "contains"
-            | "starts-with" | "ends-with" | "uppercase" | "lowercase" | "read-file"
-            | "write-file" | "file-exists?" | "args" | "exit" | "parse-int" | "int-parses?"
-            | "chars" | "digit?" | "alphabetic?" | "whitespace?" => {
+            | "slice" | "char-len" | "starts-with" | "ends-with" | "uppercase" | "lowercase"
+            | "read-file" | "write-file" | "file-exists?" | "args" | "exit" | "parse-int"
+            | "int-parses?" | "chars" | "digit?" | "alphabetic?" | "whitespace?" => {
                 self.check_builtin(expression, head, args, env)
             }
             "assert" => self.check_assert(expression, args, env),
@@ -5753,6 +5753,8 @@ impl Checker {
             "starts-with" => (StartsWith, 2),
             "ends-with" => (EndsWith, 2),
             "uppercase" => (Uppercase, 1),
+            "slice" => (Slice, 2), // variadic: hi optional — validated below
+            "char-len" => (CharLen, 1),
             "lowercase" => (Lowercase, 1),
             "read-file" => (ReadFile, 1),
             "write-file" => (WriteFile, 2),
@@ -5767,7 +5769,13 @@ impl Checker {
             "exit" => (Exit, 1),
             _ => unreachable!("dispatch guarantees a builtin form"),
         };
-        if args.len() != arity {
+        // slice is the one variadic builtin: (slice s lo) or (slice s lo hi)
+        let arity_valid = if matches!(op, crate::typed::BuiltinOp::Slice) {
+            args.len() == 2 || args.len() == 3
+        } else {
+            args.len() == arity
+        };
+        if !arity_valid {
             return self.arity_error(expression, form, arity, args.len());
         }
         let stringish = |ty: &Type| {
@@ -5789,6 +5797,8 @@ impl Checker {
         let string_positions: &[usize] = match op {
             Join => &[1],
             Exit | Digit | Alphabetic | Whitespace => &[],
+            // slice's trailing operands are integer indices, not text
+            crate::typed::BuiltinOp::Slice => &[0],
             _ => &(0..arity).collect::<Vec<_>>(),
         };
         for &position in string_positions {
@@ -5819,10 +5829,58 @@ impl Checker {
                 );
             }
         }
+        // slice indices follow the vector-indexing rule exactly: any
+        // concrete integer type coerces mechanically to usize at emission,
+        // literals infer usize from context. Indices count characters, a
+        // semantic the type cannot express — it lives in the docs.
+        if matches!(op, crate::typed::BuiltinOp::Slice) {
+            for position in 1..args.len() {
+                let mut index = self.check_expr(&args[position], env, Some(&Type::Usize));
+                default_inference(&mut index);
+                let integer_index = matches!(
+                    index.ty,
+                    Type::I8
+                        | Type::I16
+                        | Type::I32
+                        | Type::I64
+                        | Type::I128
+                        | Type::Isize
+                        | Type::U8
+                        | Type::U16
+                        | Type::U32
+                        | Type::U64
+                        | Type::U128
+                        | Type::Usize
+                );
+                if integer_index {
+                    index = TypedExpr {
+                        kind: TypedExprKind::IndexCoerce {
+                            expr: Box::new(index),
+                        },
+                        ty: Type::Usize,
+                        span: args[position].span,
+                    };
+                } else {
+                    unify_or_report(
+                        &mut self.diagnostics,
+                        &index.ty,
+                        &Type::Usize,
+                        args[position].span,
+                        "slice index",
+                    );
+                }
+                checked[position] = index;
+            }
+        }
         let ty = match op {
             Lines | Split | SplitWhitespace => Type::Vec(Box::new(Type::String)),
             Chars => Type::Vec(Box::new(Type::Char)),
             Join | Trim | Replace | Uppercase | Lowercase => Type::String,
+            // slice is the first borrowing builtin result: str, with rustc
+            // enforcing the lifetime on the generated code — no erased
+            // lifetime needs to appear anywhere in the frontend.
+            crate::typed::BuiltinOp::Slice => Type::Str,
+            crate::typed::BuiltinOp::CharLen => Type::Usize,
             // Fallible operations return the shared prelude Result rather
             // than panicking; scripts recover the old ergonomics through
             // unwrap/expect, real programs handle or propagate with try.
