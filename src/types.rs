@@ -119,6 +119,8 @@ pub enum Type {
     /// iterables but cannot be named in surface type annotations, since
     /// storage and passage patterns beyond iteration are unexplored.
     Range(Box<Type>),
+    /// A lazy zero-allocation generator/iterator (`impl Iterator<Item = T>`).
+    Iter(Box<Type>),
     Ref {
         mutable: bool,
         inner: Box<Type>,
@@ -234,6 +236,7 @@ impl Type {
             | Type::PMap(..)
             | Type::PSet(_)
             | Type::Range(_)
+            | Type::Iter(_)
             | Type::Struct(_)
             | Type::Generic { .. }
             | Type::LifetimeApp { .. }
@@ -285,6 +288,7 @@ impl Type {
             }
             Type::PSet(inner) => Type::PSet(Box::new(inner.strip_lifetimes())),
             Type::Range(inner) => Type::Range(Box::new(inner.strip_lifetimes())),
+            Type::Iter(inner) => Type::Iter(Box::new(inner.strip_lifetimes())),
             Type::Ref { mutable, inner } => Type::Ref {
                 mutable: *mutable,
                 inner: Box::new(inner.strip_lifetimes()),
@@ -405,6 +409,10 @@ impl Type {
             ),
             Type::Range(inner) => format!(
                 "std::ops::Range<{}>",
+                inner.rust_name_at_lifetime_depth(lifetime.clone(), depth)
+            ),
+            Type::Iter(inner) => format!(
+                "impl std::iter::Iterator<Item = {}>",
                 inner.rust_name_at_lifetime_depth(lifetime.clone(), depth)
             ),
             Type::Ref { mutable, inner } => {
@@ -552,7 +560,9 @@ impl Type {
             | Type::ArcMut(inner)
             | Type::Thread(inner) => inner.contains_borrow(),
             Type::HashSet(inner) => inner.contains_borrow(),
-            Type::PList(inner) | Type::PVec(inner) | Type::PSet(inner) => inner.contains_borrow(),
+            Type::PList(inner) | Type::PVec(inner) | Type::PSet(inner) | Type::Iter(inner) => {
+                inner.contains_borrow()
+            }
             Type::PMap(k, v) => k.contains_borrow() || v.contains_borrow(),
             Type::HashMap(key, value) => key.contains_borrow() || value.contains_borrow(),
             Type::Generic { args, .. } => args.iter().any(Type::contains_borrow),
@@ -616,6 +626,7 @@ impl Type {
             Type::PMap(k, v) => format!("(pmap {} {})", k.language_name(), v.language_name()),
             Type::PSet(inner) => format!("(pset {})", inner.language_name()),
             Type::Range(inner) => format!("(range {})", inner.language_name()),
+            Type::Iter(inner) => format!("(iter {})", inner.language_name()),
             Type::Ref { mutable, inner } => {
                 if *mutable {
                     format!("(mutref {})", inner.language_name())
@@ -923,6 +934,9 @@ fn unify_strict_composite(left: &Type, right: &Type) -> Option<Type> {
         (Type::Range(left_inner), Type::Range(right_inner)) => Some(Type::Range(Box::new(
             unify_strict(left_inner, right_inner)?,
         ))),
+        (Type::Iter(left_inner), Type::Iter(right_inner)) => {
+            Some(Type::Iter(Box::new(unify_strict(left_inner, right_inner)?)))
+        }
         (Type::HashMap(left_key, left_value), Type::HashMap(right_key, right_value)) => {
             Some(Type::HashMap(
                 Box::new(unify_strict(left_key, right_key)?),
@@ -1087,7 +1101,7 @@ pub fn parse_type_with_refs(expr: &Expr, refs: &mut Vec<TypeNameRef>) -> Result<
             if matches!(
                 head,
                 "vec" | "ref" | "mutref" | "rc" | "rc-mut" | "hashset" | "plist" | "pvec"
-                | "pset" | "arc" | "arc-mut"
+                | "pset" | "iter" | "arc" | "arc-mut"
                     | "thread"
             ) {
                 if items.len() != 2 {
@@ -1105,6 +1119,7 @@ pub fn parse_type_with_refs(expr: &Expr, refs: &mut Vec<TypeNameRef>) -> Result<
                     "plist" => Ok(Type::PList(Box::new(inner))),
                     "pvec" => Ok(Type::PVec(Box::new(inner))),
                     "pset" => Ok(Type::PSet(Box::new(inner))),
+                    "iter" => Ok(Type::Iter(Box::new(inner))),
                     "ref" => Ok(Type::Ref {
                         mutable: false,
                         inner: Box::new(inner),
@@ -1245,6 +1260,7 @@ pub fn qualify_type_params(ty: &Type, type_params: &[String]) -> Type {
         Type::PList(inner) => Type::PList(Box::new(qualify_type_params(inner, type_params))),
         Type::PVec(inner) => Type::PVec(Box::new(qualify_type_params(inner, type_params))),
         Type::PSet(inner) => Type::PSet(Box::new(qualify_type_params(inner, type_params))),
+        Type::Iter(inner) => Type::Iter(Box::new(qualify_type_params(inner, type_params))),
         Type::PMap(k, v) => Type::PMap(
             Box::new(qualify_type_params(k, type_params)),
             Box::new(qualify_type_params(v, type_params)),
@@ -1316,6 +1332,7 @@ pub fn substitute_type(ty: &Type, substitutions: &HashMap<String, Type>) -> Type
         Type::PList(inner) => Type::PList(Box::new(substitute_type(inner, substitutions))),
         Type::PVec(inner) => Type::PVec(Box::new(substitute_type(inner, substitutions))),
         Type::PSet(inner) => Type::PSet(Box::new(substitute_type(inner, substitutions))),
+        Type::Iter(inner) => Type::Iter(Box::new(substitute_type(inner, substitutions))),
         Type::PMap(k, v) => Type::PMap(
             Box::new(substitute_type(k, substitutions)),
             Box::new(substitute_type(v, substitutions)),
@@ -1403,7 +1420,8 @@ pub fn lifetime_names(ty: &Type, output: &mut Vec<String>) {
         | Type::HashSet(inner)
         | Type::PList(inner)
         | Type::PVec(inner)
-        | Type::PSet(inner) => lifetime_names(inner, output),
+        | Type::PSet(inner)
+        | Type::Iter(inner) => lifetime_names(inner, output),
         Type::PMap(k, v) => {
             lifetime_names(k, output);
             lifetime_names(v, output);
@@ -1446,9 +1464,11 @@ pub fn type_param_names(ty: &Type, output: &mut Vec<String>) {
             type_param_names(key, output);
             type_param_names(value, output);
         }
-        Type::HashSet(inner) | Type::PList(inner) | Type::PVec(inner) | Type::PSet(inner) => {
-            type_param_names(inner, output)
-        }
+        Type::HashSet(inner)
+        | Type::PList(inner)
+        | Type::PVec(inner)
+        | Type::PSet(inner)
+        | Type::Iter(inner) => type_param_names(inner, output),
         Type::PMap(k, v) => {
             type_param_names(k, output);
             type_param_names(v, output);
@@ -1565,6 +1585,7 @@ pub fn collect_lifetime_names(ty: &Type, output: &mut Vec<String>) {
         | Type::PVec(inner)
         | Type::PSet(inner)
         | Type::Range(inner)
+        | Type::Iter(inner)
         | Type::Ref { inner, .. } => collect_lifetime_names(inner, output),
         Type::HashMap(k, v) | Type::PMap(k, v) => {
             collect_lifetime_names(k, output);

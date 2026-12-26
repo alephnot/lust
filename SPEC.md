@@ -330,6 +330,7 @@ The parser is deliberately minimal (no external TOML dependency): sections, stri
 
 ## Expression forms
 
+- `(defgen pub? name ((param Type) ...) ElemType body ...)` — zero-allocation lazy generator lowered to a stack-frame `struct LustGen<N>` implementing `std::iter::Iterator<Item = ElemType>`. Use `(yield expr)` inside `do`/`let`/`set!`/`if`/`while`/`for` (ranges)/`match`/`return`. Returns `(iter ElemType)` (iterable in `for` loops or stepped manually via `(gen-next! g)` -> `(Maybe ElemType)`). `(yield ...)` outside `defgen` reports `LST3018`.
 - `(defsyntax pub? name (literal ...) ((name pattern ...) template) ...)` — R7RS `syntax-rules`-style hygienic pattern macros supporting `_` wildcards, literal symbols/datums, nested structural matching, single-per-list `...` ellipsis repetitions (0 or more, including nested `((var val) ...)`), recursive rules, and cross-module `pub` export. Pattern variables stay protected from hygienic alpha-renaming while template-introduced binders are renamed safely.
 
 - `(dynamic-wind before thunk after)` — Scheme-style scoped guard taking `before: (fn () unit)`, `thunk: (fn () T)`, and `after: (fn () unit)` (including bare `defn` values); lowers to a zero-allocation stack `Drop` guard (`__LustWindGuard`) so `after` runs unconditionally on normal return or panic unwind once `before` returns

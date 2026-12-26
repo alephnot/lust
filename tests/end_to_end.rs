@@ -12292,3 +12292,138 @@ fn defsyntax_syntax_rules_patterns_ellipsis_hygiene_and_modules() {
         "LST4001",
     );
 }
+
+#[test]
+fn defgen_zero_alloc_generators_and_yield() {
+    let temp = tempfile::tempdir().unwrap();
+    let mod_path = temp.path().join("genmod.lust");
+    write(
+        &mod_path,
+        r#"(defgen pub count-up ((n i64)) i64
+  (let ((mut i i64 0))
+    (while (< i n)
+      (yield i)
+      (set! i (+ i 1)))))
+"#,
+    );
+    let main_path = temp.path().join("main.lust");
+    write(
+        &main_path,
+        r#"(mod genmod)
+
+;; Infinite Fibonacci generator — lazy, zero heap allocation!
+(defgen fibs () i64
+  (let ((mut a i64 0)
+        (mut b i64 1))
+    (while true
+      (yield a)
+      (let ((next i64 (+ a b)))
+        (set! a b)
+        (set! b next)))))
+
+;; Yield inside (for (range ...)) with continue and early return
+(defgen evens-before ((limit i64) (stop i64)) i64
+  (for ((i i64) (range 0 limit))
+    (if (= i stop)
+      (return pass)
+      (if (= (% i 2) 1)
+        (continue)
+        (yield i)))))
+
+(defn main () unit
+  ;; 1) Cross-module generator in `for` loop
+  (let ((mut sum i64 0))
+    (for ((x i64) (genmod/count-up 5))
+      (set! sum (+ sum x)))
+    (assert (= sum 10)))
+
+  ;; 2) Manual stepping with gen-next! on infinite generator
+  (let ((mut g (iter i64) (fibs)))
+    (assert (= (match (gen-next! g) ((Some v) v) ((None) -1)) 0))
+    (assert (= (match (gen-next! g) ((Some v) v) ((None) -1)) 1))
+    (assert (= (match (gen-next! g) ((Some v) v) ((None) -1)) 1))
+    (assert (= (match (gen-next! g) ((Some v) v) ((None) -1)) 2))
+    (assert (= (match (gen-next! g) ((Some v) v) ((None) -1)) 3))
+    (assert (= (match (gen-next! g) ((Some v) v) ((None) -1)) 5)))
+
+  ;; 3) Finite generator exhaustion yields None
+  (let ((mut c (iter i64) (genmod/count-up 2)))
+    (assert (= (match (gen-next! c) ((Some v) v) ((None) -1)) 0))
+    (assert (= (match (gen-next! c) ((Some v) v) ((None) -1)) 1))
+    (assert (match (gen-next! c) ((Some _) false) ((None) true))))
+
+  ;; 4) Yield inside for-range with continue + early return
+  (let ((mut out (vec i64) (vector i64)))
+    (for ((v i64) (evens-before 20 7))
+      (push! out v))
+    (assert (= (len out) 4))
+    (assert (= (at out 0) 0))
+    (assert (= (at out 1) 2))
+    (assert (= (at out 2) 4))
+    (assert (= (at out 3) 6)))
+
+  (println "defgen-ok"))
+"#,
+    );
+    let output = run_lust(&["run", main_path.to_str().unwrap(), "--json"], temp.path());
+    let json = json_stdout(&output);
+    assert!(
+        output.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(json["exitCode"], 0, "stderr: {}", json["stderr"]);
+    assert_eq!(json["stdout"], "defgen-ok\n");
+    assert!(
+        json["diagnostics"].as_array().unwrap().is_empty(),
+        "unexpected diagnostics: {}",
+        json["diagnostics"]
+    );
+
+    // Zero heap allocation: emitted state machine uses struct + Iterator, no Box/Vec
+    let emitted = run_lust(&["emit", main_path.to_str().unwrap()], temp.path());
+    assert!(emitted.status.success());
+    let rs = String::from_utf8_lossy(&emitted.stdout);
+    assert!(rs.contains("impl std::iter::Iterator for LustGen"), "{rs}");
+    assert!(!rs.contains("Box<dyn std::iter::Iterator"), "{rs}");
+
+    // Diagnostics: yield outside defgen (LST3018), wrong yield type (LST3004), reserved (LST4006)
+    let check_code = |name: &str, src: &str, expected: &str| {
+        let p = temp.path().join(name);
+        write(&p, src);
+        let out = run_lust(&["check", p.to_str().unwrap(), "--json"], temp.path());
+        assert!(!out.status.success(), "expected failure for {name}");
+        let j = json_stdout(&out);
+        let codes: Vec<&str> = j["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|d| d["code"].as_str())
+            .collect();
+        assert!(
+            codes.contains(&expected),
+            "expected {expected} for {name}, got {codes:?}: {j}"
+        );
+    };
+    check_code(
+        "yield_outside.lust",
+        "(defn main () unit (yield 1))",
+        "LST3018",
+    );
+    check_code(
+        "yield_bad_ty.lust",
+        "(defgen g () i64 (yield \"oops\"))",
+        "LST3004",
+    );
+    check_code(
+        "shadow_defgen.lust",
+        "(defmacro defgen (x) (quasiquote (unquote x))) (defn main () unit pass)",
+        "LST4006",
+    );
+    check_code(
+        "shadow_yield.lust",
+        "(defmacro yield (x) (quasiquote (unquote x))) (defn main () unit pass)",
+        "LST4006",
+    );
+}

@@ -204,6 +204,9 @@ pub struct CheckedFunction {
     pub overload_wrapper: bool,
     /// True for `(deftest name body ...)` test functions.
     pub is_test: bool,
+    /// When `Some(elem_ty)`, this function is a `(defgen ...)` lowered to a
+    /// zero-allocation stack-frame `Iterator<Item = elem_ty>` state machine.
+    pub gen_elem_type: Option<Type>,
     pub span: Span,
 }
 
@@ -692,6 +695,10 @@ pub enum TypedExprKind {
         op: NumericTowerOp,
         args: Vec<TypedExpr>,
     },
+    /// `(yield expr)` inside a `(defgen ...)` generator body.
+    Yield(Box<TypedExpr>),
+    /// `(gen-next! gen)` advancing a generator/iterator by one item.
+    GenNext(Box<TypedExpr>),
     /// Deterministic SplitMix64 property-based test helpers.
     Prop {
         op: PropOp,

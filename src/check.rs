@@ -153,6 +153,7 @@ fn canonicalize_type(ty: &Type, root: &str, module: &str) -> Type {
         Type::PList(inner) => Type::PList(Box::new(canonicalize_type(inner, root, module))),
         Type::PVec(inner) => Type::PVec(Box::new(canonicalize_type(inner, root, module))),
         Type::PSet(inner) => Type::PSet(Box::new(canonicalize_type(inner, root, module))),
+        Type::Iter(inner) => Type::Iter(Box::new(canonicalize_type(inner, root, module))),
         Type::PMap(k, v) => Type::PMap(
             Box::new(canonicalize_type(k, root, module)),
             Box::new(canonicalize_type(v, root, module)),
@@ -220,6 +221,7 @@ struct FunctionSig {
     overload_group: Option<(String, usize)>,
     overload_wrapper: bool,
     is_test: bool,
+    gen_elem_type: Option<Type>,
     span: Span,
 }
 
@@ -342,6 +344,7 @@ struct Checker {
     pending_trait_defaults: Vec<PendingTraitDefault>,
     diagnostics: Vec<Diagnostic>,
     current_return: Option<Type>,
+    current_yield_type: Option<Type>,
     current_fn_key: Option<String>,
     in_impl_method: bool,
     stored_fn_params: Vec<bool>,
@@ -388,6 +391,7 @@ impl Checker {
             pending_trait_defaults: Vec::new(),
             diagnostics: Vec::new(),
             current_return: None,
+            current_yield_type: None,
             current_fn_key: None,
             in_impl_method: false,
             stored_fn_params: Vec::new(),
@@ -810,6 +814,21 @@ impl Checker {
                                     Some(test_sig.name_span),
                                 ));
                             } else {
+                                function_order.push(key);
+                            }
+                        }
+                    }
+                    Some("defgen") => {
+                        if let Some(sig) = self.parse_defgen(expression) {
+                            let key = canonical_key(&root, &module.name, &sig.name);
+                            if !value_names.insert(key.clone()) {
+                                self.diagnostics.push(Diagnostic::error(
+                                    "LST2005",
+                                    format!("duplicate definition '{}'", sig.name),
+                                    Some(sig.name_span),
+                                ));
+                            } else {
+                                self.functions.insert(key.clone(), sig);
                                 function_order.push(key);
                             }
                         }
@@ -2381,6 +2400,9 @@ impl Checker {
             Type::PSet(inner) => {
                 Type::PSet(Box::new(self.normalize_assoc_type_depth(inner, depth + 1)))
             }
+            Type::Iter(inner) => {
+                Type::Iter(Box::new(self.normalize_assoc_type_depth(inner, depth + 1)))
+            }
             Type::PMap(k, v) => Type::PMap(
                 Box::new(self.normalize_assoc_type_depth(k, depth + 1)),
                 Box::new(self.normalize_assoc_type_depth(v, depth + 1)),
@@ -3312,6 +3334,137 @@ impl Checker {
         }
     }
 
+    fn parse_defgen(&mut self, expression: &Expr) -> Option<FunctionSig> {
+        let items = expression.as_list()?;
+        if items.len() < 5 {
+            self.diagnostics.push(
+                Diagnostic::error("LST2003", "malformed defgen", Some(expression.span))
+                    .expected("(defgen pub? name ((param Type) ...) ElemType body ...)"),
+            );
+            return None;
+        }
+        let public = items[1].is_symbol("pub");
+        let name_index = if public { 2 } else { 1 };
+        if public && items.len() < 6 {
+            self.diagnostics.push(
+                Diagnostic::error("LST2003", "malformed defgen", Some(expression.span))
+                    .expected("(defgen pub name ((param Type) ...) ElemType body ...)"),
+            );
+            return None;
+        }
+        let Some(name) = items[name_index].as_symbol().map(str::to_owned) else {
+            self.diagnostics.push(Diagnostic::error(
+                "LST2008",
+                "generator name must be a symbol",
+                Some(items[name_index].span),
+            ));
+            return None;
+        };
+        if !is_value_ident(&name) {
+            self.diagnostics.push(Diagnostic::error(
+                "LST2008",
+                format!("invalid generator name '{}'", name),
+                Some(items[name_index].span),
+            ));
+            return None;
+        }
+        let params_expr = &items[name_index + 1];
+        let Some(param_list) = params_expr.as_list() else {
+            self.diagnostics.push(Diagnostic::error(
+                "LST2003",
+                "defgen parameter list must be a list",
+                Some(params_expr.span),
+            ));
+            return None;
+        };
+        let mut params = Vec::new();
+        let mut seen = HashSet::new();
+        for param_expr in param_list {
+            let Some(parts) = param_expr.as_list() else {
+                self.diagnostics.push(Diagnostic::error(
+                    "LST2003",
+                    "defgen parameter must be (name Type)",
+                    Some(param_expr.span),
+                ));
+                continue;
+            };
+            if parts.len() != 2 {
+                self.diagnostics.push(Diagnostic::error(
+                    "LST2003",
+                    "defgen parameter must be (name Type)",
+                    Some(param_expr.span),
+                ));
+                continue;
+            }
+            let Some(param_name) = parts[0].as_symbol().map(str::to_owned) else {
+                self.diagnostics.push(Diagnostic::error(
+                    "LST2033",
+                    "parameter name must be a symbol",
+                    Some(parts[0].span),
+                ));
+                continue;
+            };
+            if !seen.insert(param_name.clone()) {
+                self.diagnostics.push(Diagnostic::error(
+                    "LST2009",
+                    format!("duplicate parameter '{}'", param_name),
+                    Some(parts[0].span),
+                ));
+                continue;
+            }
+            let ref_start = self.type_references.len();
+            match parse_type_with_refs(&parts[1], &mut self.type_references) {
+                Ok(ty) => {
+                    self.canonicalize_refs(ref_start, &[]);
+                    let root = self.root_module.clone();
+                    let module = self.current_module.clone();
+                    params.push(CheckedParam {
+                        name: param_name,
+                        var_id: 0,
+                        name_span: parts[0].span,
+                        type_span: parts[1].span,
+                        ty: canonicalize_type(&ty, &root, &module),
+                        static_fn: false,
+                        span: param_expr.span,
+                    });
+                }
+                Err(diag) => self.diagnostics.push(diag),
+            }
+        }
+        let elem_expr = &items[name_index + 2];
+        let ref_start = self.type_references.len();
+        let elem_ty = match parse_type_with_refs(elem_expr, &mut self.type_references) {
+            Ok(ty) => {
+                self.canonicalize_refs(ref_start, &[]);
+                let root = self.root_module.clone();
+                let module = self.current_module.clone();
+                canonicalize_type(&ty, &root, &module)
+            }
+            Err(diag) => {
+                self.diagnostics.push(diag);
+                Type::Error
+            }
+        };
+        Some(FunctionSig {
+            name,
+            name_span: items[name_index].span,
+            module: self.current_module.clone(),
+            public,
+            lifetimes: Vec::new(),
+            type_params: Vec::new(),
+            params,
+            rest_elem_type: None,
+            return_type: Type::Iter(Box::new(elem_ty.clone())),
+            body: items[name_index + 3..].to_vec(),
+            extern_path: None,
+            overload_group: None,
+            overload_wrapper: false,
+            is_test: false,
+            gen_elem_type: Some(elem_ty),
+            span: expression.span,
+        })
+    }
+
     fn parse_deftest(&mut self, expression: &Expr) -> Option<FunctionSig> {
         let items = expression.as_list()?;
         if items.len() < 3 {
@@ -3350,6 +3503,7 @@ impl Checker {
             overload_group: None,
             overload_wrapper: false,
             is_test: true,
+            gen_elem_type: None,
             span: expression.span,
         })
     }
@@ -3688,6 +3842,7 @@ impl Checker {
                     overload_group: Some((name.clone(), arity)),
                     overload_wrapper: true,
                     is_test: false,
+                    gen_elem_type: None,
                     span: default_expr.span,
                 });
             }
@@ -3708,6 +3863,7 @@ impl Checker {
                 overload_group: None,
                 overload_wrapper: false,
                 is_test: false,
+                gen_elem_type: None,
                 span: expression.span,
             },
             wrappers,
@@ -3880,6 +4036,7 @@ impl Checker {
                 overload_group: Some((base_name.clone(), arity)),
                 overload_wrapper: false,
                 is_test: false,
+                gen_elem_type: None,
                 span: clause_expr.span,
             });
         }
@@ -4035,6 +4192,7 @@ impl Checker {
             overload_group: None,
             overload_wrapper: false,
             is_test: false,
+            gen_elem_type: None,
             span: expression.span,
         })
     }
@@ -4344,6 +4502,7 @@ impl Checker {
                 overload_group: signature.overload_group.clone(),
                 overload_wrapper: signature.overload_wrapper,
                 is_test: signature.is_test,
+                gen_elem_type: signature.gen_elem_type.clone(),
                 span: signature.span,
             });
         }
@@ -4393,22 +4552,35 @@ impl Checker {
             })
             .collect();
         self.loop_depth = 0;
+        let expected_body_ty = if signature.gen_elem_type.is_some() {
+            self.current_yield_type = signature.gen_elem_type.clone();
+            self.current_return = Some(Type::Unit);
+            Type::Unit
+        } else {
+            self.current_yield_type = None;
+            signature.return_type.clone()
+        };
         let mut body = self.check_sequence(
             &signature.body,
             &mut env,
-            Some(&signature.return_type),
+            Some(&expected_body_ty),
             signature.span,
         );
         unify_or_report(
             &mut self.diagnostics,
             &body.ty,
-            &signature.return_type,
+            &expected_body_ty,
             body.span,
-            "function result",
+            if signature.gen_elem_type.is_some() {
+                "generator body"
+            } else {
+                "function result"
+            },
         );
-        force_type(&mut body, &signature.return_type);
+        force_type(&mut body, &expected_body_ty);
         default_inference(&mut body);
         self.current_return = None;
+        self.current_yield_type = None;
         self.current_fn_key = None;
         let stored_flags = std::mem::take(&mut self.stored_fn_params);
         self.current_lifetimes.clear();
@@ -4433,6 +4605,7 @@ impl Checker {
             overload_group: signature.overload_group.clone(),
             overload_wrapper: signature.overload_wrapper,
             is_test: signature.is_test,
+            gen_elem_type: signature.gen_elem_type.clone(),
             span: signature.span,
         })
     }
@@ -4804,6 +4977,8 @@ impl Checker {
             "prop-check" | "prop-int" | "prop-bool" | "prop-string" => {
                 self.check_prop(expression, head, args, env)
             }
+            "yield" => self.check_yield(expression, args, env),
+            "gen-next!" => self.check_gen_next(expression, args, env),
             _ => {
                 // Local letrec functions and callable local variables shadow
                 // the top-level function namespace in callee position: lexical
@@ -5656,6 +5831,71 @@ impl Checker {
             },
             ty,
             span: full_span,
+        }
+    }
+
+    fn check_yield(&mut self, expression: &Expr, args: &[Expr], env: &mut Env) -> TypedExpr {
+        if args.len() != 1 {
+            return self.arity_error(expression, "yield", 1, args.len());
+        }
+        let Some(elem_ty) = self.current_yield_type.clone() else {
+            self.diagnostics.push(Diagnostic::error(
+                "LST3018",
+                "yield is only valid inside a defgen generator body",
+                Some(expression.span),
+            ));
+            return TypedExpr::error(expression.span);
+        };
+        let mut val = self.check_expr(&args[0], env, Some(&elem_ty));
+        unify_or_report(
+            &mut self.diagnostics,
+            &val.ty,
+            &elem_ty,
+            args[0].span,
+            "yield value",
+        );
+        force_type(&mut val, &elem_ty);
+        default_inference(&mut val);
+        TypedExpr {
+            kind: TypedExprKind::Yield(Box::new(val)),
+            ty: Type::Unit,
+            span: expression.span,
+        }
+    }
+
+    fn check_gen_next(&mut self, expression: &Expr, args: &[Expr], env: &mut Env) -> TypedExpr {
+        if args.len() != 1 {
+            return self.arity_error(expression, "gen-next!", 1, args.len());
+        }
+        let Some(place) = self.check_place(&args[0], env) else {
+            return TypedExpr::error(expression.span);
+        };
+        let elem_ty = match peel_references(&place.ty) {
+            Type::Iter(inner) => *inner,
+            Type::Error => Type::Error,
+            other => {
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        "LST3004",
+                        format!(
+                            "gen-next! expects (iter T) or (mutref (iter T)), found {}",
+                            other
+                        ),
+                        Some(args[0].span),
+                    )
+                    .expected("(iter T)")
+                    .actual(other.to_string()),
+                );
+                Type::Error
+            }
+        };
+        TypedExpr {
+            kind: TypedExprKind::GenNext(Box::new(place)),
+            ty: Type::Generic {
+                name: "Maybe".to_owned(),
+                args: vec![elem_ty],
+            },
+            span: expression.span,
         }
     }
 
@@ -14185,6 +14425,7 @@ fn default_type_inference(ty: &Type) -> Type {
         Type::PList(inner) => Type::PList(Box::new(default_type_inference(inner))),
         Type::PVec(inner) => Type::PVec(Box::new(default_type_inference(inner))),
         Type::PSet(inner) => Type::PSet(Box::new(default_type_inference(inner))),
+        Type::Iter(inner) => Type::Iter(Box::new(default_type_inference(inner))),
         Type::PMap(k, v) => Type::PMap(
             Box::new(default_type_inference(k)),
             Box::new(default_type_inference(v)),
@@ -14628,19 +14869,21 @@ fn validate_named_type_usage_in(
                 root_module,
             );
         }
-        Type::HashSet(inner) | Type::PList(inner) | Type::PVec(inner) | Type::PSet(inner) => {
-            validate_named_type_usage_in(
-                inner,
-                span,
-                structs,
-                enums,
-                local_type_params,
-                diagnostics,
-                referring_module,
-                referring_imports,
-                root_module,
-            )
-        }
+        Type::HashSet(inner)
+        | Type::PList(inner)
+        | Type::PVec(inner)
+        | Type::PSet(inner)
+        | Type::Iter(inner) => validate_named_type_usage_in(
+            inner,
+            span,
+            structs,
+            enums,
+            local_type_params,
+            diagnostics,
+            referring_module,
+            referring_imports,
+            root_module,
+        ),
         Type::PMap(k, v) => {
             validate_named_type_usage_in(
                 k,
@@ -15346,7 +15589,7 @@ fn hashset_element(ty: &Type) -> Option<Type> {
 fn iteration_item_type(ty: &Type) -> Option<Type> {
     match ty {
         Type::Vec(inner) => Some((**inner).clone()),
-        Type::Range(inner) => Some((**inner).clone()),
+        Type::Range(inner) | Type::Iter(inner) => Some((**inner).clone()),
         Type::HashMap(key, value) => Some(Type::Generic {
             name: "Pair".to_owned(),
             args: vec![(**key).clone(), (**value).clone()],
@@ -15469,6 +15712,7 @@ fn substitute_self(ty: &Type, concrete: &Type) -> Type {
         Type::PList(inner) => Type::PList(Box::new(substitute_self(inner, concrete))),
         Type::PVec(inner) => Type::PVec(Box::new(substitute_self(inner, concrete))),
         Type::PSet(inner) => Type::PSet(Box::new(substitute_self(inner, concrete))),
+        Type::Iter(inner) => Type::Iter(Box::new(substitute_self(inner, concrete))),
         Type::PMap(k, v) => Type::PMap(
             Box::new(substitute_self(k, concrete)),
             Box::new(substitute_self(v, concrete)),
@@ -15629,6 +15873,9 @@ fn default_inference(expression: &mut TypedExpr) {
         | TypedExprKind::FnValue { .. }
         | TypedExprKind::Break
         | TypedExprKind::Continue => {}
+        TypedExprKind::Yield(inner) | TypedExprKind::GenNext(inner) => {
+            default_inference(inner);
+        }
         TypedExprKind::NumericTower { args, .. }
         | TypedExprKind::SExprOp { args, .. }
         | TypedExprKind::Persistent { args, .. }
@@ -15973,6 +16220,9 @@ fn walk_expr_captures(expr: &TypedExpr, local_scope: &HashSet<String>, ctx: &mut
         | TypedExprKind::HashMapNew
         | TypedExprKind::HashSetNew
         | TypedExprKind::FnValue { .. } => {}
+        TypedExprKind::Yield(inner) | TypedExprKind::GenNext(inner) => {
+            walk_expr_captures(inner, local_scope, ctx);
+        }
         TypedExprKind::NumericTower { args, .. }
         | TypedExprKind::SExprOp { args, .. }
         | TypedExprKind::Persistent { args, .. }
@@ -16299,6 +16549,9 @@ fn collect_expr_type_and_lifetime_refs(
                 collect_type_param_names(arg, type_params);
                 collect_lifetime_names(arg, lifetimes);
             }
+        }
+        TypedExprKind::Yield(inner) | TypedExprKind::GenNext(inner) => {
+            collect_expr_type_and_lifetime_refs(inner, type_params, lifetimes);
         }
         TypedExprKind::NumericTower { args, .. }
         | TypedExprKind::SExprOp { args, .. }
