@@ -21,8 +21,8 @@ pub fn guide_json() -> Value {
             "commands": {
                 "check": "parse, macro-expand, type-check, compile metadata through rustc, and report normalized diagnostics",
                 "expand": "print macro-expanded Lust source",
-                "emit": "print generated Rust source",
-                "build": "build a native optimized binary through rustc",
+                "emit": "print or write generated Rust source (--lib exports pub items as pub Rust)",
+                "build": "build a native binary or linkable Rust .rlib (--lib) through rustc",
                 "run": "build and execute a program",
                 "fmt": "check or rewrite canonical formatting",
                 "fix": "apply mechanical fixes, selected --fix-id repairs, or reviewed rustc translations, then verify the repaired source",
@@ -37,7 +37,8 @@ pub fn guide_json() -> Value {
         },
         "grammar": {
             "program": "topLevelForm*",
-            "topLevelForm": "mod | defstruct | defenum | defn | defmacro | deftrait | impl",
+            "topLevelForm": "mod | defstruct | defenum | defn | defextern | defmacro | deftrait | impl",
+            "defextern": "(defextern pub? name \"crate::path\" ((param Type) ...) ReturnType) — bind an external Rust function from a crate listed under [extern] in lust.toml",
             "defstruct": "(defstruct TypeName (field Type) ...) or (defstruct (TypeName T ...) (field Type) ...)",
             "defenum": "(defenum TypeName (Variant Type...) ...) or (defenum (TypeName T ...) (Variant Type...) ...)",
             "defn": "(defn name ((param Type) ...) ReturnType body ...) or (defn name (T ...) ((param Type) ...) ReturnType body ...)",

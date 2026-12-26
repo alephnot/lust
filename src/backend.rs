@@ -32,7 +32,47 @@ pub(crate) fn rustc_version() -> &'static str {
     })
 }
 
-fn cache_key(rust: &RustOutput, is_build: bool, release: bool, library: bool) -> String {
+fn file_sha256(path: &Path) -> Option<String> {
+    let bytes = std::fs::read(path).ok()?;
+    let mut hasher = Sha256::new();
+    hasher.update(&bytes);
+    Some(
+        hasher
+            .finalize()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect(),
+    )
+}
+
+fn write_file_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let unique = format!(
+        ".tmp.{}.{}.{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0),
+        path.file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("cache")
+    );
+    let tmp = path.with_file_name(unique);
+    std::fs::write(&tmp, bytes)?;
+    if let Err(err) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
+    }
+    Ok(())
+}
+
+fn cache_key(
+    rust: &RustOutput,
+    is_build: bool,
+    release: bool,
+    library: bool,
+    extern_crates: &[(String, std::path::PathBuf)],
+) -> String {
     let mut hasher = Sha256::new();
     hasher.update(env!("CARGO_PKG_VERSION").as_bytes());
     hasher.update(rustc_version().as_bytes());
@@ -41,11 +81,24 @@ fn cache_key(rust: &RustOutput, is_build: bool, release: bool, library: bool) ->
     hasher.update([is_build as u8, release as u8, library as u8]);
     hasher.update((rust.code.len() as u64).to_le_bytes());
     hasher.update(rust.code.as_bytes());
-    for module in &rust.modules {
+    let mut sorted_modules: Vec<_> = rust.modules.iter().collect();
+    sorted_modules.sort_by(|a, b| a.file_name.cmp(&b.file_name));
+    for module in sorted_modules {
         hasher.update((module.file_name.len() as u64).to_le_bytes());
         hasher.update(module.file_name.as_bytes());
         hasher.update((module.code.len() as u64).to_le_bytes());
         hasher.update(module.code.as_bytes());
+    }
+    let mut sorted_externs: Vec<_> = extern_crates.iter().collect();
+    sorted_externs.sort_by(|a, b| a.0.cmp(&b.0));
+    for (name, path) in sorted_externs {
+        hasher.update((name.len() as u64).to_le_bytes());
+        hasher.update(name.as_bytes());
+        if let Some(digest) = file_sha256(path) {
+            hasher.update(digest.as_bytes());
+        } else {
+            hasher.update(path.display().to_string().as_bytes());
+        }
     }
     let digest = hasher.finalize();
     digest.iter().map(|b| format!("{b:02x}")).collect()
@@ -59,15 +112,49 @@ pub fn rustc_check_or_build(
     release: bool,
     library: bool,
 ) -> std::io::Result<RustcResult> {
-    let key = cache_key(rust, output_binary.is_some(), release, library);
-    let cache_dir = if output_binary.is_some() {
+    rustc_check_or_build_with_externs(
+        generated_path,
+        rust,
+        output_binary,
+        out_dir,
+        release,
+        library,
+        &[],
+    )
+}
+
+pub fn rustc_check_or_build_with_externs(
+    generated_path: &Path,
+    rust: &RustOutput,
+    output_binary: Option<&Path>,
+    out_dir: &Path,
+    release: bool,
+    library: bool,
+    extern_crates: &[(String, std::path::PathBuf)],
+) -> std::io::Result<RustcResult> {
+    let key = cache_key(
+        rust,
+        output_binary.is_some(),
+        release,
+        library,
+        extern_crates,
+    );
+    let cache_dir = if let Ok(dir) = std::env::var("LUST_CACHE_DIR")
+        && !dir.is_empty()
+    {
+        std::path::PathBuf::from(dir)
+    } else if output_binary.is_some() {
         out_dir.join(".lust-cache")
     } else {
         std::path::PathBuf::from("target/lust/.lust-cache")
     };
     if let Some(output_binary) = output_binary {
         let stamp_path = cache_dir.join(format!("{}.bin", key));
-        if output_binary.exists() && stamp_path.exists() {
+        if output_binary.exists()
+            && let Ok(expected_hash) = std::fs::read_to_string(&stamp_path)
+            && !expected_hash.trim().is_empty()
+            && file_sha256(output_binary).as_deref() == Some(expected_hash.trim())
+        {
             return Ok(RustcResult {
                 success: true,
                 diagnostics: Vec::new(),
@@ -94,8 +181,24 @@ pub fn rustc_check_or_build(
         .arg(format!("--edition={}", rust.edition))
         .arg("--error-format=json")
         .arg("--crate-name")
-        .arg("lust_program");
+        .arg(
+            output_binary
+                .and_then(|p| p.file_stem())
+                .and_then(|s| s.to_str())
+                .map(|stem| stem.strip_prefix("lib").unwrap_or(stem))
+                .filter(|stem| library && !stem.is_empty())
+                .map(crate::ident::rust_value_ident)
+                .unwrap_or_else(|| "lust_program".to_owned()),
+        );
+    for (name, path) in extern_crates {
+        command
+            .arg("--extern")
+            .arg(format!("{}={}", name, path.display()));
+    }
     if let Some(output_binary) = output_binary {
+        if library {
+            command.arg("--crate-type").arg("lib");
+        }
         if release {
             command.arg("-O");
         } else {
@@ -122,15 +225,18 @@ pub fn rustc_check_or_build(
     let result = rustc_result_from_output(output, rust, generated_path);
 
     if result.success && std::fs::create_dir_all(&cache_dir).is_ok() {
-        if output_binary.is_some() {
-            let _ = std::fs::write(cache_dir.join(format!("{}.bin", key)), b"");
+        if let Some(output_binary) = output_binary {
+            if let Some(digest) = file_sha256(output_binary) {
+                let _ =
+                    write_file_atomic(&cache_dir.join(format!("{}.bin", key)), digest.as_bytes());
+            }
         } else {
             let cached = CachedCheckResult {
                 success: result.success,
                 diagnostics: result.diagnostics.clone(),
             };
             if let Ok(json) = serde_json::to_vec(&cached) {
-                let _ = std::fs::write(cache_dir.join(format!("{}.ok", key)), json);
+                let _ = write_file_atomic(&cache_dir.join(format!("{}.ok", key)), &json);
             }
         }
     }

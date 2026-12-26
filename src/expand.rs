@@ -937,6 +937,7 @@ fn is_reserved_form(name: &str) -> bool {
     matches!(
         name,
         "defn"
+            | "defextern"
             | "defstruct"
             | "defenum"
             | "defmacro"

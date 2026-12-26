@@ -3,7 +3,9 @@ pub mod fix;
 pub mod output;
 pub mod patch;
 
-use self::driver::{attach_backend_diagnostics, build_internal, compile_file};
+use self::driver::{
+    attach_backend_diagnostics, build_internal, build_internal_with_options, compile_file,
+};
 use self::output::{
     exit_for, finish, io_diagnostic, print_command_json, print_human_diagnostics, read_source,
 };
@@ -83,8 +85,33 @@ fn parent_dir(path: &Path) -> &Path {
         .unwrap_or_else(|| Path::new("."))
 }
 
-pub fn emit_command(file: &Path, output: Option<&Path>, json_output: bool) -> ExitCode {
+pub fn emit_command(
+    file: &Path,
+    output: Option<&Path>,
+    library: bool,
+    json_output: bool,
+) -> ExitCode {
     let mut result = compile_file(file);
+    if library
+        && !result.has_errors()
+        && let Some(checked) = &result.checked
+    {
+        let module_sources: std::collections::HashMap<String, String> = result
+            .files
+            .iter()
+            .map(|(path, source)| (path.clone(), source.text.clone()))
+            .collect();
+        let mut emitted = lust::codegen::emit_rust_with_options(
+            &checked.program,
+            &result.source.text,
+            &module_sources,
+            true,
+        );
+        if let Some(manifest) = &result.manifest {
+            emitted.edition = manifest.build.edition.clone();
+        }
+        result.rust = Some(emitted);
+    }
     let mut extra = Map::new();
     if !result.has_errors()
         && let Some(rust) = &result.rust
@@ -164,9 +191,10 @@ pub fn build_command(
     file: &Path,
     output: Option<&Path>,
     release: bool,
+    library: bool,
     json_output: bool,
 ) -> ExitCode {
-    let (result, binary, generated) = build_internal(file, output, release);
+    let (result, binary, generated) = build_internal_with_options(file, output, release, library);
     let mut extra = Map::new();
     extra.insert("binary".to_owned(), json!(binary.display().to_string()));
     extra.insert(
@@ -174,6 +202,7 @@ pub fn build_command(
         json!(generated.display().to_string()),
     );
     extra.insert("release".to_owned(), json!(release));
+    extra.insert("library".to_owned(), json!(library));
     finish("build", file, &result, json_output, extra)
 }
 

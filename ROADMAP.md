@@ -35,6 +35,6 @@ Grounded path from **`v0.1.0`** to a production-ready **`v1.0.0`**.
 ## `v1.0.0` — Production Readiness
 
 - [ ] Freeze `schemaVersion`, JSON/MCP protocol contract, and diagnostic code registry (`LST1xxx`–`LST8xxx`)
-- [ ] Documented Rust interop (calling arbitrary Cargo crates and exporting Lust libraries)
-- [ ] Hardened `run-program`, path handling, and reproducible build/cache guarantees
+- [x] Documented Rust interop (calling Cargo/rlib crates via `[extern]` + `defextern` and exporting Lust libraries via `lust build --lib` / `lust emit --lib`)
+- [x] Hardened `run-program` (deadlock-free threaded stdin pipe, `BrokenPipe` handling), path handling (`[package].name`/`entry` validation), and reproducible build/cache guarantees (deterministic trait ordering, atomic cache writes, binary SHA-256 stamp verification, `LUST_CACHE_DIR`, extern crate hashing)
 - [ ] Real-world multi-file dogfood services/CLIs with CI benchmark regression tracking

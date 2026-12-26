@@ -173,6 +173,9 @@ pub struct CheckedFunction {
     pub params: Vec<CheckedParam>,
     pub return_type: Type,
     pub body: TypedExpr,
+    /// When `Some`, this function is a `(defextern ...)` binding to an
+    /// external Rust function path (e.g. `"mycrate::add"`).
+    pub extern_path: Option<String>,
     pub span: Span,
 }
 

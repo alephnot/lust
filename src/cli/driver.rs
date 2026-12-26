@@ -1,9 +1,23 @@
 use super::output::io_diagnostic;
-use lust::backend::rustc_check_or_build;
+use lust::backend::rustc_check_or_build_with_externs;
 use lust::diagnostic::Diagnostic;
 use lust::pipeline::{CompileResult, compile_source, validate_entrypoint};
 use std::fs;
 use std::path::{Path, PathBuf};
+
+fn extern_crates_of(result: &CompileResult) -> Vec<(String, PathBuf)> {
+    result
+        .manifest
+        .as_ref()
+        .map(|manifest| {
+            manifest
+                .extern_crates
+                .iter()
+                .map(|c| (c.name.clone(), c.path.clone()))
+                .collect()
+        })
+        .unwrap_or_default()
+}
 
 pub fn attach_backend_diagnostics(result: &mut CompileResult) {
     if result.has_errors() {
@@ -12,6 +26,7 @@ pub fn attach_backend_diagnostics(result: &mut CompileResult) {
     let Some(rust) = &result.rust else {
         return;
     };
+    let externs = extern_crates_of(result);
     match tempfile::tempdir() {
         Ok(tempdir) => {
             let generated = tempdir.path().join(rust.safe_root_file_name("program.rs"));
@@ -21,13 +36,14 @@ pub fn attach_backend_diagnostics(result: &mut CompileResult) {
                     .push(io_diagnostic(&generated, "write generated Rust", &error));
                 return;
             }
-            match rustc_check_or_build(
+            match rustc_check_or_build_with_externs(
                 &generated,
                 rust,
                 None,
                 tempdir.path(),
                 false,
                 !lust::pipeline::has_entrypoint(result),
+                &externs,
             ) {
                 Ok(rustc) => {
                     let mut backend_diagnostics = rustc.diagnostics;
@@ -63,8 +79,19 @@ pub fn build_internal(
     output: Option<&Path>,
     release: bool,
 ) -> (CompileResult, PathBuf, PathBuf) {
+    build_internal_with_options(file, output, release, false)
+}
+
+pub fn build_internal_with_options(
+    file: &Path,
+    output: Option<&Path>,
+    release: bool,
+    library: bool,
+) -> (CompileResult, PathBuf, PathBuf) {
     let mut result = compile_file(file);
-    result.diagnostics.extend(validate_entrypoint(&result));
+    if !library {
+        result.diagnostics.extend(validate_entrypoint(&result));
+    }
     let build_dir = PathBuf::from("target/lust");
     let effective_release = release
         || result
@@ -82,14 +109,36 @@ pub fn build_internal(
                 file.file_stem().and_then(|stem| stem.to_str())
             }
         })
+        .filter(|candidate| lust::manifest::is_safe_package_name(candidate))
         .unwrap_or("program")
         .to_owned();
-    let binary = output
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| build_dir.join(&stem));
+    let binary = output.map(Path::to_path_buf).unwrap_or_else(|| {
+        if library {
+            build_dir.join(format!("lib{}.rlib", lust::ident::rust_value_ident(&stem)))
+        } else {
+            build_dir.join(&stem)
+        }
+    });
     let generated = build_dir.join(format!("{}.rs", stem));
     if result.has_errors() {
         return (result, binary, generated);
+    }
+    if library && let Some(checked) = &result.checked {
+        let module_sources: std::collections::HashMap<String, String> = result
+            .files
+            .iter()
+            .map(|(path, source)| (path.clone(), source.text.clone()))
+            .collect();
+        let mut emitted = lust::codegen::emit_rust_with_options(
+            &checked.program,
+            &result.source.text,
+            &module_sources,
+            true,
+        );
+        if let Some(manifest) = &result.manifest {
+            emitted.edition = manifest.build.edition.clone();
+        }
+        result.rust = Some(emitted);
     }
     if let Err(error) = fs::create_dir_all(&build_dir) {
         result
@@ -108,12 +157,13 @@ pub fn build_internal(
     let Some(rust) = &result.rust else {
         return (result, binary, generated);
     };
+    let externs = extern_crates_of(&result);
     let generated = if rust.modules.is_empty() {
         generated
     } else {
         build_dir
             .join(format!("{}.src", stem))
-            .join(rust.safe_root_file_name("main.rs"))
+            .join(rust.safe_root_file_name(if library { "lib.rs" } else { "main.rs" }))
     };
     if let Some(parent) = generated.parent()
         && let Err(error) = fs::create_dir_all(parent)
@@ -131,13 +181,14 @@ pub fn build_internal(
             .push(io_diagnostic(&generated, "write generated Rust", &error));
         return (result, binary, generated);
     }
-    match rustc_check_or_build(
+    match rustc_check_or_build_with_externs(
         &generated,
         rust,
         Some(&binary),
         &build_dir,
         effective_release,
-        false,
+        library,
+        &externs,
     ) {
         Ok(rustc) => {
             let mut backend_diagnostics = rustc.diagnostics;

@@ -2629,6 +2629,265 @@ fn user_traits_cross_module_dispatch() {
 }
 
 #[test]
+fn run_program_handles_large_stdin_and_broken_pipe() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("big_pipe.lust");
+    write(
+        &source,
+        r#"(defn main () unit
+  ;; Build a >200KB payload to prove stdin writing does not deadlock against stdout.
+  (let ((mut buf string (string "")))
+    (for ((i i64) (range 0 20000))
+      (push! buf 'a')
+      (push! buf 'b')
+      (push! buf 'c')
+      (push! buf 'd')
+      (push! buf 'e')
+      (push! buf 'f')
+      (push! buf 'g')
+      (push! buf 'h')
+      (push! buf 'i')
+      (push! buf 'j')
+      (push! buf '\n'))
+    (match (run-program "cat" (vector string) buf)
+      ((Ok out)
+        (do
+          (println (field out status))
+          (println (len (field out stdout)))))
+      ((Err e) (println e)))
+    ;; Child exiting early closes stdin; BrokenPipe must not turn into an Err.
+    (match (run-program "head" (vector string "-n" "1") buf)
+      ((Ok out)
+        (do
+          (println (field out status))
+          (println (trim (field out stdout)))))
+      ((Err e) (println e)))))
+"#,
+    );
+    let output = run_lust(&["run", source.to_str().unwrap(), "--json"], temp.path());
+    let json = json_stdout(&output);
+    assert!(output.status.success(), "{json}");
+    assert_eq!(json["stdout"], "0\n220000\n0\nabcdefghij\n");
+}
+
+#[test]
+fn manifest_hardening_and_reproducible_cache_invalidation() {
+    let temp = tempfile::tempdir().unwrap();
+
+    // Unsafe package name and escaping entry path are rejected with LST6020.
+    let bad_dir = temp.path().join("bad");
+    std::fs::create_dir_all(&bad_dir).unwrap();
+    write(
+        &bad_dir.join("lust.toml"),
+        "[package]\nname = \"../escape\"\nentry = \"../outside.lust\"\n",
+    );
+    let out = run_lust(&["check", bad_dir.to_str().unwrap(), "--json"], temp.path());
+    assert!(!out.status.success());
+    let json = json_stdout(&out);
+    let diags = json["diagnostics"].as_array().unwrap();
+    assert!(
+        diags.iter().any(|d| d["code"] == "LST6020"
+            && d["message"]
+                .as_str()
+                .unwrap_or("")
+                .contains("invalid package name")),
+        "{diags:?}"
+    );
+    assert!(
+        diags.iter().any(|d| d["code"] == "LST6020"
+            && d["message"]
+                .as_str()
+                .unwrap_or("")
+                .contains("must be a relative path")),
+        "{diags:?}"
+    );
+
+    // Deterministic emission across repeated runs with multiple traits.
+    let multi_trait = temp.path().join("traits_det.lust");
+    write(
+        &multi_trait,
+        r#"(deftrait Alpha (alpha ((x (ref Self))) i64))
+(deftrait Beta (beta ((x (ref Self))) i64))
+(deftrait Gamma (gamma ((x (ref Self))) i64))
+(defstruct Num (v i64))
+(impl Alpha for Num (alpha ((x (ref Num))) i64 (field (deref x) v)))
+(impl Beta for Num (beta ((x (ref Num))) i64 (field (deref x) v)))
+(impl Gamma for Num (gamma ((x (ref Num))) i64 (field (deref x) v)))
+(defn main () unit
+  (let ((n Num (make Num (v 1))))
+    (println (+ (alpha (ref n)) (+ (beta (ref n)) (gamma (ref n)))))))
+"#,
+    );
+    let first = run_lust(&["emit", multi_trait.to_str().unwrap()], temp.path());
+    let second = run_lust(&["emit", multi_trait.to_str().unwrap()], temp.path());
+    assert!(first.status.success() && second.status.success());
+    assert_eq!(
+        first.stdout, second.stdout,
+        "emitted Rust must be byte-identical"
+    );
+
+    // Tampered cached binary triggers a clean rebuild instead of a false cache hit.
+    let cache_dir = temp.path().join("cache");
+    let bin = temp.path().join("det_bin");
+    let build1 = Command::new(env!("CARGO_BIN_EXE_lust"))
+        .env("LUST_CACHE_DIR", &cache_dir)
+        .args([
+            "build",
+            multi_trait.to_str().unwrap(),
+            "-o",
+            bin.to_str().unwrap(),
+            "--json",
+        ])
+        .current_dir(temp.path())
+        .output()
+        .unwrap();
+    assert!(
+        build1.status.success(),
+        "{}",
+        String::from_utf8_lossy(&build1.stderr)
+    );
+    std::fs::write(&bin, b"corrupted").unwrap();
+    let build2 = Command::new(env!("CARGO_BIN_EXE_lust"))
+        .env("LUST_CACHE_DIR", &cache_dir)
+        .args([
+            "build",
+            multi_trait.to_str().unwrap(),
+            "-o",
+            bin.to_str().unwrap(),
+            "--json",
+        ])
+        .current_dir(temp.path())
+        .output()
+        .unwrap();
+    assert!(
+        build2.status.success(),
+        "{}",
+        String::from_utf8_lossy(&build2.stderr)
+    );
+    let run = Command::new(&bin).output().unwrap();
+    assert!(run.status.success());
+    assert_eq!(String::from_utf8_lossy(&run.stdout), "3\n");
+}
+
+#[test]
+fn rust_interop_calls_extern_crates_and_exports_libraries() {
+    let temp = tempfile::tempdir().unwrap();
+
+    // 1. Call an external Rust crate from Lust via [extern] + defextern.
+    let rs_crate = temp.path().join("mymath.rs");
+    let rlib = temp.path().join("libmymath.rlib");
+    write(&rs_crate, "pub fn add(a: i64, b: i64) -> i64 { a + b }\n");
+    let rc = Command::new("rustc")
+        .args([
+            "--edition=2024",
+            "--crate-type=lib",
+            "--crate-name=mymath",
+            rs_crate.to_str().unwrap(),
+            "-o",
+            rlib.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        rc.status.success(),
+        "{}",
+        String::from_utf8_lossy(&rc.stderr)
+    );
+
+    let app = temp.path().join("app");
+    std::fs::create_dir_all(&app).unwrap();
+    write(
+        &app.join("lust.toml"),
+        &format!(
+            "[package]\nname = \"interop-app\"\nentry = \"main.lust\"\n\n[extern]\nmymath = {{ rlib = \"{}\" }}\n",
+            rlib.display()
+        ),
+    );
+    write(
+        &app.join("main.lust"),
+        "(defextern my-add \"mymath::add\" ((a i64) (b i64)) i64)\n(defn main () unit\n  (println (my-add 20 22)))\n",
+    );
+    let out = run_lust(&["run", app.to_str().unwrap(), "--json"], temp.path());
+    let json = json_stdout(&out);
+    assert!(out.status.success(), "{json}");
+    assert_eq!(json["stdout"], "42\n");
+
+    // Rebuilding the extern crate invalidates the build cache via SHA-256.
+    write(
+        &rs_crate,
+        "pub fn add(a: i64, b: i64) -> i64 { a + b + 100 }\n",
+    );
+    let rc2 = Command::new("rustc")
+        .args([
+            "--edition=2024",
+            "--crate-type=lib",
+            "--crate-name=mymath",
+            rs_crate.to_str().unwrap(),
+            "-o",
+            rlib.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        rc2.status.success(),
+        "{}",
+        String::from_utf8_lossy(&rc2.stderr)
+    );
+    let out2 = run_lust(&["run", app.to_str().unwrap(), "--json"], temp.path());
+    let json2 = json_stdout(&out2);
+    assert!(out2.status.success(), "{json2}");
+    assert_eq!(json2["stdout"], "142\n");
+
+    // 2. Export a Lust library with `lust build --lib` and call it from Rust.
+    let lust_lib = temp.path().join("lustmath.lust");
+    let lust_rlib = temp.path().join("liblustmath.rlib");
+    write(
+        &lust_lib,
+        "(defstruct pub Point (x i64) (y i64))\n(defn pub double ((n i64)) i64 (* n 2))\n(defn pub sum-point ((p Point)) i64 (+ (field p x) (field p y)))\n",
+    );
+    let build = run_lust(
+        &[
+            "build",
+            lust_lib.to_str().unwrap(),
+            "--lib",
+            "-o",
+            lust_rlib.to_str().unwrap(),
+            "--json",
+        ],
+        temp.path(),
+    );
+    let build_json = json_stdout(&build);
+    assert!(build.status.success(), "{build_json}");
+    assert_eq!(build_json["library"], true);
+
+    let consumer_rs = temp.path().join("consumer.rs");
+    let consumer_bin = temp.path().join("consumer");
+    write(
+        &consumer_rs,
+        "fn main() {\n    let p = lustmath::Point { x: 10, y: 11 };\n    println!(\"{}\", lustmath::double(lustmath::sum_point(p)));\n}\n",
+    );
+    let link = Command::new("rustc")
+        .args([
+            "--edition=2024",
+            consumer_rs.to_str().unwrap(),
+            "--extern",
+            &format!("lustmath={}", lust_rlib.display()),
+            "-o",
+            consumer_bin.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        link.status.success(),
+        "{}",
+        String::from_utf8_lossy(&link.stderr)
+    );
+    let exec = Command::new(&consumer_bin).output().unwrap();
+    assert!(exec.status.success());
+    assert_eq!(String::from_utf8_lossy(&exec.stdout), "42\n");
+}
+
+#[test]
 fn macro_hygiene_prevents_capture_across_nested_and_cross_module_expansions() {
     let temp = tempfile::tempdir().unwrap();
     let helpers = temp.path().join("helpers.lust");

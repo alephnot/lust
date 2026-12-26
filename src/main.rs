@@ -36,16 +36,22 @@ enum Commands {
         file: PathBuf,
         #[arg(short, long)]
         output: Option<PathBuf>,
+        /// Export pub Lust items as pub Rust items for library crates
+        #[arg(long)]
+        lib: bool,
         #[arg(long)]
         json: bool,
     },
-    /// Build a native binary through rustc
+    /// Build a native binary or Rust library through rustc
     Build {
         file: PathBuf,
         #[arg(short, long)]
         output: Option<PathBuf>,
         #[arg(long)]
         release: bool,
+        /// Build a linkable Rust library (.rlib) exporting pub items
+        #[arg(long)]
+        lib: bool,
         #[arg(long)]
         json: bool,
     },
@@ -126,13 +132,19 @@ fn main() -> ExitCode {
             frontend_only,
         } => cli::check_command(&file, json, frontend_only),
         Commands::Expand { file, json } => cli::expand_command(&file, json),
-        Commands::Emit { file, output, json } => cli::emit_command(&file, output.as_deref(), json),
+        Commands::Emit {
+            file,
+            output,
+            lib,
+            json,
+        } => cli::emit_command(&file, output.as_deref(), lib, json),
         Commands::Build {
             file,
             output,
             release,
+            lib,
             json,
-        } => cli::build_command(&file, output.as_deref(), release, json),
+        } => cli::build_command(&file, output.as_deref(), release, lib, json),
         Commands::Run {
             file,
             release,

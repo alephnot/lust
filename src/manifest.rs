@@ -4,6 +4,7 @@
 //! - `[package]`: `name`, `version`, `entry`
 //! - `[build]`: `edition`, `release`, `rustc_version`
 //! - `[dependencies]`: `alias = { path = "../other" }` (local Lust packages)
+//! - `[extern]`: `alias = { rlib = "../target/release/libfoo.rlib" }` (Rust crates)
 
 use crate::diagnostic::Diagnostic;
 use crate::source::Span;
@@ -18,6 +19,13 @@ pub struct Manifest {
     pub package: PackageConfig,
     pub build: BuildConfig,
     pub dependencies: Vec<Dependency>,
+    pub extern_crates: Vec<ExternCrate>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ExternCrate {
+    pub name: String,
+    pub path: PathBuf,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -209,7 +217,7 @@ pub fn load_manifest(path: &Path) -> (Option<Manifest>, Vec<Diagnostic>) {
                 );
                 continue;
             };
-            if !matches!(name, "package" | "build" | "dependencies") {
+            if !matches!(name, "package" | "build" | "dependencies" | "extern") {
                 push_error(
                     &mut diagnostics,
                     format!("unknown manifest section '[{}]'", name),
@@ -243,7 +251,7 @@ pub fn load_manifest(path: &Path) -> (Option<Manifest>, Vec<Diagnostic>) {
             push_error(
                 &mut diagnostics,
                 format!(
-                    "key '{}' must appear under [package], [build], or [dependencies]",
+                    "key '{}' must appear under [package], [build], [dependencies], or [extern]",
                     key
                 ),
                 line_span,
@@ -262,7 +270,15 @@ pub fn load_manifest(path: &Path) -> (Option<Manifest>, Vec<Diagnostic>) {
         match section.as_str() {
             "package" => match key {
                 "name" => match parse_toml_string(value) {
-                    Ok(v) => manifest.package.name = Some(v),
+                    Ok(v) if is_safe_package_name(&v) => manifest.package.name = Some(v),
+                    Ok(v) => push_error(
+                        &mut diagnostics,
+                        format!(
+                            "invalid package name '{}' (must not be empty, start with '.', or contain path separators)",
+                            v
+                        ),
+                        line_span,
+                    ),
                     Err(msg) => push_error(&mut diagnostics, msg, line_span),
                 },
                 "version" => match parse_toml_string(value) {
@@ -270,7 +286,25 @@ pub fn load_manifest(path: &Path) -> (Option<Manifest>, Vec<Diagnostic>) {
                     Err(msg) => push_error(&mut diagnostics, msg, line_span),
                 },
                 "entry" => match parse_toml_string(value) {
-                    Ok(v) => manifest.package.entry = Some(PathBuf::from(v)),
+                    Ok(v) => {
+                        let entry = PathBuf::from(&v);
+                        if entry.is_absolute()
+                            || entry
+                                .components()
+                                .any(|c| matches!(c, std::path::Component::ParentDir))
+                        {
+                            push_error(
+                                &mut diagnostics,
+                                format!(
+                                    "package entry '{}' must be a relative path without '..'",
+                                    v
+                                ),
+                                line_span,
+                            );
+                        } else {
+                            manifest.package.entry = Some(entry);
+                        }
+                    }
                     Err(msg) => push_error(&mut diagnostics, msg, line_span),
                 },
                 other => push_error(
@@ -334,6 +368,42 @@ pub fn load_manifest(path: &Path) -> (Option<Manifest>, Vec<Diagnostic>) {
                     }),
                     Err(msg) => push_error(&mut diagnostics, msg, line_span),
                 }
+            }
+            "extern" => {
+                if !is_value_ident(key) || key.contains('-') {
+                    push_error(
+                        &mut diagnostics,
+                        format!(
+                            "invalid extern crate name '{}' (use lowercase ASCII Rust crate identifier)",
+                            key
+                        ),
+                        line_span,
+                    );
+                    continue;
+                }
+                let rlib_path = match parse_extern_path(value) {
+                    Ok(p) => root_dir.join(p),
+                    Err(msg) => {
+                        push_error(&mut diagnostics, msg, line_span);
+                        continue;
+                    }
+                };
+                if !rlib_path.is_file() {
+                    push_error(
+                        &mut diagnostics,
+                        format!(
+                            "extern crate '{}' artifact '{}' does not exist",
+                            key,
+                            rlib_path.display()
+                        ),
+                        line_span,
+                    );
+                    continue;
+                }
+                manifest.extern_crates.push(ExternCrate {
+                    name: key.to_owned(),
+                    path: rlib_path,
+                });
             }
             _ => {}
         }
@@ -440,6 +510,53 @@ fn parse_toml_string(raw: &str) -> Result<String, String> {
         }
     }
     Ok(out)
+}
+
+pub fn is_safe_package_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with('.')
+        && !name.contains(['/', '\\', '\0'])
+        && name != ".."
+        && name != "."
+        && name
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-'))
+}
+
+fn parse_extern_path(raw: &str) -> Result<String, String> {
+    if raw.starts_with('"') {
+        return parse_toml_string(raw);
+    }
+    let body = raw
+        .strip_prefix('{')
+        .and_then(|s| s.strip_suffix('}'))
+        .ok_or_else(|| {
+            format!(
+                "expected extern rlib path string or inline table {{ rlib = \"...\" }}, found '{}'",
+                raw
+            )
+        })?
+        .trim();
+    let mut rlib_value = None;
+    for part in body.split(',') {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        let Some((k, v)) = part.split_once('=') else {
+            return Err(format!("malformed extern entry '{}'", part));
+        };
+        match k.trim() {
+            "rlib" => rlib_value = Some(parse_toml_string(v.trim())?),
+            other => {
+                return Err(format!(
+                    "unsupported extern attribute '{}' (only 'rlib' is supported)",
+                    other
+                ));
+            }
+        }
+    }
+    rlib_value.ok_or_else(|| "extern entry table must contain 'rlib = \"...\"'".to_owned())
 }
 
 fn parse_dependency_path(raw: &str) -> Result<String, String> {

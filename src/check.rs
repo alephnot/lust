@@ -206,6 +206,7 @@ struct FunctionSig {
     params: Vec<CheckedParam>,
     return_type: Type,
     body: Vec<Expr>,
+    extern_path: Option<String>,
     span: Span,
 }
 
@@ -637,6 +638,31 @@ impl Checker {
                             }
                         }
                     }
+                    Some("defextern") => {
+                        if let Some(function) = self.parse_extern_signature(expression) {
+                            let key = canonical_key(&root, &module.name, &function.name);
+                            if !value_names.insert(key.clone()) {
+                                self.diagnostics.push(Diagnostic::error(
+                                    "LST2006",
+                                    format!("duplicate top-level value/type name '{}'", key),
+                                    Some(function.span),
+                                ));
+                            }
+                            if self
+                                .functions
+                                .insert(key.clone(), function.clone())
+                                .is_some()
+                            {
+                                self.diagnostics.push(Diagnostic::error(
+                                    "LST2005",
+                                    format!("duplicate function '{}'", key),
+                                    Some(function.span),
+                                ));
+                            } else {
+                                function_order.push(key);
+                            }
+                        }
+                    }
                     Some(other) => {
                         self.diagnostics.push(
                             Diagnostic::error(
@@ -753,6 +779,13 @@ impl Checker {
 
         self.propagate_static_fn_params(&root, &mut checked_functions);
 
+        // Sort traits deterministically so emitted Rust and SHA-256 build
+        // caches are reproducible across runs regardless of HashMap seeding.
+        let mut sorted_traits: Vec<CheckedTrait> = self.traits.values().cloned().collect();
+        sorted_traits.sort_by(|a, b| {
+            (&a.module, a.span.start, &a.name).cmp(&(&b.module, b.span.start, &b.name))
+        });
+
         CheckOutput {
             program: CheckedProgram {
                 root_module: root.clone(),
@@ -768,7 +801,7 @@ impl Checker {
                 structs: checked_structs,
                 enums: checked_enums,
                 functions: checked_functions,
-                traits: self.traits.values().cloned().collect(),
+                traits: sorted_traits,
                 impls: checked_impls,
             },
             diagnostics: self.diagnostics,
@@ -3104,6 +3137,155 @@ impl Checker {
             params,
             return_type,
             body: items[body_index..].to_vec(),
+            extern_path: None,
+            span: expression.span,
+        })
+    }
+
+    /// Parse `(defextern pub? name "rust::path" ((param Type) ...) ReturnType)`.
+    /// Registers a typed wrapper whose body calls the named external Rust path
+    /// directly; `rustc` verifies the signature against the linked crate.
+    fn parse_extern_signature(&mut self, expression: &Expr) -> Option<FunctionSig> {
+        let items = expression.as_list()?;
+        let public = items.get(1).and_then(Expr::as_symbol) == Some("pub");
+        let base = usize::from(public);
+        if items.len() != 5 + base {
+            self.diagnostics.push(
+                Diagnostic::error("LST2003", "malformed defextern", Some(expression.span))
+                    .expected("(defextern name \"crate::path\" ((param Type) ...) ReturnType)"),
+            );
+            return None;
+        }
+        let Some(name) = items[1 + base].as_symbol().map(str::to_owned) else {
+            self.diagnostics.push(Diagnostic::error(
+                "LST2003",
+                "defextern name must be a symbol",
+                Some(items[1 + base].span),
+            ));
+            return None;
+        };
+        if !is_value_ident(&name) {
+            self.diagnostics.push(Diagnostic::error(
+                "LST2008",
+                format!("invalid function identifier '{}'", name),
+                Some(items[1 + base].span),
+            ));
+        }
+        let ExprKind::String(rust_path) = &items[2 + base].kind else {
+            self.diagnostics.push(
+                Diagnostic::error(
+                    "LST2003",
+                    "defextern target must be a string literal Rust path",
+                    Some(items[2 + base].span),
+                )
+                .expected("\"my_crate::func\""),
+            );
+            return None;
+        };
+        let path_ok = !rust_path.is_empty()
+            && rust_path.split("::").all(|seg| {
+                !seg.is_empty()
+                    && seg
+                        .chars()
+                        .next()
+                        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+                    && seg.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+            });
+        if !path_ok {
+            self.diagnostics.push(
+                Diagnostic::error(
+                    "LST2003",
+                    format!("invalid Rust path '{}' in defextern", rust_path),
+                    Some(items[2 + base].span),
+                )
+                .expected("a '::'-separated Rust item path such as \"my_crate::add\""),
+            );
+            return None;
+        }
+        let Some(param_items) = items[3 + base].as_list() else {
+            self.diagnostics.push(Diagnostic::error(
+                "LST2003",
+                "defextern parameters must form a list",
+                Some(items[3 + base].span),
+            ));
+            return None;
+        };
+        let mut params = Vec::new();
+        let mut seen = HashSet::new();
+        for param_expr in param_items {
+            let Some(parts) = param_expr.as_list() else {
+                self.diagnostics.push(Diagnostic::error(
+                    "LST2003",
+                    "parameter must be a (name Type) list",
+                    Some(param_expr.span),
+                ));
+                continue;
+            };
+            if parts.len() != 2 {
+                self.diagnostics.push(Diagnostic::error(
+                    "LST2003",
+                    "parameter must contain exactly a name and a type",
+                    Some(param_expr.span),
+                ));
+                continue;
+            }
+            let Some(param_name) = parts[0].as_symbol().map(str::to_owned) else {
+                self.diagnostics.push(Diagnostic::error(
+                    "LST2003",
+                    "parameter name must be a symbol",
+                    Some(parts[0].span),
+                ));
+                continue;
+            };
+            if !seen.insert(param_name.clone()) {
+                self.diagnostics.push(Diagnostic::error(
+                    "LST2010",
+                    format!("duplicate parameter '{}'", param_name),
+                    Some(parts[0].span),
+                ));
+            }
+            let ref_start = self.type_references.len();
+            match parse_type_with_refs(&parts[1], &mut self.type_references) {
+                Ok(ty) => {
+                    self.canonicalize_refs(ref_start, &[]);
+                    let root = self.root_module.clone();
+                    let module = self.current_module.clone();
+                    params.push(CheckedParam {
+                        name: param_name,
+                        ty: canonicalize_type(&ty, &root, &module),
+                        span: param_expr.span,
+                        name_span: parts[0].span,
+                        type_span: parts[1].span,
+                        static_fn: false,
+                    });
+                }
+                Err(diagnostic) => self.diagnostics.push(diagnostic),
+            }
+        }
+        let ref_start = self.type_references.len();
+        let return_type = match parse_type_with_refs(&items[4 + base], &mut self.type_references) {
+            Ok(ty) => {
+                self.canonicalize_refs(ref_start, &[]);
+                let root = self.root_module.clone();
+                let module = self.current_module.clone();
+                canonicalize_type(&ty, &root, &module)
+            }
+            Err(diagnostic) => {
+                self.diagnostics.push(diagnostic);
+                Type::Error
+            }
+        };
+        Some(FunctionSig {
+            name,
+            name_span: items[1 + base].span,
+            module: self.current_module.clone(),
+            public,
+            lifetimes: Vec::new(),
+            type_params: Vec::new(),
+            params,
+            return_type,
+            body: Vec::new(),
+            extern_path: Some(rust_path.clone()),
             span: expression.span,
         })
     }
@@ -3375,6 +3557,25 @@ impl Checker {
     }
 
     fn check_function(&mut self, signature: &FunctionSig) -> Option<CheckedFunction> {
+        if signature.extern_path.is_some() {
+            return Some(CheckedFunction {
+                name: signature.name.clone(),
+                name_span: signature.name_span,
+                module: signature.module.clone(),
+                public: signature.public,
+                lifetimes: signature.lifetimes.clone(),
+                type_params: signature.type_params.clone(),
+                params: signature.params.clone(),
+                return_type: signature.return_type.clone(),
+                body: TypedExpr {
+                    kind: TypedExprKind::Pass,
+                    ty: signature.return_type.clone(),
+                    span: signature.span,
+                },
+                extern_path: signature.extern_path.clone(),
+                span: signature.span,
+            });
+        }
         let mut env = Env::default();
         env.push_scope();
         for (index, param) in signature.params.iter().enumerate() {
@@ -3451,6 +3652,7 @@ impl Checker {
             params,
             return_type: signature.return_type.clone(),
             body,
+            extern_path: None,
             span: signature.span,
         })
     }

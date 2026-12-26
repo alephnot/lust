@@ -979,6 +979,46 @@ Graph-aware operations:
 
 Patch diagnostics use the `LST8xxx` range: `LST8001` malformed document, `LST8002` base hash mismatch, `LST8003` unknown operation, `LST8004` span out of bounds/inverted/mid-character, `LST8005` overlapping edits, `LST8006` unknown definition id, `LST8007` unrenameable definition kind, `LST8008` imprecise reference span, `LST8009` invalid replacement identifier, `LST8010` conflicting operation arguments, `LST8011` graph/definitions unavailable, `LST8013` write-time staleness or write failure.
 
+## Rust interop
+
+Lust interoperates bidirectionally with Rust crates with zero runtime glue:
+
+### Calling Rust crates from Lust
+
+Build the Rust crate to an `.rlib` (via `cargo build` or `rustc --crate-type lib`), declare it under `[extern]` in `lust.toml`, and bind functions with `defextern`:
+
+```toml
+[package]
+name = "my-app"
+entry = "main.lust"
+
+[extern]
+mymath = { rlib = "../mymath/target/release/libmymath.rlib" }
+```
+
+```lisp
+(defextern my-add "mymath::add" ((a i64) (b i64)) i64)
+
+(defn main () unit
+  (println (my-add 20 22)))
+```
+
+`rustc` verifies the declared signature against the linked `.rlib` directly, and Lust's build cache hashes every extern artifact's SHA-256 so rebuilding a Rust dependency automatically invalidates cached builds.
+
+### Exporting Lust libraries to Rust
+
+Pass `--lib` to `lust build` or `lust emit`:
+
+- `lust build mathlib.lust --lib` compiles a linkable `.rlib` (`target/lust/libmathlib.rlib`) with no `main` required, exporting `pub` Lust functions, structs, struct fields, enums, traits, and submodules as `pub` Rust items.
+- `lust emit mathlib.lust --lib -o src/lib.rs` emits a standalone Rust crate root suitable for dropping directly into a Cargo package.
+
+## Hardened execution, paths, and reproducibility
+
+- `run-program` executes directly without a shell and writes optional `stdin` on a dedicated thread so large stdin/stdout payloads (>64 KB) cannot deadlock; `BrokenPipe` when a child exits early is handled cleanly rather than surfacing as an error.
+- Manifest path hardening rejects unsafe `[package].name` values (empty, leading `.`, path separators, `..`) and absolute or parent-traversing `[package].entry` paths (`LST6020`).
+- Code emission orders structs, enums, functions, traits, and impls deterministically (independent of `HashMap` iteration order), guaranteeing byte-identical generated Rust across runs.
+- Build and check caches write atomically via temp-file rename, sort module/extern inputs in the cache key, verify the SHA-256 digest of cached output binaries before skipping `rustc`, and honor `LUST_CACHE_DIR` when set.
+
 ## MCP server
 
 `lust mcp` runs a Model Context Protocol server over the stdio binding: newline-delimited JSON-RPC 2.0, one message per line, no embedded newlines, nothing but protocol messages on stdout. Protocol version `2025-06-18`. EOF on stdin shuts the server down; the server is sequential.
