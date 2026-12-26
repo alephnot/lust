@@ -2850,9 +2850,10 @@ impl Checker {
             | "slice" | "char-len" | "index-of" | "starts-with" | "ends-with" | "uppercase"
             | "lowercase" | "read-file" | "read-dir" | "run-program" | "zip" | "enumerate"
             | "write-file" | "file-exists?" | "args" | "exit" | "parse-int" | "int-parses?"
-            | "chars" | "digit?" | "alphabetic?" | "whitespace?" => {
-                self.check_builtin(expression, head, args, env)
-            }
+            | "chars" | "digit?" | "alphabetic?" | "whitespace?" | "env-var" | "unix-time-ms"
+            | "mono-time-ms" | "sleep-ms" | "path-join" | "path-parent" | "path-file-name"
+            | "path-stem" | "path-extension" | "is-dir?" | "is-file?" | "create-dir-all"
+            | "remove-file" => self.check_builtin(expression, head, args, env),
             "assert" => self.check_assert(expression, args, env),
             "panic" => self.check_panic(expression, args, env),
             "sqrt" => self.check_sqrt(expression, args, env, expected),
@@ -7377,6 +7378,19 @@ impl Checker {
             "int-parses?" => (IntParses, 1),
             "args" => (Args, 0),
             "exit" => (Exit, 1),
+            "env-var" => (EnvVar, 1),
+            "unix-time-ms" => (UnixTimeMs, 0),
+            "mono-time-ms" => (MonoTimeMs, 0),
+            "sleep-ms" => (SleepMs, 1),
+            "path-join" => (PathJoin, 2),
+            "path-parent" => (PathParent, 1),
+            "path-file-name" => (PathFileName, 1),
+            "path-stem" => (PathStem, 1),
+            "path-extension" => (PathExtension, 1),
+            "is-dir?" => (IsDir, 1),
+            "is-file?" => (IsFile, 1),
+            "create-dir-all" => (CreateDirAll, 1),
+            "remove-file" => (RemoveFile, 1),
             _ => unreachable!("dispatch guarantees a builtin form"),
         };
         // slice and run-program accept an optional 3rd argument:
@@ -7410,7 +7424,7 @@ impl Checker {
         // the classification predicates take chars instead.
         let string_positions: &[usize] = match op {
             Join => &[1],
-            Exit | Digit | Alphabetic | Whitespace => &[],
+            Exit | Digit | Alphabetic | Whitespace | SleepMs => &[],
             // slice's trailing operands are integer indices, not text
             crate::typed::BuiltinOp::Slice => &[0],
             crate::typed::BuiltinOp::RunProgram => &[0],
@@ -7582,6 +7596,24 @@ impl Checker {
                 checked[position] = index;
             }
         }
+        // sleep-ms takes any integer type, widening to u64 at emission
+        // with negative values clamped to zero — remaining-time arithmetic
+        // is the dominant input shape, so overdue means no-op rather than
+        // panic.
+        if matches!(op, SleepMs) {
+            let operand = &checked[0];
+            let integer = operand.ty.is_integer() || matches!(operand.ty, Type::InferInt);
+            if !integer && !matches!(operand.ty, Type::Error) {
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        "LST3004",
+                        "sleep-ms requires an integer operand",
+                        Some(args[0].span),
+                    )
+                    .actual(operand.ty.to_string()),
+                );
+            }
+        }
         let ty = match op {
             Lines | Split | SplitWhitespace => Type::Vec(Box::new(Type::String)),
             Chars => Type::Vec(Box::new(Type::Char)),
@@ -7633,6 +7665,15 @@ impl Checker {
             WriteFile => result_type(Type::Unit, Type::String),
             Exit => Type::Unit,
             Args => Type::Vec(Box::new(Type::String)),
+            EnvVar | PathParent | PathFileName | PathStem | PathExtension => Type::Generic {
+                name: "Maybe".to_owned(),
+                args: vec![Type::String],
+            },
+            UnixTimeMs | MonoTimeMs => Type::I64,
+            SleepMs => Type::Unit,
+            PathJoin => Type::String,
+            IsDir | IsFile => Type::Bool,
+            CreateDirAll | RemoveFile => result_type(Type::Unit, Type::String),
         };
         if op == Join {
             let parts = &checked[0];

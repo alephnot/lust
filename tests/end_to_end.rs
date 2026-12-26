@@ -7020,3 +7020,159 @@ fn vector_sorting_diagnostics_cover_floats_bounds_and_shapes() {
         "unsupported assignment target",
     );
 }
+
+#[test]
+fn env_time_path_primitives_run_and_roundtrip() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("prims.lust");
+    write(
+        &source,
+        r#"(defn parent-of ((p (ref string))) (Maybe string)
+  (path-parent p))
+
+(defn main () unit
+  ;; environment lookup: present, absent, and through references
+  (println (match (env-var "PATH")
+    ((Some v) "has-path")
+    ((None) "no-path")))
+  (println (env-var "LUST_TEST_DEFINITELY_MISSING_XYZ"))
+  (let ((name string (string "PATH")))
+    (println (match (env-var (ref name))
+      ((Some v) "ref-lookup")
+      ((None) "miss"))))
+  ;; wall clock is post-2023; monotonic differences measure sleep
+  (println (> (unix-time-ms) 1700000000000))
+  (let ((t0 i64 (mono-time-ms)))
+    (sleep-ms 20)
+    (println (>= (- (mono-time-ms) t0) 15)))
+  ;; negative durations clamp rather than panicking
+  (sleep-ms -10)
+  ;; path decomposition is textual and mirrors std::path exactly
+  (println (path-join "/tmp" "sub/dir"))
+  (println (path-parent "/tmp/x/f.txt"))
+  (println (path-file-name "/tmp/x/f.txt"))
+  (println (path-stem "/tmp/x/f.txt"))
+  (println (path-extension "/tmp/x/f.txt"))
+  (println (path-parent "/"))
+  (println (path-extension "/tmp/.hidden"))
+  (println (path-stem "/tmp/.hidden"))
+  (println (parent-of (ref (string "/a/b/c.txt"))))
+  ;; predicates distinguish kinds
+  (println (is-dir? "/tmp"))
+  (println (is-file? "/tmp"))
+  (println (file-exists? "/tmp"))
+  ;; create-write-read-remove roundtrip through joined paths
+  (let ((deep string (path-join (path-join "/tmp" "lust-e2e-env") "a/b")))
+    (println (create-dir-all deep))
+    (println (is-dir? deep))
+    (let ((f string (path-join deep "leaf.txt")))
+      (println (write-file f "content"))
+      (println (is-file? f))
+      (println (read-file f))
+      (println (remove-file f))
+      (println (is-file? f))
+      (println (match (remove-file f)
+        ((Ok v) "unexpected")
+        ((Err e) "err-again"))))))
+"#,
+    );
+    let output = run_lust(&["run", source.to_str().unwrap(), "--json"], temp.path());
+    let json = json_stdout(&output);
+    assert_eq!(json["exitCode"], 0, "program failed: {}", json);
+    let stdout = json["stdout"].as_str().unwrap();
+    assert_eq!(
+        stdout,
+        concat!(
+            "has-path\n",
+            "None\n",
+            "ref-lookup\n",
+            "true\n",
+            "true\n",
+            "/tmp/sub/dir\n",
+            "Some(\"/tmp/x\")\n",
+            "Some(\"f.txt\")\n",
+            "Some(\"f\")\n",
+            "Some(\"txt\")\n",
+            "None\n",
+            "None\n",
+            "Some(\".hidden\")\n",
+            "Some(\"/a/b\")\n",
+            "true\n",
+            "false\n",
+            "true\n",
+            "Ok(())\n",
+            "true\n",
+            "Ok(())\n",
+            "true\n",
+            "Ok(\"content\")\n",
+            "Ok(())\n",
+            "false\n",
+            "err-again\n",
+        ),
+        "unexpected stdout: {}",
+        stdout
+    );
+}
+
+#[test]
+fn env_time_path_diagnostics_are_frontend_shaped() {
+    let temp = tempfile::tempdir().unwrap();
+    let check_fails = |name: &str, source_text: &str, needle: &str| {
+        let path = temp.path().join(name);
+        write(&path, source_text);
+        let output = run_lust(&["check", path.to_str().unwrap()], temp.path());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !output.status.success() && stderr.contains(needle),
+            "expected '{}' in diagnostics for {}, got: {}",
+            needle,
+            name,
+            stderr
+        );
+    };
+    check_fails(
+        "badpath.lust",
+        r#"(defn main () unit
+  (println (path-parent 42)))
+"#,
+        "requires string operands",
+    );
+    check_fails(
+        "badsleep.lust",
+        r#"(defn main () unit
+  (sleep-ms "soon"))
+"#,
+        "requires an integer operand",
+    );
+    check_fails(
+        "badarity.lust",
+        r#"(defn main () unit
+  (println (env-var)))
+"#,
+        "expects 1 argument(s)",
+    );
+    check_fails(
+        "badjoin.lust",
+        r#"(defn main () unit
+  (println (path-join "/tmp" 7)))
+"#,
+        "requires string operands",
+    );
+    // Results compose with try inside Result-returning functions
+    let compose = temp.path().join("compose.lust");
+    write(
+        &compose,
+        r#"(defn build ((base string)) (Result string string)
+  (let ((dir string (path-join base "out")))
+    (try (create-dir-all dir))
+    (let ((f string (path-join dir "x.txt")))
+      (try (write-file f "y"))
+      (make (Result string string) (Ok f)))))
+(defn main () unit
+  (println (is-file? (expect (build "/tmp/lust-e2e-compose") "failed"))))
+"#,
+    );
+    let output = run_lust(&["run", compose.to_str().unwrap(), "--json"], temp.path());
+    let json = json_stdout(&output);
+    assert_eq!(json["stdout"], "true\n", "composition failed: {}", json);
+}

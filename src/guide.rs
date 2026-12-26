@@ -150,7 +150,9 @@ pub fn guide_json() -> Value {
                 "contract": "operands accept str, string, or references of either and are never consumed; results that construct text are owned, while user functions can inspect through str without consuming"
             },
             "io": {
-                "ops": ["(read-file path) -> (Result string string)", "(read-dir path) -> (Result (vec string) string), sorted entry names", "(write-file path contents) -> (Result unit string)", "(file-exists? path) -> bool", "(args) -> (vec string), program name at index 0", "(exit integer-code)"],
+                "ops": ["(read-file path) -> (Result string string)", "(read-dir path) -> (Result (vec string) string), sorted entry names", "(write-file path contents) -> (Result unit string)", "(create-dir-all path) -> (Result unit string), recursive mkdir -p succeeding when present", "(remove-file path) -> (Result unit string), files/symlinks only", "(file-exists? path) -> bool", "(is-dir? path)/(is-file? path) -> bool, kind predicates", "(args) -> (vec string), program name at index 0", "(exit integer-code)"],
+                "paths": "(path-join base name) -> string; (path-parent/(path-file-name/(path-stem/(path-extension path) -> (Maybe string) — textual std::path mirroring, None at root/dotfile/non-Unicode edges; never touches the filesystem",
+                "envTime": "(env-var name) -> (Maybe string), owned, None absent or non-Unicode — no mutation form by design (env::set_var is unsafe in Rust 2024); (unix-time-ms) -> i64 wall clock; (mono-time-ms) -> i64 monotonic, meaningful only as differences; (sleep-ms n) clamps negative to zero — remaining-time arithmetic semantics",
                 "contract": "I/O failure is an Err value whose owned string carries the operation, path, and OS error; file-exists? is a predicate, not a race-free substitute for handling the Result",
                 "forwarding": "lust run file.lust -- arg ... forwards trailing arguments to the program"
             }

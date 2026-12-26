@@ -362,9 +362,23 @@ I/O failures are values rather than panics. Error payloads are owned strings car
 - `(read-file path)` — `(Result string string)`; Ok is the file contents as an owned string
 - `(read-dir path)` — `(Result (vec string) string)`; Ok is the sorted list of entry file names
 - `(write-file path contents)` — `(Result unit string)`; writes (creating or truncating) the file on success
-- `(file-exists? path)` — bool
+- `(file-exists? path)` — bool; true for anything present — compare `is-dir?`/`is-file?`
+- `(create-dir-all path)` — `(Result unit string)`; recursive like `mkdir -p`, succeeding when the directory already exists, mirroring `fs::create_dir_all`
+- `(remove-file path)` — `(Result unit string)`; files and symlinks only, never directories, mirroring `fs::remove_file`
+- `(is-dir? path)` / `(is-file? path)` — kind predicates following symlinks, mirroring `Path::is_dir`/`Path::is_file`
 - `(args)` — command-line arguments as `(vec string)`, program name at index 0, mirroring Rust's `env::args`. `lust run file.lust -- arg ...` forwards trailing arguments to the program
 - `(exit code)` — terminate the process with an integer status
+
+### Paths, environment, and time
+
+Path manipulation is textual — it never touches the filesystem, so decomposition composes with the I/O forms above. Paths are plain strings; decomposition mirrors `std::path` exactly, including its edge cases (the parent of `/` is `None`, dotfiles have no extension and are their own stem). Components that are not valid Unicode yield `None` rather than lossy corruption, since such a path could never round-trip through Lust's UTF-8 strings.
+
+- `(path-join base name)` — `string`; joins with the platform separator, mirroring `Path::join` — the reconstruction half of `read-dir`'s entry names
+- `(path-parent path)` / `(path-file-name path)` / `(path-stem path)` / `(path-extension path)` — `(Maybe string)` decomposition
+- `(env-var name)` — `(Maybe string)`; `None` when absent or non-Unicode, always owned because process-global state cannot be borrowed. Mutation is deliberately absent: Rust 2024 marks `env::set_var` unsafe because mutating process-global environment is unsound once threads exist
+- `(unix-time-ms)` — `i64` wall-clock milliseconds since the unix epoch; a pre-epoch system clock panics rather than reporting silently wrong data
+- `(mono-time-ms)` — `i64` monotonic milliseconds since an arbitrary process-fixed epoch. Meaningful only as differences — subtract two samples to measure elapsed time immune to wall-clock adjustment
+- `(sleep-ms n)` — sleep the current thread for `n` milliseconds. Negative durations clamp to zero rather than panicking: the dominant dynamic input is remaining-time arithmetic (`(- deadline (mono-time-ms))`) where negative means already-overdue — Go's `time.Sleep` semantics exactly
 
 Binary operators — comparison and arithmetic alike — inspect and never consume, so reference/owned distinctions do not matter: one reference layer per side is peeled before the operand types unify, mirroring the reference transparency of field access. `(< (at-ref words i) pivot)` comparing a `(ref string)` against an owned `string` is the canonical use, and arithmetic operands are always copy types so dereference emission is a copy, never a move. The transparency is uniform: matching a reference and computing with the bindings needs no `deref` ceremony.
 

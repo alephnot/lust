@@ -356,6 +356,56 @@ pub enum BuiltinOp {
     /// `(int-parses? s)` — whether the string is a valid integer literal,
     /// for branching without inspecting the error value.
     IntParses,
+    /// `(env-var name)` — `(Maybe string)`: Some with the owned value when
+    /// the variable exists as valid Unicode, None when absent or
+    /// non-Unicode. Always owned — process-global state cannot be borrowed.
+    /// Mutation is deliberately absent: Rust 2024 marks env::set_var
+    /// unsafe because process-global mutation is unsound with threads.
+    EnvVar,
+    /// `(unix-time-ms)` — wall-clock milliseconds since the unix epoch as
+    /// i64; panics in the impossible case of a pre-epoch system clock
+    /// rather than silently reporting wrong data.
+    UnixTimeMs,
+    /// `(mono-time-ms)` — monotonic milliseconds since an arbitrary
+    /// process-fixed epoch. Meaningful only as differences: subtract two
+    /// samples to measure elapsed time immune to wall-clock adjustments.
+    MonoTimeMs,
+    /// `(sleep-ms n)` — sleep the current thread for n milliseconds.
+    /// Negative durations clamp to zero rather than panicking, because the
+    /// dominant dynamic input is remaining-time computation where negative
+    /// means already-overdue — Go's time.Sleep semantics exactly.
+    SleepMs,
+    /// `(path-join base name)` — join path components with the platform
+    /// separator, mirroring Path::join. Textual manipulation — no
+    /// filesystem access, no existence requirement.
+    PathJoin,
+    /// `(path-parent path)` — `(Maybe string)`: the parent directory
+    /// textually, None at the root or for non-Unicode components,
+    /// mirroring Path::parent exactly.
+    PathParent,
+    /// `(path-file-name path)` — `(Maybe string)`: the final component,
+    /// None for `..`-terminated and root paths or non-Unicode components.
+    PathFileName,
+    /// `(path-stem path)` — `(Maybe string)`: the file name without its
+    /// extension; dotfiles are stems in themselves, mirroring
+    /// Path::file_stem.
+    PathStem,
+    /// `(path-extension path)` — `(Maybe string)`: the extension without
+    /// the dot; dotfiles have no extension, mirroring Path::extension.
+    PathExtension,
+    /// `(is-dir? path)` — directory predicate following symlinks, like
+    /// Path::is_dir. Complements file-exists?, which is true for anything.
+    IsDir,
+    /// `(is-file? path)` — regular-file predicate following symlinks.
+    IsFile,
+    /// `(create-dir-all path)` — `(Result unit string)`; recursive like
+    /// mkdir -p and succeeds when the directory already exists, mirroring
+    /// fs::create_dir_all. No bang: filesystem effects never mutate an
+    /// operand place, the write-file precedent.
+    CreateDirAll,
+    /// `(remove-file path)` — `(Result unit string)`, mirroring
+    /// fs::remove_file: files and symlinks only, never directories.
+    RemoveFile,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
