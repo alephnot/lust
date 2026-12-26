@@ -1,0 +1,48 @@
+;; WGSL fragment-shader DSL built on the checked `(wgsl "...")` literal.
+;;
+;; `(wgsl "...")` validates its string with naga at compile time and yields
+;; a `str`, so a shader is just a checked string. These helpers assemble the
+;; common `@fragment fn main` boilerplate; components are WGSL source
+;; fragments rendered literally — pass strings, symbols, or numbers, and
+;; quote complex expressions:
+;;
+;;   ;; copy this file into your package as wgsl.lust, then:
+;;   (mod wgsl)
+;;   (defn main () unit
+;;     (println (wgsl/shader 1.0 0.5 0.0))
+;;     (println (wgsl/shader "vec4<f32>(sin(uv.x), 0.0, 0.0, 1.0)")))
+;;
+;; `(shader r g b)` is a solid color; `(shader expr)` returns `expr` as the
+;; fragment's vec4<f32>. Malformed WGSL fails the build, attributed to the
+;; generated `(wgsl ...)` literal.
+;;
+;; The file must keep the module name `wgsl` (i.e. stay named wgsl.lust):
+;; defsyntax templates refer to the sibling procs through the self-qualified
+;; `wgsl/` prefix.
+
+(defproc pub fragment-body (expr)
+  (quasiquote
+    (wgsl
+      (unquote
+        (concat
+          "@fragment\nfn main() -> @location(0) vec4<f32> {\n  return "
+          (str-of expr)
+          ";\n}\n")))))
+
+(defproc pub solid-fragment (r g b)
+  (quasiquote
+    (wgsl
+      (unquote
+        (concat
+          "@fragment\nfn main() -> @location(0) vec4<f32> {\n  return vec4<f32>("
+          (str-of r)
+          ", "
+          (str-of g)
+          ", "
+          (str-of b)
+          ", 1.0);\n}\n")))))
+
+(defsyntax pub shader
+  ()
+  ((shader r g b) (wgsl/solid-fragment r g b))
+  ((shader expr) (wgsl/fragment-body expr)))

@@ -51,9 +51,11 @@ pub fn compile_source(path: impl Into<String>, text: impl Into<String>) -> Compi
         diagnostics.extend(nested_cfg_diags);
     }
 
+    let mut files = std::collections::HashMap::new();
     if !has_errors(&diagnostics) {
         let check_output = check_program(&expanded);
         diagnostics.extend(check_output.diagnostics.clone());
+        validate_embedded_shaders(&check_output, &mut files, &mut diagnostics);
         if !has_errors(&diagnostics) {
             rust = Some(emit_rust(&check_output.program, &source.text));
         }
@@ -73,6 +75,7 @@ pub fn compile_source(path: impl Into<String>, text: impl Into<String>) -> Compi
             diagnostic.code.clone(),
             diagnostic.message.clone(),
             diagnostic.span,
+            diagnostic.file.clone(),
         ))
     });
 
@@ -83,8 +86,35 @@ pub fn compile_source(path: impl Into<String>, text: impl Into<String>) -> Compi
         checked,
         rust,
         saw_comment: parsed.saw_comment,
-        files: std::collections::HashMap::new(),
+        files,
         manifest: None,
+    }
+}
+
+/// Validate every deduplicated embedded `.wgsl` asset exactly once. Failures
+/// are attributed to the shader file itself (its own `SourceFile` is
+/// registered in `files` for JSON/human rendering); non-WGSL assets pass
+/// through untouched.
+fn validate_embedded_shaders(
+    check_output: &CheckOutput,
+    files: &mut std::collections::HashMap<String, SourceFile>,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    for asset in &check_output.program.embedded_assets {
+        if asset.extension().and_then(|ext| ext.to_str()) != Some("wgsl") {
+            continue;
+        }
+        let display = asset.display().to_string();
+        let Ok(text) = std::fs::read_to_string(asset) else {
+            // check_include_asset already enforced a readable UTF-8 file;
+            // a failure here is a filesystem race, not a shader error.
+            continue;
+        };
+        let wgsl_file = SourceFile::new(display.clone(), text);
+        if let Err(error) = crate::shader::validate(&wgsl_file.text) {
+            diagnostics.push(crate::shader::asset_diagnostic(&wgsl_file, &error));
+        }
+        files.entry(display).or_insert(wgsl_file);
     }
 }
 
@@ -166,8 +196,15 @@ pub fn compile_project_with_options(
                 expressions: &module.expressions,
             })
             .collect();
-        let check_output = crate::check::check_modules(&inputs);
+        let check_output = crate::check::check_modules_with_options(
+            &inputs,
+            crate::check::CheckOptions {
+                browser_abi: project.browser_abi,
+                wasm_bindgen_futures: project.wasm_bindgen_futures,
+            },
+        );
         diagnostics.extend(check_output.diagnostics.clone());
+        validate_embedded_shaders(&check_output, &mut files, &mut diagnostics);
         if !has_errors(&diagnostics) {
             let module_sources: std::collections::HashMap<String, String> = files
                 .iter()

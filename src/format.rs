@@ -419,7 +419,7 @@ impl Formatter<'_> {
 fn special_shape(items: &[Expr]) -> Option<usize> {
     let head = items.first()?.as_symbol()?;
     match head {
-        "defn" if items.len() >= 3 => {
+        "defn" | "defasync" if items.len() >= 3 => {
             let public = items.get(1).is_some_and(|item| item.is_symbol("pub"));
             let base = usize::from(public);
             if items.len() >= 3 + base && is_multi_arity_clause_fmt(&items[2 + base]) {
@@ -445,6 +445,8 @@ fn special_shape(items: &[Expr]) -> Option<usize> {
                 None
             }
         }
+        // (defexport js|c name ((param Type) ...) ReturnType body ...)
+        "defexport" if items.len() > 5 => Some(5),
         "defstruct" | "defenum" | "deftest" | "defgen" if items.len() >= 2 => Some(2),
         "defmacro" | "defsyntax" | "defproc" if items.len() == 4 => Some(3),
         "if" if items.len() == 4 => Some(2),
@@ -474,14 +476,14 @@ fn is_multi_arity_clause_fmt(expr: &Expr) -> bool {
 fn format_special(items: &[Expr], indent: usize) -> Option<String> {
     let head = items.first()?.as_symbol()?;
     match head {
-        "defn" if items.len() >= 3 => {
+        "defn" | "defasync" if items.len() >= 3 => {
             let public = items.get(1).is_some_and(|item| item.is_symbol("pub"));
             let base = usize::from(public);
             if items.len() >= 3 + base && is_multi_arity_clause_fmt(&items[2 + base]) {
                 let prefix = if public {
-                    format!("(defn pub {}", items[2].flat())
+                    format!("({} pub {}", head, items[2].flat())
                 } else {
-                    format!("(defn {}", items[1].flat())
+                    format!("({} {}", head, items[1].flat())
                 };
                 let mut output = prefix;
                 for clause in &items[2 + base..] {
@@ -525,7 +527,7 @@ fn format_special(items: &[Expr], indent: usize) -> Option<String> {
             if items.len() <= body_index {
                 return None;
             }
-            let mut prefix = format!("(defn {}", items[1].flat());
+            let mut prefix = format!("({} {}", head, items[1].flat());
             for item in &items[2..=return_index] {
                 prefix.push(' ');
                 prefix.push_str(&item.flat());
@@ -533,6 +535,25 @@ fn format_special(items: &[Expr], indent: usize) -> Option<String> {
             if prefix.len() + indent * 2 <= WIDTH {
                 let mut output = prefix;
                 for body in &items[body_index..] {
+                    output.push('\n');
+                    output.push_str(&"  ".repeat(indent + 1));
+                    output.push_str(&format_expr(body, indent + 1));
+                }
+                output.push(')');
+                return Some(output);
+            }
+            None
+        }
+        // (defexport js|c name ((param Type) ...) ReturnType body ...)
+        "defexport" if items.len() > 5 => {
+            let mut prefix = format!("(defexport {} {}", items[1].flat(), items[2].flat());
+            for item in &items[3..5] {
+                prefix.push(' ');
+                prefix.push_str(&item.flat());
+            }
+            if prefix.len() + indent * 2 <= WIDTH {
+                let mut output = prefix;
+                for body in &items[5..] {
                     output.push('\n');
                     output.push_str(&"  ".repeat(indent + 1));
                     output.push_str(&format_expr(body, indent + 1));

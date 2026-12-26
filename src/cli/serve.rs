@@ -126,10 +126,18 @@ fn handle_client(mut stream: TcpStream, root: PathBuf) {
             } else {
                 &bytes[..]
             };
+            // X-Lust-Serve lets the generated loader scope its reload SSE to
+            // bundles actually served by `lust serve`.
+            let serve_hint = if file_path.extension().and_then(|e| e.to_str()) == Some("wasm") {
+                "X-Lust-Serve: 1\r\n"
+            } else {
+                ""
+            };
             let header = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: {}\r\nContent-Length: {}\r\nCross-Origin-Opener-Policy: same-origin\r\nCross-Origin-Embedder-Policy: require-corp\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+                "HTTP/1.1 200 OK\r\nContent-Type: {}\r\nContent-Length: {}\r\n{}Cross-Origin-Opener-Policy: same-origin\r\nCross-Origin-Embedder-Policy: require-corp\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
                 content_type_for(&file_path),
-                bytes.len()
+                bytes.len(),
+                serve_hint
             );
             let _ = stream.write_all(header.as_bytes());
             if !body.is_empty() {

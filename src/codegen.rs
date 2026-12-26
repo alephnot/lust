@@ -1,17 +1,20 @@
 use crate::ast::escape_string;
+use crate::diagnostic::ExpansionContext;
 use crate::ident::{
     rust_module_file_name, rust_module_ident, rust_type_ident, rust_type_path, rust_value_ident,
     rust_value_path,
 };
 use crate::source::Span;
+use crate::target::BrowserAbi;
 use crate::typed::{
     BinaryOp, BuiltinOp, CaptureMode, CheckedFunction, CheckedParam, CheckedProgram,
-    CheckedTypeParam, LetrecCapture, TypedBinding, TypedExpr, TypedExprKind, TypedLetrecBinding,
-    TypedPattern,
+    CheckedTypeParam, ExpansionIndices, ExportKind, ExternKind, LetrecCapture, TypedBinding,
+    TypedExpr, TypedExprKind, TypedLetrecBinding, TypedPattern,
 };
 use crate::types::{RustLifetimeMode, Type};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::rc::Rc;
 
 #[derive(Clone, Debug)]
 pub struct GeneratedModule {
@@ -29,6 +32,8 @@ pub struct RustOutput {
     pub modules: Vec<GeneratedModule>,
     pub edition: String,
     pub embedded_assets: Vec<std::path::PathBuf>,
+    /// Browser ABI the program was emitted for; `Native` for ordinary builds.
+    pub browser_abi: BrowserAbi,
 }
 
 #[derive(Clone, Debug)]
@@ -38,6 +43,9 @@ pub struct SourceSegment {
     pub source_span: Span,
     /// Path of the module file this segment's surface code lives in.
     pub file: String,
+    /// Macro expansion provenance for this segment's surface span,
+    /// innermost first; empty for code written directly in the module.
+    pub expansion_stack: Vec<ExpansionContext>,
 }
 
 fn map_segment_in_slice(segments: &[SourceSegment], byte: usize) -> Option<&SourceSegment> {
@@ -181,6 +189,9 @@ impl RustOutput {
                              fallback_file: &str,
                              fallback_text: &str| {
             let rust_sf = crate::source::SourceFile::new(root_file_name, rust_code.to_owned());
+            // SourceFile construction scans the whole text; cache one per
+            // distinct Lust file instead of rebuilding per segment.
+            let mut lust_files: HashMap<String, crate::source::SourceFile> = HashMap::new();
             let mut out = Vec::with_capacity(segments.len());
             for seg in segments {
                 let lust_file = if seg.file.is_empty() {
@@ -192,11 +203,13 @@ impl RustOutput {
                     .get(lust_file)
                     .map(String::as_str)
                     .unwrap_or(fallback_text);
-                let lust_sf = crate::source::SourceFile::new(lust_file, lust_text.to_owned());
+                let lust_sf = lust_files.entry(lust_file.to_owned()).or_insert_with(|| {
+                    crate::source::SourceFile::new(lust_file, lust_text.to_owned())
+                });
                 let (rust_line, rust_col) = rust_sf.line_col(seg.rust_start);
                 let (rust_end_line, rust_end_col) = rust_sf.line_col(seg.rust_end);
                 let (lust_line, lust_col) = lust_sf.line_col(seg.source_span.start);
-                out.push(serde_json::json!({
+                let mut entry = serde_json::json!({
                     "rustStart": seg.rust_start,
                     "rustEnd": seg.rust_end,
                     "rustLine": rust_line,
@@ -208,7 +221,33 @@ impl RustOutput {
                     "lustColumn": lust_col,
                     "startByte": seg.source_span.start,
                     "endByte": seg.source_span.end,
-                }));
+                });
+                if !seg.expansion_stack.is_empty() {
+                    let expansion_stack: Vec<serde_json::Value> = seg
+                        .expansion_stack
+                        .iter()
+                        .map(|context| {
+                            let (inv_line, inv_col) =
+                                lust_sf.line_col(context.invocation_span.start);
+                            let (inv_end_line, inv_end_col) =
+                                lust_sf.line_col(context.invocation_span.end);
+                            serde_json::json!({
+                                "macro": context.macro_name,
+                                "invocation": {
+                                    "path": lust_file,
+                                    "startByte": context.invocation_span.start,
+                                    "endByte": context.invocation_span.end,
+                                    "line": inv_line,
+                                    "column": inv_col,
+                                    "endLine": inv_end_line,
+                                    "endColumn": inv_end_col,
+                                }
+                            })
+                        })
+                        .collect();
+                    entry["expansionStack"] = serde_json::json!(expansion_stack);
+                }
+                out.push(entry);
             }
             out
         };
@@ -337,15 +376,29 @@ pub fn remap_trace_text(
                 let lf = seg["lustFile"].as_str().unwrap_or("");
                 let ll = seg["lustLine"].as_u64().unwrap_or(0);
                 let lc = seg["lustColumn"].as_u64().unwrap_or(0);
-                annotations.push(format!("{}:{}:{}", lf, ll, lc));
-                mapped_frames.push(serde_json::json!({
+                let mut label = format!("{}:{}:{}", lf, ll, lc);
+                if let Some(stack) = seg.get("expansionStack").and_then(|v| v.as_array()) {
+                    let names: Vec<&str> = stack
+                        .iter()
+                        .filter_map(|context| context["macro"].as_str())
+                        .collect();
+                    if !names.is_empty() {
+                        label.push_str(&format!(" (macros: {})", names.join(" > ")));
+                    }
+                }
+                annotations.push(label);
+                let mut frame = serde_json::json!({
                     "rustFile": file_token,
                     "rustLine": rust_line,
                     "rustColumn": rust_col,
                     "lustFile": lf,
                     "lustLine": ll,
                     "lustColumn": lc,
-                }));
+                });
+                if let Some(stack) = seg.get("expansionStack") {
+                    frame["expansionStack"] = stack.clone();
+                }
+                mapped_frames.push(frame);
             }
         }
         if annotations.is_empty() {
@@ -463,6 +516,8 @@ fn scan_program_tower_usage(program: &CheckedProgram) -> (bool, bool, bool, bool
             | Type::Thread(inner)
             | Type::HashSet(inner)
             | Type::Range(inner)
+            | Type::Iter(inner)
+            | Type::Future(inner)
             | Type::Ref { inner, .. }
             | Type::Lifetime { inner, .. } => scan_ty(inner, big, rat, cx, sx, plist, pmap),
             Type::HashMap(k, v) => {
@@ -639,6 +694,9 @@ fn scan_program_tower_usage(program: &CheckedProgram) -> (bool, bool, bool, bool
             | TypedExprKind::Try { operand: inner, .. }
             | TypedExprKind::Yield(inner)
             | TypedExprKind::GenNext(inner)
+            | TypedExprKind::Await(inner)
+            | TypedExprKind::SpawnLocal(inner)
+            | TypedExprKind::BlockOn(inner)
             | TypedExprKind::Deref(inner)
             | TypedExprKind::Clone(inner) => {
                 scan_expr(inner, big, rat, cx, sx, plist, pmap);
@@ -2158,7 +2216,11 @@ fn emit_rust_internal(
         mono_time_helper_used: false,
         stream_helpers_used: false,
         run_program_helper_used: false,
+        block_on_helper_used: false,
+        web_host_used: false,
         export_pub,
+        browser_abi: program.browser_abi,
+        expansion_indices: Rc::new(program.expansion_indices.clone()),
         letrec_bindings: HashMap::new(),
         active_captures_by_id: HashMap::new(),
         active_captures_by_name: HashMap::new(),
@@ -2613,6 +2675,37 @@ fn emit_rust_internal(
             "#[allow(dead_code)]\nfn __lust_run_program(program: &str, args: &[String], stdin_text: Option<&str>) -> crate::Result<crate::ProcessOutput, String> {\n    use std::io::Write;\n    use std::process::{Command, Stdio};\n    let mut cmd = Command::new(program);\n    cmd.args(args);\n    let out = if let Some(input) = stdin_text {\n        cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());\n        let mut child = match cmd.spawn() {\n            Ok(c) => c,\n            Err(e) => return crate::Result::Err(format!(\"run-program {}: {}\", program, e)),\n        };\n        let writer = if input.is_empty() {\n            drop(child.stdin.take());\n            None\n        } else {\n            let owned_input = input.as_bytes().to_vec();\n            child.stdin.take().map(|mut pipe| {\n                std::thread::spawn(move || pipe.write_all(&owned_input))\n            })\n        };\n        let output = child.wait_with_output();\n        if let Some(handle) = writer {\n            match handle.join() {\n                Ok(Err(e)) if e.kind() != std::io::ErrorKind::BrokenPipe => {\n                    return crate::Result::Err(format!(\"run-program {} stdin: {}\", program, e));\n                }\n                Err(_) => {\n                    return crate::Result::Err(format!(\"run-program {} stdin: writer thread panicked\", program));\n                }\n                _ => {}\n            }\n        }\n        output\n    } else {\n        cmd.output()\n    };\n    match out {\n        Ok(o) => crate::Result::Ok(crate::ProcessOutput {\n            status: o.status.code().unwrap_or(-1) as i64,\n            stdout: String::from_utf8_lossy(&o.stdout).to_string(),\n            stderr: String::from_utf8_lossy(&o.stderr).to_string(),\n        }),\n        Err(e) => crate::Result::Err(format!(\"run-program {}: {}\", program, e)),\n    }\n}\n",
         );
     }
+    if emitter.block_on_helper_used {
+        // Demand-driven native executor: park the thread until the waker
+        // unparks it. `std::pin::pin!` keeps the future stack-pinned without
+        // a Box; Wake is implemented once per program.
+        emitter.writeln(
+            "#[allow(dead_code)]\nfn __lust_block_on<F: std::future::Future>(future: F) -> F::Output {\n    use std::sync::Arc;\n    use std::task::{Context, Poll, Wake, Waker};\n    struct __LustThreadWaker(std::thread::Thread);\n    impl Wake for __LustThreadWaker {\n        fn wake(self: Arc<Self>) {\n            self.0.unpark();\n        }\n        fn wake_by_ref(self: &Arc<Self>) {\n            self.0.unpark();\n        }\n    }\n    let waker = Waker::from(Arc::new(__LustThreadWaker(std::thread::current())));\n    let mut context = Context::from_waker(&waker);\n    let mut future = std::pin::pin!(future);\n    loop {\n        match future.as_mut().poll(&mut context) {\n            Poll::Ready(value) => return value,\n            Poll::Pending => std::thread::park(),\n        }\n    }\n}\n",
+        );
+    }
+    // `lust_start` is the single browser entry point: install the panic
+    // hook that forwards to the JS host, then run the Lust main exactly
+    // once. Library builds and entry-less programs export nothing.
+    let has_root_main = program.functions.iter().any(|function| {
+        function.name == "main"
+            && function.module == program.root_module
+            && function.extern_spec.is_none()
+            && function.gen_elem_type.is_none()
+    });
+    let emit_lust_start =
+        emitter.browser_abi.is_browser() && test_filter.is_none() && !export_pub && has_root_main;
+    if emitter.web_host_used || emit_lust_start {
+        emitter.writeln(match emitter.browser_abi {
+            BrowserAbi::Bindgen => LUST_WEB_BINDGEN,
+            _ => LUST_WEB_RAW,
+        });
+    }
+    if emit_lust_start {
+        emitter.writeln(match emitter.browser_abi {
+            BrowserAbi::Bindgen => LUST_START_BINDGEN,
+            _ => LUST_START_RAW,
+        });
+    }
     RustOutput {
         code: emitter.output,
         segments: emitter.segments,
@@ -2620,8 +2713,75 @@ fn emit_rust_internal(
         modules,
         edition: "2024".to_owned(),
         embedded_assets: program.embedded_assets.clone(),
+        browser_abi: emitter.browser_abi,
     }
 }
+
+const LUST_WEB_RAW: &str = r#"#[allow(dead_code)]
+mod __lust_web {
+    #[link(wasm_import_module = "env")]
+    unsafe extern "C" {
+        fn lust_log(ptr: *const u8, len: usize, stderr: bool, newline: bool);
+        fn lust_now(epoch: bool) -> f64;
+        fn lust_panic(ptr: *const u8, len: usize);
+    }
+
+    pub(crate) fn log(text: &str, stderr: bool, newline: bool) {
+        unsafe { lust_log(text.as_ptr(), text.len(), stderr, newline) }
+    }
+
+    pub(crate) fn now(epoch: bool) -> f64 {
+        unsafe { lust_now(epoch) }
+    }
+
+    pub(crate) fn panic(text: &str) {
+        unsafe { lust_panic(text.as_ptr(), text.len()) }
+    }
+}
+"#;
+
+const LUST_WEB_BINDGEN: &str = r#"#[allow(dead_code)]
+mod __lust_web {
+    #[wasm_bindgen::prelude::wasm_bindgen]
+    unsafe extern "C" {
+        fn lust_log(text: &str, stderr: bool, newline: bool);
+        fn lust_now(epoch: bool) -> f64;
+        fn lust_panic(text: &str);
+    }
+
+    // wasm-bindgen expands each import into a safe Rust wrapper around the
+    // raw wasm import, so calls need no unsafe block.
+    pub(crate) fn log(text: &str, stderr: bool, newline: bool) {
+        lust_log(text, stderr, newline)
+    }
+
+    pub(crate) fn now(epoch: bool) -> f64 {
+        lust_now(epoch)
+    }
+
+    pub(crate) fn panic(text: &str) {
+        lust_panic(text)
+    }
+}
+"#;
+
+const LUST_START_RAW: &str = r#"#[unsafe(no_mangle)]
+pub extern "C" fn lust_start() {
+    std::panic::set_hook(Box::new(|info| {
+        crate::__lust_web::panic(&format!("{info}"));
+    }));
+    crate::main();
+}
+"#;
+
+const LUST_START_BINDGEN: &str = r#"#[wasm_bindgen::prelude::wasm_bindgen]
+pub fn lust_start() {
+    std::panic::set_hook(Box::new(|info| {
+        crate::__lust_web::panic(&format!("{info}"));
+    }));
+    crate::main();
+}
+"#;
 
 fn emit_box_helper(emitter: &mut Emitter, index: usize, ty: &Type) {
     let mut type_params = Vec::new();
@@ -2870,6 +3030,18 @@ fn emit_struct(
     eq_blocked: &std::collections::HashSet<String>,
     hash_blocked: &std::collections::HashSet<String>,
 ) {
+    // `(defopaque name "rust::path")` lowers to a non-constructible alias:
+    // no fields, no derives, no layout attributes — the foreign type keeps
+    // its own definition and trait impls.
+    if let Some(path) = &struct_def.opaque_path {
+        emitter.writeln(&format!(
+            "pub(crate) type {} = {};",
+            rust_type_ident(&struct_def.name),
+            path
+        ));
+        emitter.writeln("");
+        return;
+    }
     // Injected prelude types exist whether or not a program uses them;
     // compiler infrastructure must not surface as dead-code warnings.
     if matches!(
@@ -3121,7 +3293,12 @@ fn emit_module_functions(emitter: &mut Emitter, root_module: &str, functions: &[
         .collect();
     let mut tail_adj: Vec<Vec<usize>> = vec![Vec::new(); functions.len()];
     for (idx, func) in functions.iter().enumerate() {
-        if func.extern_path.is_some() || func.is_test || func.gen_elem_type.is_some() {
+        if func.extern_spec.is_some()
+            || func.is_test
+            || func.gen_elem_type.is_some()
+            || func.async_fn
+            || func.export_kind.is_some()
+        {
             continue;
         }
         collect_tail_edges(&func.body, &mut tail_adj[idx], &|expr| match &expr.kind {
@@ -3245,7 +3422,11 @@ impl GenBuilder {
             mono_time_helper_used: emitter.mono_time_helper_used,
             stream_helpers_used: emitter.stream_helpers_used,
             run_program_helper_used: emitter.run_program_helper_used,
+            block_on_helper_used: emitter.block_on_helper_used,
+            web_host_used: emitter.web_host_used,
             export_pub: emitter.export_pub,
+            browser_abi: emitter.browser_abi,
+            expansion_indices: emitter.expansion_indices.clone(),
             letrec_bindings: HashMap::new(),
             active_captures_by_id: HashMap::new(),
             active_captures_by_name: HashMap::new(),
@@ -3279,6 +3460,8 @@ impl GenBuilder {
         emitter.mono_time_helper_used = sub.mono_time_helper_used;
         emitter.stream_helpers_used = sub.stream_helpers_used;
         emitter.run_program_helper_used = sub.run_program_helper_used;
+        emitter.block_on_helper_used = sub.block_on_helper_used;
+        emitter.web_host_used = sub.web_host_used;
         emitter.tco_counter = sub.tco_counter;
         sub.output
     }
@@ -3777,13 +3960,18 @@ fn emit_mutual_top_level_group(
 }
 
 fn emit_function(emitter: &mut Emitter, function: &CheckedFunction, fn_key: &str) {
+    // Externs have no optimizable body; async fns and foreign-ABI exports
+    // must keep their exact signature and body shape, so none of them
+    // participate in tail-call optimization.
+    let tco_excluded =
+        function.extern_spec.is_some() || function.async_fn || function.export_kind.is_some();
     let (lifetime, input_mode) = if !function.lifetimes.is_empty() {
         (RustLifetimeMode::Elided, RustLifetimeMode::Elided)
     } else {
         let mode = signature_lifetime_mode(&function.params, &function.return_type);
         (mode.clone(), input_lifetime_mode(mode))
     };
-    let self_tco = if function.extern_path.is_some() {
+    let self_tco = if tco_excluded {
         None
     } else {
         analyze_self_tco(&function.body, &function.params, &|expr| match &expr.kind {
@@ -3799,7 +3987,101 @@ fn emit_function(emitter: &mut Emitter, function: &CheckedFunction, fn_key: &str
     if function.is_test {
         emitter.writeln("#[allow(dead_code)]");
     }
-    emitter.write(vis_prefix(function.public, emitter.export_pub));
+    // Foreign-ABI declarations precede the Lust-visible wrapper so the
+    // emitted module reads import-then-bind.
+    match function
+        .extern_spec
+        .as_ref()
+        .map(|spec| spec.kind.clone())
+        .unwrap_or(ExternKind::Rust)
+    {
+        ExternKind::Js => {
+            emitter.writeln("#[wasm_bindgen::prelude::wasm_bindgen]");
+            emitter.writeln("unsafe extern \"C\" {");
+            emitter.indent += 1;
+            emitter.write_indent();
+            emitter.writeln(&format!(
+                "#[wasm_bindgen(js_name = {})]",
+                escape_string(
+                    &function
+                        .extern_spec
+                        .as_ref()
+                        .map(|spec| spec.target.clone())
+                        .unwrap_or_default()
+                )
+            ));
+            emitter.write_indent();
+            emitter.write(&format!("fn {}(", js_extern_import_ident(function)));
+            for (index, param) in function.params.iter().enumerate() {
+                if index > 0 {
+                    emitter.write(", ");
+                }
+                emitter.write(&rust_value_ident(&param.name));
+                emitter.write(": ");
+                emitter.write(&param.ty.rust_name());
+            }
+            emitter.write(")");
+            if !matches!(function.return_type, Type::Unit) {
+                emitter.write(" -> ");
+                emitter.write(&function.return_type.rust_name());
+            }
+            emitter.writeln(";");
+            emitter.indent -= 1;
+            emitter.writeln("}");
+            emitter.writeln("");
+        }
+        ExternKind::C => {
+            emitter.writeln("unsafe extern \"C\" {");
+            emitter.indent += 1;
+            emitter.write_indent();
+            emitter.writeln(&format!(
+                "#[link_name = {}]",
+                escape_string(
+                    &function
+                        .extern_spec
+                        .as_ref()
+                        .map(|spec| spec.target.clone())
+                        .unwrap_or_default()
+                )
+            ));
+            emitter.write_indent();
+            emitter.write(&format!("fn {}(", c_extern_import_ident(function)));
+            for (index, param) in function.params.iter().enumerate() {
+                if index > 0 {
+                    emitter.write(", ");
+                }
+                emitter.write(&rust_value_ident(&param.name));
+                emitter.write(": ");
+                emitter.write(&param.ty.rust_name());
+            }
+            emitter.write(")");
+            if !matches!(function.return_type, Type::Unit) {
+                emitter.write(" -> ");
+                emitter.write(&function.return_type.rust_name());
+            }
+            emitter.writeln(";");
+            emitter.indent -= 1;
+            emitter.writeln("}");
+            emitter.writeln("");
+        }
+        _ => {}
+    }
+    if let Some(ExportKind::Js) = function.export_kind {
+        emitter.writeln("#[wasm_bindgen::prelude::wasm_bindgen]");
+    }
+    if function.export_kind == Some(ExportKind::C) {
+        emitter.writeln("#[unsafe(no_mangle)]");
+    }
+    // Foreign exports are real symbols: they must be `pub`, independent of
+    // the library-crate visibility flag.
+    match function.export_kind {
+        Some(ExportKind::C) => emitter.write("pub extern \"C\" "),
+        Some(ExportKind::Js) => emitter.write("pub "),
+        None => emitter.write(vis_prefix(function.public, emitter.export_pub)),
+    }
+    if function.async_fn {
+        emitter.write("async ");
+    }
     emitter.write("fn ");
     let emitted_name = if function.is_test {
         format!("lust_test_{}", rust_value_ident(&function.name))
@@ -3837,15 +4119,48 @@ fn emit_function(emitter: &mut Emitter, function: &CheckedFunction, fn_key: &str
     );
     emitter.writeln(" {");
     emitter.indent += 1;
-    if let Some(extern_path) = &function.extern_path {
+    if let Some(spec) = &function.extern_spec {
         let args = function
             .params
             .iter()
             .map(|param| rust_value_ident(&param.name))
-            .collect::<Vec<_>>()
-            .join(", ");
-        emitter.write_indent();
-        emitter.writeln(&format!("{}({})", extern_path, args));
+            .collect::<Vec<_>>();
+        match spec.kind {
+            ExternKind::Js => {
+                emitter.write_indent();
+                emitter.write(&format!("{}(", js_extern_import_ident(function)));
+                emitter.write(&args.join(", "));
+                emitter.writeln(")");
+            }
+            ExternKind::C => {
+                emitter.write_indent();
+                emitter.write("unsafe {");
+                emitter.write(&format!("{}(", c_extern_import_ident(function)));
+                emitter.write(&args.join(", "));
+                emitter.writeln(") }");
+            }
+            ExternKind::Method => {
+                emitter.write_indent();
+                if let Some(receiver) = args.first() {
+                    emitter.write(&format!("({}).{}(", receiver, spec.target));
+                    emitter.write(&args[1..].join(", "));
+                    emitter.writeln(")");
+                } else {
+                    emitter.writeln("()");
+                }
+            }
+            ExternKind::Rust | ExternKind::Async => {
+                emitter.write_indent();
+                emitter.write(&format!("{}(", spec.target));
+                emitter.write(&args.join(", "));
+                if spec.kind == ExternKind::Async {
+                    emitter.write(").await");
+                } else {
+                    emitter.write(")");
+                }
+                emitter.writeln("");
+            }
+        }
     } else if let Some(changed) = self_tco {
         emitter.emit_self_tco_loop(
             &function.body,
@@ -3863,6 +4178,16 @@ fn emit_function(emitter: &mut Emitter, function: &CheckedFunction, fn_key: &str
     emitter.indent -= 1;
     emitter.writeln("}");
     emitter.writeln("");
+}
+
+/// Rust-side name of the `wasm_bindgen` import backing a `(js ...)` extern.
+fn js_extern_import_ident(function: &CheckedFunction) -> String {
+    format!("__lust_js_{}", rust_value_ident(&function.name))
+}
+
+/// Rust-side name of the `extern "C"` declaration backing a `(c ...)` extern.
+fn c_extern_import_ident(function: &CheckedFunction) -> String {
+    format!("__lust_c_{}", rust_value_ident(&function.name))
 }
 
 // Marker traits like Clone and PartialEq live in the Rust prelude, but
@@ -4457,7 +4782,9 @@ fn mutual_top_level_eligible<'a>(
 ) -> bool {
     let first = members[0];
     if members.iter().any(|m| {
-        m.extern_path.is_some()
+        m.extern_spec.is_some()
+            || m.async_fn
+            || m.export_kind.is_some()
             || m.return_type.strip_lifetimes() != first.return_type.strip_lifetimes()
             || m.lifetimes != first.lifetimes
             || !same_type_params(&m.type_params, &first.type_params)
@@ -4603,7 +4930,11 @@ struct Emitter {
     mono_time_helper_used: bool,
     stream_helpers_used: bool,
     run_program_helper_used: bool,
+    block_on_helper_used: bool,
+    web_host_used: bool,
     export_pub: bool,
+    browser_abi: BrowserAbi,
+    expansion_indices: Rc<ExpansionIndices>,
     letrec_bindings: HashMap<usize, Vec<TypedLetrecBinding>>,
     active_captures_by_id: HashMap<usize, (CaptureMode, String)>,
     active_captures_by_name: HashMap<String, (CaptureMode, String)>,
@@ -4663,11 +4994,18 @@ impl Emitter {
     fn record(&mut self, start: usize, span: Span) {
         let end = self.position();
         if end > start {
+            let expansion_stack = self
+                .expansion_indices
+                .get(&self.current_file)
+                .and_then(|index| index.get(&(span.start, span.end)))
+                .cloned()
+                .unwrap_or_default();
             self.segments.push(SourceSegment {
                 rust_start: start,
                 rust_end: end,
                 source_span: span,
                 file: self.current_file.clone(),
+                expansion_stack,
             });
         }
     }
@@ -4947,14 +5285,24 @@ impl Emitter {
                 self.write(") { Ok(__lust_v) => crate::Maybe::Some(__lust_v), Err(_) => crate::Maybe::None }");
             }
             UnixTimeMs => {
-                // Pre-epoch clocks panic rather than reporting silently
-                // wrong data; the branch is impossible on any configured
-                // system.
-                self.write("std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).expect(\"unix-time-ms: system clock is before the unix epoch\").as_millis() as i64");
+                if self.browser_abi.is_browser() {
+                    self.web_host_used = true;
+                    self.write("crate::__lust_web::now(true) as i64");
+                } else {
+                    // Pre-epoch clocks panic rather than reporting silently
+                    // wrong data; the branch is impossible on any configured
+                    // system.
+                    self.write("std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).expect(\"unix-time-ms: system clock is before the unix epoch\").as_millis() as i64");
+                }
             }
             MonoTimeMs => {
-                self.mono_time_helper_used = true;
-                self.write("crate::__lust_mono_ms()");
+                if self.browser_abi.is_browser() {
+                    self.web_host_used = true;
+                    self.write("crate::__lust_web::now(false) as i64");
+                } else {
+                    self.mono_time_helper_used = true;
+                    self.write("crate::__lust_mono_ms()");
+                }
             }
             SleepMs => {
                 // Negative durations clamp to zero: the dominant dynamic
@@ -5175,6 +5523,22 @@ impl Emitter {
                 self.write("match (");
                 self.emit_expr(inner);
                 self.write(").next() { Some(__lust_nv) => crate::Maybe::Some(__lust_nv), None => crate::Maybe::None }");
+            }
+            TypedExprKind::Await(inner) => {
+                self.write("(");
+                self.emit_expr(inner);
+                self.write(").await");
+            }
+            TypedExprKind::SpawnLocal(inner) => {
+                self.write("wasm_bindgen_futures::spawn_local(");
+                self.emit_expr(inner);
+                self.write(")");
+            }
+            TypedExprKind::BlockOn(inner) => {
+                self.block_on_helper_used = true;
+                self.write("crate::__lust_block_on(");
+                self.emit_expr(inner);
+                self.write(")");
             }
             TypedExprKind::Prop { op, args } => self.emit_prop(*op, args),
             TypedExprKind::DynamicWind {
@@ -6066,18 +6430,33 @@ impl Emitter {
                 stderr,
                 expr,
             } => {
-                self.write(match (*newline, *stderr) {
-                    (true, true) => "eprintln!",
-                    (false, true) => "eprint!",
-                    (true, false) => "println!",
-                    (false, false) => "print!",
-                });
                 let placeholder = if expr.ty.is_display() { "{}" } else { "{:?}" };
-                self.write("(\"");
-                self.write(placeholder);
-                self.write("\", ");
-                self.emit_expr(expr);
-                self.write(")");
+                if self.browser_abi.is_browser() {
+                    // Browser builds route through the JS host import; the
+                    // format! borrow matches println!'s non-consuming operand.
+                    self.web_host_used = true;
+                    self.write("crate::__lust_web::log(&format!(\"");
+                    self.write(placeholder);
+                    self.write("\", ");
+                    self.emit_expr(expr);
+                    self.write("), ");
+                    self.write(if *stderr { "true" } else { "false" });
+                    self.write(", ");
+                    self.write(if *newline { "true" } else { "false" });
+                    self.write(")");
+                } else {
+                    self.write(match (*newline, *stderr) {
+                        (true, true) => "eprintln!",
+                        (false, true) => "eprint!",
+                        (true, false) => "println!",
+                        (false, false) => "print!",
+                    });
+                    self.write("(\"");
+                    self.write(placeholder);
+                    self.write("\", ");
+                    self.emit_expr(expr);
+                    self.write(")");
+                }
             }
             TypedExprKind::Assert(condition) => {
                 self.write("assert!(");
@@ -6331,7 +6710,10 @@ impl Emitter {
             // annotations are checking-only and rustc infers the concrete
             // closure type, which is always self-sufficient because closure
             // literals carry fully annotated parameters and return types.
-            if !matches!(binding.ty, Type::Fn { .. } | Type::Iter(_)) {
+            if !matches!(
+                binding.ty,
+                Type::Fn { .. } | Type::Iter(_) | Type::Future(_)
+            ) {
                 self.write(": ");
                 self.write_spanned(&binding.ty.rust_name(), binding.type_span);
             }
@@ -7594,7 +7976,10 @@ impl Emitter {
                         self.write("mut ");
                     }
                     self.write_spanned(&binding_ident, binding.name_span);
-                    if !matches!(binding.ty, Type::Fn { .. } | Type::Iter(_)) {
+                    if !matches!(
+                        binding.ty,
+                        Type::Fn { .. } | Type::Iter(_) | Type::Future(_)
+                    ) {
                         self.write(": ");
                         self.write_spanned(&binding.ty.rust_name(), binding.type_span);
                     }

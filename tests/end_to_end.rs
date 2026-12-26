@@ -1,4 +1,4 @@
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::fs;
 use std::path::Path;
 use std::process::{Command, Output};
@@ -12804,7 +12804,9 @@ fn v3_target_cfg_assets_layout_math_reexports_new_and_web_pipeline() {
     let asset_dir = temp.path().join("asset_app");
     std::fs::create_dir_all(&asset_dir).unwrap();
     let cache_dir = temp.path().join("asset_cache");
-    let shader = asset_dir.join("hello.wgsl");
+    // .wgsl assets are shader-checked, so the embedding fixture uses .txt —
+    // include-str still accepts arbitrary non-shader text.
+    let shader = asset_dir.join("hello.txt");
     std::fs::write(&shader, "v1-shader").unwrap();
     let raw_bin = asset_dir.join("data.bin");
     std::fs::write(&raw_bin, [1u8, 2, 3, 4]).unwrap();
@@ -12812,7 +12814,7 @@ fn v3_target_cfg_assets_layout_math_reexports_new_and_web_pipeline() {
     write(
         &asset_main,
         r#"(defn main () unit
-  (let ((s str (include-str "hello.wgsl"))
+  (let ((s str (include-str "hello.txt"))
         (b (vec u8) (include-bytes "data.bin")))
     (assert (= (len b) 4))
     (assert (= (at b 3) 4))
@@ -13035,6 +13037,8 @@ fn v3_target_cfg_assets_layout_math_reexports_new_and_web_pipeline() {
     let manifest = manifest.unwrap();
     assert_eq!(manifest.crates.len(), 2);
     let rendered = lust::cargo_graph::render_cargo_toml(&manifest, false, true);
+    assert!(rendered.contains("[workspace]"), "{rendered}");
+    assert!(rendered.contains("autobins = false"), "{rendered}");
     assert!(rendered.contains("crate-type = [\"cdylib\"]"), "{rendered}");
     assert!(
         rendered.contains("bytemuck = { version = \"1\", features = [\"derive\"] }"),
@@ -13049,16 +13053,48 @@ fn v3_target_cfg_assets_layout_math_reexports_new_and_web_pipeline() {
     let parsed = lust::parser::parse_source(&dummy_src);
     let checked = lust::check::check_program(&parsed.expressions);
     let emitted = lust::codegen::emit_rust(&checked.program, &dummy_src.text);
-    let (lock_text, digest1) = lust::cargo_graph::render_lockfile(&manifest, &rendered, &emitted);
-    let (_, digest2) = lust::cargo_graph::render_lockfile(&manifest, &rendered, &emitted);
-    assert_eq!(digest1, digest2);
-    assert!(lock_text.contains("name = \"wgpu\""), "{lock_text}");
+    // lust.lock is now the authoritative JSON PackageLock produced by
+    // packages::resolve and published by successful builds; a crates-only
+    // manifest has no versioned package graph to lock.
+    assert!(manifest.package_lock.is_none());
 
     let web_dir = temp.path().join("web_out");
-    let report = lust::web::emit_web_bundle(
+    // A missing wasm artifact is LST6029 — the bundle is never half-written.
+    let missing = lust::web::emit_web_bundle(
         &web_dir,
         "demo_gpu",
         &temp.path().join("nonexistent.wasm"),
+        &emitted,
+        "main.rs",
+        "main.lust",
+        &std::collections::HashMap::new(),
+    );
+    assert_eq!(missing.expect_err("missing wasm must fail").code, "LST6029");
+    assert!(!web_dir.exists() || fs::read_dir(&web_dir).unwrap().next().is_none());
+
+    // A malformed artifact (bad magic) fails the same way before any writes.
+    let bad_wasm = temp.path().join("bad.wasm");
+    fs::write(&bad_wasm, b"not a wasm module").unwrap();
+    let bad = lust::web::emit_web_bundle(
+        &web_dir,
+        "demo_gpu",
+        &bad_wasm,
+        &emitted,
+        "main.rs",
+        "main.lust",
+        &std::collections::HashMap::new(),
+    );
+    assert_eq!(bad.expect_err("bad magic must fail").code, "LST6029");
+
+    // A minimal valid header (\0asm + version 1) is enough for the Raw-ABI
+    // bundle: the loader only needs the file to exist and be well-formed
+    // enough for the wasm validation gate.
+    let good_wasm = temp.path().join("good.wasm");
+    fs::write(&good_wasm, [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]).unwrap();
+    let report = lust::web::emit_web_bundle(
+        &web_dir,
+        "demo_gpu",
+        &good_wasm,
         &emitted,
         "main.rs",
         "main.lust",
@@ -13068,11 +13104,1292 @@ fn v3_target_cfg_assets_layout_math_reexports_new_and_web_pipeline() {
     assert!(report.index_html.is_file());
     assert!(report.loader_js.is_file());
     assert!(report.source_map.is_file());
+    assert_eq!(report.wasm_file, web_dir.join("demo_gpu.wasm"));
+    assert!(!report.wasm_bindgen_used);
     let loader = std::fs::read_to_string(&report.loader_js).unwrap();
     assert!(loader.contains("performance.now()"));
-    assert!(loader.contains("lust map-trace"));
+    assert!(loader.contains("lust_start()"));
+    assert!(loader.contains("WebAssembly.instantiateStreaming"));
+    assert!(loader.contains("expansionStack"));
+    let index = std::fs::read_to_string(&report.index_html).unwrap();
+    assert!(index.contains("loader.js"));
 
     // Serve path traversal check (direct check without binding a socket)
     let html_file = web_dir.join("index.html");
     assert!(html_file.is_file());
+}
+
+// ---------------------------------------------------------------------------
+// v3 package resolution: versioned [dependencies] sources, lust.lock, and
+// real Cargo builds for [crates].
+// ---------------------------------------------------------------------------
+
+/// Write a minimal Lust package directory: `lust.toml` + `src/lib.lust`.
+fn write_lust_package(dir: &Path, name: &str, version: &str, lib_lust: &str) {
+    let src = dir.join("src");
+    fs::create_dir_all(&src).unwrap();
+    write(
+        &dir.join("lust.toml"),
+        &format!(
+            "[package]\nname = \"{}\"\nversion = \"{}\"\nentry = \"src/lib.lust\"\n",
+            name, version
+        ),
+    );
+    write(&src.join("lib.lust"), lib_lust);
+}
+
+/// Write a minimal Rust library crate at `dir` (package name may contain
+/// hyphens; Cargo exposes the underscored crate name to Rust).
+fn write_rust_crate(dir: &Path, name: &str, lib_rs: &str) {
+    let src = dir.join("src");
+    fs::create_dir_all(&src).unwrap();
+    write(
+        &dir.join("Cargo.toml"),
+        &format!(
+            "[package]\nname = \"{}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+            name
+        ),
+    );
+    write(&src.join("lib.rs"), lib_rs);
+}
+
+fn git(dir: &Path, args: &[&str]) -> String {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .output()
+        .expect("git runs");
+    assert!(
+        output.status.success(),
+        "git {:?} failed: {}",
+        args,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).trim().to_owned()
+}
+
+fn git_commit(dir: &Path, message: &str) -> String {
+    git(dir, &["add", "-A"]);
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args([
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.org",
+            "commit",
+            "-m",
+            message,
+        ])
+        .output()
+        .expect("git commit runs");
+    assert!(
+        output.status.success(),
+        "git commit failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    git(dir, &["rev-parse", "HEAD"])
+}
+
+#[test]
+fn v3_packages_crates_path_hyphen_build_run_and_test() {
+    let temp = tempfile::tempdir().unwrap();
+
+    // Rust crate whose package name contains a hyphen; Cargo exposes it to
+    // Rust as `my_math`.
+    let crate_dir = temp.path().join("my-math");
+    write_rust_crate(
+        &crate_dir,
+        "my-math",
+        "pub fn add(a: i64, b: i64) -> i64 { a + b }\n",
+    );
+
+    let app = temp.path().join("app");
+    fs::create_dir_all(&app).unwrap();
+    write(
+        &app.join("lust.toml"),
+        "[package]\nname = \"crates-app\"\nentry = \"main.lust\"\n\n[crates]\nmy-math = { path = \"../my-math\" }\n",
+    );
+    write(
+        &app.join("main.lust"),
+        "(defextern crate-add \"my_math::add\" ((a i64) (b i64)) i64)\n(deftest crate-add-test\n  (assert (= (crate-add 19 23) 42)))\n(defn main () unit\n  (println (crate-add 20 22)))\n",
+    );
+
+    // `build -o` delivers the Cargo-built executable.
+    let bin = temp.path().join("crates-app-bin");
+    let build = run_lust(
+        &[
+            "build",
+            app.to_str().unwrap(),
+            "-o",
+            bin.to_str().unwrap(),
+            "--json",
+        ],
+        temp.path(),
+    );
+    let build_json = json_stdout(&build);
+    assert!(build.status.success(), "{build_json}");
+    assert!(bin.is_file(), "{build_json}");
+    let run = Command::new(&bin).output().unwrap();
+    assert!(run.status.success());
+    assert_eq!(String::from_utf8_lossy(&run.stdout), "42\n");
+
+    // `run` goes through the same Cargo path.
+    let run_out = run_lust(&["run", app.to_str().unwrap(), "--json"], temp.path());
+    let run_json = json_stdout(&run_out);
+    assert!(run_out.status.success(), "{run_json}");
+    assert_eq!(run_json["stdout"], "42\n");
+
+    // `test` builds the test-runner crate through Cargo and executes it.
+    let test = run_lust(
+        &["test", app.join("main.lust").to_str().unwrap(), "--json"],
+        temp.path(),
+    );
+    let test_json = json_stdout(&test);
+    assert!(test.status.success(), "{test_json}");
+    assert_eq!(test_json["passed"], 1, "{test_json}");
+    assert_eq!(test_json["failed"], 0, "{test_json}");
+
+    // A crates-only project still publishes lust.lock: an empty package
+    // graph plus the exact Cargo.lock text under `cargo`.
+    let lock_path = app.join("lust.lock");
+    let lock_text = fs::read_to_string(&lock_path).expect("lust.lock published");
+    let lock: Value = serde_json::from_str(&lock_text).unwrap();
+    assert_eq!(lock["version"], 1);
+    assert_eq!(lock["packages"], json!({}));
+    let cargo_lock = lock["cargo"].as_str().expect("cargo lock section");
+    assert!(cargo_lock.contains("name = \"crates_app\""), "{cargo_lock}");
+    assert!(cargo_lock.contains("name = \"my-math\""), "{cargo_lock}");
+
+    // --locked from a fresh cwd (empty generated caches) verifies the
+    // committed lock and Cargo.lock seed without mutating anything.
+    let fresh = temp.path().join("fresh-cwd");
+    fs::create_dir_all(&fresh).unwrap();
+    let locked = run_lust(
+        &["build", app.to_str().unwrap(), "--locked", "--json"],
+        &fresh,
+    );
+    let locked_json = json_stdout(&locked);
+    assert!(locked.status.success(), "{locked_json}");
+
+    // Removing [crates] leaves a stale lock: --locked must fail rather than
+    // silently rewrite it.
+    let manifest_text = fs::read_to_string(app.join("lust.toml")).unwrap();
+    write(
+        &app.join("lust.toml"),
+        "[package]\nname = \"crates-app\"\nentry = \"main.lust\"\n",
+    );
+    let stripped = run_lust(
+        &["build", app.to_str().unwrap(), "--locked", "--json"],
+        temp.path(),
+    );
+    let stripped_json = json_stdout(&stripped);
+    assert!(!stripped.status.success(), "{stripped_json}");
+    assert!(
+        stripped_json["diagnostics"]
+            .as_array()
+            .is_some_and(|ds| ds.iter().any(|d| d["code"] == "LST6025")),
+        "{stripped_json}"
+    );
+    write(&app.join("lust.toml"), &manifest_text);
+
+    // A rustc error in generated code surfaces as a normalized diagnostic
+    // carrying a remapped .lust source span (out-of-range literals are a
+    // backend concern the frontend does not range-check).
+    write(
+        &app.join("main.lust"),
+        "(defextern crate-add \"my_math::add\" ((a i64) (b i64)) i64)\n(defn main () unit\n  (println 99999999999999999999999))\n",
+    );
+    let check = run_lust(&["check", app.to_str().unwrap(), "--json"], temp.path());
+    let check_json = json_stdout(&check);
+    assert!(!check.status.success(), "{check_json}");
+    let diags = check_json["diagnostics"].as_array().unwrap();
+    assert!(
+        diags.iter().any(|d| {
+            d["severity"] == "error"
+                && d["code"] == "LST5001"
+                && d["span"].is_object()
+                && d["file"].as_str().is_some_and(|f| f.ends_with("main.lust"))
+        }),
+        "expected a normalized rustc error with a .lust span: {check_json}"
+    );
+}
+
+#[test]
+fn v3_packages_versioned_path_lock_and_locked_rebuild() {
+    let temp = tempfile::tempdir().unwrap();
+    let util = temp.path().join("util");
+    write_lust_package(&util, "util", "1.2.0", "(defn pub value () i64 7)\n");
+
+    let app = temp.path().join("app");
+    fs::create_dir_all(&app).unwrap();
+    write(
+        &app.join("lust.toml"),
+        "[package]\nname = \"lock-app\"\nentry = \"main.lust\"\n\n[dependencies]\nutil = { path = \"../util\", version = \"~1.2\" }\n",
+    );
+    write(
+        &app.join("main.lust"),
+        "(mod util)\n(defn main () unit\n  (println (util/value)))\n",
+    );
+
+    // First build publishes the authoritative JSON lust.lock.
+    let first = run_lust(&["run", app.to_str().unwrap(), "--json"], temp.path());
+    let first_json = json_stdout(&first);
+    assert!(first.status.success(), "{first_json}");
+    assert_eq!(first_json["stdout"], "7\n");
+    let lock_path = app.join("lust.lock");
+    let lock_text = fs::read_to_string(&lock_path).expect("lust.lock published");
+    let lock: Value = serde_json::from_str(&lock_text).unwrap();
+    assert_eq!(lock["version"], 1);
+    assert_eq!(lock["packages"]["util"]["version"], "1.2.0");
+    assert!(
+        lock["packages"]["util"]["source"]
+            .as_str()
+            .is_some_and(|s| s.contains("util")),
+        "{lock_text}"
+    );
+
+    // A --locked rebuild from a fresh cwd (empty generated caches) succeeds.
+    let fresh = temp.path().join("fresh-cwd");
+    fs::create_dir_all(&fresh).unwrap();
+    let locked = run_lust(
+        &["build", app.to_str().unwrap(), "--locked", "--json"],
+        &fresh,
+    );
+    let locked_json = json_stdout(&locked);
+    assert!(locked.status.success(), "{locked_json}");
+}
+
+#[test]
+fn v3_packages_locked_rejects_changed_dep_without_mutating_lock() {
+    let temp = tempfile::tempdir().unwrap();
+    let util = temp.path().join("util");
+    write_lust_package(&util, "util", "1.2.0", "(defn pub value () i64 7)\n");
+
+    let app = temp.path().join("app");
+    fs::create_dir_all(&app).unwrap();
+    write(
+        &app.join("lust.toml"),
+        "[package]\nname = \"lock-app\"\nentry = \"main.lust\"\n\n[dependencies]\nutil = { path = \"../util\", version = \"~1.2\" }\n",
+    );
+    write(
+        &app.join("main.lust"),
+        "(mod util)\n(defn main () unit\n  (println (util/value)))\n",
+    );
+    let first = run_lust(&["build", app.to_str().unwrap(), "--json"], temp.path());
+    assert!(first.status.success(), "{}", json_stdout(&first));
+    let lock_path = app.join("lust.lock");
+    let lock_before = fs::read_to_string(&lock_path).unwrap();
+
+    // Bump the dep to 1.2.1 (still satisfies ~1.2): the resolved graph no
+    // longer matches the committed lock, so --locked must fail and leave the
+    // lock untouched.
+    write_lust_package(&util, "util", "1.2.1", "(defn pub value () i64 8)\n");
+    let locked = run_lust(
+        &["build", app.to_str().unwrap(), "--locked", "--json"],
+        temp.path(),
+    );
+    let locked_json = json_stdout(&locked);
+    assert!(!locked.status.success(), "{locked_json}");
+    assert!(
+        locked_json["diagnostics"]
+            .as_array()
+            .is_some_and(|ds| ds.iter().any(|d| d["code"] == "LST6025"
+                && d["message"]
+                    .as_str()
+                    .is_some_and(|m| m.contains("lust.lock")))),
+        "{locked_json}"
+    );
+    assert_eq!(fs::read_to_string(&lock_path).unwrap(), lock_before);
+
+    // A missing lock fails --locked the same way.
+    fs::remove_file(&lock_path).unwrap();
+    let missing = run_lust(
+        &["build", app.to_str().unwrap(), "--locked", "--json"],
+        temp.path(),
+    );
+    let missing_json = json_stdout(&missing);
+    assert!(!missing.status.success(), "{missing_json}");
+    assert!(
+        missing_json["diagnostics"]
+            .as_array()
+            .is_some_and(|ds| ds.iter().any(|d| d["code"] == "LST6025")),
+        "{missing_json}"
+    );
+}
+
+#[test]
+fn v3_packages_registry_semver_tamper_and_lock_retention() {
+    let temp = tempfile::tempdir().unwrap();
+    for (version, value) in [("1.1.0", "11"), ("1.2.0", "12"), ("2.0.0", "20")] {
+        write_lust_package(
+            &temp.path().join("registry/geo").join(version),
+            "geo",
+            version,
+            &format!("(defn pub value () i64 {})\n", value),
+        );
+    }
+
+    let app = temp.path().join("app");
+    fs::create_dir_all(&app).unwrap();
+    write(
+        &app.join("lust.toml"),
+        "[package]\nname = \"geo-app\"\nentry = \"main.lust\"\n\n[dependencies]\ngeo = { registry = \"../registry\", version = \"^1\" }\n",
+    );
+    write(
+        &app.join("main.lust"),
+        "(mod geo)\n(defn main () unit\n  (println (geo/value)))\n",
+    );
+
+    // ^1 excludes 2.0.0; the highest matching non-yanked version is 1.2.0.
+    let first = run_lust(&["run", app.to_str().unwrap(), "--json"], temp.path());
+    let first_json = json_stdout(&first);
+    assert!(first.status.success(), "{first_json}");
+    assert_eq!(first_json["stdout"], "12\n");
+    let lock_path = app.join("lust.lock");
+    let lock: Value = serde_json::from_str(&fs::read_to_string(&lock_path).unwrap()).unwrap();
+    assert_eq!(lock["packages"]["geo"]["version"], "1.2.0");
+    assert!(
+        lock["packages"]["geo"]["sha256"]
+            .as_str()
+            .is_some_and(|s| s.len() == 64),
+        "registry packages pin a content hash"
+    );
+
+    // Publishing 1.3.0 must not move the locked selection.
+    write_lust_package(
+        &temp.path().join("registry/geo/1.3.0"),
+        "geo",
+        "1.3.0",
+        "(defn pub value () i64 13)\n",
+    );
+    let second = run_lust(&["run", app.to_str().unwrap(), "--json"], temp.path());
+    let second_json = json_stdout(&second);
+    assert!(second.status.success(), "{second_json}");
+    assert_eq!(second_json["stdout"], "12\n");
+    let lock: Value = serde_json::from_str(&fs::read_to_string(&lock_path).unwrap()).unwrap();
+    assert_eq!(lock["packages"]["geo"]["version"], "1.2.0");
+
+    // Tampering with the pinned package content is a hard error.
+    write(
+        &temp.path().join("registry/geo/1.2.0/src/lib.lust"),
+        "(defn pub value () i64 999)\n",
+    );
+    let tampered = run_lust(&["check", app.to_str().unwrap(), "--json"], temp.path());
+    let tampered_json = json_stdout(&tampered);
+    assert!(!tampered.status.success(), "{tampered_json}");
+    assert!(
+        tampered_json["diagnostics"]
+            .as_array()
+            .is_some_and(|ds| ds.iter().any(|d| d["code"] == "LST6025"
+                && d["message"]
+                    .as_str()
+                    .is_some_and(|m| m.contains("tampered")))),
+        "{tampered_json}"
+    );
+}
+
+#[test]
+fn v3_packages_path_version_cycle_and_legacy_compat() {
+    let temp = tempfile::tempdir().unwrap();
+
+    // Incompatible version requirement on a path dep.
+    let util = temp.path().join("util");
+    write_lust_package(&util, "util", "1.0.0", "(defn pub value () i64 1)\n");
+    let bad = temp.path().join("bad-app");
+    fs::create_dir_all(&bad).unwrap();
+    write(
+        &bad.join("lust.toml"),
+        "[package]\nname = \"bad-app\"\nentry = \"main.lust\"\n\n[dependencies]\nutil = { path = \"../util\", version = \"~2\" }\n",
+    );
+    write(
+        &bad.join("main.lust"),
+        "(mod util)\n(defn main () unit pass)\n",
+    );
+    let incompatible = run_lust(&["check", bad.to_str().unwrap(), "--json"], temp.path());
+    let incompatible_json = json_stdout(&incompatible);
+    assert!(!incompatible.status.success(), "{incompatible_json}");
+    assert!(
+        incompatible_json["diagnostics"]
+            .as_array()
+            .is_some_and(|ds| ds.iter().any(|d| d["code"] == "LST6025"
+                && d["message"]
+                    .as_str()
+                    .is_some_and(|m| m.contains("does not satisfy")))),
+        "{incompatible_json}"
+    );
+
+    // Dependency cycle a -> b -> a is rejected.
+    let dep_a = temp.path().join("dep-a");
+    let dep_b = temp.path().join("dep-b");
+    write_lust_package(&dep_a, "dep-a", "0.1.0", "(defn pub a () i64 1)\n");
+    write_lust_package(&dep_b, "dep_b", "0.1.0", "(defn pub b () i64 2)\n");
+    // Give each package a [dependencies] section pointing at the other.
+    for (pkg, other) in [(&dep_a, "dep-b"), (&dep_b, "dep-a")] {
+        let manifest = fs::read_to_string(pkg.join("lust.toml")).unwrap();
+        write(
+            &pkg.join("lust.toml"),
+            &format!(
+                "{}\n[dependencies]\n{} = {{ path = \"../{}\" }}\n",
+                manifest, other, other
+            ),
+        );
+    }
+    let cyclic = temp.path().join("cyclic-app");
+    fs::create_dir_all(&cyclic).unwrap();
+    write(
+        &cyclic.join("lust.toml"),
+        "[package]\nname = \"cyclic-app\"\nentry = \"main.lust\"\n\n[dependencies]\ndep-a = { path = \"../dep-a\" }\n",
+    );
+    write(
+        &cyclic.join("main.lust"),
+        "(mod dep-a)\n(defn main () unit pass)\n",
+    );
+    let cycle = run_lust(&["check", cyclic.to_str().unwrap(), "--json"], temp.path());
+    let cycle_json = json_stdout(&cycle);
+    assert!(!cycle.status.success(), "{cycle_json}");
+    assert!(
+        cycle_json["diagnostics"]
+            .as_array()
+            .is_some_and(|ds| ds.iter().any(|d| d["code"] == "LST6025"
+                && d["message"].as_str().is_some_and(|m| m.contains("cycle")))),
+        "{cycle_json}"
+    );
+
+    // Legacy bare quoted path and standalone .lust file stay unversioned:
+    // they resolve, run, and never produce a lust.lock.
+    let solo = temp.path().join("solo.lust");
+    write(&solo, "(defn pub lone () i64 5)\n");
+    let legacy = temp.path().join("legacy-app");
+    fs::create_dir_all(&legacy).unwrap();
+    write(
+        &legacy.join("lust.toml"),
+        "[package]\nname = \"legacy-app\"\nentry = \"main.lust\"\n\n[dependencies]\nutil = \"../util\"\nsolo = \"../solo.lust\"\n",
+    );
+    write(
+        &legacy.join("main.lust"),
+        "(mod util)\n(mod solo)\n(defn main () unit\n  (println (+ (util/value) (solo/lone))))\n",
+    );
+    let ok = run_lust(&["run", legacy.to_str().unwrap(), "--json"], temp.path());
+    let ok_json = json_stdout(&ok);
+    assert!(ok.status.success(), "{ok_json}");
+    assert_eq!(ok_json["stdout"], "6\n");
+    assert!(
+        !legacy.join("lust.lock").exists(),
+        "unversioned path-only graphs do not lock"
+    );
+}
+
+#[test]
+fn v3_packages_git_head_commit_pinned_in_lock() {
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path().join("gitdep");
+    fs::create_dir_all(repo.join("src")).unwrap();
+    write(
+        &repo.join("lust.toml"),
+        "[package]\nname = \"gitdep\"\nversion = \"1.0.0\"\nentry = \"src/lib.lust\"\n",
+    );
+    write(&repo.join("src/lib.lust"), "(defn pub value () i64 1)\n");
+    git(&repo, &["init", "--quiet"]);
+    let commit1 = git_commit(&repo, "initial");
+
+    let app = temp.path().join("app");
+    fs::create_dir_all(&app).unwrap();
+    write(
+        &app.join("lust.toml"),
+        "[package]\nname = \"git-app\"\nentry = \"main.lust\"\n\n[dependencies]\ngitdep = { git = \"../gitdep\" }\n",
+    );
+    write(
+        &app.join("main.lust"),
+        "(mod gitdep)\n(defn main () unit\n  (println (gitdep/value)))\n",
+    );
+
+    let first = run_lust(&["run", app.to_str().unwrap(), "--json"], temp.path());
+    let first_json = json_stdout(&first);
+    assert!(first.status.success(), "{first_json}");
+    assert_eq!(first_json["stdout"], "1\n");
+    let lock_path = app.join("lust.lock");
+    let lock: Value = serde_json::from_str(&fs::read_to_string(&lock_path).unwrap()).unwrap();
+    assert_eq!(lock["packages"]["gitdep"]["commit"], commit1.as_str());
+
+    // A new upstream commit must not move a --locked build.
+    write(&repo.join("src/lib.lust"), "(defn pub value () i64 2)\n");
+    let commit2 = git_commit(&repo, "bump");
+    assert_ne!(commit1, commit2);
+    let locked_bin = temp.path().join("git-app-locked");
+    let locked = run_lust(
+        &[
+            "build",
+            app.to_str().unwrap(),
+            "--locked",
+            "-o",
+            locked_bin.to_str().unwrap(),
+            "--json",
+        ],
+        temp.path(),
+    );
+    let locked_json = json_stdout(&locked);
+    assert!(locked.status.success(), "{locked_json}");
+    let locked_run = Command::new(&locked_bin).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&locked_run.stdout), "1\n");
+    let lock: Value = serde_json::from_str(&fs::read_to_string(&lock_path).unwrap()).unwrap();
+    assert_eq!(lock["packages"]["gitdep"]["commit"], commit1.as_str());
+
+    // The committed lock keeps pinning HEAD even for unlocked builds (same
+    // semantics as cargo: the lock moves only when it is removed or the
+    // declared source changes).
+    let again = run_lust(&["run", app.to_str().unwrap(), "--json"], temp.path());
+    let again_json = json_stdout(&again);
+    assert!(again.status.success(), "{again_json}");
+    assert_eq!(again_json["stdout"], "1\n");
+
+    // Removing the lock re-resolves HEAD to the new commit and re-locks.
+    fs::remove_file(&lock_path).unwrap();
+    let fresh = run_lust(&["run", app.to_str().unwrap(), "--json"], temp.path());
+    let fresh_json = json_stdout(&fresh);
+    assert!(fresh.status.success(), "{fresh_json}");
+    assert_eq!(fresh_json["stdout"], "2\n");
+    let lock: Value = serde_json::from_str(&fs::read_to_string(&lock_path).unwrap()).unwrap();
+    assert_eq!(lock["packages"]["gitdep"]["commit"], commit2.as_str());
+}
+
+#[test]
+fn v3_packages_git_invalid_lock_commit_rejected() {
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path().join("gitdep");
+    fs::create_dir_all(repo.join("src")).unwrap();
+    write(
+        &repo.join("lust.toml"),
+        "[package]\nname = \"gitdep\"\nversion = \"1.0.0\"\nentry = \"src/lib.lust\"\n",
+    );
+    write(&repo.join("src/lib.lust"), "(defn pub value () i64 1)\n");
+    git(&repo, &["init", "--quiet"]);
+    git_commit(&repo, "initial");
+
+    let app = temp.path().join("app");
+    fs::create_dir_all(&app).unwrap();
+    write(
+        &app.join("lust.toml"),
+        "[package]\nname = \"git-app\"\nentry = \"main.lust\"\n\n[dependencies]\ngitdep = { git = \"../gitdep\" }\n",
+    );
+    write(
+        &app.join("main.lust"),
+        "(mod gitdep)\n(defn main () unit\n  (println (gitdep/value)))\n",
+    );
+    let first = run_lust(&["run", app.to_str().unwrap(), "--json"], temp.path());
+    assert!(first.status.success(), "{}", json_stdout(&first));
+
+    // Corrupt the pinned commit: it must be a full hex object id before any
+    // checkout is attempted.
+    let lock_path = app.join("lust.lock");
+    let mut lock: Value = serde_json::from_str(&fs::read_to_string(&lock_path).unwrap()).unwrap();
+    lock["packages"]["gitdep"]["commit"] = json!("g".repeat(40));
+    fs::write(&lock_path, serde_json::to_string_pretty(&lock).unwrap()).unwrap();
+    let bad = run_lust(&["run", app.to_str().unwrap(), "--json"], temp.path());
+    let bad_json = json_stdout(&bad);
+    assert!(!bad.status.success(), "{bad_json}");
+    assert!(
+        bad_json["diagnostics"]
+            .as_array()
+            .is_some_and(|ds| ds.iter().any(|d| d["code"] == "LST6025"
+                && d["message"].as_str().is_some_and(|m| m.contains("commit")))),
+        "{bad_json}"
+    );
+}
+
+#[test]
+fn v3_packages_transitive_crates_path_merge() {
+    let temp = tempfile::tempdir().unwrap();
+    // Rust crate used only by the intermediate Lust package.
+    let math_dir = temp.path().join("trans-math");
+    write_rust_crate(
+        &math_dir,
+        "trans-math",
+        "pub fn triple(x: i64) -> i64 { x * 3 }\n",
+    );
+    // Intermediate Lust package declaring the crate itself; its relative
+    // path must normalize against the dep's own manifest dir.
+    let mid = temp.path().join("mid");
+    fs::create_dir_all(mid.join("src")).unwrap();
+    write(
+        &mid.join("lust.toml"),
+        "[package]\nname = \"mid\"\nversion = \"1.0.0\"\nentry = \"src/lib.lust\"\n\n[crates]\ntrans-math = { path = \"../trans-math\" }\n",
+    );
+    write(
+        &mid.join("src/lib.lust"),
+        "(defextern tm-triple \"trans_math::triple\" ((x i64)) i64)\n(defn pub helper ((x i64)) i64 (tm-triple x))\n",
+    );
+    // Root app depends on mid; the merged Cargo graph must include
+    // trans-math even though the root manifest declares no [crates].
+    let app = temp.path().join("app");
+    fs::create_dir_all(&app).unwrap();
+    write(
+        &app.join("lust.toml"),
+        "[package]\nname = \"trans-app\"\nentry = \"main.lust\"\n\n[dependencies]\nmid = { path = \"../mid\" }\n",
+    );
+    write(
+        &app.join("main.lust"),
+        "(mod mid)\n(defn main () unit\n  (println (mid/helper 14)))\n",
+    );
+
+    let check = run_lust(&["check", app.to_str().unwrap(), "--json"], temp.path());
+    let check_json = json_stdout(&check);
+    assert!(check.status.success(), "{check_json}");
+    let run = run_lust(&["run", app.to_str().unwrap(), "--json"], temp.path());
+    let run_json = json_stdout(&run);
+    assert!(run.status.success(), "{run_json}");
+    assert_eq!(run_json["stdout"], "42\n");
+}
+
+// ---------------------------------------------------------------------------
+// v3 shaders: checked (wgsl ...) literals, .wgsl asset validation, std DSL
+// ---------------------------------------------------------------------------
+
+#[test]
+fn v3_shader_wgsl_literal_checks_as_str() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+
+    // A valid literal type-checks as `str` and prints its validated source.
+    let good = dir.join("good.lust");
+    write(
+        &good,
+        "(defn main () unit\n  (println (wgsl \"@fragment fn main() -> @location(0) vec4<f32> { return vec4<f32>(1.0, 0.0, 0.0, 1.0); }\")))\n",
+    );
+    let run = run_lust(&["run", good.to_str().unwrap()], dir);
+    assert!(
+        run.status.success(),
+        "stdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&run.stdout).contains("@fragment fn main"),
+        "{}",
+        String::from_utf8_lossy(&run.stdout)
+    );
+
+    // A semantic WGSL failure is LST6027 attributed to the literal's span.
+    let bad = dir.join("bad.lust");
+    write(
+        &bad,
+        "(defn main () unit\n  (let ((s str (wgsl \"fn main() { oops\"))) pass))\n",
+    );
+    let j = json_stdout(&run_lust(
+        &["check", bad.to_str().unwrap(), "--frontend-only", "--json"],
+        dir,
+    ));
+    let diags = j["diagnostics"].as_array().unwrap();
+    let shader_diag = diags.iter().find(|d| d["code"] == "LST6027");
+    assert!(shader_diag.is_some(), "{j}");
+    let span = &shader_diag.unwrap()["span"];
+    assert!(
+        span["startByte"].as_u64().unwrap_or(0) > 0,
+        "literal diagnostic must carry a source span: {j}"
+    );
+
+    // A non-literal argument is LST3003.
+    let nonlit = dir.join("nonlit.lust");
+    write(
+        &nonlit,
+        "(defn main () unit (let ((s str (wgsl 42))) pass))\n",
+    );
+    let j = json_stdout(&run_lust(
+        &[
+            "check",
+            nonlit.to_str().unwrap(),
+            "--frontend-only",
+            "--json",
+        ],
+        dir,
+    ));
+    assert_eq!(j["diagnostics"][0]["code"], "LST3003", "{j}");
+}
+
+#[test]
+fn v3_shader_wgsl_asset_validation_invalidation_and_cfg() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+
+    let shader = dir.join("shader.wgsl");
+    fs::write(
+        &shader,
+        "@fragment\nfn main() -> @location(0) vec4<f32> {\n  return vec4<f32>(0.0, 1.0, 0.0, 1.0);\n}\n",
+    )
+    .unwrap();
+    let main = dir.join("main.lust");
+    write(
+        &main,
+        "(defn main () unit (println (include-str \"shader.wgsl\")))\n",
+    );
+    let run = run_lust(&["run", main.to_str().unwrap()], dir);
+    assert!(
+        run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&run.stdout).contains("@fragment"),
+        "{}",
+        String::from_utf8_lossy(&run.stdout)
+    );
+
+    // Corrupting the asset fails the build with LST6027 attributed to the
+    // shader file itself (path + line), not the including .lust file.
+    fs::write(&shader, "fn main() { this is not (( wgsl").unwrap();
+    let j = json_stdout(&run_lust(
+        &["check", main.to_str().unwrap(), "--frontend-only", "--json"],
+        dir,
+    ));
+    let diags = j["diagnostics"].as_array().unwrap();
+    let shader_diag = diags.iter().find(|d| d["code"] == "LST6027");
+    assert!(shader_diag.is_some(), "{j}");
+    let diag = shader_diag.unwrap();
+    assert!(
+        diag["file"]
+            .as_str()
+            .is_some_and(|f| f.ends_with("shader.wgsl")),
+        "asset diagnostic must name the shader file: {diag}"
+    );
+
+    // Restoring valid WGSL clears the error — no stale cache.
+    fs::write(
+        &shader,
+        "@fragment\nfn main() -> @location(0) vec4<f32> {\n  return vec4<f32>(1.0);\n}\n",
+    )
+    .unwrap();
+    let j = json_stdout(&run_lust(
+        &["check", main.to_str().unwrap(), "--frontend-only", "--json"],
+        dir,
+    ));
+    assert!(
+        !j["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["code"] == "LST6027"),
+        "{j}"
+    );
+
+    // An asset referenced only from an untaken cfg branch is never embedded
+    // or validated.
+    fs::write(&shader, "total ((( garbage").unwrap();
+    let gated = dir.join("gated.lust");
+    write(
+        &gated,
+        "(cfg wasm (defn hidden () unit (let ((s str (include-str \"shader.wgsl\"))) pass)))\n(defn main () unit (println \"cfg-ok\"))\n",
+    );
+    let run = run_lust(&["run", gated.to_str().unwrap()], dir);
+    assert!(
+        run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&run.stdout).trim(), "cfg-ok");
+}
+
+#[test]
+fn v3_shader_wgsl_std_dsl_fragment_builder() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+
+    // std/wgsl.lust ships as an optional library; keep it named wgsl.lust so
+    // the module-qualified `wgsl/` references inside its defsyntax templates
+    // resolve.
+    write(&dir.join("wgsl.lust"), include_str!("../std/wgsl.lust"));
+    let main = dir.join("main.lust");
+    write(
+        &main,
+        "(mod wgsl)\n(defn main () unit\n  (println (wgsl/shader 1.0 0.5 0.0))\n  (println (wgsl/shader \"vec4<f32>(0.25, 0.5, 0.75, 1.0)\"))\n  (println (wgsl/solid-fragment \"0.1\" \"0.2\" \"0.3\")))\n",
+    );
+    let run = run_lust(&["run", main.to_str().unwrap()], dir);
+    assert!(
+        run.status.success(),
+        "stdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&run.stdout);
+    assert!(stdout.contains("vec4<f32>(1.0, 0.5, 0.0, 1.0)"), "{stdout}");
+    assert!(
+        stdout.contains("vec4<f32>(0.25, 0.5, 0.75, 1.0)"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("vec4<f32>(0.1, 0.2, 0.3, 1.0)"), "{stdout}");
+
+    // Malformed WGSL produced by the DSL is still a compile error.
+    let bad = dir.join("bad.lust");
+    write(
+        &bad,
+        "(mod wgsl)\n(defn main () unit (println (wgsl/shader \"vec4<f32>(\")))\n",
+    );
+    let j = json_stdout(&run_lust(
+        &["check", bad.to_str().unwrap(), "--frontend-only", "--json"],
+        dir,
+    ));
+    assert!(
+        j["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["code"] == "LST6027"),
+        "{j}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// v3 browser targets: Raw/Bindgen ABI gating, host module, web bundle
+// ---------------------------------------------------------------------------
+
+#[test]
+fn v3_browser_gating_emit_and_web_rejections() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+
+    // println + clocks are legal on the browser ABI: they lower to the
+    // __lust_web host imports and lust_start is exported once.
+    let web_ok = dir.join("web_ok.lust");
+    write(
+        &web_ok,
+        "(defn main () unit\n  (println \"hi\")\n  (println (unix-time-ms))\n  (println (mono-time-ms)))\n",
+    );
+    let j = json_stdout(&run_lust(
+        &[
+            "emit",
+            web_ok.to_str().unwrap(),
+            "--target",
+            "wasm32-unknown-unknown",
+            "--json",
+        ],
+        dir,
+    ));
+    let rust = j["rust"].as_str().expect("emit --json carries rust");
+    assert!(rust.contains("mod __lust_web"), "{rust}");
+    assert!(rust.contains("wasm_import_module = \"env\""), "{rust}");
+    assert!(rust.contains("fn lust_start()"), "{rust}");
+    assert!(rust.contains("__lust_web::now(true)"), "{rust}");
+    assert!(rust.contains("__lust_web::now(false)"), "{rust}");
+
+    // The same program on the native target uses std I/O instead.
+    let j_native = json_stdout(&run_lust(
+        &["emit", web_ok.to_str().unwrap(), "--json"],
+        dir,
+    ));
+    let rust_native = j_native["rust"].as_str().unwrap();
+    assert!(!rust_native.contains("__lust_web"), "{rust_native}");
+    assert!(rust_native.contains("UNIX_EPOCH"), "{rust_native}");
+
+    // Blocking host I/O is rejected with LST6028 on browser targets.
+    let web_bad = dir.join("web_bad.lust");
+    write(
+        &web_bad,
+        "(defn main () unit (println (read-file \"x\")))\n",
+    );
+    let j = json_stdout(&run_lust(
+        &[
+            "check",
+            web_bad.to_str().unwrap(),
+            "--target",
+            "wasm32-unknown-unknown",
+            "--frontend-only",
+            "--json",
+        ],
+        dir,
+    ));
+    assert!(
+        j["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["code"] == "LST6028"),
+        "{j}"
+    );
+
+    // --web requires a non-library wasm32-unknown-unknown build up front.
+    let lib_j = json_stdout(&run_lust(
+        &[
+            "build",
+            web_ok.to_str().unwrap(),
+            "--web",
+            "--lib",
+            "--json",
+        ],
+        dir,
+    ));
+    assert_eq!(lib_j["diagnostics"][0]["code"], "LST6022", "{lib_j}");
+    let native_j = json_stdout(&run_lust(
+        &[
+            "build",
+            web_ok.to_str().unwrap(),
+            "--web",
+            "--target",
+            "x86_64-unknown-linux-gnu",
+            "--json",
+        ],
+        dir,
+    ));
+    assert_eq!(native_j["diagnostics"][0]["code"], "LST6022", "{native_j}");
+
+    // Real wasm artifact + bundle when the target is installed.
+    let target_installed = Command::new("rustup")
+        .args(["target", "list", "--installed"])
+        .output()
+        .map(|out| String::from_utf8_lossy(&out.stdout).contains("wasm32-unknown-unknown"))
+        .unwrap_or(false);
+    if !target_installed {
+        eprintln!("skipping real wasm build: wasm32-unknown-unknown not installed");
+        return;
+    }
+    let wasm_out = dir.join("app.wasm");
+    let build = run_lust(
+        &[
+            "build",
+            web_ok.to_str().unwrap(),
+            "--target",
+            "wasm32-unknown-unknown",
+            "-o",
+            wasm_out.to_str().unwrap(),
+            "--json",
+        ],
+        dir,
+    );
+    let build_j = json_stdout(&build);
+    assert!(build.status.success(), "{build_j}");
+    let wasm_bytes = fs::read(&wasm_out).unwrap();
+    assert_eq!(&wasm_bytes[..4], &[0x00, 0x61, 0x73, 0x6d], "wasm magic");
+    assert_eq!(&wasm_bytes[4..8], &[1, 0, 0, 0], "wasm version");
+
+    let bundle = dir.join("bundle");
+    let web_build = run_lust(
+        &[
+            "build",
+            web_ok.to_str().unwrap(),
+            "--web",
+            "-o",
+            bundle.to_str().unwrap(),
+            "--json",
+        ],
+        dir,
+    );
+    let web_j = json_stdout(&web_build);
+    assert!(web_build.status.success(), "{web_j}");
+    let bundle_j = &web_j["webBundle"];
+    for key in ["indexHtml", "loaderJs", "sourceMap", "wasm"] {
+        let path = bundle_j[key].as_str().expect(key);
+        assert!(Path::new(path).is_file(), "missing bundle file {path}");
+    }
+    assert_eq!(bundle_j["wasmBindgen"], false, "{web_j}");
+    let loader = fs::read_to_string(bundle_j["loaderJs"].as_str().unwrap()).unwrap();
+    assert!(loader.contains("lust_start()"), "{loader}");
+    assert!(
+        loader.contains("WebAssembly.instantiateStreaming"),
+        "{loader}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// v3 interop: defopaque/defextern/defexport/defasync typed FFI + async
+// ---------------------------------------------------------------------------
+
+#[test]
+fn v3_interop_opaque_externs_c_export_and_async_block_on() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+
+    // Native run exercising every foreign kind that links locally:
+    // opaque alias + Rust path extern + method extern + C import +
+    // generic extern + defasync/await/block-on.
+    let main = dir.join("main.lust");
+    write(
+        &main,
+        r#"(defopaque pub Duration "std::time::Duration")
+
+(defextern pub duration-from-secs "std::time::Duration::from_secs" ((s u64)) Duration)
+(defextern as-secs (method "as_secs") ((d Duration)) u64)
+(defextern plus (c "abs") ((x i32)) i32)
+(defextern id (T) "std::convert::identity" ((x T)) T)
+(defexport c twice ((x i32)) i32 (+ x x))
+
+(defasync pub add-one ((x i64)) i64 (+ x 1))
+(defasync pub work () unit (println (await (add-one 41))))
+
+(defn main () unit
+  (let ((d Duration (duration-from-secs 2)))
+    (println (as-secs d)))
+  (println (plus -5))
+  (println (id 99))
+  (println (block-on (add-one 1)))
+  (block-on (work))
+  (assert (= (twice 21) 42)))
+"#,
+    );
+    let run = run_lust(&["run", main.to_str().unwrap()], dir);
+    assert!(
+        run.status.success(),
+        "stdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&run.stdout), "2\n5\n99\n2\n42\n");
+
+    // Emitted shapes: C export is a real extern "C" symbol; async fn keeps
+    // its future signature; block-on uses the safe Wake helper.
+    let j = json_stdout(&run_lust(&["emit", main.to_str().unwrap(), "--json"], dir));
+    let rust = j["rust"].as_str().unwrap();
+    assert!(rust.contains("#[unsafe(no_mangle)]"), "{rust}");
+    assert!(rust.contains("pub extern \"C\" fn twice"), "{rust}");
+    assert!(rust.contains("async fn add_one"), "{rust}");
+    assert!(rust.contains("__lust_block_on"), "{rust}");
+    assert!(
+        rust.contains("Poll::Pending => std::thread::park()"),
+        "{rust}"
+    );
+    // Opaque lowers to a plain alias — no struct, no derives.
+    assert!(
+        rust.contains("type Duration = std::time::Duration;"),
+        "{rust}"
+    );
+    assert!(!rust.contains("struct Duration"), "{rust}");
+}
+
+#[test]
+fn v3_interop_js_bindgen_emit_and_ffi_validation() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+
+    // js import/export require the Bindgen ABI: a wasm32 target plus
+    // wasm-bindgen in [crates]. `emit` does not invoke Cargo, so this stays
+    // offline while still exercising the gated code paths.
+    let pkg = dir.join("pkg");
+    fs::create_dir_all(&pkg).unwrap();
+    write(
+        &pkg.join("lust.toml"),
+        "[package]\nname = \"ffi-smoke\"\nentry = \"main.lust\"\n\n[crates]\nwasm-bindgen = \"=0.2.105\"\n",
+    );
+    let main = pkg.join("main.lust");
+    write(
+        &main,
+        "(defextern notify (js \"notify\") ((x f32)) unit)\n(defexport js double ((x f32)) f32 (+ x x))\n(defn main () unit (notify (as 1.5 f32)))\n",
+    );
+    let j = json_stdout(&run_lust(
+        &[
+            "emit",
+            pkg.to_str().unwrap(),
+            "--target",
+            "wasm32-unknown-unknown",
+            "--json",
+        ],
+        dir,
+    ));
+    assert!(
+        j["ok"] == true || j["diagnostics"].as_array().unwrap().is_empty(),
+        "{j}"
+    );
+    let rust = j["rust"].as_str().unwrap();
+    assert!(rust.contains("wasm_bindgen"), "{rust}");
+    assert!(rust.contains("js_name = \"notify\""), "{rust}");
+    assert!(rust.contains("pub fn double"), "{rust}");
+    assert!(rust.contains("pub fn lust_start"), "{rust}");
+
+    // The same declarations on native are LST2050.
+    let native = dir.join("native.lust");
+    write(
+        &native,
+        "(defextern notify (js \"notify\") ((x f32)) unit)\n(defexport js double ((x f32)) f32 (+ x x))\n(defn main () unit pass)\n",
+    );
+    let j = json_stdout(&run_lust(
+        &[
+            "check",
+            native.to_str().unwrap(),
+            "--frontend-only",
+            "--json",
+        ],
+        dir,
+    ));
+    let codes: Vec<&str> = j["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|d| d["code"].as_str())
+        .collect();
+    assert_eq!(codes.iter().filter(|c| **c == "LST2050").count(), 2, "{j}");
+
+    // Invalid FFI forms: opaque misuse, bad paths, method without receiver,
+    // non-scalar js/c signature, defexport defaults.
+    let cases: Vec<(&str, &str)> = vec![
+        (
+            "(defopaque dev \"std::time::Duration\") (defn main () unit pass)",
+            "LST2008",
+        ),
+        (
+            "(defopaque Dev \"not a path\") (defn main () unit pass)",
+            "LST2050",
+        ),
+        (
+            "(defextern f (method \"len\") () i32) (defn main () unit pass)",
+            "LST2050",
+        ),
+        (
+            "(defextern f (c \"sn\") ((s str)) i32) (defn main () unit pass)",
+            "LST2050",
+        ),
+        (
+            "(defexport c f ((x str)) str x) (defn main () unit pass)",
+            "LST2050",
+        ),
+        (
+            "(defopaque Dev \"std::time::Duration\") (defn f ((d Dev)) i64 (field d x)) (defn main () unit pass)",
+            "LST3006",
+        ),
+    ];
+    for (idx, (source, expected)) in cases.iter().enumerate() {
+        let f = dir.join(format!("case{idx}.lust"));
+        write(&f, source);
+        let j = json_stdout(&run_lust(
+            &["check", f.to_str().unwrap(), "--frontend-only", "--json"],
+            dir,
+        ));
+        assert!(
+            j["diagnostics"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|d| d["code"] == *expected),
+            "case {idx} expected {expected}: {j}"
+        );
+    }
+}
+
+#[test]
+fn v3_interop_async_contexts_and_spawn_local_gating() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+
+    // await outside async context -> LST3042; await on a non-future -> LST3042.
+    let bad_await = dir.join("bad_await.lust");
+    write(
+        &bad_await,
+        "(defasync pub f () i64 1)\n(defn g () i64 (await (f)))\n(defn main () unit pass)\n",
+    );
+    let j = json_stdout(&run_lust(
+        &[
+            "check",
+            bad_await.to_str().unwrap(),
+            "--frontend-only",
+            "--json",
+        ],
+        dir,
+    ));
+    assert!(
+        j["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["code"] == "LST3042"),
+        "{j}"
+    );
+
+    let bad_ty = dir.join("bad_ty.lust");
+    write(
+        &bad_ty,
+        "(defasync pub f () i64 (await 5))\n(defn main () unit pass)\n",
+    );
+    let j = json_stdout(&run_lust(
+        &[
+            "check",
+            bad_ty.to_str().unwrap(),
+            "--frontend-only",
+            "--json",
+        ],
+        dir,
+    ));
+    assert!(
+        j["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["code"] == "LST3042" && d["message"].as_str().unwrap().contains("future")),
+        "{j}"
+    );
+
+    // spawn-local on native -> LST3042; on wasm without wasm-bindgen -> LST3042;
+    // on wasm with wasm-bindgen but no futures crate -> LST3042.
+    let spawn = dir.join("spawn.lust");
+    write(
+        &spawn,
+        "(defasync pub f () unit pass)\n(defn main () unit (spawn-local (f)))\n",
+    );
+    for args in [
+        vec![
+            "check",
+            spawn.to_str().unwrap(),
+            "--frontend-only",
+            "--json",
+        ],
+        vec![
+            "check",
+            spawn.to_str().unwrap(),
+            "--target",
+            "wasm32-unknown-unknown",
+            "--frontend-only",
+            "--json",
+        ],
+    ] {
+        let j = json_stdout(&run_lust(&args, dir));
+        assert!(
+            j["diagnostics"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|d| d["code"] == "LST3042"),
+            "{args:?}: {j}"
+        );
+    }
+
+    // block-on on a browser target -> LST3042.
+    let block = dir.join("block.lust");
+    write(
+        &block,
+        "(defasync pub f () unit pass)\n(defn main () unit (block-on (f)))\n",
+    );
+    let j = json_stdout(&run_lust(
+        &[
+            "check",
+            block.to_str().unwrap(),
+            "--target",
+            "wasm32-unknown-unknown",
+            "--frontend-only",
+            "--json",
+        ],
+        dir,
+    ));
+    assert!(
+        j["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["code"] == "LST3042"),
+        "{j}"
+    );
+
+    // A (future T) is not iterable.
+    let iter = dir.join("iter.lust");
+    write(
+        &iter,
+        "(defasync pub f () i64 1)\n(defn main () unit (for ((x i64) (f)) (println x)))\n",
+    );
+    let j = json_stdout(&run_lust(
+        &["check", iter.to_str().unwrap(), "--frontend-only", "--json"],
+        dir,
+    ));
+    assert!(
+        j["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["severity"] == "error"),
+        "{j}"
+    );
 }

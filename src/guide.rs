@@ -42,8 +42,11 @@ pub fn guide_json() -> Value {
         },
         "grammar": {
             "program": "topLevelForm*",
-            "topLevelForm": "mod | defstruct | defenum | defn | defextern | defmacro | deftrait | impl",
-            "defextern": "(defextern pub? name \"crate::path\" ((param Type) ...) ReturnType) — bind an external Rust function from a crate listed under [extern] in lust.toml",
+            "topLevelForm": "mod | defstruct | defenum | defn | defextern | defopaque | defasync | defexport | defmacro | deftrait | impl",
+            "defextern": "(defextern pub? name [target-spec] ((param Type) ...) ReturnType) — bind an external implementation. target-spec is a bare \"crate::path\", or (callback \"path\") marking function params 'static, (method \"name\") emitting (receiver).name(rest), (async \"path\") wrapping an async Rust future, (js \"name\") importing a JS global on the wasm-bindgen browser ABI, or (c \"name\") declaring a trusted C import restricted to i32/u32/f32/f64/unit",
+            "defopaque": "(defopaque pub? name \"crate::path\") — declare a foreign type as a non-constructible alias usable in signatures and impls of local traits; fields and generics are rejected",
+            "defasync": "(defasync pub? name [(T ...)] ((param Type) ...) ReturnType body ...) — an async function: callers observe (future ReturnType); use (await future) inside, (spawn-local future) on the wasm-bindgen browser ABI, or (block-on future) natively",
+            "defexport": "(defexport js|c name ((param Type) ...) ReturnType body ...) — publish a function through a foreign ABI: #[wasm_bindgen] export on the wasm-bindgen browser ABI, or #[no_mangle] extern \"C\" symbol; restricted to concrete i32/u32/f32/f64/unit signatures",
             "defstruct": "(defstruct TypeName (field Type) ...) or (defstruct (TypeName T ...) (field Type) ...)",
             "defenum": "(defenum TypeName (Variant Type...) ...) or (defenum (TypeName T ...) (Variant Type...) ...)",
             "defn": "(defn name ((param Type) ...) ReturnType body ...), generic (defn name (T ...) ((param Type) ...) ReturnType body ...), optional/default (name Type default) and rest (& name (vec T)) params, or multi-arity (defn pub? name (((param Type) ...) ReturnType body ...) ...)",
@@ -284,7 +287,7 @@ pub fn guide_human() -> String {
     format!(
         "Lust v{} — Rust-native agentic Lisp\n\
          \n\
-         Core forms: defn, defextern, defstruct, defenum, deftrait, impl, match, case, defmacro, let, let*, letrec, define, if, while, for, vector, hashmap, hashset, make, field, ref, mutref, deref, clone, fmt.\n\
+         Core forms: defn, defextern, defopaque, defasync, defexport, defstruct, defenum, deftrait, impl, match, case, defmacro, let, let*, letrec, define, if, while, for, vector, hashmap, hashset, make, field, ref, mutref, deref, clone, fmt.\n\
          Agent contract: frozen schemaVersion=1 JSON envelopes, MCP stdio (2025-06-18), canonical formatting, explicit types, hygienic macros, inspectable provenance stacks.\n\
          Run `lust guide --json` for the complete versioned machine-readable grammar and diagnostic registry.\n",
         env!("CARGO_PKG_VERSION")

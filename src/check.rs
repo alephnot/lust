@@ -1,12 +1,13 @@
 use crate::ast::{Expr, ExprKind};
 use crate::diagnostic::{Diagnostic, Severity};
 use crate::source::Span;
+use crate::target::BrowserAbi;
 use crate::typed::{
     BinaryOp, CaptureMode, CheckedEnum, CheckedField, CheckedFunction, CheckedImpl, CheckedParam,
     CheckedProgram, CheckedStruct, CheckedTrait, CheckedTraitMethod, CheckedTypeParam,
-    CheckedVariant, CheckedVariantField, LetrecCapture, LiteralPatternValue, MemberReference,
-    MemberReferenceKind, TypedBinding, TypedExpr, TypedExprKind, TypedLetrecBinding, TypedMatchArm,
-    TypedPattern, TypedPatternBinding,
+    CheckedVariant, CheckedVariantField, ExportKind, ExternKind, ExternSpec, LetrecCapture,
+    LiteralPatternValue, MemberReference, MemberReferenceKind, TypedBinding, TypedExpr,
+    TypedExprKind, TypedLetrecBinding, TypedMatchArm, TypedPattern, TypedPatternBinding,
 };
 use crate::types::{
     Type, TypeNameRef, is_type_name, is_value_ident, lifetime_names as collect_lifetime_names,
@@ -20,8 +21,24 @@ pub struct CheckOutput {
     pub diagnostics: Vec<Diagnostic>,
 }
 
+/// Target-aware checker inputs. `Default` is the native single-file behavior
+/// every existing caller relies on.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CheckOptions {
+    /// Browser ABI the program is compiled for; `Native` everywhere except
+    /// browser wasm targets.
+    pub browser_abi: BrowserAbi,
+    /// Whether the merged `[crates]` graph provides `wasm-bindgen-futures`,
+    /// required for `(spawn-local ...)` on the Bindgen ABI.
+    pub wasm_bindgen_futures: bool,
+}
+
 pub fn check_program(expressions: &[Expr]) -> CheckOutput {
-    Checker::new().check_program(expressions)
+    check_program_with_options(expressions, CheckOptions::default())
+}
+
+pub fn check_program_with_options(expressions: &[Expr], options: CheckOptions) -> CheckOutput {
+    Checker::new(options).check_program(expressions)
 }
 
 /// One module's expanded forms as checker input. The crate root must be at
@@ -35,7 +52,14 @@ pub struct ModuleInput<'a> {
 }
 
 pub fn check_modules(modules: &[ModuleInput<'_>]) -> CheckOutput {
-    Checker::new().check_modules(modules)
+    check_modules_with_options(modules, CheckOptions::default())
+}
+
+pub fn check_modules_with_options(
+    modules: &[ModuleInput<'_>],
+    options: CheckOptions,
+) -> CheckOutput {
+    Checker::new(options).check_modules(modules)
 }
 
 /// Canonical registry key for a definition: root-module definitions stay
@@ -128,6 +152,141 @@ fn canonical_key(root: &str, module: &str, name: &str) -> String {
     }
 }
 
+/// Predicate shared by `defn`-family signatures for recognizing the optional
+/// `(T ...)` type-parameter list that follows the function name: bare
+/// UpperCamelCase/lifetime symbols or bounded `(T Trait...)` entries.
+fn is_type_param_entry(entry: &Expr) -> bool {
+    entry
+        .as_symbol()
+        .is_some_and(|s| is_type_name(s) || crate::types::is_lifetime_token(s))
+        || entry.as_list().is_some_and(|entry_items| {
+            !entry_items.is_empty() && entry_items[0].as_symbol().is_some_and(is_type_name)
+        })
+}
+
+fn is_rust_ident(segment: &str) -> bool {
+    !segment.is_empty()
+        && segment
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && segment
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// A `::`-separated Rust path for `defextern`/`defopaque`: plain
+/// `ident(::ident)*` segments, `::<...>` generic arguments, and one leading
+/// `<Type as Trait>` qualified form. Anything that could inject arbitrary
+/// Rust syntax (parens, braces, quotes, semicolons, operators) is rejected.
+fn valid_rust_path(path: &str) -> bool {
+    if path.is_empty() || path.len() > 512 {
+        return false;
+    }
+    if path.chars().any(|c| {
+        matches!(
+            c,
+            '(' | ')'
+                | '{'
+                | '}'
+                | '"'
+                | '\''
+                | ';'
+                | '='
+                | '!'
+                | '?'
+                | '@'
+                | '#'
+                | '$'
+                | '%'
+                | '^'
+                | '*'
+                | '/'
+                | '\\'
+                | '|'
+                | '~'
+                | '`'
+        )
+    }) {
+        return false;
+    }
+    // Split on `::` only outside angle brackets so `<a::B as c::D>::m` stays
+    // one qualified segment.
+    let mut segments = Vec::new();
+    let mut depth = 0i32;
+    let mut start = 0usize;
+    let mut chars = path.char_indices().peekable();
+    while let Some((index, c)) = chars.next() {
+        match c {
+            '<' => depth += 1,
+            '>' => {
+                depth -= 1;
+                if depth < 0 {
+                    return false;
+                }
+            }
+            ':' if depth == 0 => {
+                if chars.peek().is_some_and(|(_, next)| *next == ':') {
+                    chars.next();
+                    segments.push(&path[start..index]);
+                    start = index + 2;
+                } else {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    if depth != 0 {
+        return false;
+    }
+    segments.push(&path[start..]);
+    segments.iter().all(|segment| {
+        if segment.starts_with('<') {
+            // `<...>` qualified segment (self type or turbofish arguments):
+            // non-empty interior of path-ish characters only.
+            segment.len() > 2
+                && segment.ends_with('>')
+                && segment[1..segment.len() - 1].chars().all(|c| {
+                    c.is_ascii_alphanumeric()
+                        || matches!(
+                            c,
+                            '_' | ':' | '<' | '>' | ',' | ' ' | '\'' | '&' | '[' | ']'
+                        )
+                })
+        } else {
+            is_rust_ident(segment)
+        }
+    })
+}
+
+/// C link names and JS `js_name` identifiers for the foreign ABIs: simple
+/// identifiers, no paths or expressions.
+fn valid_c_name(name: &str) -> bool {
+    is_rust_ident(name)
+}
+
+fn valid_js_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_' || c == '$')
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
+}
+
+/// The scalar set permitted on foreign ABIs (JS/C imports and exports):
+/// concrete non-generic i32/u32/f32/f64 and unit. `Type::Error` passes so
+/// cascade diagnostics are not duplicated.
+fn ffi_scalar_type(ty: &Type) -> bool {
+    matches!(
+        ty.strip_lifetimes(),
+        Type::I32 | Type::U32 | Type::F32 | Type::F64 | Type::Unit | Type::Error
+    )
+}
+
 /// Rewrite user-type references inside a parsed type to canonical qualified
 /// form: bare capitalized names refer to the current module's own types,
 /// while already-qualified names pass through. Type parameters are
@@ -165,6 +324,7 @@ fn canonicalize_type(ty: &Type, root: &str, module: &str) -> Type {
             Type::Array(Box::new(canonicalize_type(inner, root, module)), *len)
         }
         Type::Iter(inner) => Type::Iter(Box::new(canonicalize_type(inner, root, module))),
+        Type::Future(inner) => Type::Future(Box::new(canonicalize_type(inner, root, module))),
         Type::PMap(k, v) => Type::PMap(
             Box::new(canonicalize_type(k, root, module)),
             Box::new(canonicalize_type(v, root, module)),
@@ -228,12 +388,31 @@ struct FunctionSig {
     rest_elem_type: Option<Type>,
     return_type: Type,
     body: Vec<Expr>,
-    extern_path: Option<String>,
+    /// `Some` for `(defextern ...)` bindings; `kind` selects Rust path,
+    /// method, async-wrapper, JS import, or C import emission.
+    extern_spec: Option<ExternSpec>,
+    /// `Some` for `(defexport js|c ...)` published through a foreign ABI.
+    export_kind: Option<ExportKind>,
+    /// True for `(defasync ...)` and `(async ...)` externs: callers see
+    /// `(future T)` while the body/wrapper produces `T`.
+    async_fn: bool,
     overload_group: Option<(String, usize)>,
     overload_wrapper: bool,
     is_test: bool,
     gen_elem_type: Option<Type>,
     span: Span,
+}
+
+impl FunctionSig {
+    /// The result type observers see when calling this function:
+    /// `(future T)` for `defasync`/`async` externs, `T` otherwise.
+    fn call_return_type(&self) -> Type {
+        if self.async_fn {
+            Type::Future(Box::new(self.return_type.clone()))
+        } else {
+            self.return_type.clone()
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -399,10 +578,18 @@ struct Checker {
     module_paths: HashMap<String, String>,
     module_imports: HashMap<String, Vec<String>>,
     multi_file: bool,
+    /// Effective browser ABI; `Native` for ordinary compilation.
+    browser_abi: BrowserAbi,
+    /// Whether `[crates]` provides `wasm-bindgen-futures` (spawn-local).
+    wasm_bindgen_futures: bool,
+    /// True while checking the body of an `async fn` (`defasync` or an
+    /// `(async ...)` extern wrapper context); cleared inside closures and
+    /// letrec bindings, which are synchronous.
+    current_async: bool,
 }
 
 impl Checker {
-    fn new() -> Self {
+    fn new(options: CheckOptions) -> Self {
         Self {
             structs: HashMap::new(),
             enums: HashMap::new(),
@@ -445,6 +632,9 @@ impl Checker {
             module_paths: HashMap::new(),
             module_imports: HashMap::new(),
             multi_file: false,
+            browser_abi: options.browser_abi,
+            wasm_bindgen_futures: options.wasm_bindgen_futures,
+            current_async: false,
         }
     }
 
@@ -873,9 +1063,47 @@ impl Checker {
                             }
                         }
                     }
-                    Some("defextern") => {
-                        if let Some(function) = self.parse_extern_signature(expression) {
+                    Some("defopaque") => {
+                        if let Some(struct_def) = self.parse_opaque(expression) {
+                            let key = canonical_key(&root, &module.name, &struct_def.name);
+                            if !value_names.insert(key.clone()) {
+                                self.diagnostics.push(Diagnostic::error(
+                                    "LST2006",
+                                    format!("duplicate top-level value/type name '{}'", key),
+                                    Some(struct_def.span),
+                                ));
+                            }
+                            if self
+                                .structs
+                                .insert(key.clone(), struct_def.clone())
+                                .is_some()
+                            {
+                                self.diagnostics.push(Diagnostic::error(
+                                    "LST2004",
+                                    format!("duplicate struct '{}'", key),
+                                    Some(struct_def.span),
+                                ));
+                            } else {
+                                struct_order.push(key);
+                            }
+                        }
+                    }
+                    Some("defextern") | Some("defasync") | Some("defexport") => {
+                        let parsed = match expression.head_symbol() {
+                            Some("defextern") => self.parse_extern_signature(expression),
+                            Some("defasync") => self.parse_defasync(expression),
+                            _ => self.parse_defexport(expression),
+                        };
+                        if let Some(function) = parsed {
                             let key = canonical_key(&root, &module.name, &function.name);
+                            if !function.lifetimes.is_empty() {
+                                self.record_item_lifetimes(
+                                    expression,
+                                    &format!("function/{}", key),
+                                    &module.name,
+                                    &function.lifetimes,
+                                );
+                            }
                             if !value_names.insert(key.clone()) {
                                 self.diagnostics.push(Diagnostic::error(
                                     "LST2006",
@@ -1033,6 +1261,15 @@ impl Checker {
         let mut embedded_assets = std::mem::take(&mut self.embedded_assets);
         embedded_assets.sort();
         embedded_assets.dedup();
+        let expansion_indices = modules
+            .iter()
+            .map(|module| {
+                (
+                    module.path.clone(),
+                    crate::pipeline::expansion_context_index(module.expressions),
+                )
+            })
+            .collect();
         CheckOutput {
             program: CheckedProgram {
                 root_module: root.clone(),
@@ -1048,6 +1285,8 @@ impl Checker {
                 lifetime_defs: std::mem::take(&mut self.lifetime_defs),
                 lifetime_references: std::mem::take(&mut self.lifetime_references),
                 embedded_assets,
+                browser_abi: self.browser_abi,
+                expansion_indices,
                 structs: checked_structs,
                 enums: checked_enums,
                 functions: checked_functions,
@@ -1847,6 +2086,7 @@ impl Checker {
                 | Type::PVec(inner)
                 | Type::PSet(inner)
                 | Type::Iter(inner)
+                | Type::Future(inner)
                 | Type::Ref { inner, .. }
                 | Type::Lifetime { inner, .. } => stack.push(inner),
                 Type::HashMap(k, v) | Type::PMap(k, v) => {
@@ -1902,6 +2142,7 @@ impl Checker {
             Type::PVec(inner) => Type::PVec(Box::new(self.apply_reexports_to_type(inner))),
             Type::PSet(inner) => Type::PSet(Box::new(self.apply_reexports_to_type(inner))),
             Type::Iter(inner) => Type::Iter(Box::new(self.apply_reexports_to_type(inner))),
+            Type::Future(inner) => Type::Future(Box::new(self.apply_reexports_to_type(inner))),
             Type::HashMap(k, v) => Type::HashMap(
                 Box::new(self.apply_reexports_to_type(k)),
                 Box::new(self.apply_reexports_to_type(v)),
@@ -2423,6 +2664,7 @@ impl Checker {
             lifetimes,
             type_params,
             fields,
+            opaque_path: None,
             span: expression.span,
         })
     }
@@ -3006,6 +3248,9 @@ impl Checker {
             }
             Type::Iter(inner) => {
                 Type::Iter(Box::new(self.normalize_assoc_type_depth(inner, depth + 1)))
+            }
+            Type::Future(inner) => {
+                Type::Future(Box::new(self.normalize_assoc_type_depth(inner, depth + 1)))
             }
             Type::PMap(k, v) => Type::PMap(
                 Box::new(self.normalize_assoc_type_depth(k, depth + 1)),
@@ -4060,7 +4305,9 @@ impl Checker {
             rest_elem_type: None,
             return_type: Type::Iter(Box::new(elem_ty.clone())),
             body: items[name_index + 3..].to_vec(),
-            extern_path: None,
+            extern_spec: None,
+            export_kind: None,
+            async_fn: false,
             overload_group: None,
             overload_wrapper: false,
             is_test: false,
@@ -4103,7 +4350,9 @@ impl Checker {
             rest_elem_type: None,
             return_type: Type::Unit,
             body: items[2..].to_vec(),
-            extern_path: None,
+            extern_spec: None,
+            export_kind: None,
+            async_fn: false,
             overload_group: None,
             overload_wrapper: false,
             is_test: true,
@@ -4442,7 +4691,9 @@ impl Checker {
                     rest_elem_type: None,
                     return_type: return_type.clone(),
                     body: vec![call_expr],
-                    extern_path: None,
+                    extern_spec: None,
+                    export_kind: None,
+                    async_fn: false,
                     overload_group: Some((name.clone(), arity)),
                     overload_wrapper: true,
                     is_test: false,
@@ -4463,7 +4714,9 @@ impl Checker {
                 rest_elem_type,
                 return_type,
                 body: items[body_index..].to_vec(),
-                extern_path: None,
+                extern_spec: None,
+                export_kind: None,
+                async_fn: false,
                 overload_group: None,
                 overload_wrapper: false,
                 is_test: false,
@@ -4636,7 +4889,9 @@ impl Checker {
                 rest_elem_type: None,
                 return_type,
                 body: clause_items[2..].to_vec(),
-                extern_path: None,
+                extern_spec: None,
+                export_kind: None,
+                async_fn: false,
                 overload_group: Some((base_name.clone(), arity)),
                 overload_wrapper: false,
                 is_test: false,
@@ -4647,25 +4902,34 @@ impl Checker {
         Some(clauses)
     }
 
-    /// Parse `(defextern pub? name "rust::path" ((param Type) ...) ReturnType)`.
-    /// Registers a typed wrapper whose body calls the named external Rust path
-    /// directly; `rustc` verifies the signature against the linked crate.
+    /// `(defextern [pub] name [(T ...)] target ((param Type) ...) ReturnType)`
+    /// where `target` is `"rust::path"`, `(callback "rust::path")`,
+    /// `(method "name")`, `(async "rust::path")`, `(js "name")`, or
+    /// `(c "name")`. The declaration normalizes into a synthetic `defn`
+    /// (same spans, `pass` body, no rest/default) so parameter, type
+    /// parameter, and lifetime handling stays identical to `defn`.
     fn parse_extern_signature(&mut self, expression: &Expr) -> Option<FunctionSig> {
         let items = expression.as_list()?;
         let public = items.get(1).and_then(Expr::as_symbol) == Some("pub");
-        let base = usize::from(public);
-        if items.len() != 5 + base {
+        let name_index = 1 + usize::from(public);
+        if items.len() < name_index + 4 {
             self.diagnostics.push(
-                Diagnostic::error("LST2003", "malformed defextern", Some(expression.span))
-                    .expected("(defextern name \"crate::path\" ((param Type) ...) ReturnType)"),
+                Diagnostic::error("LST2050", "malformed defextern", Some(expression.span))
+                    .expected(
+                        "(defextern pub? name \"rust::path\" ((param Type) ...) ReturnType) or (defextern pub? name (callback|method|async|js|c \"name\") ((param Type) ...) ReturnType)",
+                    ),
             );
             return None;
         }
-        let Some(name) = items[1 + base].as_symbol().map(str::to_owned) else {
+        let Some(name) = items
+            .get(name_index)
+            .and_then(Expr::as_symbol)
+            .map(str::to_owned)
+        else {
             self.diagnostics.push(Diagnostic::error(
                 "LST2003",
                 "defextern name must be a symbol",
-                Some(items[1 + base].span),
+                items.get(name_index).map(|item| item.span),
             ));
             return None;
         };
@@ -4673,130 +4937,418 @@ impl Checker {
             self.diagnostics.push(Diagnostic::error(
                 "LST2008",
                 format!("invalid function identifier '{}'", name),
-                Some(items[1 + base].span),
+                Some(items[name_index].span),
             ));
         }
-        let ExprKind::String(rust_path) = &items[2 + base].kind else {
+        let has_type_params = items
+            .get(name_index + 1)
+            .and_then(Expr::as_list)
+            .is_some_and(|entries| !entries.is_empty() && entries.iter().all(is_type_param_entry));
+        let target_index = name_index + 1 + usize::from(has_type_params);
+        let params_index = target_index + 1;
+        let return_index = target_index + 2;
+        if items.len() != return_index + 1 {
             self.diagnostics.push(
-                Diagnostic::error(
-                    "LST2003",
-                    "defextern target must be a string literal Rust path",
-                    Some(items[2 + base].span),
-                )
-                .expected("\"my_crate::func\""),
-            );
-            return None;
-        };
-        let path_ok = !rust_path.is_empty()
-            && rust_path.split("::").all(|seg| {
-                !seg.is_empty()
-                    && seg
-                        .chars()
-                        .next()
-                        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
-                    && seg.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-            });
-        if !path_ok {
-            self.diagnostics.push(
-                Diagnostic::error(
-                    "LST2003",
-                    format!("invalid Rust path '{}' in defextern", rust_path),
-                    Some(items[2 + base].span),
-                )
-                .expected("a '::'-separated Rust item path such as \"my_crate::add\""),
+                Diagnostic::error("LST2050", "malformed defextern", Some(expression.span))
+                    .expected(
+                        "(defextern pub? name [(T ...)] target ((param Type) ...) ReturnType)",
+                    ),
             );
             return None;
         }
-        let Some(param_items) = items[3 + base].as_list() else {
+        let spec_expr = &items[target_index];
+        let (kind, target, callback) = match &spec_expr.kind {
+            ExprKind::String(path) => {
+                if !valid_rust_path(path) {
+                    self.diagnostics.push(
+                        Diagnostic::error(
+                            "LST2050",
+                            format!("invalid Rust path '{}' in defextern", path),
+                            Some(spec_expr.span),
+                        )
+                        .expected("a '::'-separated Rust item path such as \"my_crate::add\""),
+                    );
+                    return None;
+                }
+                (ExternKind::Rust, path.clone(), false)
+            }
+            ExprKind::List(spec_items) if spec_items.len() == 2 => {
+                let Some(tag) = spec_items[0].as_symbol() else {
+                    self.diagnostics.push(
+                        Diagnostic::error(
+                            "LST2050",
+                            "defextern target specifier must start with callback, method, async, js, or c",
+                            Some(spec_items[0].span),
+                        )
+                        .expected("(callback \"path\"), (method \"name\"), (async \"path\"), (js \"name\"), or (c \"name\")"),
+                    );
+                    return None;
+                };
+                let ExprKind::String(spec_name) = &spec_items[1].kind else {
+                    self.diagnostics.push(Diagnostic::error(
+                        "LST2050",
+                        "defextern target specifier name must be a string literal",
+                        Some(spec_items[1].span),
+                    ));
+                    return None;
+                };
+                match tag {
+                    "callback" | "async" => {
+                        if !valid_rust_path(spec_name) {
+                            self.diagnostics.push(Diagnostic::error(
+                                "LST2050",
+                                format!("invalid Rust path '{}' in defextern", spec_name),
+                                Some(spec_items[1].span),
+                            ));
+                            return None;
+                        }
+                        (
+                            if tag == "callback" {
+                                ExternKind::Rust
+                            } else {
+                                ExternKind::Async
+                            },
+                            spec_name.clone(),
+                            tag == "callback",
+                        )
+                    }
+                    "method" => {
+                        if !is_rust_ident(spec_name) {
+                            self.diagnostics.push(Diagnostic::error(
+                                "LST2050",
+                                format!("invalid method name '{}' in defextern", spec_name),
+                                Some(spec_items[1].span),
+                            ));
+                            return None;
+                        }
+                        (ExternKind::Method, spec_name.clone(), false)
+                    }
+                    "js" => {
+                        if !valid_js_name(spec_name) {
+                            self.diagnostics.push(Diagnostic::error(
+                                "LST2050",
+                                format!("invalid JS name '{}' in defextern", spec_name),
+                                Some(spec_items[1].span),
+                            ));
+                            return None;
+                        }
+                        (ExternKind::Js, spec_name.clone(), false)
+                    }
+                    "c" => {
+                        if !valid_c_name(spec_name) {
+                            self.diagnostics.push(Diagnostic::error(
+                                "LST2050",
+                                format!("invalid C name '{}' in defextern", spec_name),
+                                Some(spec_items[1].span),
+                            ));
+                            return None;
+                        }
+                        (ExternKind::C, spec_name.clone(), false)
+                    }
+                    _ => {
+                        self.diagnostics.push(
+                            Diagnostic::error(
+                                "LST2050",
+                                format!("unknown defextern target specifier '{}'", tag),
+                                Some(spec_items[0].span),
+                            )
+                            .expected("callback, method, async, js, or c"),
+                        );
+                        return None;
+                    }
+                }
+            }
+            _ => {
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        "LST2050",
+                        "defextern target must be a string Rust path or a (callback|method|async|js|c \"name\") specifier",
+                        Some(spec_expr.span),
+                    )
+                    .expected("\"rust::path\" or (js \"name\") etc."),
+                );
+                return None;
+            }
+        };
+
+        // Normalize into a synthetic defn so signature parsing is shared.
+        let mut defn_items = Vec::with_capacity(items.len());
+        defn_items.push(Expr::symbol("defn", items[0].span));
+        if public {
+            defn_items.push(Expr::symbol("pub", items[1].span));
+        }
+        defn_items.push(items[name_index].clone());
+        if has_type_params {
+            defn_items.push(items[name_index + 1].clone());
+        }
+        defn_items.push(items[params_index].clone());
+        defn_items.push(items[return_index].clone());
+        defn_items.push(Expr::symbol("pass", items[return_index].span));
+        let mut defn_expr = Expr::new(ExprKind::List(defn_items), expression.span);
+        defn_expr.provenance = expression.provenance.clone();
+        let (mut signature, wrappers) = self.parse_defn_with_defaults(&defn_expr)?;
+        if !wrappers.is_empty() || signature.rest_elem_type.is_some() {
+            self.diagnostics.push(
+                Diagnostic::error(
+                    "LST2050",
+                    "defextern does not support default or rest parameters",
+                    Some(expression.span),
+                )
+                .help("declare one defextern per arity instead"),
+            );
+        }
+        if matches!(kind, ExternKind::Js | ExternKind::C) {
+            if !signature.type_params.is_empty() || !signature.lifetimes.is_empty() {
+                self.diagnostics.push(Diagnostic::error(
+                    "LST2050",
+                    "js/c externs must be concrete: no type or lifetime parameters",
+                    Some(expression.span),
+                ));
+            }
+            for param in &signature.params {
+                if !ffi_scalar_type(&param.ty) {
+                    self.diagnostics.push(Diagnostic::error(
+                        "LST2050",
+                        format!(
+                            "js/c extern parameter '{}' must be i32, u32, f32, f64, or unit, found {}",
+                            param.name, param.ty
+                        ),
+                        Some(param.type_span),
+                    ));
+                }
+            }
+            if !ffi_scalar_type(&signature.return_type) {
+                self.diagnostics.push(Diagnostic::error(
+                    "LST2050",
+                    format!(
+                        "js/c extern return type must be i32, u32, f32, f64, or unit, found {}",
+                        signature.return_type
+                    ),
+                    Some(items[return_index].span),
+                ));
+            }
+            if kind == ExternKind::Js && self.browser_abi != BrowserAbi::Bindgen {
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        "LST2050",
+                        "js externs require the wasm-bindgen browser target",
+                        Some(spec_expr.span),
+                    )
+                    .help("build with --web and a manifest that depends on wasm-bindgen"),
+                );
+            }
+        }
+        if kind == ExternKind::Method && signature.params.is_empty() {
+            self.diagnostics.push(Diagnostic::error(
+                "LST2050",
+                "method extern requires a receiver parameter",
+                Some(expression.span),
+            ));
+        }
+        signature.extern_spec = Some(ExternSpec { kind, target });
+        signature.async_fn = matches!(
+            signature.extern_spec.as_ref().map(|s| &s.kind),
+            Some(ExternKind::Async)
+        );
+        if callback {
+            for param in &mut signature.params {
+                if matches!(param.ty.strip_lifetimes(), Type::Fn { .. }) {
+                    param.static_fn = true;
+                }
+            }
+        }
+        Some(signature)
+    }
+
+    /// `(defasync [pub] name [(T ...)] ((param Type) ...) ReturnType body ...)`.
+    /// Normalizes into a `defn` signature; the body checks against
+    /// `ReturnType` while callers observe `(future ReturnType)`.
+    fn parse_defasync(&mut self, expression: &Expr) -> Option<FunctionSig> {
+        let items = expression.as_list()?;
+        if items.len() < 5 {
+            self.diagnostics.push(
+                Diagnostic::error("LST2003", "malformed defasync", Some(expression.span))
+                    .expected("(defasync pub? name ((param Type) ...) ReturnType body ...)"),
+            );
+            return None;
+        }
+        let mut defn_items = Vec::with_capacity(items.len());
+        defn_items.push(Expr::symbol("defn", items[0].span));
+        defn_items.extend_from_slice(&items[1..]);
+        let mut defn_expr = Expr::new(ExprKind::List(defn_items), expression.span);
+        defn_expr.provenance = expression.provenance.clone();
+        let (mut signature, wrappers) = self.parse_defn_with_defaults(&defn_expr)?;
+        if !wrappers.is_empty() {
+            self.diagnostics.push(
+                Diagnostic::error(
+                    "LST2003",
+                    "defasync does not support default parameters",
+                    Some(expression.span),
+                )
+                .help("declare one defasync per arity instead"),
+            );
+        }
+        signature.async_fn = true;
+        Some(signature)
+    }
+
+    /// `(defexport js|c name [(T ...)] ((param Type) ...) ReturnType body ...)`.
+    /// Publishes the function through a foreign ABI in addition to normal
+    /// Lust visibility; restricted to the concrete scalar set.
+    fn parse_defexport(&mut self, expression: &Expr) -> Option<FunctionSig> {
+        let items = expression.as_list()?;
+        let kind = match items.get(1).and_then(Expr::as_symbol) {
+            Some("js") => ExportKind::Js,
+            Some("c") => ExportKind::C,
+            _ => {
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        "LST2050",
+                        "defexport requires a js or c ABI",
+                        items.get(1).map(|item| item.span).or(Some(expression.span)),
+                    )
+                    .expected("(defexport js name ...) or (defexport c name ...)"),
+                );
+                return None;
+            }
+        };
+        let name_index = 2;
+        if items.len() < name_index + 4 {
+            self.diagnostics.push(
+                Diagnostic::error("LST2050", "malformed defexport", Some(expression.span))
+                    .expected("(defexport js|c name ((param Type) ...) ReturnType body ...)"),
+            );
+            return None;
+        }
+        let has_type_params = items
+            .get(name_index + 1)
+            .and_then(Expr::as_list)
+            .is_some_and(|entries| !entries.is_empty() && entries.iter().all(is_type_param_entry));
+        let params_index = name_index + 1 + usize::from(has_type_params);
+        // Synthesize `(defn name [(T ...)] params ret body ...)`; the js/c
+        // tag is consumed here so signature parsing stays shared.
+        let mut defn_items = Vec::with_capacity(items.len());
+        defn_items.push(Expr::symbol("defn", items[0].span));
+        defn_items.push(items[name_index].clone());
+        if has_type_params {
+            defn_items.push(items[name_index + 1].clone());
+        }
+        defn_items.extend_from_slice(&items[params_index..]);
+        let mut defn_expr = Expr::new(ExprKind::List(defn_items), expression.span);
+        defn_expr.provenance = expression.provenance.clone();
+        let (mut signature, wrappers) = self.parse_defn_with_defaults(&defn_expr)?;
+        if !wrappers.is_empty() {
+            self.diagnostics.push(
+                Diagnostic::error(
+                    "LST2050",
+                    "defexport does not support default parameters",
+                    Some(expression.span),
+                )
+                .help("declare one defexport per arity instead"),
+            );
+        }
+        if !signature.type_params.is_empty() || !signature.lifetimes.is_empty() {
+            self.diagnostics.push(Diagnostic::error(
+                "LST2050",
+                "defexport must be concrete: no type or lifetime parameters",
+                Some(expression.span),
+            ));
+        }
+        for param in &signature.params {
+            if !ffi_scalar_type(&param.ty) {
+                self.diagnostics.push(Diagnostic::error(
+                    "LST2050",
+                    format!(
+                        "defexport parameter '{}' must be i32, u32, f32, f64, or unit, found {}",
+                        param.name, param.ty
+                    ),
+                    Some(param.type_span),
+                ));
+            }
+        }
+        if !ffi_scalar_type(&signature.return_type) {
+            self.diagnostics.push(Diagnostic::error(
+                "LST2050",
+                format!(
+                    "defexport return type must be i32, u32, f32, f64, or unit, found {}",
+                    signature.return_type
+                ),
+                Some(expression.span),
+            ));
+        }
+        if kind == ExportKind::Js && self.browser_abi != BrowserAbi::Bindgen {
+            self.diagnostics.push(
+                Diagnostic::error(
+                    "LST2050",
+                    "js exports require the wasm-bindgen browser target",
+                    Some(items[1].span),
+                )
+                .help("build with --web and a manifest that depends on wasm-bindgen"),
+            );
+        }
+        signature.export_kind = Some(kind);
+        signature.public = true;
+        Some(signature)
+    }
+
+    /// `(defopaque [pub] Name "rust::path")` registers `Name` as an opaque
+    /// alias for an externally-defined Rust type: no fields, generics,
+    /// derives, or constructors — just a non-constructible `type` alias that
+    /// still works in `impl` blocks and type positions.
+    fn parse_opaque(&mut self, expression: &Expr) -> Option<CheckedStruct> {
+        let items = expression.as_list()?;
+        let public = items.get(1).and_then(Expr::as_symbol) == Some("pub");
+        let name_index = 1 + usize::from(public);
+        if items.len() != name_index + 2 {
+            self.diagnostics.push(
+                Diagnostic::error("LST2003", "malformed defopaque", Some(expression.span))
+                    .expected("(defopaque pub? Name \"rust::path\")"),
+            );
+            return None;
+        }
+        let Some(name) = items[name_index].as_symbol().map(str::to_owned) else {
             self.diagnostics.push(Diagnostic::error(
                 "LST2003",
-                "defextern parameters must form a list",
-                Some(items[3 + base].span),
+                "defopaque name must be a symbol",
+                Some(items[name_index].span),
             ));
             return None;
         };
-        let mut params = Vec::new();
-        let mut seen = HashSet::new();
-        for param_expr in param_items {
-            let Some(parts) = param_expr.as_list() else {
-                self.diagnostics.push(Diagnostic::error(
-                    "LST2003",
-                    "parameter must be a (name Type) list",
-                    Some(param_expr.span),
-                ));
-                continue;
-            };
-            if parts.len() != 2 {
-                self.diagnostics.push(Diagnostic::error(
-                    "LST2003",
-                    "parameter must contain exactly a name and a type",
-                    Some(param_expr.span),
-                ));
-                continue;
-            }
-            let Some(param_name) = parts[0].as_symbol().map(str::to_owned) else {
-                self.diagnostics.push(Diagnostic::error(
-                    "LST2003",
-                    "parameter name must be a symbol",
-                    Some(parts[0].span),
-                ));
-                continue;
-            };
-            if !seen.insert(param_name.clone()) {
-                self.diagnostics.push(Diagnostic::error(
-                    "LST2010",
-                    format!("duplicate parameter '{}'", param_name),
-                    Some(parts[0].span),
-                ));
-            }
-            let ref_start = self.type_references.len();
-            match parse_type_with_refs(&parts[1], &mut self.type_references) {
-                Ok(ty) => {
-                    self.canonicalize_refs(ref_start, &[]);
-                    let root = self.root_module.clone();
-                    let module = self.current_module.clone();
-                    params.push(CheckedParam {
-                        name: param_name,
-                        var_id: 0,
-                        ty: canonicalize_type(&ty, &root, &module),
-                        span: param_expr.span,
-                        name_span: parts[0].span,
-                        type_span: parts[1].span,
-                        static_fn: false,
-                    });
-                }
-                Err(diagnostic) => self.diagnostics.push(diagnostic),
-            }
+        if !is_type_name(&name) {
+            self.diagnostics.push(Diagnostic::error(
+                "LST2008",
+                format!("invalid type identifier '{}'", name),
+                Some(items[name_index].span),
+            ));
+            return None;
         }
-        let ref_start = self.type_references.len();
-        let return_type = match parse_type_with_refs(&items[4 + base], &mut self.type_references) {
-            Ok(ty) => {
-                self.canonicalize_refs(ref_start, &[]);
-                let root = self.root_module.clone();
-                let module = self.current_module.clone();
-                canonicalize_type(&ty, &root, &module)
-            }
-            Err(diagnostic) => {
-                self.diagnostics.push(diagnostic);
-                Type::Error
-            }
+        let ExprKind::String(path) = &items[name_index + 1].kind else {
+            self.diagnostics.push(Diagnostic::error(
+                "LST2003",
+                "defopaque target must be a string literal Rust path",
+                Some(items[name_index + 1].span),
+            ));
+            return None;
         };
-        Some(FunctionSig {
+        if !valid_rust_path(path) {
+            self.diagnostics.push(Diagnostic::error(
+                "LST2050",
+                format!("invalid Rust path '{}' in defopaque", path),
+                Some(items[name_index + 1].span),
+            ));
+            return None;
+        }
+        Some(CheckedStruct {
             name,
-            name_span: items[1 + base].span,
+            name_span: items[name_index].span,
             module: self.current_module.clone(),
             public,
+            repr: None,
+            extra_derives: Vec::new(),
             lifetimes: Vec::new(),
             type_params: Vec::new(),
-            params,
-            rest_elem_type: None,
-            return_type,
-            body: Vec::new(),
-            extern_path: Some(rust_path.clone()),
-            overload_group: None,
-            overload_wrapper: false,
-            is_test: false,
-            gen_elem_type: None,
+            fields: Vec::new(),
+            opaque_path: Some(path.clone()),
             span: expression.span,
         })
     }
@@ -5087,7 +5639,7 @@ impl Checker {
     }
 
     fn check_function(&mut self, signature: &FunctionSig) -> Option<CheckedFunction> {
-        if signature.extern_path.is_some() {
+        if signature.extern_spec.is_some() {
             return Some(CheckedFunction {
                 name: signature.name.clone(),
                 name_span: signature.name_span,
@@ -5102,7 +5654,9 @@ impl Checker {
                     ty: signature.return_type.clone(),
                     span: signature.span,
                 },
-                extern_path: signature.extern_path.clone(),
+                extern_spec: signature.extern_spec.clone(),
+                export_kind: signature.export_kind,
+                async_fn: signature.async_fn,
                 overload_group: signature.overload_group.clone(),
                 overload_wrapper: signature.overload_wrapper,
                 is_test: signature.is_test,
@@ -5156,6 +5710,7 @@ impl Checker {
             })
             .collect();
         self.loop_depth = 0;
+        let saved_async = std::mem::replace(&mut self.current_async, signature.async_fn);
         let expected_body_ty = if signature.gen_elem_type.is_some() {
             self.current_yield_type = signature.gen_elem_type.clone();
             self.current_return = Some(Type::Unit);
@@ -5186,6 +5741,7 @@ impl Checker {
         self.current_return = None;
         self.current_yield_type = None;
         self.current_fn_key = None;
+        self.current_async = saved_async;
         let stored_flags = std::mem::take(&mut self.stored_fn_params);
         self.current_lifetimes.clear();
         self.current_type_params.clear();
@@ -5205,7 +5761,9 @@ impl Checker {
             params,
             return_type: signature.return_type.clone(),
             body,
-            extern_path: None,
+            extern_spec: signature.extern_spec.clone(),
+            export_kind: signature.export_kind,
+            async_fn: signature.async_fn,
             overload_group: signature.overload_group.clone(),
             overload_wrapper: signature.overload_wrapper,
             is_test: signature.is_test,
@@ -5443,6 +6001,51 @@ impl Checker {
             let callee = self.check_expr(&items[0], env, None);
             return self.check_closure_call(expression, callee, args, env);
         };
+        // Browser targets cannot perform blocking host I/O or OS process
+        // operations; the matching builtins are rejected before dispatch.
+        // String/path manipulation stays available.
+        if self.browser_abi.is_browser()
+            && matches!(
+                head,
+                "env-var"
+                    | "args"
+                    | "exit"
+                    | "read-file"
+                    | "read-dir"
+                    | "write-file"
+                    | "file-exists?"
+                    | "is-dir?"
+                    | "is-file?"
+                    | "create-dir-all"
+                    | "remove-file"
+                    | "open-reader"
+                    | "open-writer"
+                    | "open-appender"
+                    | "stdin-reader"
+                    | "read-line!"
+                    | "read-rest!"
+                    | "write-string!"
+                    | "write-line!"
+                    | "flush!"
+                    | "run-program"
+                    | "sleep-ms"
+                    | "thread-spawn"
+                    | "thread-join"
+            )
+        {
+            self.diagnostics.push(
+                Diagnostic::error(
+                    "LST6028",
+                    format!(
+                        "'{}' is unavailable on the browser compilation target",
+                        head
+                    ),
+                    Some(items[0].span),
+                )
+                .help("use (cfg native ...) or browser adapters for host I/O"),
+            );
+            return TypedExpr::error(expression.span);
+        }
         match head {
             "do" => self.check_sequence(args, env, expected, expression.span),
             "let" | "let*" => self.check_let(expression, args, env, expected),
@@ -5594,6 +6197,10 @@ impl Checker {
             }
             "yield" => self.check_yield(expression, args, env),
             "gen-next!" => self.check_gen_next(expression, args, env),
+            "await" => self.check_await(expression, args, env),
+            "spawn-local" => self.check_spawn_local(expression, args, env),
+            "block-on" => self.check_block_on(expression, args, env),
+            "wgsl" => self.check_wgsl_literal(expression, args),
             "with-restarts" => self.check_with_restarts(expression, args, env, expected),
             "or-recover" => self.check_or_recover(expression, args, env, expected),
             "cond-err" => self.check_cond_err(expression, args, env),
@@ -5777,6 +6384,7 @@ impl Checker {
             );
         }
         self.closure_depth += 1;
+        let saved_async = std::mem::replace(&mut self.current_async, false);
         let expected_ret = return_annotation.as_ref().or_else(|| {
             expected.and_then(|e| match e {
                 Type::Fn { ret, .. }
@@ -5812,6 +6420,7 @@ impl Checker {
             &mut self.diagnostics,
         );
         self.closure_depth -= 1;
+        self.current_async = saved_async;
         env.pop_scope();
 
         let ret = return_annotation.unwrap_or_else(|| body.ty.clone());
@@ -6281,9 +6890,27 @@ impl Checker {
                 None
             }
         };
-        let Some(_) = resolved_struct else {
+        let Some(resolved_name) = resolved_struct else {
             return;
         };
+        if self
+            .structs
+            .get(&resolved_name)
+            .is_some_and(|struct_def| struct_def.opaque_path.is_some())
+        {
+            self.diagnostics.push(
+                Diagnostic::error(
+                    "LST2050",
+                    format!(
+                        "'{}' is an opaque type and cannot be destructured",
+                        resolved_name
+                    ),
+                    Some(pattern.span),
+                )
+                .help("opaque types are defined externally; inspect them through functions"),
+            );
+            return;
+        }
         for spec in &items[1..] {
             if let Some(field_name) = spec.as_symbol() {
                 let field_expr = self.check_field_from_base(
@@ -6760,6 +7387,180 @@ impl Checker {
                 args: vec![elem_ty],
             },
             span: expression.span,
+        }
+    }
+
+    /// `(await future)` — only valid directly inside an `async fn` body
+    /// (`defasync` or an `(async ...)` extern), never inside a synchronous
+    /// closure or letrec binding.
+    fn check_await(&mut self, expression: &Expr, args: &[Expr], env: &mut Env) -> TypedExpr {
+        if args.len() != 1 {
+            return self.arity_error(expression, "await", 1, args.len());
+        }
+        if !self.current_async {
+            self.diagnostics.push(
+                Diagnostic::error(
+                    "LST3042",
+                    "await is only valid inside an async function (defasync or an async defextern)",
+                    Some(expression.span),
+                )
+                .help("wrap the call in defasync or use block-on/spawn-local at a sync boundary"),
+            );
+            return TypedExpr::error(expression.span);
+        }
+        let mut future = self.check_expr(&args[0], env, None);
+        default_inference(&mut future);
+        let inner = match future.ty.strip_lifetimes() {
+            Type::Future(inner) => *inner,
+            Type::Error => Type::Error,
+            other => {
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        "LST3042",
+                        format!("await expects a (future T) value, found {}", other),
+                        Some(args[0].span),
+                    )
+                    .expected("(future T)")
+                    .actual(other.to_string()),
+                );
+                Type::Error
+            }
+        };
+        TypedExpr {
+            kind: TypedExprKind::Await(Box::new(future)),
+            ty: inner,
+            span: expression.span,
+        }
+    }
+
+    /// `(spawn-local future)` — schedules a `(future unit)` on the JS event
+    /// loop; only valid on the wasm-bindgen browser ABI with
+    /// `wasm-bindgen-futures` in `[crates]`.
+    fn check_spawn_local(&mut self, expression: &Expr, args: &[Expr], env: &mut Env) -> TypedExpr {
+        if args.len() != 1 {
+            return self.arity_error(expression, "spawn-local", 1, args.len());
+        }
+        if self.browser_abi != BrowserAbi::Bindgen {
+            self.diagnostics.push(
+                Diagnostic::error(
+                    "LST3042",
+                    "spawn-local is only valid on the wasm-bindgen browser target",
+                    Some(expression.span),
+                )
+                .help("use block-on on native targets or build with --web and wasm-bindgen"),
+            );
+            return TypedExpr::error(expression.span);
+        }
+        if !self.wasm_bindgen_futures {
+            self.diagnostics.push(
+                Diagnostic::error(
+                    "LST3042",
+                    "spawn-local requires the wasm-bindgen-futures crate",
+                    Some(expression.span),
+                )
+                .help("add wasm-bindgen-futures to [crates] in lust.toml"),
+            );
+            return TypedExpr::error(expression.span);
+        }
+        let mut future = self.check_expr(&args[0], env, None);
+        default_inference(&mut future);
+        let unit = matches!(
+            future.ty.strip_lifetimes(),
+            Type::Future(ref inner) if matches!(inner.as_ref().strip_lifetimes(), Type::Unit | Type::Error)
+        );
+        if !unit {
+            self.diagnostics.push(
+                Diagnostic::error(
+                    "LST3042",
+                    format!(
+                        "spawn-local requires a (future unit) value, found {}",
+                        future.ty
+                    ),
+                    Some(args[0].span),
+                )
+                .expected("(future unit)")
+                .actual(future.ty.to_string()),
+            );
+            return TypedExpr::error(expression.span);
+        }
+        TypedExpr {
+            kind: TypedExprKind::SpawnLocal(Box::new(future)),
+            ty: Type::Unit,
+            span: expression.span,
+        }
+    }
+
+    /// `(block-on future)` — parks the current thread until a `(future T)`
+    /// completes; native targets only.
+    fn check_block_on(&mut self, expression: &Expr, args: &[Expr], env: &mut Env) -> TypedExpr {
+        if args.len() != 1 {
+            return self.arity_error(expression, "block-on", 1, args.len());
+        }
+        if self.browser_abi.is_browser() {
+            self.diagnostics.push(
+                Diagnostic::error(
+                    "LST3042",
+                    "block-on is unavailable on browser targets",
+                    Some(expression.span),
+                )
+                .help("use spawn-local on the wasm-bindgen browser target"),
+            );
+            return TypedExpr::error(expression.span);
+        }
+        let mut future = self.check_expr(&args[0], env, None);
+        default_inference(&mut future);
+        let inner = match future.ty.strip_lifetimes() {
+            Type::Future(inner) => *inner,
+            Type::Error => Type::Error,
+            other => {
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        "LST3042",
+                        format!("block-on expects a (future T) value, found {}", other),
+                        Some(args[0].span),
+                    )
+                    .expected("(future T)")
+                    .actual(other.to_string()),
+                );
+                Type::Error
+            }
+        };
+        TypedExpr {
+            kind: TypedExprKind::BlockOn(Box::new(future)),
+            ty: inner,
+            span: expression.span,
+        }
+    }
+
+    /// `(wgsl "...")` — a checked WGSL string literal: naga validates the
+    /// shader at compile time and the value emits as an ordinary `str`.
+    fn check_wgsl_literal(&mut self, expression: &Expr, args: &[Expr]) -> TypedExpr {
+        if args.len() != 1 {
+            return self.arity_error(expression, "wgsl", 1, args.len());
+        }
+        let arg = &args[0];
+        let ExprKind::String(source) = &arg.kind else {
+            self.diagnostics.push(
+                Diagnostic::error(
+                    "LST3003",
+                    "wgsl requires a string literal",
+                    Some(arg.span),
+                )
+                .expected("(wgsl \"@fragment fn main() -> @location(0) vec4<f32> { return vec4(1.0); }\")"),
+            );
+            return TypedExpr::error(expression.span);
+        };
+        match crate::shader::validate(source) {
+            Ok(()) => TypedExpr {
+                kind: TypedExprKind::String(source.clone()),
+                ty: Type::Str,
+                span: expression.span,
+            },
+            Err(error) => {
+                self.diagnostics
+                    .push(crate::shader::literal_diagnostic(&error, arg.span, None));
+                TypedExpr::error(expression.span)
+            }
         }
     }
 
@@ -8654,6 +9455,7 @@ impl Checker {
             let saved_stored = std::mem::take(&mut self.stored_fn_params);
             let saved_loop = std::mem::replace(&mut self.loop_depth, 0);
             let saved_closure = std::mem::replace(&mut self.closure_depth, 0);
+            let saved_async = std::mem::replace(&mut self.current_async, false);
 
             let mut fn_body =
                 self.check_sequence(item.body_exprs, env, Some(&item.return_type), item.span);
@@ -8672,6 +9474,7 @@ impl Checker {
             self.stored_fn_params = saved_stored;
             self.loop_depth = saved_loop;
             self.closure_depth = saved_closure;
+            self.current_async = saved_async;
             env.pop_scope();
 
             checked_bindings.push(TypedLetrecBinding {
@@ -12165,6 +12968,20 @@ impl Checker {
         let Some(struct_def) = self.structs.get(&struct_name).cloned() else {
             return TypedExpr::error(expression.span);
         };
+        if struct_def.opaque_path.is_some() {
+            self.diagnostics.push(
+                Diagnostic::error(
+                    "LST2050",
+                    format!(
+                        "'{}' is an opaque type and cannot be constructed with make",
+                        struct_name
+                    ),
+                    Some(expression.span),
+                )
+                .help("opaque types are defined externally; obtain values through functions"),
+            );
+            return TypedExpr::error(expression.span);
+        }
         let substitutions = instantiate_type_arguments(&struct_def.type_params, &type_args);
         let expected_fields: HashMap<String, Type> = struct_def
             .fields
@@ -14975,7 +15792,7 @@ impl Checker {
 
         let raw_fn_ty = Type::Fn {
             params: signature.params.iter().map(|p| p.ty.clone()).collect(),
-            ret: Box::new(signature.return_type.clone()),
+            ret: Box::new(signature.call_return_type()),
         };
 
         if signature.type_params.is_empty() {
@@ -15502,7 +16319,7 @@ impl Checker {
                     args: typed_args,
                     through_trait: None,
                 },
-                ty: signature.return_type,
+                ty: signature.call_return_type(),
                 span: expression.span,
             };
         }
@@ -15546,7 +16363,11 @@ impl Checker {
         }
         if let Some(expected_type) = expected {
             let before_inference = substitutions.clone();
-            if !infer_type_arguments(&signature.return_type, expected_type, &mut substitutions) {
+            if !infer_type_arguments(
+                &signature.call_return_type(),
+                expected_type,
+                &mut substitutions,
+            ) {
                 substitutions = before_inference;
             }
         }
@@ -15686,7 +16507,10 @@ impl Checker {
                 args: final_args,
                 through_trait: None,
             },
-            ty: self.normalize_assoc_type(&substitute_type(&signature.return_type, &substitutions)),
+            ty: self.normalize_assoc_type(&substitute_type(
+                &signature.call_return_type(),
+                &substitutions,
+            )),
             span: expression.span,
         }
     }
@@ -15797,6 +16621,7 @@ fn default_type_inference(ty: &Type) -> Type {
         Type::PSet(inner) => Type::PSet(Box::new(default_type_inference(inner))),
         Type::Array(inner, len) => Type::Array(Box::new(default_type_inference(inner)), *len),
         Type::Iter(inner) => Type::Iter(Box::new(default_type_inference(inner))),
+        Type::Future(inner) => Type::Future(Box::new(default_type_inference(inner))),
         Type::PMap(k, v) => Type::PMap(
             Box::new(default_type_inference(k)),
             Box::new(default_type_inference(v)),
@@ -16245,7 +17070,8 @@ fn validate_named_type_usage_in(
         | Type::PVec(inner)
         | Type::PSet(inner)
         | Type::Array(inner, _)
-        | Type::Iter(inner) => validate_named_type_usage_in(
+        | Type::Iter(inner)
+        | Type::Future(inner) => validate_named_type_usage_in(
             inner,
             span,
             structs,
@@ -17097,6 +17923,7 @@ fn substitute_self(ty: &Type, concrete: &Type) -> Type {
         Type::PSet(inner) => Type::PSet(Box::new(substitute_self(inner, concrete))),
         Type::Array(inner, len) => Type::Array(Box::new(substitute_self(inner, concrete)), *len),
         Type::Iter(inner) => Type::Iter(Box::new(substitute_self(inner, concrete))),
+        Type::Future(inner) => Type::Future(Box::new(substitute_self(inner, concrete))),
         Type::PMap(k, v) => Type::PMap(
             Box::new(substitute_self(k, concrete)),
             Box::new(substitute_self(v, concrete)),
@@ -17261,7 +18088,11 @@ fn default_inference(expression: &mut TypedExpr) {
         | TypedExprKind::FnValue { .. }
         | TypedExprKind::Break
         | TypedExprKind::Continue => {}
-        TypedExprKind::Yield(inner) | TypedExprKind::GenNext(inner) => {
+        TypedExprKind::Yield(inner)
+        | TypedExprKind::GenNext(inner)
+        | TypedExprKind::Await(inner)
+        | TypedExprKind::SpawnLocal(inner)
+        | TypedExprKind::BlockOn(inner) => {
             default_inference(inner);
         }
         TypedExprKind::Math { args, .. } => {
@@ -17656,7 +18487,11 @@ fn walk_expr_captures(expr: &TypedExpr, local_scope: &HashSet<String>, ctx: &mut
         | TypedExprKind::HashMapNew
         | TypedExprKind::HashSetNew
         | TypedExprKind::FnValue { .. } => {}
-        TypedExprKind::Yield(inner) | TypedExprKind::GenNext(inner) => {
+        TypedExprKind::Yield(inner)
+        | TypedExprKind::GenNext(inner)
+        | TypedExprKind::Await(inner)
+        | TypedExprKind::SpawnLocal(inner)
+        | TypedExprKind::BlockOn(inner) => {
             walk_expr_captures(inner, local_scope, ctx);
         }
         TypedExprKind::Math { args, .. } => {
@@ -18077,7 +18912,11 @@ fn collect_expr_type_and_lifetime_refs(
                 collect_lifetime_names(arg, lifetimes);
             }
         }
-        TypedExprKind::Yield(inner) | TypedExprKind::GenNext(inner) => {
+        TypedExprKind::Yield(inner)
+        | TypedExprKind::GenNext(inner)
+        | TypedExprKind::Await(inner)
+        | TypedExprKind::SpawnLocal(inner)
+        | TypedExprKind::BlockOn(inner) => {
             collect_expr_type_and_lifetime_refs(inner, type_params, lifetimes);
         }
         TypedExprKind::Math { args, .. } => {

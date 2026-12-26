@@ -129,6 +129,9 @@ impl ReplSession {
             head,
             "defn"
                 | "defextern"
+                | "defopaque"
+                | "defasync"
+                | "defexport"
                 | "defstruct"
                 | "defenum"
                 | "deftrait"

@@ -494,8 +494,13 @@ pub fn rustc_check_or_build_with_target(
             .arg(format!("{}={}", name, path.display()));
     }
     if let Some(output_binary) = output_binary {
+        // Browser wasm bundles are cdylibs so `lust_start` is an exported
+        // symbol rather than a `_start` entry point.
+        let browser_cdylib = !library && target_triple == Some("wasm32-unknown-unknown");
         if library {
             command.arg("--crate-type").arg("lib");
+        } else if browser_cdylib {
+            command.arg("--crate-type").arg("cdylib");
         }
         if release {
             command.arg("-O");
@@ -543,18 +548,17 @@ pub fn rustc_check_or_build_with_target(
     Ok(result)
 }
 
-fn rustc_result_from_output(
-    output: Output,
+/// Normalize rustc diagnostic JSON objects (from `--error-format=json`
+/// stdout/stderr lines, or the inner `message` of cargo `compiler-message`
+/// records) into Lust diagnostics with source-map remapping, de-duplication,
+/// and stable fix ids.
+pub(crate) fn diagnostics_from_rustc_json(
+    values: impl IntoIterator<Item = serde_json::Value>,
     rust: &RustOutput,
     generated_path: &Path,
-) -> RustcResult {
-    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
-    let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+) -> Vec<Diagnostic> {
     let mut diagnostics = Vec::new();
-    for line in stdout.lines().chain(stderr.lines()) {
-        let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
-            continue;
-        };
+    for value in values {
         if value.get("message").is_none() || value.get("spans").is_none() {
             continue;
         }
@@ -583,6 +587,21 @@ fn rustc_result_from_output(
             fix.id = format!("{}-d{}", fix.id, diagnostic_index);
         }
     }
+    diagnostics
+}
+
+fn rustc_result_from_output(
+    output: Output,
+    rust: &RustOutput,
+    generated_path: &Path,
+) -> RustcResult {
+    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+    let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+    let values = stdout
+        .lines()
+        .chain(stderr.lines())
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok());
+    let mut diagnostics = diagnostics_from_rustc_json(values, rust, generated_path);
     if !output.status.success() && diagnostics.is_empty() {
         diagnostics.push(
             Diagnostic::error(

@@ -1,13 +1,17 @@
-//! Browser bundle emitter (`lust build --web`): generates a self-contained
-//! `index.html`, JS loader glue with a panic/trace bridge pointing back to
-//! `.lustmap.json`, and runs `wasm-bindgen` / `wasm-opt` when installed.
+//! Browser bundle emitter (`lust build --web`): validates the wasm
+//! artifact, runs `wasm-bindgen-cli-support` for the Bindgen ABI, applies
+//! `wasm-opt` when installed, and writes `index.html`, `loader.js`, and the
+//! `.lustmap.json` source map into a self-contained bundle directory.
 
 use crate::codegen::RustOutput;
 use crate::diagnostic::Diagnostic;
-use std::collections::HashMap;
+use crate::target::BrowserAbi;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+
+const LOADER_TEMPLATE: &str = include_str!("web/loader.js");
+const BOOT_RAW: &str = include_str!("web/boot_raw.js");
+const BOOT_BINDGEN: &str = include_str!("web/boot_bindgen.js");
 
 #[derive(Clone, Debug)]
 pub struct WebBundleReport {
@@ -21,11 +25,17 @@ pub struct WebBundleReport {
 }
 
 fn tool_exists(name: &str) -> bool {
-    Command::new(name)
+    std::process::Command::new(name)
         .arg("--version")
         .output()
         .map(|o| o.status.success())
         .unwrap_or(false)
+}
+
+/// A wasm module starts with the `\0asm` magic and a little-endian version
+/// (currently 1). Anything else is not a loadable artifact.
+fn validate_wasm(bytes: &[u8]) -> bool {
+    bytes.len() >= 8 && bytes[..4] == [0x00, 0x61, 0x73, 0x6d] && bytes[4..8] == [1, 0, 0, 0]
 }
 
 pub fn render_index_html(title: &str) -> String {
@@ -52,71 +62,46 @@ pub fn render_index_html(title: &str) -> String {
     )
 }
 
-pub fn render_loader_js(wasm_name: &str, has_bindgen: bool) -> String {
-    if has_bindgen {
-        format!(
-            r#"import init from "./{wasm_name}_bg.js";
+/// Substitute the per-bundle constants and splice in the ABI boot snippet.
+fn render_loader_js(stem: &str, wasm_url: &str, glue_url: &str, abi: BrowserAbi) -> String {
+    let boot = match abi {
+        BrowserAbi::Bindgen => BOOT_BINDGEN,
+        _ => BOOT_RAW,
+    };
+    LOADER_TEMPLATE
+        .replace("__LUST_WASM_URL__", wasm_url)
+        .replace("__LUST_GLUE_URL__", glue_url)
+        .replace("__LUST_MAP_URL__", &format!("./{stem}.lustmap.json"))
+        .replace("__LUST_STEM__", stem)
+        .replace("/*__LUST_BOOT__*/", boot)
+}
 
-const status = document.getElementById("lust-status");
-async function boot() {{
-  try {{
-    await init("./{wasm_name}_bg.wasm");
-    if (status) status.textContent = "running";
-  }} catch (err) {{
-    console.error("[lust] wasm boot failed:", err);
-    if (status) status.textContent = "error: " + err;
-  }}
-}}
-boot();
+fn io_error(context: &str, error: &std::io::Error) -> Diagnostic {
+    Diagnostic::error("LST0001", format!("{context}: {error}"), None)
+}
 
-if (typeof EventSource !== "undefined") {{
-  const es = new EventSource("/__lust_reload");
-  es.onmessage = (ev) => {{ if (ev.data === "reload") location.reload(); }};
-}}
-"#
-        )
-    } else {
-        format!(
-            r#"const status = document.getElementById("lust-status");
-
-async function loadLustWasm() {{
-  const resp = await fetch("./{wasm_name}");
-  const bytes = await resp.arrayBuffer();
-  const imports = {{
-    env: {{
-      lust_console_log: (ptr, len) => {{
-        const slice = new Uint8Array(memory.buffer, ptr, len);
-        console.log(new TextDecoder().decode(slice));
-      }},
-      lust_panic: (ptr, len) => {{
-        const slice = new Uint8Array(memory.buffer, ptr, len);
-        const msg = new TextDecoder().decode(slice);
-        console.error("[lust panic]", msg, "(remap via: lust map-trace --map app.lustmap.json)");
-        if (status) status.textContent = "panic: " + msg;
-      }},
-      lust_now_ms: () => performance.now(),
-    }},
-  }};
-  const {{ instance }} = await WebAssembly.instantiate(bytes, imports);
-  var memory = instance.exports.memory;
-  if (typeof instance.exports.main === "function") {{
-    instance.exports.main();
-  }}
-  if (status) status.textContent = "running";
-}}
-
-loadLustWasm().catch((err) => {{
-  console.error("[lust] load failed:", err);
-  if (status) status.textContent = "error: " + err;
-}});
-
-if (typeof EventSource !== "undefined") {{
-  const es = new EventSource("/__lust_reload");
-  es.onmessage = (ev) => {{ if (ev.data === "reload") location.reload(); }};
-}}
-"#
-        )
+/// `wasm-opt -Oz` with a sibling temp output renamed over the target only on
+/// success, so a failed or missing tool never truncates the shipped wasm.
+fn run_wasm_opt(wasm_file: &Path) -> bool {
+    if !tool_exists("wasm-opt") {
+        return false;
     }
+    let tmp = wasm_file.with_extension("wasm.lustopt.tmp");
+    let status = std::process::Command::new("wasm-opt")
+        .args(["-Oz", "-o"])
+        .arg(&tmp)
+        .arg(wasm_file)
+        .status();
+    if status.is_ok_and(|s| s.success()) && tmp.is_file() {
+        let _ = fs::remove_file(wasm_file);
+        if fs::rename(&tmp, wasm_file).is_ok() {
+            return true;
+        }
+        let _ = fs::remove_file(&tmp);
+    } else {
+        let _ = fs::remove_file(&tmp);
+    }
+    false
 }
 
 pub fn emit_web_bundle(
@@ -126,95 +111,101 @@ pub fn emit_web_bundle(
     rust: &RustOutput,
     root_rs_name: &str,
     root_lust_file: &str,
-    module_sources: &HashMap<String, String>,
+    module_sources: &std::collections::HashMap<String, String>,
 ) -> Result<WebBundleReport, Diagnostic> {
-    fs::create_dir_all(bundle_dir).map_err(|e| {
+    // Reject a missing or malformed artifact before writing anything: the
+    // browser would only fail later with an opaque instantiation error.
+    let wasm_bytes = fs::read(wasm_path).map_err(|e| {
         Diagnostic::error(
-            "LST0001",
+            "LST6029",
             format!(
-                "failed to create web bundle dir '{}': {}",
-                bundle_dir.display(),
+                "web build requires a wasm artifact at '{}': {}",
+                wasm_path.display(),
                 e
             ),
             None,
         )
+        .help("build with --target wasm32-unknown-unknown so cargo emits a .wasm artifact")
     })?;
-    let dest_wasm_name = format!("{}.wasm", stem);
-    let dest_wasm = bundle_dir.join(&dest_wasm_name);
-    if wasm_path.is_file() {
-        fs::copy(wasm_path, &dest_wasm).map_err(|e| {
+    if !validate_wasm(&wasm_bytes) {
+        return Err(Diagnostic::error(
+            "LST6029",
+            format!(
+                "artifact '{}' is not a valid wasm module (bad magic or version)",
+                wasm_path.display()
+            ),
+            None,
+        ));
+    }
+    fs::create_dir_all(bundle_dir).map_err(|e| io_error("failed to create web bundle dir", &e))?;
+
+    let abi = rust.browser_abi;
+    let mut wasm_bindgen_used = false;
+    // The file the loader actually fetches: raw keeps `{stem}.wasm`, the
+    // bindgen pipeline emits `{stem}_bg.wasm` beside `{stem}.js`.
+    let (wasm_file, glue_url, wasm_url) = if abi == BrowserAbi::Bindgen {
+        let raw_wasm = bundle_dir.join(format!("{stem}.wasm"));
+        fs::write(&raw_wasm, &wasm_bytes)
+            .map_err(|e| io_error("failed to stage wasm for wasm-bindgen", &e))?;
+        let mut bindgen = wasm_bindgen_cli_support::Bindgen::new();
+        bindgen
+            .input_path(&raw_wasm)
+            .out_name(stem)
+            .web(true)
+            .map_err(|e| {
+                Diagnostic::error(
+                    "LST6029",
+                    format!("wasm-bindgen web target is unavailable: {e}"),
+                    None,
+                )
+            })?;
+        bindgen.generate(bundle_dir).map_err(|e| {
             Diagnostic::error(
-                "LST0001",
-                format!("failed to copy wasm artifact: {}", e),
+                "LST6029",
+                format!(
+                    "wasm-bindgen processing failed (wasm-bindgen version must match the \
+                     wasm-bindgen crate =0.2.105): {e}"
+                ),
                 None,
             )
         })?;
-    }
+        wasm_bindgen_used = true;
+        let _ = fs::remove_file(&raw_wasm);
+        (
+            bundle_dir.join(format!("{stem}_bg.wasm")),
+            format!("./{stem}.js"),
+            format!("./{stem}_bg.wasm"),
+        )
+    } else {
+        let dest = bundle_dir.join(format!("{stem}.wasm"));
+        fs::write(&dest, &wasm_bytes).map_err(|e| io_error("failed to write wasm bundle", &e))?;
+        (dest, String::new(), format!("./{stem}.wasm"))
+    };
 
-    let mut wasm_bindgen_used = false;
-    if wasm_path.is_file() && tool_exists("wasm-bindgen") {
-        let status = Command::new("wasm-bindgen")
-            .args(["--target", "web", "--out-dir"])
-            .arg(bundle_dir)
-            .args(["--out-name", &format!("{}_bg", stem)])
-            .arg(&dest_wasm)
-            .status();
-        wasm_bindgen_used = status.is_ok_and(|s| s.success());
-    }
+    let wasm_opt_used = run_wasm_opt(&wasm_file);
 
-    let mut wasm_opt_used = false;
-    if dest_wasm.is_file() && tool_exists("wasm-opt") {
-        let opt_target = if wasm_bindgen_used {
-            bundle_dir.join(format!("{}_bg.wasm", stem))
-        } else {
-            dest_wasm.clone()
-        };
-        let status = Command::new("wasm-opt")
-            .args(["-Oz", "-o"])
-            .arg(&opt_target)
-            .arg(&opt_target)
-            .status();
-        wasm_opt_used = status.is_ok_and(|s| s.success());
-    }
-
-    let source_map = bundle_dir.join(format!("{}.lustmap.json", stem));
+    let source_map = bundle_dir.join(format!("{stem}.lustmap.json"));
     let map_val = rust.source_map_json(root_rs_name, root_lust_file, module_sources);
     let map_json = serde_json::to_string_pretty(&map_val).expect("source map serializes");
-    fs::write(&source_map, map_json).map_err(|e| {
-        Diagnostic::error(
-            "LST0001",
-            format!("failed to write web source map: {}", e),
-            None,
-        )
-    })?;
+    fs::write(&source_map, map_json).map_err(|e| io_error("failed to write web source map", &e))?;
 
     let index_html = bundle_dir.join("index.html");
-    fs::write(&index_html, render_index_html(stem)).map_err(|e| {
-        Diagnostic::error(
-            "LST0001",
-            format!("failed to write index.html: {}", e),
-            None,
-        )
-    })?;
+    fs::write(&index_html, render_index_html(stem))
+        .map_err(|e| io_error("failed to write index.html", &e))?;
 
     let loader_js = bundle_dir.join("loader.js");
-    let loader_wasm_arg = if wasm_bindgen_used {
-        stem
-    } else {
-        &dest_wasm_name
-    };
     fs::write(
         &loader_js,
-        render_loader_js(loader_wasm_arg, wasm_bindgen_used),
+        render_loader_js(stem, &wasm_url, &glue_url, abi),
     )
-    .map_err(|e| Diagnostic::error("LST0001", format!("failed to write loader.js: {}", e), None))?;
+    .map_err(|e| io_error("failed to write loader.js", &e))?;
 
     Ok(WebBundleReport {
         bundle_dir: bundle_dir.to_path_buf(),
         index_html,
         loader_js,
         source_map,
-        wasm_file: dest_wasm,
+        wasm_file,
         wasm_bindgen_used,
         wasm_opt_used,
     })

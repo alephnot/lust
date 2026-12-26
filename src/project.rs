@@ -44,6 +44,12 @@ pub struct Project {
     pub manifest: Option<Manifest>,
     /// Manifest parse/validation diagnostics attributed to `lust.toml`.
     pub manifest_diagnostics: Vec<Diagnostic>,
+    /// Browser ABI selected by the effective target and merged `[crates]`;
+    /// `Native` for non-browser targets.
+    pub browser_abi: crate::target::BrowserAbi,
+    /// Whether the merged `[crates]` graph provides `wasm-bindgen-futures`,
+    /// required for `(spawn-local ...)` on the Bindgen ABI.
+    pub wasm_bindgen_futures: bool,
 }
 
 impl Project {
@@ -100,7 +106,26 @@ pub fn load_project_with_options(
         crate::target::TargetSpec::host()
     };
     let effective_release = release_override || manifest.as_ref().is_some_and(|m| m.build.release);
+    let browser_abi = crate::target::browser_abi_for(
+        &effective_target,
+        manifest
+            .as_ref()
+            .map(|manifest| {
+                manifest
+                    .crates
+                    .iter()
+                    .map(|dep| dep.name.as_str())
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default(),
+    );
     let cfg = crate::target::CfgContext::new(effective_target, effective_release);
+    let wasm_bindgen_futures = manifest.as_ref().is_some_and(|manifest| {
+        manifest
+            .crates
+            .iter()
+            .any(|dep| dep.name == "wasm-bindgen-futures")
+    });
     if !entry.is_file()
         && !overlays.contains_key(&entry.display().to_string())
         && manifest.is_some()
@@ -117,6 +142,8 @@ pub fn load_project_with_options(
             }],
             manifest,
             manifest_diagnostics,
+            browser_abi,
+            wasm_bindgen_futures,
         };
     }
     let root_dir = entry
@@ -137,6 +164,8 @@ pub fn load_project_with_options(
         modules: loader.modules,
         manifest,
         manifest_diagnostics,
+        browser_abi,
+        wasm_bindgen_futures,
     };
     expand_project(&mut project, &cfg);
     project

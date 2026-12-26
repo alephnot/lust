@@ -423,7 +423,7 @@ pub fn emit_command(
                 map_path,
                 rust,
                 root_name,
-                file,
+                Path::new(&result.source.path),
                 &mut extra,
             );
         }
@@ -507,6 +507,7 @@ pub fn build_command(
     release: bool,
     library: bool,
     web: bool,
+    locked: bool,
     json_output: bool,
 ) -> ExitCode {
     let effective_target_str = if web && target.is_none() {
@@ -518,9 +519,33 @@ pub fn build_command(
         Ok(spec) => effective_target_str.map(|_| spec),
         Err(diag) => return target_error("build", file, diag, json_output),
     };
+    if web {
+        let browser_wasm = parsed_target
+            .as_ref()
+            .is_some_and(|spec| spec.effective_triple() == Some("wasm32-unknown-unknown"));
+        if library || !browser_wasm {
+            return target_error(
+                "build",
+                file,
+                Diagnostic::error(
+                    "LST6022",
+                    "--web requires a non-library wasm32-unknown-unknown build",
+                    None,
+                )
+                .help("--web emits a browser bundle; pass --target wasm32-unknown-unknown and omit --lib"),
+                json_output,
+            );
+        }
+    }
     let wasm_out = if web { None } else { output };
-    let (mut result, binary, generated) =
-        build_internal_for_target(file, wasm_out, release, library, parsed_target.as_ref());
+    let (mut result, binary, generated) = build_internal_for_target(
+        file,
+        wasm_out,
+        release,
+        library,
+        parsed_target.as_ref(),
+        locked,
+    );
     let mut extra = Map::new();
     if web
         && !result.has_errors()
@@ -551,7 +576,7 @@ pub fn build_command(
             &binary,
             rust,
             root_name,
-            &file.display().to_string(),
+            &result.source.path,
             &mod_sources,
         ) {
             Ok(report) => {
@@ -585,7 +610,7 @@ pub fn build_command(
             map_path,
             rust,
             root_name,
-            file,
+            Path::new(&result.source.path),
             &mut extra,
         );
     }

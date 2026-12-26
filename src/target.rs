@@ -181,6 +181,45 @@ fn is_target_libdir_present(triple: &str) -> bool {
     present
 }
 
+/// How generated Rust is hosted when the effective target is a browser
+/// (`wasm32-unknown-unknown`). `Native` is every non-browser target and the
+/// single-file/check/test default; `Raw` emits a plain cdylib with
+/// `#[link(wasm_import_module)]` host imports; `Bindgen` emits
+/// `wasm-bindgen` attributes for the `--web` JS glue path.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BrowserAbi {
+    #[default]
+    Native,
+    Raw,
+    Bindgen,
+}
+
+impl BrowserAbi {
+    pub fn is_browser(self) -> bool {
+        !matches!(self, BrowserAbi::Native)
+    }
+}
+
+/// Resolve the browser ABI for an effective target plus the merged `[crates]`
+/// dependency names: wasm32-unknown-unknown without `wasm-bindgen` uses the
+/// raw ABI; a manifest that pulls `wasm-bindgen` in selects the bindgen ABI.
+pub fn browser_abi_for(
+    target: &TargetSpec,
+    crates: impl IntoIterator<Item = impl AsRef<str>>,
+) -> BrowserAbi {
+    if target.effective_triple() != Some("wasm32-unknown-unknown") {
+        return BrowserAbi::Native;
+    }
+    if crates
+        .into_iter()
+        .any(|name| name.as_ref() == "wasm-bindgen")
+    {
+        BrowserAbi::Bindgen
+    } else {
+        BrowserAbi::Raw
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct CfgContext {
     pub target: TargetSpec,

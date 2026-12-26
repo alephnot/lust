@@ -1,5 +1,13 @@
+use crate::diagnostic::ExpansionContext;
 use crate::source::Span;
+use crate::target::BrowserAbi;
 use crate::types::{Type, TypeNameRef};
+use std::collections::HashMap;
+
+/// Per-module macro-expansion provenance indices keyed by module path then
+/// surface `(start, end)` span, built over each module's expanded forms.
+/// Source-map segments consult it to attach an `expansionStack`.
+pub type ExpansionIndices = HashMap<String, HashMap<(usize, usize), Vec<ExpansionContext>>>;
 
 #[derive(Clone, Debug)]
 pub struct ModuleInfo {
@@ -47,6 +55,12 @@ pub struct CheckedProgram {
     /// Canonical paths of compile-time embedded assets (`include-str`,
     /// `include-bytes`), sorted and deduplicated for deterministic cache keys.
     pub embedded_assets: Vec<std::path::PathBuf>,
+    /// Effective browser ABI the program was checked for; `Native` for
+    /// ordinary compilation.
+    pub browser_abi: BrowserAbi,
+    /// Macro-expansion provenance per module path, for source-map
+    /// `expansionStack` entries on emitted segments.
+    pub expansion_indices: ExpansionIndices,
 }
 
 #[derive(Clone, Debug)]
@@ -118,6 +132,10 @@ pub struct CheckedStruct {
     pub lifetimes: Vec<String>,
     pub type_params: Vec<CheckedTypeParam>,
     pub fields: Vec<CheckedField>,
+    /// `Some(rust_path)` for `(defopaque Name "rust::Path")`: the name is an
+    /// opaque alias to an externally-defined Rust type. Such entries have no
+    /// fields, generics, derives, or constructors.
+    pub opaque_path: Option<String>,
     pub span: Span,
 }
 
@@ -213,6 +231,44 @@ pub struct CheckedImpl {
     pub span: Span,
 }
 
+/// How a `defextern` binding reaches its implementation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ExternKind {
+    /// Bare `"rust::path"` or `(callback "rust::path")`: a plain Rust call.
+    /// Callback additionally marks function-typed parameters `static_fn`
+    /// so closures passed in satisfy `'static` bounds.
+    Rust,
+    /// `(method "name")`: emit `(receiver).name(rest)` — the first declared
+    /// parameter is the receiver.
+    Method,
+    /// `(async "rust::path")`: the Rust callee returns a future; the emitted
+    /// wrapper is itself `async` and awaits it. The Lust signature returns
+    /// `(future T)` like `defasync`.
+    Async,
+    /// `(js "name")`: a JS import available only on the Bindgen browser ABI.
+    Js,
+    /// `(c "name")`: a trusted C import restricted to the safe scalar ABI.
+    C,
+}
+
+/// The resolved target of a `defextern` declaration.
+#[derive(Clone, Debug)]
+pub struct ExternSpec {
+    pub kind: ExternKind,
+    /// Rust path for Rust/Async, method identifier for Method, the JS
+    /// `js_name` for Js, or the C link name for C.
+    pub target: String,
+}
+
+/// The foreign ABI a `defexport` publishes through.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExportKind {
+    /// `(defexport js name ...)` — `#[wasm_bindgen]` export, Bindgen only.
+    Js,
+    /// `(defexport c name ...)` — `#[no_mangle] extern "C"` export.
+    C,
+}
+
 #[derive(Clone, Debug)]
 pub struct CheckedFunction {
     pub name: String,
@@ -224,9 +280,15 @@ pub struct CheckedFunction {
     pub params: Vec<CheckedParam>,
     pub return_type: Type,
     pub body: TypedExpr,
-    /// When `Some`, this function is a `(defextern ...)` binding to an
-    /// external Rust function path (e.g. `"mycrate::add"`).
-    pub extern_path: Option<String>,
+    /// When `Some`, this function is a `(defextern ...)` binding; `target`
+    /// is the Rust path, method name, or JS/C link name per `kind`.
+    pub extern_spec: Option<ExternSpec>,
+    /// When `Some`, this function is a `(defexport ...)` published through a
+    /// foreign ABI rather than called from Lust.
+    pub export_kind: Option<ExportKind>,
+    /// True for `(defasync ...)` and `(async ...)` externs: the emitted Rust
+    /// function is `async fn` and callers see `(future T)`.
+    pub async_fn: bool,
     /// When `Some`, this function is one arity clause `(base_name, arity)` of
     /// a multi-arity `defn`.
     pub overload_group: Option<(String, usize)>,
@@ -756,6 +818,15 @@ pub enum TypedExprKind {
     Yield(Box<TypedExpr>),
     /// `(gen-next! gen)` advancing a generator/iterator by one item.
     GenNext(Box<TypedExpr>),
+    /// `(await future)` inside an `async fn` (`defasync` or `async` extern):
+    /// polls the future to completion.
+    Await(Box<TypedExpr>),
+    /// `(spawn-local future)` on the Bindgen browser ABI: schedules the
+    /// future on the JS event loop via `wasm_bindgen_futures::spawn_local`.
+    SpawnLocal(Box<TypedExpr>),
+    /// `(block-on future)` on native targets: parks the current thread until
+    /// the future completes.
+    BlockOn(Box<TypedExpr>),
     /// Structured condition/restart protocol layered over `Result`.
     WithRestarts {
         max_retries: Box<TypedExpr>,

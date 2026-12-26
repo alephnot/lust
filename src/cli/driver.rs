@@ -61,6 +61,44 @@ pub fn attach_backend_diagnostics_for_target(
             }
         },
     };
+    if result
+        .manifest
+        .as_ref()
+        .is_some_and(|manifest| !manifest.crates.is_empty())
+    {
+        // `[crates]` deps resolve through Cargo; `cargo check` gives the same
+        // rustc diagnostics without producing a binary.
+        if let Some(spec) = effective_target.as_ref()
+            && let Err(diag) = spec.ensure_installed()
+        {
+            result.diagnostics.push(diag);
+            return;
+        }
+        let outcome = {
+            let manifest = result.manifest.as_ref().expect("checked above");
+            let rust = result.rust.as_ref().expect("checked above");
+            lust::cargo_graph::run(lust::cargo_graph::CargoRequest {
+                manifest,
+                rust,
+                target: effective_target.as_ref(),
+                release: false,
+                library: !lust::pipeline::has_entrypoint(result),
+                output: None,
+                locked: false,
+            })
+        };
+        match outcome {
+            Ok(mut cargo_outcome) => {
+                lust::pipeline::apply_expansion_context(
+                    &result.expanded,
+                    &mut cargo_outcome.diagnostics,
+                );
+                result.diagnostics.extend(cargo_outcome.diagnostics);
+            }
+            Err(diag) => result.diagnostics.push(diag),
+        }
+        return;
+    }
     let externs = extern_crates_of(result);
     match tempfile::tempdir() {
         Ok(tempdir) => {
@@ -152,7 +190,7 @@ pub fn build_internal_with_options(
     release: bool,
     library: bool,
 ) -> (CompileResult, PathBuf, PathBuf) {
-    build_internal_for_target(file, output, release, library, None)
+    build_internal_for_target(file, output, release, library, None, false)
 }
 
 pub fn build_internal_for_target(
@@ -161,6 +199,7 @@ pub fn build_internal_for_target(
     release: bool,
     library: bool,
     target_override: Option<&TargetSpec>,
+    locked: bool,
 ) -> (CompileResult, PathBuf, PathBuf) {
     let mut result = compile_file_with_options(file, target_override, release);
     if !library {
@@ -229,6 +268,18 @@ pub fn build_internal_for_target(
             .push(io_diagnostic(parent, "create output directory", &error));
         return (result, binary, generated);
     }
+    let has_crates = result
+        .manifest
+        .as_ref()
+        .is_some_and(|manifest| !manifest.crates.is_empty());
+    if locked {
+        // --locked covers the versioned [dependencies] graph whether or not
+        // the project also builds Rust crates through Cargo.
+        verify_locked_graph(&mut result);
+        if result.has_errors() {
+            return (result, binary, generated);
+        }
+    }
     let Some(rust) = &result.rust else {
         return (result, binary, generated);
     };
@@ -250,43 +301,39 @@ pub fn build_internal_for_target(
         ));
         return (result, binary, generated);
     }
-    if let Some(manifest) = result.manifest.as_ref()
-        && !manifest.crates.is_empty()
-    {
-        match lust::cargo_graph::generate_cargo_project(
-            manifest,
-            rust,
-            &build_dir,
-            library,
-            effective_target
-                .as_ref()
-                .is_some_and(TargetSpec::is_wasm_target),
-        ) {
-            Ok(cargo_project) => {
-                let target_triple = effective_target
-                    .as_ref()
-                    .and_then(TargetSpec::effective_triple);
-                if let Some(spec) = effective_target.as_ref()
-                    && let Err(diag) = spec.ensure_installed()
-                {
-                    result.diagnostics.push(diag);
-                    return (result, binary, cargo_project.root_rs);
+    if has_crates {
+        if let Some(spec) = effective_target.as_ref()
+            && let Err(diag) = spec.ensure_installed()
+        {
+            result.diagnostics.push(diag);
+            return (result, binary, generated);
+        }
+        let outcome = {
+            let manifest = result.manifest.as_ref().expect("checked above");
+            lust::cargo_graph::run(lust::cargo_graph::CargoRequest {
+                manifest,
+                rust,
+                target: effective_target.as_ref(),
+                release: effective_release,
+                library,
+                output: Some(&binary),
+                locked,
+            })
+        };
+        match outcome {
+            Ok(mut cargo_outcome) => {
+                lust::pipeline::apply_expansion_context(
+                    &result.expanded,
+                    &mut cargo_outcome.diagnostics,
+                );
+                result.diagnostics.extend(cargo_outcome.diagnostics);
+                if !result.has_errors() && !locked {
+                    publish_package_lock(&mut result, cargo_outcome.cargo_lock);
                 }
-                if let Err(diag) = lust::cargo_graph::build_cargo_project(
-                    &cargo_project,
-                    target_triple,
-                    effective_release,
-                ) {
-                    result.diagnostics.push(diag);
-                }
-                return (result, binary, cargo_project.root_rs);
+                return (result, binary, cargo_outcome.root_rs);
             }
-            Err(error) => {
-                result.diagnostics.push(io_diagnostic(
-                    &build_dir,
-                    "generate Cargo project",
-                    &error,
-                ));
+            Err(diag) => {
+                result.diagnostics.push(diag);
                 return (result, binary, generated);
             }
         }
@@ -316,7 +363,73 @@ pub fn build_internal_for_target(
             .diagnostics
             .push(io_diagnostic(file, "invoke rustc", &error)),
     }
+    if !result.has_errors() && !locked {
+        publish_package_lock(&mut result, None);
+    }
     (result, binary, generated)
+}
+
+/// `--locked` verification: the committed `lust.lock` must already record
+/// exactly the resolved graph, including the `cargo` section whenever the
+/// manifest has `[crates]`. Removed deps or crates leave a stale lock and
+/// fail here instead of silently rewriting it.
+fn verify_locked_graph(result: &mut CompileResult) {
+    let Some(manifest) = result.manifest.as_ref() else {
+        return;
+    };
+    let has_crates = !manifest.crates.is_empty();
+    match lust::packages::read_lock(&manifest.root_dir) {
+        Ok(committed) => {
+            let satisfied = match (&committed, manifest.package_lock.as_ref()) {
+                (None, None) => true,
+                (Some(committed), Some(expected)) => {
+                    lust::packages::locks_match(committed, expected)
+                        && committed.cargo.is_some() == has_crates
+                }
+                _ => false,
+            };
+            if !satisfied {
+                result.diagnostics.push(if committed.is_none() {
+                    Diagnostic::error(
+                        "LST6025",
+                        "lust.lock is missing for a locked dependency graph",
+                        None,
+                    )
+                    .help("run without --locked to create lust.lock")
+                } else {
+                    Diagnostic::error(
+                        "LST6025",
+                        "lust.lock does not match the resolved dependency graph",
+                        None,
+                    )
+                    .help("run without --locked to update lust.lock")
+                });
+            }
+        }
+        Err(diag) => result.diagnostics.push(diag),
+    }
+}
+
+/// Publish the resolved `lust.lock` to the package root after a successful
+/// build. `cargo_lock` carries the exact `Cargo.lock` produced by the Cargo
+/// build for `[crates]` projects (pure-Lust graphs store `None`).
+fn publish_package_lock(result: &mut CompileResult, cargo_lock: Option<String>) {
+    if result.has_errors() {
+        return;
+    }
+    let Some(manifest) = result.manifest.as_ref() else {
+        return;
+    };
+    let Some(mut lock) = manifest.package_lock.clone() else {
+        return;
+    };
+    lock.cargo = cargo_lock;
+    let path = lust::packages::lock_path(&manifest.root_dir);
+    if let Err(error) = lust::packages::write_lock(&manifest.root_dir, &lock) {
+        result
+            .diagnostics
+            .push(io_diagnostic(&path, "write lust.lock", &error));
+    }
 }
 
 pub fn compile_file(file: &Path) -> CompileResult {

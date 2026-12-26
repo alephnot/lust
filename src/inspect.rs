@@ -786,7 +786,11 @@ fn inspect_expr(
             span: expression.span,
             file: file.to_owned(),
         }),
-        TypedExprKind::Yield(inner) | TypedExprKind::GenNext(inner) => {
+        TypedExprKind::Yield(inner)
+        | TypedExprKind::GenNext(inner)
+        | TypedExprKind::Await(inner)
+        | TypedExprKind::SpawnLocal(inner)
+        | TypedExprKind::BlockOn(inner) => {
             inspect_expr(inner, owner, file, scopes, inspection);
         }
         TypedExprKind::Math { args, .. } => {

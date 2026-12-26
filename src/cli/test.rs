@@ -240,6 +240,23 @@ pub fn test_command(
                     .collect()
             })
             .unwrap_or_default();
+        // The build target is the explicit --target when given, else the
+        // manifest's build.target — same resolution as `lust build`.
+        let effective_target = match parsed_target.clone() {
+            Some(spec) => Some(spec),
+            None => match super::driver::resolve_target(None, &result) {
+                Ok(spec) => spec,
+                Err(diag) => {
+                    diag_values.push(diag_to_json(
+                        &diag,
+                        &file.display().to_string(),
+                        &result.source.text,
+                    ));
+                    diagnostics.push(diag);
+                    continue;
+                }
+            },
+        };
         let tempdir = match tempfile::tempdir() {
             Ok(dir) => dir,
             Err(error) => {
@@ -264,26 +281,67 @@ pub fn test_command(
         }
         let binary = tempdir.path().join("lust_test_bin");
         let results_file = tempdir.path().join("results.jsonl");
-        let build_res = match rustc_check_or_build_with_target(
-            &generated,
-            &rust,
-            Some(&binary),
-            tempdir.path(),
-            false,
-            false,
-            &externs,
-            parsed_target.as_ref(),
-        ) {
-            Ok(r) => r,
-            Err(error) => {
-                let diag = io_diagnostic(&generated, "invoke rustc for tests", &error);
-                diag_values.push(diag_to_json(&diag, &file.display().to_string(), ""));
-                diagnostics.push(diag);
-                continue;
+        let has_crates = result
+            .manifest
+            .as_ref()
+            .is_some_and(|manifest| !manifest.crates.is_empty());
+        let build_failed_diags: Option<Vec<Diagnostic>> = if has_crates {
+            // `[crates]` deps build through Cargo; the test-runner Rust output
+            // is the crate root, same as `lust build`.
+            let outcome = {
+                let manifest = result.manifest.as_ref().expect("checked above");
+                lust::cargo_graph::run(lust::cargo_graph::CargoRequest {
+                    manifest,
+                    rust: &rust,
+                    target: effective_target.as_ref(),
+                    release: false,
+                    library: false,
+                    output: Some(&binary),
+                    locked: false,
+                })
+            };
+            match outcome {
+                Ok(cargo_outcome) => {
+                    if cargo_outcome
+                        .diagnostics
+                        .iter()
+                        .any(|diag| diag.severity == Severity::Error)
+                    {
+                        Some(cargo_outcome.diagnostics)
+                    } else {
+                        None
+                    }
+                }
+                Err(diag) => Some(vec![diag]),
+            }
+        } else {
+            match rustc_check_or_build_with_target(
+                &generated,
+                &rust,
+                Some(&binary),
+                tempdir.path(),
+                false,
+                false,
+                &externs,
+                effective_target.as_ref(),
+            ) {
+                Ok(r) => {
+                    if r.success {
+                        None
+                    } else {
+                        Some(r.diagnostics)
+                    }
+                }
+                Err(error) => {
+                    let diag = io_diagnostic(&generated, "invoke rustc for tests", &error);
+                    diag_values.push(diag_to_json(&diag, &file.display().to_string(), ""));
+                    diagnostics.push(diag);
+                    continue;
+                }
             }
         };
-        if !build_res.success {
-            result.diagnostics.extend(build_res.diagnostics);
+        if let Some(failed_diags) = build_failed_diags {
+            result.diagnostics.extend(failed_diags);
             for diag in &result.diagnostics {
                 let diag_file = diag
                     .file
@@ -297,6 +355,31 @@ pub fn test_command(
                 diag_values.push(diag_to_json(diag, &diag_file, text));
                 diagnostics.push(diag.clone());
             }
+            continue;
+        }
+        if effective_target
+            .as_ref()
+            .is_some_and(TargetSpec::is_wasm_target)
+        {
+            // Wasm artifacts cannot execute natively; compiling them is still
+            // verified above, execution needs an external runner we do not
+            // configure.
+            let triple = effective_target
+                .as_ref()
+                .and_then(|spec| spec.effective_triple())
+                .unwrap_or("wasm");
+            let diag = Diagnostic::error(
+                "LST6022",
+                format!("cannot execute {} test binaries natively", triple),
+                None,
+            )
+            .help("run `lust test` without --target, or configure a wasm runner externally");
+            diag_values.push(diag_to_json(
+                &diag,
+                &file.display().to_string(),
+                &result.source.text,
+            ));
+            diagnostics.push(diag);
             continue;
         }
         let mut run_cmd = Command::new(&binary);

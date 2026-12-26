@@ -85,6 +85,9 @@ enum Commands {
         /// Emit a self-contained browser bundle (index.html, loader.js, .lustmap.json, wasm)
         #[arg(long)]
         web: bool,
+        /// Require lust.lock and the Cargo.lock seed to match the resolved graph exactly
+        #[arg(long)]
+        locked: bool,
         #[arg(long)]
         json: bool,
     },
@@ -261,6 +264,7 @@ fn main() -> ExitCode {
             release,
             lib,
             web,
+            locked,
             json,
         } => cli::build_command(
             &file,
@@ -270,6 +274,7 @@ fn main() -> ExitCode {
             release,
             lib,
             web,
+            locked,
             json,
         ),
         Commands::Serve { dir, port } => cli::serve::serve_command(&dir, port),

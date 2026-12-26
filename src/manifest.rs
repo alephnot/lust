@@ -1,14 +1,24 @@
-//! Minimal `lust.toml` project manifest loader (zero external TOML dependency).
+//! Minimal `lust.toml` project manifest loader.
 //!
 //! Supported sections:
 //! - `[package]`: `name`, `version`, `entry`
-//! - `[build]`: `edition`, `release`, `rustc_version`
-//! - `[dependencies]`: `alias = { path = "../other" }` (local Lust packages)
+//! - `[build]`: `edition`, `release`, `rustc_version`, `target`
+//! - `[dependencies]`: Lust packages — `alias = "../path"` (bare path),
+//!   `alias = { path = "../path", version = "~1" }`,
+//!   `alias = { registry = "../registry", version = "^1" }`, or
+//!   `alias = { git = "../repo", rev|tag = "...", version = "1" }`
 //! - `[extern]`: `alias = { rlib = "../target/release/libfoo.rlib" }` (Rust crates)
+//! - `[crates]`: Rust crates resolved through Cargo — `name = "1"` or an
+//!   inline table with `version`/`path`/`git`/`tag`/`rev`/`features`
+//!
+//! Dependency *entries* are parsed here; versioned graph resolution,
+//! registries, git checkouts, and `lust.lock` live in `crate::packages`.
 
 use crate::diagnostic::Diagnostic;
 use crate::source::Span;
 use crate::types::is_value_ident;
+use semver::{Version, VersionReq};
+use serde::Deserialize;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
@@ -18,9 +28,45 @@ pub struct Manifest {
     pub root_dir: PathBuf,
     pub package: PackageConfig,
     pub build: BuildConfig,
+    /// Raw `[dependencies]` specs in declaration order. Resolved package
+    /// entries land in `dependencies` via `crate::packages::resolve`.
+    pub dep_specs: Vec<DependencySpec>,
     pub dependencies: Vec<Dependency>,
     pub extern_crates: Vec<ExternCrate>,
     pub crates: Vec<CrateDep>,
+    /// Resolved package graph lock produced by `crate::packages::resolve`;
+    /// `Some` only when the graph contains versioned (lockable) packages.
+    pub package_lock: Option<crate::packages::PackageLock>,
+}
+
+/// A parsed `[dependencies]` entry: the alias (module name), where the
+/// package comes from, and an optional semver requirement.
+#[derive(Clone, Debug)]
+pub struct DependencySpec {
+    pub name: String,
+    pub source: DepSource,
+    pub req: Option<VersionReq>,
+}
+
+#[derive(Clone, Debug)]
+pub enum DepSource {
+    /// Local directory (or standalone `.lust` file) relative to the
+    /// declaring manifest. Unversioned when `req` is `None`.
+    Path(PathBuf),
+    /// Local directory registry: `<registry>/<name>/<semver-version>/`.
+    Registry(PathBuf),
+    /// Git repository — local path or `https://` URL.
+    Git {
+        location: String,
+        reference: GitReference,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GitReference {
+    Head,
+    Rev(String),
+    Tag(String),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -34,11 +80,33 @@ pub struct CrateDep {
     pub features: Vec<String>,
 }
 
+/// Escape a string for embedding in a TOML basic string (used for generated
+/// `Cargo.toml` values).
+pub(crate) fn toml_escape(value: &str) -> String {
+    let mut out = String::with_capacity(value.len() + 2);
+    for ch in value.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04X}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn toml_string(value: &str) -> String {
+    format!("\"{}\"", toml_escape(value))
+}
+
 impl CrateDep {
     pub fn to_cargo_toml_value(&self, base_dir: &Path) -> String {
         let mut parts = Vec::new();
         if let Some(v) = &self.version {
-            parts.push(format!("version = \"{}\"", v));
+            parts.push(format!("version = {}", toml_string(v)));
         }
         if let Some(p) = &self.path {
             let abs = if p.is_absolute() {
@@ -49,46 +117,30 @@ impl CrateDep {
                     .canonicalize()
                     .unwrap_or_else(|_| base_dir.join(p))
             };
-            parts.push(format!("path = \"{}\"", abs.display()));
+            parts.push(format!(
+                "path = {}",
+                toml_string(&abs.display().to_string())
+            ));
         }
         if let Some(g) = &self.git {
-            parts.push(format!("git = \"{}\"", g));
+            parts.push(format!("git = {}", toml_string(g)));
         }
         if let Some(t) = &self.tag {
-            parts.push(format!("tag = \"{}\"", t));
+            parts.push(format!("tag = {}", toml_string(t)));
         }
         if let Some(r) = &self.rev {
-            parts.push(format!("rev = \"{}\"", r));
+            parts.push(format!("rev = {}", toml_string(r)));
         }
         if !self.features.is_empty() {
             let feats = self
                 .features
                 .iter()
-                .map(|f| format!("\"{}\"", f))
+                .map(|f| toml_string(f))
                 .collect::<Vec<_>>()
                 .join(", ");
             parts.push(format!("features = [{}]", feats));
         }
         format!("{{ {} }}", parts.join(", "))
-    }
-
-    pub fn to_lock_spec(&self) -> String {
-        if let Some(v) = &self.version {
-            format!("registry:{}", v)
-        } else if let Some(g) = &self.git {
-            format!(
-                "git:{}#{}",
-                g,
-                self.rev
-                    .as_deref()
-                    .or(self.tag.as_deref())
-                    .unwrap_or("HEAD")
-            )
-        } else if let Some(p) = &self.path {
-            format!("path:{}", p.display())
-        } else {
-            "unspecified".to_owned()
-        }
     }
 }
 
@@ -207,10 +259,16 @@ pub fn resolve_entry(target: &Path) -> (PathBuf, Option<Manifest>, Vec<Diagnosti
     let Some(manifest_path) = find_manifest(target) else {
         return (target.to_path_buf(), None, Vec::new());
     };
-    let (manifest, mut diagnostics) = load_manifest(&manifest_path);
-    let Some(manifest) = manifest else {
+    let (mut manifest_opt, mut diagnostics) = load_manifest(&manifest_path);
+    let Some(manifest) = manifest_opt.as_mut() else {
         return (target.to_path_buf(), None, diagnostics);
     };
+    // Resolve the `[dependencies]` package graph (paths, registries, git
+    // checkouts, transitive deps, and the committed `lust.lock`) so module
+    // loading sees the merged canonical namespace. Resolution never publishes
+    // the lock — only a successful build does that.
+    diagnostics.extend(crate::packages::resolve(manifest));
+    let manifest = manifest_opt.expect("manifest checked above");
     if target_is_manifest {
         match manifest.resolve_entry_path() {
             Some(entry) => (entry, Some(manifest), diagnostics),
@@ -357,7 +415,14 @@ pub fn load_manifest(path: &Path) -> (Option<Manifest>, Vec<Diagnostic>) {
                     Err(msg) => push_error(&mut diagnostics, msg, line_span),
                 },
                 "version" => match parse_toml_string(value) {
-                    Ok(v) => manifest.package.version = Some(v),
+                    Ok(v) => match Version::parse(&v) {
+                        Ok(_) => manifest.package.version = Some(v),
+                        Err(error) => push_error(
+                            &mut diagnostics,
+                            format!("invalid package version '{}': {}", v, error),
+                            line_span,
+                        ),
+                    },
                     Err(msg) => push_error(&mut diagnostics, msg, line_span),
                 },
                 "entry" => match parse_toml_string(value) {
@@ -435,19 +500,8 @@ pub fn load_manifest(path: &Path) -> (Option<Manifest>, Vec<Diagnostic>) {
                     );
                     continue;
                 }
-                let dep_path = match parse_dependency_path(value) {
-                    Ok(p) => root_dir.join(p),
-                    Err(msg) => {
-                        push_error(&mut diagnostics, msg, line_span);
-                        continue;
-                    }
-                };
-                match resolve_dependency_entry(key, &dep_path) {
-                    Ok((dir, entry)) => manifest.dependencies.push(Dependency {
-                        name: key.to_owned(),
-                        dir,
-                        entry,
-                    }),
+                match parse_dependency_spec(key, value) {
+                    Ok(spec) => manifest.dep_specs.push(spec),
                     Err(msg) => push_error(&mut diagnostics, msg, line_span),
                 }
             }
@@ -463,36 +517,35 @@ pub fn load_manifest(path: &Path) -> (Option<Manifest>, Vec<Diagnostic>) {
                     );
                     continue;
                 }
-                let rlib_path = match parse_extern_path(value) {
-                    Ok(p) => root_dir.join(p),
-                    Err(msg) => {
-                        push_error(&mut diagnostics, msg, line_span);
-                        continue;
+                match parse_extern_spec(value) {
+                    Ok(path) => {
+                        let rlib_path = root_dir.join(path);
+                        if !rlib_path.is_file() {
+                            push_error(
+                                &mut diagnostics,
+                                format!(
+                                    "extern crate '{}' artifact '{}' does not exist",
+                                    key,
+                                    rlib_path.display()
+                                ),
+                                line_span,
+                            );
+                            continue;
+                        }
+                        manifest.extern_crates.push(ExternCrate {
+                            name: key.to_owned(),
+                            path: rlib_path,
+                        });
                     }
-                };
-                if !rlib_path.is_file() {
-                    push_error(
-                        &mut diagnostics,
-                        format!(
-                            "extern crate '{}' artifact '{}' does not exist",
-                            key,
-                            rlib_path.display()
-                        ),
-                        line_span,
-                    );
-                    continue;
+                    Err(msg) => push_error(&mut diagnostics, msg, line_span),
                 }
-                manifest.extern_crates.push(ExternCrate {
-                    name: key.to_owned(),
-                    path: rlib_path,
-                });
             }
             "crates" => {
-                if !is_value_ident(key) || key.contains('-') {
+                if !is_crate_dep_name(key) {
                     push_error(
                         &mut diagnostics,
                         format!(
-                            "invalid crate name '{}' (use lowercase ASCII Rust identifier)",
+                            "invalid crate name '{}' (use an ASCII Rust crate name such as wasm-bindgen)",
                             key
                         ),
                         line_span,
@@ -508,59 +561,189 @@ pub fn load_manifest(path: &Path) -> (Option<Manifest>, Vec<Diagnostic>) {
         }
     }
 
+    if !manifest.extern_crates.is_empty() && !manifest.crates.is_empty() {
+        let mut diag = Diagnostic::error(
+            "LST6020",
+            "[extern] and [crates] cannot be combined in one manifest: [extern] passes prebuilt rlibs to rustc while [crates] builds a Cargo graph",
+            None,
+        )
+        .help("use [crates] for registry/git/path Rust dependencies, or [extern] for a single prebuilt .rlib");
+        diag.file = Some(path_str.clone());
+        diagnostics.push(diag);
+    }
+
     (Some(manifest), diagnostics)
 }
 
-fn resolve_dependency_entry(name: &str, dep_path: &Path) -> Result<(PathBuf, PathBuf), String> {
-    if dep_path.is_file() {
-        let dir = dep_path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."))
-            .to_path_buf();
-        return Ok((dir, dep_path.to_path_buf()));
+/// Parse one `[dependencies]` value: a bare quoted path (legacy form) or an
+/// inline table `{ path|registry|git = ..., version|rev|tag = ... }`.
+fn parse_dependency_spec(name: &str, raw: &str) -> Result<DependencySpec, String> {
+    if raw.starts_with('"') {
+        let path = parse_toml_string(raw)?;
+        return Ok(DependencySpec {
+            name: name.to_owned(),
+            source: DepSource::Path(PathBuf::from(path)),
+            req: None,
+        });
     }
-    if !dep_path.is_dir() {
+    let table = parse_inline_table::<LustDepTable>(raw)
+        .map_err(|error| format!("invalid [dependencies] entry for '{}': {}", name, error))?;
+    let sources = [
+        table.path.is_some(),
+        table.registry.is_some(),
+        table.git.is_some(),
+    ]
+    .into_iter()
+    .filter(|present| *present)
+    .count();
+    if sources != 1 {
         return Err(format!(
-            "dependency '{}' path '{}' does not exist",
-            name,
-            dep_path.display()
+            "[dependencies] entry '{}' must specify exactly one of 'path', 'registry', or 'git'",
+            name
         ));
     }
-    let nested_manifest = dep_path.join("lust.toml");
-    if nested_manifest.is_file() {
-        let (manifest, diags) = load_manifest(&nested_manifest);
-        if let Some(err) = diags.first() {
-            return Err(format!(
-                "invalid manifest for dependency '{}': {}",
-                name, err.message
-            ));
-        }
-        if let Some(manifest) = manifest
-            && let Some(entry) = manifest.resolve_entry_path()
-        {
-            return Ok((dep_path.to_path_buf(), entry));
-        }
+    if table.git.is_none() && (table.rev.is_some() || table.tag.is_some()) {
+        return Err(format!(
+            "[dependencies] entry '{}': 'rev'/'tag' are only valid with a 'git' source",
+            name
+        ));
     }
-    let named = format!("{}.lust", name);
-    for candidate in [
-        "src/lib.lust",
-        "lib.lust",
-        named.as_str(),
-        "src/main.lust",
-        "main.lust",
-    ] {
-        let path = dep_path.join(candidate);
-        if path.is_file() {
-            return Ok((dep_path.to_path_buf(), path));
-        }
+    if table.git.is_some() && table.rev.is_some() && table.tag.is_some() {
+        return Err(format!(
+            "[dependencies] entry '{}': specify at most one of 'rev' or 'tag'",
+            name
+        ));
     }
-    Err(format!(
-        "dependency '{}' at '{}' has no entry file (expected src/lib.lust, lib.lust, {}, or lust.toml entry)",
-        name,
-        dep_path.display(),
-        named
-    ))
+    let req = match &table.version {
+        Some(raw_req) => {
+            let parsed = VersionReq::parse(raw_req).map_err(|error| {
+                format!(
+                    "[dependencies] entry '{}': invalid version requirement '{}': {}",
+                    name, raw_req, error
+                )
+            })?;
+            Some(parsed)
+        }
+        None => None,
+    };
+    if table.registry.is_some() && req.is_none() {
+        return Err(format!(
+            "[dependencies] entry '{}': 'registry' sources require a 'version' requirement",
+            name
+        ));
+    }
+    let source = if let Some(path) = table.path {
+        DepSource::Path(PathBuf::from(path))
+    } else if let Some(registry) = table.registry {
+        DepSource::Registry(PathBuf::from(registry))
+    } else {
+        let git = table.git.expect("exactly one source validated above");
+        validate_git_location(&git)
+            .map_err(|error| format!("[dependencies] entry '{}': {}", name, error))?;
+        let reference = if let Some(rev) = table.rev {
+            validate_git_ref("rev", &rev)
+                .map_err(|error| format!("[dependencies] entry '{}': {}", name, error))?;
+            GitReference::Rev(rev)
+        } else if let Some(tag) = table.tag {
+            validate_git_ref("tag", &tag)
+                .map_err(|error| format!("[dependencies] entry '{}': {}", name, error))?;
+            GitReference::Tag(tag)
+        } else {
+            GitReference::Head
+        };
+        DepSource::Git {
+            location: git,
+            reference,
+        }
+    };
+    Ok(DependencySpec {
+        name: name.to_owned(),
+        source,
+        req,
+    })
+}
+
+/// Git dependency locations are local paths (resolved against the declaring
+/// manifest) or `https://` URLs; every other scheme is rejected up front.
+fn validate_git_location(location: &str) -> Result<(), String> {
+    if location.starts_with("https://") {
+        return Ok(());
+    }
+    if location.contains("://") || location.starts_with("git@") || location.starts_with("ssh:") {
+        return Err(format!(
+            "unsupported git location '{}' (use a local path or an https:// URL)",
+            location
+        ));
+    }
+    Ok(())
+}
+
+/// `rev`/`tag` values are passed to `git` as plain arguments (never through a
+/// shell), so the only hard requirements are non-empty, no leading `-` (which
+/// git would parse as an option), and no whitespace/control characters. Git
+/// itself remains the authority on refname validity.
+fn validate_git_ref(kind: &str, value: &str) -> Result<(), String> {
+    if value.is_empty() {
+        return Err(format!("git {} must not be empty", kind));
+    }
+    if value.starts_with('-') {
+        return Err(format!("git {} '{}' must not start with '-'", kind, value));
+    }
+    if value
+        .chars()
+        .any(|ch| ch.is_control() || ch.is_whitespace())
+    {
+        return Err(format!(
+            "git {} '{}' must not contain whitespace or control characters",
+            kind, value
+        ));
+    }
+    Ok(())
+}
+
+/// Deserialize a `{ ... }` inline-table manifest value through `toml`, so
+/// unknown keys, duplicate keys, and malformed values are rejected by a real
+/// TOML parser instead of ad-hoc splitting.
+fn parse_inline_table<T: for<'de> Deserialize<'de>>(raw: &str) -> Result<T, String> {
+    let document = format!("entry = {}", raw);
+    #[derive(Deserialize)]
+    struct Wrapper<T> {
+        entry: T,
+    }
+    toml::from_str::<Wrapper<T>>(&document)
+        .map(|wrapper| wrapper.entry)
+        .map_err(|error| error.to_string())
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LustDepTable {
+    path: Option<String>,
+    registry: Option<String>,
+    git: Option<String>,
+    version: Option<String>,
+    rev: Option<String>,
+    tag: Option<String>,
+}
+
+/// Parse `[extern]` values: a bare quoted `.rlib` path or `{ rlib = "..." }`.
+fn parse_extern_spec(raw: &str) -> Result<String, String> {
+    if raw.starts_with('"') {
+        return parse_toml_string(raw);
+    }
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct ExternTable {
+        rlib: String,
+    }
+    parse_inline_table::<ExternTable>(raw)
+        .map(|table| table.rlib)
+        .map_err(|error| {
+            format!(
+                "expected extern rlib path string or inline table {{ rlib = \"...\" }}: {}",
+                error
+            )
+        })
 }
 
 fn strip_comment(line: &str) -> &str {
@@ -622,81 +805,19 @@ pub fn is_safe_package_name(name: &str) -> bool {
             .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-'))
 }
 
-fn parse_extern_path(raw: &str) -> Result<String, String> {
-    if raw.starts_with('"') {
-        return parse_toml_string(raw);
-    }
-    let body = raw
-        .strip_prefix('{')
-        .and_then(|s| s.strip_suffix('}'))
-        .ok_or_else(|| {
-            format!(
-                "expected extern rlib path string or inline table {{ rlib = \"...\" }}, found '{}'",
-                raw
-            )
-        })?
-        .trim();
-    let mut rlib_value = None;
-    for part in body.split(',') {
-        let part = part.trim();
-        if part.is_empty() {
-            continue;
-        }
-        let Some((k, v)) = part.split_once('=') else {
-            return Err(format!("malformed extern entry '{}'", part));
-        };
-        match k.trim() {
-            "rlib" => rlib_value = Some(parse_toml_string(v.trim())?),
-            other => {
-                return Err(format!(
-                    "unsupported extern attribute '{}' (only 'rlib' is supported)",
-                    other
-                ));
-            }
-        }
-    }
-    rlib_value.ok_or_else(|| "extern entry table must contain 'rlib = \"...\"'".to_owned())
-}
-
-fn parse_dependency_path(raw: &str) -> Result<String, String> {
-    if raw.starts_with('"') {
-        return parse_toml_string(raw);
-    }
-    let body = raw
-        .strip_prefix('{')
-        .and_then(|s| s.strip_suffix('}'))
-        .ok_or_else(|| {
-            format!(
-                "expected dependency path string or inline table {{ path = \"...\" }}, found '{}'",
-                raw
-            )
-        })?
-        .trim();
-    let mut path_value = None;
-    for part in body.split(',') {
-        let part = part.trim();
-        if part.is_empty() {
-            continue;
-        }
-        let Some((k, v)) = part.split_once('=') else {
-            return Err(format!("malformed dependency entry '{}'", part));
-        };
-        match k.trim() {
-            "path" => path_value = Some(parse_toml_string(v.trim())?),
-            other => {
-                return Err(format!(
-                    "unsupported dependency attribute '{}' (only 'path' is supported)",
-                    other
-                ));
-            }
-        }
-    }
-    path_value.ok_or_else(|| "dependency table must include a 'path' string".to_owned())
+/// Cargo crate names may contain hyphens (`wasm-bindgen`, `web-sys`) — Cargo
+/// maps them to underscored Rust crate names automatically. The first
+/// character must be ASCII alphabetic.
+fn is_crate_dep_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    chars.next().is_some_and(|c| c.is_ascii_alphabetic())
+        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
 }
 
 fn parse_crate_dep(name: &str, raw: &str) -> Result<CrateDep, String> {
     if raw.starts_with('"') {
         let version = parse_toml_string(raw)?;
+        validate_version_req(name, &version)?;
         return Ok(CrateDep {
             name: name.to_owned(),
             version: Some(version),
@@ -707,98 +828,69 @@ fn parse_crate_dep(name: &str, raw: &str) -> Result<CrateDep, String> {
             features: Vec::new(),
         });
     }
-    let body = raw
-        .strip_prefix('{')
-        .and_then(|s| s.strip_suffix('}'))
-        .ok_or_else(|| {
-            format!(
-                "expected version string or inline table {{ version = \"...\", features = [...] }}, found '{}'",
-                raw
-            )
-        })?
-        .trim();
-    let mut dep = CrateDep {
-        name: name.to_owned(),
-        version: None,
-        path: None,
-        git: None,
-        tag: None,
-        rev: None,
-        features: Vec::new(),
-    };
-    let mut i = 0usize;
-    let bytes = body.as_bytes();
-    while i < bytes.len() {
-        while i < bytes.len() && (bytes[i].is_ascii_whitespace() || bytes[i] == b',') {
-            i += 1;
-        }
-        if i >= bytes.len() {
-            break;
-        }
-        let key_start = i;
-        while i < bytes.len() && bytes[i] != b'=' {
-            i += 1;
-        }
-        if i >= bytes.len() {
-            return Err(format!("malformed [crates] entry for '{}'", name));
-        }
-        let key = body[key_start..i].trim();
-        i += 1;
-        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-            i += 1;
-        }
-        let val_start = i;
-        let mut depth = 0usize;
-        let mut in_str = false;
-        let mut esc = false;
-        while i < bytes.len() {
-            let b = bytes[i];
-            if in_str {
-                if esc {
-                    esc = false;
-                } else if b == b'\\' {
-                    esc = true;
-                } else if b == b'"' {
-                    in_str = false;
-                }
-            } else if b == b'"' {
-                in_str = true;
-            } else if b == b'[' {
-                depth += 1;
-            } else if b == b']' {
-                depth = depth.saturating_sub(1);
-            } else if b == b',' && depth == 0 {
-                break;
-            }
-            i += 1;
-        }
-        let val = body[val_start..i].trim();
-        match key {
-            "version" => dep.version = Some(parse_toml_string(val)?),
-            "path" => dep.path = Some(PathBuf::from(parse_toml_string(val)?)),
-            "git" => dep.git = Some(parse_toml_string(val)?),
-            "tag" => dep.tag = Some(parse_toml_string(val)?),
-            "rev" => dep.rev = Some(parse_toml_string(val)?),
-            "features" => {
-                let inner = val
-                    .strip_prefix('[')
-                    .and_then(|s| s.strip_suffix(']'))
-                    .ok_or_else(|| "features must be a string array [...]".to_owned())?;
-                for feat in inner.split(',') {
-                    let feat = feat.trim();
-                    if !feat.is_empty() {
-                        dep.features.push(parse_toml_string(feat)?);
-                    }
-                }
-            }
-            other => return Err(format!("unsupported [crates] attribute '{}'", other)),
-        }
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct CrateDepTable {
+        version: Option<String>,
+        path: Option<String>,
+        git: Option<String>,
+        tag: Option<String>,
+        rev: Option<String>,
+        features: Option<Vec<String>>,
     }
-    if dep.version.is_none() && dep.path.is_none() && dep.git.is_none() {
+    let table = parse_inline_table::<CrateDepTable>(raw)
+        .map_err(|error| format!("invalid [crates] entry for '{}': {}", name, error))?;
+    let sources = [
+        table.version.is_some(),
+        table.path.is_some(),
+        table.git.is_some(),
+    ]
+    .into_iter()
+    .filter(|present| *present)
+    .count();
+    if sources == 0 {
         return Err(format!(
             "[crates] entry '{}' must specify version, path, or git",
             name
         ));
     }
-    Ok(dep)
+    if table.path.is_some() && table.git.is_some() {
+        return Err(format!(
+            "[crates] entry '{}': 'path' and 'git' are ambiguous; specify exactly one",
+            name
+        ));
+    }
+    if table.git.is_none() && (table.rev.is_some() || table.tag.is_some()) {
+        return Err(format!(
+            "[crates] entry '{}': 'rev'/'tag' are only valid with a 'git' source",
+            name
+        ));
+    }
+    if table.git.is_some() && table.rev.is_some() && table.tag.is_some() {
+        return Err(format!(
+            "[crates] entry '{}': specify at most one of 'rev' or 'tag'",
+            name
+        ));
+    }
+    if let Some(version) = &table.version {
+        validate_version_req(name, version)?;
+    }
+    Ok(CrateDep {
+        name: name.to_owned(),
+        version: table.version,
+        path: table.path.map(PathBuf::from),
+        git: table.git,
+        tag: table.tag,
+        rev: table.rev,
+        features: table.features.unwrap_or_default(),
+    })
+}
+
+fn validate_version_req(name: &str, raw: &str) -> Result<(), String> {
+    VersionReq::parse(raw).map(|_| ()).map_err(|error| {
+        format!(
+            "[crates] entry '{}': invalid version requirement '{}': {}",
+            name, raw, error
+        )
+    })
 }
