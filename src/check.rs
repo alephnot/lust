@@ -140,6 +140,9 @@ fn canonicalize_type(ty: &Type, root: &str, module: &str) -> Type {
         Type::Vec(inner) => Type::Vec(Box::new(canonicalize_type(inner, root, module))),
         Type::Rc(inner) => Type::Rc(Box::new(canonicalize_type(inner, root, module))),
         Type::RcMut(inner) => Type::RcMut(Box::new(canonicalize_type(inner, root, module))),
+        Type::Arc(inner) => Type::Arc(Box::new(canonicalize_type(inner, root, module))),
+        Type::ArcMut(inner) => Type::ArcMut(Box::new(canonicalize_type(inner, root, module))),
+        Type::Thread(inner) => Type::Thread(Box::new(canonicalize_type(inner, root, module))),
         Type::HashMap(key, value) => Type::HashMap(
             Box::new(canonicalize_type(key, root, module)),
             Box::new(canonicalize_type(value, root, module)),
@@ -818,6 +821,41 @@ impl Checker {
                 } else {
                     self.capability_satisfied(inner, capability)
                 }
+            }
+            Type::Arc(inner) => {
+                if capability == "Clone" {
+                    true
+                } else if capability == "Copy" {
+                    false
+                } else {
+                    self.capability_satisfied(inner, capability)
+                }
+            }
+            Type::ArcMut(inner) => {
+                if capability == "Clone" {
+                    // Arc clones regardless of the inner type.
+                    true
+                } else if matches!(
+                    capability,
+                    "Copy" | "Display" | "Hash" | "PartialEq" | "Eq" | "PartialOrd" | "Ord"
+                ) {
+                    // std::sync::Mutex implements no equality, ordering, or
+                    // hashing at all — comparing or hashing mutable cells is
+                    // semantically meaningless, so the impls do not exist.
+                    false
+                } else {
+                    self.capability_satisfied(inner, capability)
+                }
+            }
+            Type::Thread(_) => {
+                // JoinHandle is unique ownership — never Clone or Copy —
+                // because joining consumes the handle and a thread's result
+                // can be claimed exactly once. No ordering, equality, or
+                // hashing exists for handles at all.
+                !matches!(
+                    capability,
+                    "Clone" | "Copy" | "PartialEq" | "Eq" | "PartialOrd" | "Ord" | "Hash"
+                )
             }
             Type::HashMap(key, value) => {
                 if matches!(capability, "Copy" | "Display" | "Hash") {
@@ -2827,6 +2865,12 @@ impl Checker {
             "rc-set!" => self.check_rc_set(expression, args, env),
             "with-ref" => self.check_rc_with(expression, args, env, false),
             "with-mut" => self.check_rc_with(expression, args, env, true),
+            "arc" => self.check_arc(expression, args, env),
+            "arc-mut" => self.check_arc_mut(expression, args, env),
+            "arc-set!" => self.check_arc_set(expression, args, env),
+            "with-lock" => self.check_arc_with(expression, args, env),
+            "thread-spawn" => self.check_spawn(expression, args, env),
+            "thread-join" => self.check_join(expression, args, env),
             "hashmap" => self.check_hashmap_new(expression, args, env),
             "hashset" => self.check_hashset_new(expression, args, env),
             "map-insert!" => self.check_map_insert(expression, args, env),
@@ -7146,6 +7190,266 @@ impl Checker {
         }
     }
 
+    /// `(arc value)` — thread-safe shared-ownership construction, mirroring
+    /// `rc` exactly except the allocation is `std::sync::Arc`. Reading needs
+    /// no scoped form: the contents are immutable, so deref-and-read is as
+    /// transparent as it is for rc.
+    fn check_arc(&mut self, expression: &Expr, args: &[Expr], env: &mut Env) -> TypedExpr {
+        if args.len() != 1 {
+            return self.arity_error(expression, "arc", 1, args.len());
+        }
+        let mut base = self.check_expr(&args[0], env, None);
+        default_inference(&mut base);
+        box_coerce(
+            &mut base,
+            env,
+            &mut self.stored_fn_params,
+            self.in_impl_method,
+            &mut self.diagnostics,
+        );
+        if matches!(base.ty, Type::Never | Type::Error) {
+            self.diagnostics.push(Diagnostic::error(
+                "LST3004",
+                format!("type {} cannot be shared in arc", base.ty),
+                Some(args[0].span),
+            ));
+        }
+        let ty = Type::Arc(Box::new(base.ty.clone()));
+        TypedExpr {
+            kind: TypedExprKind::ArcNew(Box::new(base)),
+            ty,
+            span: expression.span,
+        }
+    }
+
+    fn check_arc_mut(&mut self, expression: &Expr, args: &[Expr], env: &mut Env) -> TypedExpr {
+        if args.len() != 1 {
+            return self.arity_error(expression, "arc-mut", 1, args.len());
+        }
+        let mut base = self.check_expr(&args[0], env, None);
+        default_inference(&mut base);
+        box_coerce(
+            &mut base,
+            env,
+            &mut self.stored_fn_params,
+            self.in_impl_method,
+            &mut self.diagnostics,
+        );
+        if matches!(base.ty, Type::Never | Type::Error) {
+            self.diagnostics.push(Diagnostic::error(
+                "LST3004",
+                format!("type {} cannot be shared in arc-mut", base.ty),
+                Some(args[0].span),
+            ));
+        }
+        let ty = Type::ArcMut(Box::new(base.ty.clone()));
+        TypedExpr {
+            kind: TypedExprKind::ArcMutNew(Box::new(base)),
+            ty,
+            span: expression.span,
+        }
+    }
+
+    /// `(arc-set! cell value)` — whole-value replacement evaluating the
+    /// value before locking, so the self-referential shape
+    /// `(arc-set! c (with-lock c ...))` cannot deadlock: the read fully
+    /// releases before the write begins.
+    fn check_arc_set(&mut self, expression: &Expr, args: &[Expr], env: &mut Env) -> TypedExpr {
+        if args.len() != 2 {
+            return self.arity_error(expression, "arc-set!", 2, args.len());
+        }
+        let cell = self.check_expr(&args[0], env, None);
+        let Some(inner_ty) = arc_mut_inner(&cell.ty) else {
+            if !matches!(cell.ty, Type::Error) {
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        "LST3004",
+                        format!("arc-set! expects an (arc-mut T) cell, found {}", cell.ty),
+                        Some(args[0].span),
+                    )
+                    .expected("(arc-mut T)")
+                    .actual(cell.ty.to_string()),
+                );
+            }
+            return TypedExpr::error(expression.span);
+        };
+        let mut value = self.check_expr(&args[1], env, Some(&inner_ty));
+        unify_or_report(
+            &mut self.diagnostics,
+            &value.ty,
+            &inner_ty,
+            args[1].span,
+            "arc-set! value",
+        );
+        force_type(&mut value, &inner_ty);
+        default_inference(&mut value);
+        box_coerce(
+            &mut value,
+            env,
+            &mut self.stored_fn_params,
+            self.in_impl_method,
+            &mut self.diagnostics,
+        );
+        TypedExpr {
+            kind: TypedExprKind::ArcMutSet {
+                cell: Box::new(cell),
+                value: Box::new(value),
+            },
+            ty: Type::Unit,
+            span: expression.span,
+        }
+    }
+
+    /// `(with-lock cell callback)` — scoped exclusive access. Rust mutexes
+    /// have no read/write split: every access is exclusive, so there is no
+    /// shared counterpart form. Poisoning propagates as a panic in the
+    /// accessing thread — proceeding past a panic mid-mutation would read
+    /// potentially inconsistent state silently.
+    fn check_arc_with(&mut self, expression: &Expr, args: &[Expr], env: &mut Env) -> TypedExpr {
+        if args.len() != 2 {
+            return self.arity_error(expression, "with-lock", 2, args.len());
+        }
+        let cell = self.check_expr(&args[0], env, None);
+        let Some(inner_ty) = arc_mut_inner(&cell.ty) else {
+            if !matches!(cell.ty, Type::Error) {
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        "LST3004",
+                        format!("with-lock expects an (arc-mut T) cell, found {}", cell.ty),
+                        Some(args[0].span),
+                    )
+                    .expected("(arc-mut T)")
+                    .actual(cell.ty.to_string()),
+                );
+            }
+            return TypedExpr::error(expression.span);
+        };
+        let callback = self.check_expr(&args[1], env, None);
+        let Some((params, ret)) = callable_type(&callback.ty) else {
+            if !matches!(callback.ty, Type::Error) {
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        "LST3041",
+                        format!(
+                            "with-lock expects a function as its second operand, found {}",
+                            callback.ty
+                        ),
+                        Some(args[1].span),
+                    )
+                    .help("pass a closure like (fn ((x (mutref T))) ...)"),
+                );
+            }
+            return TypedExpr::error(expression.span);
+        };
+        if params.len() != 1 {
+            self.combinator_arity_error(expression, "with-lock", &params);
+            return TypedExpr::error(expression.span);
+        }
+        let expected_param = Type::Ref {
+            mutable: true,
+            inner: Box::new(inner_ty),
+        };
+        unify_or_report(
+            &mut self.diagnostics,
+            &params[0],
+            &expected_param,
+            args[1].span,
+            "with-lock callback parameter",
+        );
+        TypedExpr {
+            kind: TypedExprKind::ArcMutWith {
+                cell: Box::new(cell),
+                callback: Box::new(callback),
+            },
+            ty: *ret,
+            span: expression.span,
+        }
+    }
+
+    /// `(thread-spawn closure)` — spawn a thread running a zero-parameter closure.
+    /// Send and 'static correctness stay with rustc: its errors name the
+    /// exact capture that cannot cross the thread boundary, which is the
+    /// honest guide toward arc/arc-mut.
+    fn check_spawn(&mut self, expression: &Expr, args: &[Expr], env: &mut Env) -> TypedExpr {
+        if args.len() != 1 {
+            return self.arity_error(expression, "thread-spawn", 1, args.len());
+        }
+        let mut closure = self.check_expr(&args[0], env, None);
+        // Unpinned literals inside thread bodies default exactly like they
+        // do inside rc/vector constructors: inference is local, so a bare
+        // (fn move () 1) is an i64 thread — pinning to narrower integer
+        // types is what the closure return annotation (-> u8) is for.
+        default_inference(&mut closure);
+        let Some((params, ret)) = callable_type(&closure.ty) else {
+            if !matches!(closure.ty, Type::Error) {
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        "LST3041",
+                        format!(
+                            "thread-spawn expects a zero-parameter function, found {}",
+                            closure.ty
+                        ),
+                        Some(args[0].span),
+                    )
+                    .help("pass a closure like (fn move () ...) — move capture is what makes the closure 'static"),
+                );
+            }
+            return TypedExpr::error(expression.span);
+        };
+        if !params.is_empty() {
+            self.diagnostics.push(
+                Diagnostic::error(
+                    "LST3003",
+                    format!(
+                        "thread-spawn expects a zero-parameter function, found {} parameter(s)",
+                        params.len()
+                    ),
+                    Some(args[0].span),
+                )
+                .expected("(fn () T)"),
+            );
+            return TypedExpr::error(expression.span);
+        }
+        let ty = Type::Thread(Box::new(default_type_inference(&ret)));
+        TypedExpr {
+            kind: TypedExprKind::ThreadSpawn(Box::new(closure)),
+            ty,
+            span: expression.span,
+        }
+    }
+
+    /// `(thread-join handle)` — block for the thread's result, consuming the
+    /// handle: a thread's result can be claimed exactly once, which unique
+    /// ownership expresses directly. The Err payload extracts the panic
+    /// message when the thread panicked — process-visible debugging
+    /// information, not a programmatic branching channel.
+    fn check_join(&mut self, expression: &Expr, args: &[Expr], env: &mut Env) -> TypedExpr {
+        if args.len() != 1 {
+            return self.arity_error(expression, "thread-join", 1, args.len());
+        }
+        let handle = self.check_expr(&args[0], env, None);
+        let result_ty = match &handle.ty {
+            Type::Thread(inner) => (**inner).clone(),
+            Type::Error => Type::Error,
+            other => {
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        "LST3004",
+                        format!("thread-join expects a (thread T) handle, found {}", other),
+                        Some(args[0].span),
+                    )
+                    .help("thread-join consumes the handle — pass it by value, not behind a reference"),
+                );
+                Type::Error
+            }
+        };
+        TypedExpr {
+            kind: TypedExprKind::ThreadJoin(Box::new(handle)),
+            ty: result_type(result_ty, Type::String),
+            span: expression.span,
+        }
+    }
+
     fn check_rc_with(
         &mut self,
         expression: &Expr,
@@ -8748,6 +9052,9 @@ fn default_type_inference(ty: &Type) -> Type {
         Type::Vec(inner) => Type::Vec(Box::new(default_type_inference(inner))),
         Type::Rc(inner) => Type::Rc(Box::new(default_type_inference(inner))),
         Type::RcMut(inner) => Type::RcMut(Box::new(default_type_inference(inner))),
+        Type::Arc(inner) => Type::Arc(Box::new(default_type_inference(inner))),
+        Type::ArcMut(inner) => Type::ArcMut(Box::new(default_type_inference(inner))),
+        Type::Thread(inner) => Type::Thread(Box::new(default_type_inference(inner))),
         Type::HashMap(key, value) => Type::HashMap(
             Box::new(default_type_inference(key)),
             Box::new(default_type_inference(value)),
@@ -9102,7 +9409,20 @@ fn validate_named_type_usage_in(
                 root_module,
             );
         }
-        Type::Rc(inner) | Type::RcMut(inner) => validate_named_type_usage_in(
+        Type::Rc(inner) | Type::RcMut(inner) | Type::Arc(inner) | Type::ArcMut(inner) => {
+            validate_named_type_usage_in(
+                inner,
+                span,
+                structs,
+                enums,
+                local_type_params,
+                diagnostics,
+                referring_module,
+                referring_imports,
+                root_module,
+            )
+        }
+        Type::Thread(inner) => validate_named_type_usage_in(
             inner,
             span,
             structs,
@@ -9207,6 +9527,24 @@ fn infer_type_arguments(
         },
         Type::RcMut(parameter_inner) => match actual_type {
             Type::RcMut(actual_inner) => {
+                infer_type_arguments(parameter_inner, actual_inner, substitutions)
+            }
+            _ => false,
+        },
+        Type::Arc(parameter_inner) => match actual_type {
+            Type::Arc(actual_inner) => {
+                infer_type_arguments(parameter_inner, actual_inner, substitutions)
+            }
+            _ => false,
+        },
+        Type::ArcMut(parameter_inner) => match actual_type {
+            Type::ArcMut(actual_inner) => {
+                infer_type_arguments(parameter_inner, actual_inner, substitutions)
+            }
+            _ => false,
+        },
+        Type::Thread(parameter_inner) => match actual_type {
+            Type::Thread(actual_inner) => {
                 infer_type_arguments(parameter_inner, actual_inner, substitutions)
             }
             _ => false,
@@ -9735,6 +10073,7 @@ fn peel_read_indirections(ty: &Type) -> Type {
     match ty {
         Type::Ref { inner, .. } => peel_read_indirections(inner),
         Type::Rc(inner) => peel_read_indirections(inner),
+        Type::Arc(inner) => peel_read_indirections(inner),
         other => other.clone(),
     }
 }
@@ -9747,11 +10086,23 @@ fn rc_mut_inner(ty: &Type) -> Option<Type> {
     }
 }
 
+fn arc_mut_inner(ty: &Type) -> Option<Type> {
+    match ty {
+        Type::ArcMut(inner) => Some((**inner).clone()),
+        Type::Ref { inner, .. } => arc_mut_inner(inner),
+        _ => None,
+    }
+}
+
 fn contains_reference(ty: &Type) -> bool {
     match ty {
-        Type::Vec(inner) | Type::Rc(inner) | Type::RcMut(inner) | Type::HashSet(inner) => {
-            contains_reference(inner)
-        }
+        Type::Vec(inner)
+        | Type::Rc(inner)
+        | Type::RcMut(inner)
+        | Type::Arc(inner)
+        | Type::ArcMut(inner)
+        | Type::Thread(inner)
+        | Type::HashSet(inner) => contains_reference(inner),
         Type::HashMap(key, value) => contains_reference(key) || contains_reference(value),
         Type::Ref { .. } => true,
         Type::Generic { args, .. } => args.iter().any(contains_reference),
@@ -9767,6 +10118,9 @@ fn substitute_self(ty: &Type, concrete: &Type) -> Type {
         Type::Vec(inner) => Type::Vec(Box::new(substitute_self(inner, concrete))),
         Type::Rc(inner) => Type::Rc(Box::new(substitute_self(inner, concrete))),
         Type::RcMut(inner) => Type::RcMut(Box::new(substitute_self(inner, concrete))),
+        Type::Arc(inner) => Type::Arc(Box::new(substitute_self(inner, concrete))),
+        Type::ArcMut(inner) => Type::ArcMut(Box::new(substitute_self(inner, concrete))),
+        Type::Thread(inner) => Type::Thread(Box::new(substitute_self(inner, concrete))),
         Type::HashMap(key, value) => Type::HashMap(
             Box::new(substitute_self(key, concrete)),
             Box::new(substitute_self(value, concrete)),
@@ -9797,6 +10151,17 @@ fn substitute_self(ty: &Type, concrete: &Type) -> Type {
 fn force_type(expression: &mut TypedExpr, target: &Type) {
     if matches!(expression.ty, Type::InferInt) && target.is_integer()
         || matches!(expression.ty, Type::InferFloat) && target.is_float()
+    {
+        expression.ty = target.clone();
+    }
+    // Composite types rewritten through the strict join carry no value-level
+    // coercion: the only permitted differences are inference atoms (never,
+    // infer-int/float) resolving to their pinned types. Emission positions
+    // that render the outer type — thread payload annotations, container
+    // instantiations — must see the joined type, not the local inference.
+    if expression.ty != *target
+        && crate::types::unify_strict(&expression.ty, target)
+            .is_some_and(|joined| joined == *target)
     {
         expression.ty = target.clone();
     }
@@ -9987,6 +10352,23 @@ fn default_inference(expression: &mut TypedExpr) {
         TypedExprKind::SortBy { vector, comparator } => {
             default_inference(vector);
             default_inference(comparator);
+        }
+        TypedExprKind::ArcNew(inner) | TypedExprKind::ArcMutNew(inner) => {
+            default_inference(inner);
+        }
+        TypedExprKind::ArcMutSet { cell, value } => {
+            default_inference(cell);
+            default_inference(value);
+        }
+        TypedExprKind::ArcMutWith { cell, callback } => {
+            default_inference(cell);
+            default_inference(callback);
+        }
+        TypedExprKind::ThreadSpawn(closure) => {
+            default_inference(closure);
+        }
+        TypedExprKind::ThreadJoin(handle) => {
+            default_inference(handle);
         }
         TypedExprKind::Range { lo, hi } => {
             default_inference(lo);

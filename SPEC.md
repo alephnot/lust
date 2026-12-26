@@ -473,7 +473,7 @@ The combinator names resolve in the fallback chain, after everything user-define
 
 ### Shared ownership: `(rc T)`
 
-`(rc value)` moves a value into shared ownership, mirroring `std::rc::Rc` — the second indirection primitive after `vec`, and the first that *shares*. v0 is immutable sharing, deliberately: contents are read-only, so cycles cannot even be constructed and every shared structure is a DAG or tree. `(clone x)` on an rc is the refcount bump — correct shallow semantics fall out of `.clone()` being exactly that in Rust, so no machinery pretends otherwise. rc types are owned values rather than references: no lifetimes, `'static`, valid directly in named-type fields (though `(rc (ref T))` inside remains rejected with everything else reference-shaped). Single-threaded, as the language has no threads.
+`(rc value)` moves a value into shared ownership, mirroring `std::rc::Rc` — the second indirection primitive after `vec`, and the first that *shares*. v0 is immutable sharing, deliberately: contents are read-only, so cycles cannot even be constructed and every shared structure is a DAG or tree. `(clone x)` on an rc is the refcount bump — correct shallow semantics fall out of `.clone()` being exactly that in Rust, so no machinery pretends otherwise. rc types are owned values rather than references: no lifetimes, `'static`, valid directly in named-type fields (though `(rc (ref T))` inside remains rejected with everything else reference-shaped). Single-threaded: `Rc` is neither `Send` nor `Sync`, so an rc captured into a thread closure fails to compile — rustc reports it as the `Send` violation it is, and `(arc T)` is the thread-safe counterpart.
 
 Direct recursion through rc is finite-sized — linked lists, trees, and DAGs become expressible with sharing, the shape vector indirection cannot provide:
 
@@ -502,6 +502,37 @@ Reading is transparent where Rust autoderef is: field access and match both read
 - `(rc-set! cell value)` evaluates `value` first (so `value` may borrow `cell` without triggering a re-entrant `BorrowMutError`), then replaces the cell's contents and returns `unit`.
 - `(rc-mut T)` is an owned `'static` type valid in struct/enum fields (enabling recursive mutable graphs/lists) and generics; `(rc-mut (ref T))` inside named types remains rejected (`LST2017`). Conflicting active borrows panic dynamically via `RefCell`.
 
+
+### Threads: `(arc T)`, `(arc-mut T)`, and `(thread T)`
+
+Threading composes three type formers with five forms, mirroring `std::thread` and `std::sync` exactly. `(arc T)` is `Arc<T>` — thread-safe shared immutable ownership, the counterpart of `(rc T)`. `(arc-mut T)` is `Arc<Mutex<T>>` — shared mutable ownership across threads, the counterpart of `(rc-mut T)`. `(thread T)` is `JoinHandle<T>` — a running thread whose result is collected exactly once.
+
+```lisp
+(defn worker ((cell (arc-mut i64))) (thread i64)
+  (thread-spawn (fn move ()
+    (with-lock cell (fn ((x (mutref i64)))
+      (do (set! (deref x) (+ (deref x) 1)) (deref x)))))))
+
+(defn main () unit
+  (let ((counter (arc-mut i64) (arc-mut 0))
+        (mut handles (vec (thread i64)) (vector (thread i64))))
+    (for ((i i64) (range 0 4))
+      (push! handles (worker (clone counter))))
+    (for ((h (thread i64)) handles)
+      (println (thread-join h)))                       ;; => Ok(1..4) in some order
+    (println (with-lock counter (fn ((x (mutref i64))) (deref x))))))  ;; => 4
+```
+
+- `(thread-spawn f)` — spawn a zero-parameter closure on a new thread, returning `(thread T)` for its return type. `std::thread::spawn` requires the closure and its return value to be `Send + 'static`, and rustc remains that authority: capturing an `(rc T)` or `(rc-mut T)` fails with the remapped `Send` violation naming the capture, and borrowing a local fails with the `'static` violation advising `move` — which is what `fn move` exists for. The forms are `thread-spawn`/`thread-join` rather than bare `spawn`/`join` because `join` already belongs to strings and `spawn` reads as process-adjacent next to `run-program`.
+- `(thread-join handle)` — consume the handle and block for its result as `(Result T string)`: `Ok` for a clean return, `Err` carrying the panic payload's string when the thread panicked. Handles are move-only — they do not clone (rustc refuses), so storing a handle anywhere consumes it, and joining twice is a use-after-move error. Discarding a handle detaches the thread; the non-unit discard warning fires deliberately, so fire-and-forget is written intentionally.
+- `(arc value)` / `(arc-mut value)` — move a value into shared ownership. `(clone x)` on either is the refcount bump, exactly like rc. Immutable arc contents read transparently where Rust autoderef is — field access and match read through — and because `Arc` contents are immutable, no locking exists for the read side at all.
+- `(with-lock cell f)` — lock the mutex, call `f` with `(mutref T)` scoped inside the guard's lifetime, return `f`'s result. Like `with-mut`, but blocking rather than panicking on contention. Re-locking the same cell inside its own callback deadlocks — Rust mutexes are not reentrant — the same dynamic-contract class as `RefCell` recursion, one level more final.
+- `(arc-set! cell value)` — evaluate `value` first, then lock and replace, mirroring `rc-set!` so self-referential updates never deadlock against their own evaluation.
+- Poisoning is honest rather than silent: a thread panicking while holding the lock poisons the mutex, and the next `with-lock`/`arc-set!` panics with `with-lock: mutex poisoned` rather than reading potentially inconsistent state — the `expect` idiom Rust itself uses.
+
+The derive lattice extends exactly as far as the underlying impls reach. `Mutex` implements no equality, ordering, or hashing at all, so structs containing `(arc-mut T)` derive only `Debug, Clone`; `JoinHandle` is not even `Clone`, so structs containing `(thread T)` derive nothing — the same total-drop class as closure fields. Immutable `(arc T)` delegates everything, so `(arc i64)` fields keep the full derive group. Since `Arc` equality never locks, no footgun hides there.
+
+Unpinned literals inside thread bodies default exactly as they do inside `rc` and vector constructors — inference is local, so `(thread-spawn (fn move () 1))` is an i64 thread; narrower integer payloads use the closure return annotation `(fn move () -> u8 ...)`. The annotation is also the answer for bodies that cannot return at all: a closure ending in an unconditional panic infers `never`, and while the checker joins `(thread never)` into any annotated payload type, writing `(fn move () -> unit ...)` keeps the intent local. Spawn emission annotates the closure return type explicitly because rustc pins an unannotated closure's return before `spawn`'s own inference can unify it — the one place inference order would otherwise leak through.
 
 ### Hash maps and sets: `(hashmap K V)` / `(hashset T)`
 

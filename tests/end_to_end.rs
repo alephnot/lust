@@ -4993,6 +4993,345 @@ fn rc_mut_shares_mutates_and_builds_recursive_nodes() {
 }
 
 #[test]
+fn threads_arc_and_mutex_coordinate_fan_out_workers() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("threads.lust");
+    write(
+        &source,
+        r#"(defstruct Table
+  (values (vec i64)))
+
+(defn worker ((cell (arc-mut i64))) (thread i64)
+  (thread-spawn (fn move ()
+    (with-lock cell (fn ((x (mutref i64)))
+      (do (set! (deref x) (+ (deref x) 1)) (deref x)))))))
+
+(defn main () unit
+  ;; Fan-out: four workers increment a shared counter through the mutex.
+  (let ((counter (arc-mut i64) (arc-mut 0))
+        (mut handles (vec (thread i64)) (vector (thread i64))))
+    (for ((i i64) (range 0 4))
+      (push! handles (worker (clone counter))))
+    (for ((h (thread i64)) handles)
+      (match (thread-join h)
+        ((Ok v) (println v))
+        ((Err msg) (println msg))))
+    (println (with-lock counter (fn ((x (mutref i64))) (deref x)))))
+  ;; Immutable arc sharing reads transparently, no locking at all.
+  (let ((table (arc Table) (arc (make Table (values (vector i64 10 20 30)))))
+        (mut readers (vec (thread i64)) (vector (thread i64))))
+    (for ((i i64) (range 0 3))
+      (let ((shared (arc Table) (clone table)))
+        (push! readers (thread-spawn (fn move ()
+          (at (field shared values) (as i usize)))))))
+    (for ((h (thread i64)) readers)
+      (match (thread-join h)
+        ((Ok v) (println v))
+        ((Err msg) (println msg)))))
+  ;; arc-set! evaluates the replacement before locking — no self-deadlock.
+  (let ((cell (arc-mut i64) (arc-mut 10)))
+    (arc-set! cell (+ (with-lock cell (fn ((x (mutref i64))) (deref x))) 1))
+    (println (with-lock cell (fn ((x (mutref i64))) (deref x)))))
+  ;; Panic payloads extract into the join Result.
+  (let ((h (thread i64) (thread-spawn (fn move () -> i64 (panic "boom")))))
+    (match (thread-join h)
+      ((Ok v) (println v))
+      ((Err msg) (println msg))))
+  ;; Unpinned literals inside thread bodies default to i64 like rc/vector.
+  (let ((h (thread i64) (thread-spawn (fn move () 41))))
+    (match (thread-join h)
+      ((Ok v) (println (+ v 1)))
+      ((Err msg) (println msg)))))
+"#,
+    );
+    let output = run_lust(&["run", source.to_str().unwrap(), "--json"], temp.path());
+    let json = json_stdout(&output);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = json["stdout"].as_str().unwrap();
+    let lines: Vec<&str> = stdout.lines().collect();
+    // The four worker results are the distinct post-increment values 1..=4
+    // in nondeterministic order; the mutex either serializes them or it
+    // does not — duplicates would mean a lost update.
+    let mut worker_values: Vec<i64> = lines[0..4]
+        .iter()
+        .map(|line| line.parse().unwrap())
+        .collect();
+    worker_values.sort();
+    assert_eq!(worker_values, vec![1, 2, 3, 4], "stdout: {}", stdout);
+    assert_eq!(lines[4], "4");
+    // Immutable reads through shared arcs, then arc-set!, panic, inference.
+    assert_eq!(lines[5], "10");
+    assert_eq!(lines[6], "20");
+    assert_eq!(lines[7], "30");
+    assert_eq!(lines[8], "11");
+    assert_eq!(lines[9], "boom");
+    assert_eq!(lines[10], "42");
+}
+
+#[test]
+fn threads_diagnostics_cover_send_derives_and_handle_ownership() {
+    let temp = tempfile::tempdir().unwrap();
+
+    // Frontend shape validation: wrong operands for the thread forms.
+    let bad = temp.path().join("bad_threads.lust");
+    write(
+        &bad,
+        r#"(defn main () unit
+  (thread-spawn 42)
+  (thread-spawn (fn move ((x i64)) x))
+  (thread-join 42)
+  (with-lock 42 (fn ((x (mutref i64))) x))
+  (arc-set! 1 2))
+"#,
+    );
+    let output = run_lust(&["check", bad.to_str().unwrap(), "--json"], temp.path());
+    assert!(!output.status.success());
+    let json = json_stdout(&output);
+    let text = json["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|diagnostic| diagnostic["message"].as_str().unwrap().to_owned())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        text.contains("thread-spawn expects a zero-parameter function, found"),
+        "{}",
+        text
+    );
+    assert!(text.contains("1 parameter(s)"), "{}", text);
+    assert!(
+        text.contains("thread-join expects a (thread T) handle"),
+        "{}",
+        text
+    );
+    assert!(
+        text.contains("with-lock expects an (arc-mut T) cell"),
+        "{}",
+        text
+    );
+    assert!(
+        text.contains("arc-set! expects an (arc-mut T) cell"),
+        "{}",
+        text
+    );
+
+    // rustc is the Send authority: capturing a single-threaded rc-mut cell
+    // in a thread is the remapped E0277 that teaches arc-mut.
+    let send = temp.path().join("send_violation.lust");
+    write(
+        &send,
+        r#"(defn main () unit
+  (let ((cell (rc-mut i64) (rc-mut 0)))
+    (let ((h (thread unit) (thread-spawn (fn move ()
+      (with-mut cell (fn ((x (mutref i64))) (set! (deref x) 1)))))))
+      pass)))
+"#,
+    );
+    let output = run_lust(&["check", send.to_str().unwrap(), "--json"], temp.path());
+    assert!(!output.status.success());
+    let json = json_stdout(&output);
+    let diagnostics = json["diagnostics"].as_array().unwrap();
+    assert!(
+        diagnostics.iter().any(|diagnostic| {
+            diagnostic["message"]
+                .as_str()
+                .unwrap()
+                .contains("cannot be sent between threads safely")
+        }),
+        "{:?}",
+        diagnostics
+    );
+
+    // Join handles are move-only: clone refuses, and use-after-move is the
+    // ownership authority's E0382.
+    let clone_probe = temp.path().join("clone_handle.lust");
+    write(
+        &clone_probe,
+        r#"(defn main () unit
+  (let ((h (thread i64) (thread-spawn (fn move () 1))))
+    (println (clone h))))
+"#,
+    );
+    let output = run_lust(
+        &["check", clone_probe.to_str().unwrap(), "--json"],
+        temp.path(),
+    );
+    assert!(!output.status.success());
+    let json = json_stdout(&output);
+    let diagnostics = json["diagnostics"].as_array().unwrap();
+    assert!(
+        diagnostics.iter().any(|diagnostic| {
+            diagnostic["message"]
+                .as_str()
+                .unwrap()
+                .contains("no method named `clone`")
+        }),
+        "{:?}",
+        diagnostics
+    );
+
+    let moved = temp.path().join("use_after_move.lust");
+    write(
+        &moved,
+        r#"(defn main () unit
+  (let ((h (thread i64) (thread-spawn (fn move () 1)))
+        (mut handles (vec (thread i64)) (vector (thread i64))))
+    (push! handles h)
+    (println (thread-join h))))
+"#,
+    );
+    let output = run_lust(&["check", moved.to_str().unwrap(), "--json"], temp.path());
+    assert!(!output.status.success());
+    let json = json_stdout(&output);
+    let diagnostics = json["diagnostics"].as_array().unwrap();
+    assert!(
+        diagnostics.iter().any(|diagnostic| {
+            diagnostic["message"]
+                .as_str()
+                .unwrap()
+                .contains("use of moved value")
+        }),
+        "{:?}",
+        diagnostics
+    );
+}
+
+#[test]
+fn threads_derive_lattice_and_cross_module_fanout() {
+    let temp = tempfile::tempdir().unwrap();
+
+    // The derive lattice: mutex interiors implement no equality at all, so
+    // arc-mut fields drop PartialEq/Eq/Hash but keep Debug/Clone; thread
+    // handles are not Clone, so they drop the whole derive group.
+    let derives = temp.path().join("derives.lust");
+    write(
+        &derives,
+        r#"(defstruct WithArcMut
+  (cell (arc-mut i64)))
+(defstruct WithThread
+  (handle (thread i64)))
+(defstruct WithArc
+  (shared (arc i64)))
+
+(defn main () unit
+  (let ((a (arc i64) (arc 7)))
+    ;; arc cloning is a refcount bump — equality and hashing still work.
+    (println (= a (clone a)))))
+"#,
+    );
+    let output = run_lust(&["emit", derives.to_str().unwrap()], temp.path());
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let emitted = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        emitted.contains("#[derive(Debug, Clone)]\npub(crate) struct WithArcMut"),
+        "arc-mut keeps Debug/Clone but drops equality and hashing: {}",
+        emitted
+    );
+    assert!(
+        emitted.contains("pub(crate) struct WithThread")
+            && !emitted.contains("#[derive(Debug, Clone)]\npub(crate) struct WithThread"),
+        "thread-containing structs must not derive anything: {}",
+        emitted
+    );
+    assert!(
+        emitted.contains("#[derive(Debug, Clone, PartialEq, Eq, Hash)]\npub(crate) struct WithArc"),
+        "immutable arc delegates every derive: {}",
+        emitted
+    );
+    let output = run_lust(&["run", derives.to_str().unwrap(), "--json"], temp.path());
+    let json = json_stdout(&output);
+    assert_eq!(
+        json["stdout"],
+        "true
+"
+    );
+
+    // Cross-module fan-out: a library function spawns and joins workers.
+    let root = temp.path().join("main.lust");
+    write(
+        &root,
+        r#"(mod pool)
+(defn main () unit
+  (println (pool/run-jobs 5)))
+"#,
+    );
+    write(
+        &temp.path().join("pool.lust"),
+        r#"(defn pub run-jobs ((n i64)) i64
+  (let ((counter (arc-mut i64) (arc-mut 0))
+        (mut handles (vec (thread unit)) (vector (thread unit))))
+    (for ((i i64) (range 0 n))
+      (let ((alias (arc-mut i64) (clone counter)))
+        (push! handles (thread-spawn (fn move ()
+          (with-lock alias (fn ((x (mutref i64))) (set! (deref x) (+ (deref x) 1)))))))))
+    (for ((h (thread unit)) handles)
+      (let ((r (Result unit string) (thread-join h)))
+        pass))
+    (with-lock counter (fn ((x (mutref i64))) (deref x)))))
+"#,
+    );
+    let output = run_lust(&["run", root.to_str().unwrap(), "--json"], temp.path());
+    let json = json_stdout(&output);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        json["stdout"],
+        "5
+"
+    );
+}
+
+#[test]
+fn threads_mutex_poisoning_panics_the_next_accessor() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("poison.lust");
+    write(
+        &source,
+        r#"(defn main () unit
+  (let ((cell (arc-mut i64) (arc-mut 0)))
+    (let ((alias (arc-mut i64) (clone cell)))
+      (let ((h (thread unit) (thread-spawn (fn move ()
+        (with-lock alias (fn ((x (mutref i64)))
+          (do (set! (deref x) 99) (panic "mid-mutation"))))))))
+        (println (thread-join h))))
+    (println (with-lock cell (fn ((x (mutref i64))) (deref x))))))
+"#,
+    );
+    let output = run_lust(&["run", source.to_str().unwrap(), "--json"], temp.path());
+    let json = json_stdout(&output);
+    // The join reports the panic payload, then the poisoned lock panics
+    // the accessor — the process dies rather than reading inconsistent
+    // state silently.
+    assert_eq!(json["exitCode"], 101);
+    assert!(
+        json["stdout"]
+            .as_str()
+            .unwrap()
+            .contains("Err(\"mid-mutation\")"),
+        "{:?}",
+        json["stdout"]
+    );
+    let stderr = json["stderr"].as_str().unwrap_or_default();
+    assert!(
+        stderr.contains("with-lock: mutex poisoned") || stderr.contains("mid-mutation"),
+        "{:?}",
+        stderr
+    );
+}
+
+#[test]
 fn rc_mut_diagnostics_and_dynamic_borrow_panic() {
     let temp = tempfile::tempdir().unwrap();
     let bad = temp.path().join("bad_rcmut.lust");

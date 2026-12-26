@@ -631,6 +631,35 @@ pub enum TypedExprKind {
         callback: Box<TypedExpr>,
         mutable: bool,
     },
+    /// `(arc value)` — move into thread-safe immutable shared ownership
+    /// (`std::sync::Arc`).
+    ArcNew(Box<TypedExpr>),
+    /// `(arc-mut value)` — move into thread-safe interior-mutable shared
+    /// ownership (`Arc<Mutex>`).
+    ArcMutNew(Box<TypedExpr>),
+    /// `(arc-set! cell value)` — replace the cell contents; the value
+    /// evaluates before the lock is taken so self-referential replacement
+    /// cannot deadlock.
+    ArcMutSet {
+        cell: Box<TypedExpr>,
+        value: Box<TypedExpr>,
+    },
+    /// `(with-lock cell callback)` — scoped exclusive access through the
+    /// mutex. Mutexes have no read/write split: access is always exclusive,
+    /// so there is no shared counterpart. Reentrant locking on one thread
+    /// deadlocks — unlike RefCell, which panics.
+    ArcMutWith {
+        cell: Box<TypedExpr>,
+        callback: Box<TypedExpr>,
+    },
+    /// `(thread-spawn closure)` — spawn a thread running a zero-parameter closure,
+    /// yielding its join handle. Send and 'static correctness stay with
+    /// rustc, whose errors name the offending capture.
+    ThreadSpawn(Box<TypedExpr>),
+    /// `(thread-join handle)` — consume the handle and block for the thread's
+    /// result: `(Result T string)`, where the Err carries the panic payload
+    /// text when the thread panicked.
+    ThreadJoin(Box<TypedExpr>),
     /// Empty hash map construction `(hashmap K V)` — the type arguments are
     /// part of the form, so no inference is needed.
     HashMapNew,

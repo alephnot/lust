@@ -291,7 +291,8 @@ pub fn emit_rust_with_sources(
     // reachability above: a type is blocked when any field tree directly
     // contains a blocker, or references a blocked user type. Generic type
     // parameters never block — the derives bind them conditionally.
-    let (eq_block, hash_block) = derive_blockers();
+    let (pe_block, eq_block, hash_block) = derive_blockers();
+    let mut pe_blocked: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut eq_blocked: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut hash_blocked: std::collections::HashSet<String> = std::collections::HashSet::new();
     loop {
@@ -300,6 +301,12 @@ pub fn emit_rust_with_sources(
             for ty in field_types {
                 let mut refs = Vec::new();
                 collect_user_type_refs(ty, &mut refs);
+                if !pe_blocked.contains(name)
+                    && (type_tree_any(ty, &pe_block) || refs.iter().any(|r| pe_blocked.contains(r)))
+                {
+                    pe_blocked.insert(name.to_owned());
+                    changed = true;
+                }
                 if !eq_blocked.contains(name)
                     && (type_tree_any(ty, &eq_block) || refs.iter().any(|r| eq_blocked.contains(r)))
                 {
@@ -360,6 +367,7 @@ pub fn emit_rust_with_sources(
                 &mut emitter,
                 struct_def,
                 &fn_types,
+                &pe_blocked,
                 &eq_blocked,
                 &hash_blocked,
             );
@@ -373,6 +381,7 @@ pub fn emit_rust_with_sources(
                 &mut emitter,
                 enum_def,
                 &fn_types,
+                &pe_blocked,
                 &eq_blocked,
                 &hash_blocked,
             );
@@ -472,8 +481,12 @@ fn type_reaches_fn(ty: &crate::types::Type, fn_types: &std::collections::HashSet
     use crate::types::Type;
     match ty {
         Type::Fn { .. } => true,
+        // JoinHandle is never Clone, so a thread field blocks the whole
+        // derive group exactly like a closure field does.
+        Type::Thread(_) => true,
         Type::Vec(inner) => type_reaches_fn(inner, fn_types),
         Type::Rc(inner) | Type::RcMut(inner) => type_reaches_fn(inner, fn_types),
+        Type::Arc(inner) | Type::ArcMut(inner) => type_reaches_fn(inner, fn_types),
         Type::HashSet(inner) => type_reaches_fn(inner, fn_types),
         Type::HashMap(key, value) => {
             type_reaches_fn(key, fn_types) || type_reaches_fn(value, fn_types)
@@ -503,6 +516,9 @@ fn type_tree_any(
         Type::Vec(inner)
         | Type::Rc(inner)
         | Type::RcMut(inner)
+        | Type::Arc(inner)
+        | Type::ArcMut(inner)
+        | Type::Thread(inner)
         | Type::HashSet(inner)
         | Type::Range(inner) => type_tree_any(inner, predicate),
         Type::HashMap(key, value) => {
@@ -529,6 +545,9 @@ fn collect_user_type_refs(ty: &crate::types::Type, output: &mut Vec<String>) {
         Type::Vec(inner)
         | Type::Rc(inner)
         | Type::RcMut(inner)
+        | Type::Arc(inner)
+        | Type::ArcMut(inner)
+        | Type::Thread(inner)
         | Type::HashSet(inner)
         | Type::Range(inner) => collect_user_type_refs(inner, output),
         Type::HashMap(key, value) => {
@@ -548,25 +567,44 @@ fn collect_user_type_refs(ty: &crate::types::Type, output: &mut Vec<String>) {
 fn derive_blockers() -> (
     impl Fn(&crate::types::Type) -> bool,
     impl Fn(&crate::types::Type) -> bool,
+    impl Fn(&crate::types::Type) -> bool,
 ) {
     use crate::types::Type;
-    let eq_block = |ty: &Type| matches!(ty, Type::F32 | Type::F64);
+    // PartialEq is the base tier: Mutex and JoinHandle implement no
+    // equality at all, so containment blocks even the unconditional derive.
+    let pe_block = |ty: &Type| matches!(ty, Type::ArcMut(_) | Type::Thread(_));
+    let eq_block = |ty: &Type| {
+        matches!(
+            ty,
+            Type::F32 | Type::F64 | Type::ArcMut(_) | Type::Thread(_)
+        )
+    };
     let hash_block = |ty: &Type| {
         matches!(
             ty,
-            Type::F32 | Type::F64 | Type::HashMap(..) | Type::HashSet(_) | Type::RcMut(_)
+            Type::F32
+                | Type::F64
+                | Type::HashMap(..)
+                | Type::HashSet(_)
+                | Type::RcMut(_)
+                | Type::ArcMut(_)
+                | Type::Thread(_)
         )
     };
-    (eq_block, hash_block)
+    (pe_block, eq_block, hash_block)
 }
 
 fn derive_attribute(
     name: &str,
+    pe_blocked: &std::collections::HashSet<String>,
     eq_blocked: &std::collections::HashSet<String>,
     hash_blocked: &std::collections::HashSet<String>,
 ) -> String {
-    let mut derives = "Debug, Clone, PartialEq".to_owned();
-    if !eq_blocked.contains(name) {
+    let mut derives = "Debug, Clone".to_owned();
+    if !pe_blocked.contains(name) {
+        derives.push_str(", PartialEq");
+    }
+    if !pe_blocked.contains(name) && !eq_blocked.contains(name) {
         derives.push_str(", Eq");
     }
     if !hash_blocked.contains(name) {
@@ -579,6 +617,7 @@ fn emit_struct(
     emitter: &mut Emitter,
     struct_def: &crate::typed::CheckedStruct,
     fn_types: &std::collections::HashSet<String>,
+    pe_blocked: &std::collections::HashSet<String>,
     eq_blocked: &std::collections::HashSet<String>,
     hash_blocked: &std::collections::HashSet<String>,
 ) {
@@ -590,6 +629,7 @@ fn emit_struct(
     if !fn_types.contains(&struct_def.name) {
         emitter.writeln(&derive_attribute(
             &struct_def.name,
+            pe_blocked,
             eq_blocked,
             hash_blocked,
         ));
@@ -617,6 +657,7 @@ fn emit_enum(
     emitter: &mut Emitter,
     enum_def: &crate::typed::CheckedEnum,
     fn_types: &std::collections::HashSet<String>,
+    pe_blocked: &std::collections::HashSet<String>,
     eq_blocked: &std::collections::HashSet<String>,
     hash_blocked: &std::collections::HashSet<String>,
 ) {
@@ -626,7 +667,12 @@ fn emit_enum(
         emitter.writeln("#[allow(dead_code)]");
     }
     if !fn_types.contains(&enum_def.name) {
-        emitter.writeln(&derive_attribute(&enum_def.name, eq_blocked, hash_blocked));
+        emitter.writeln(&derive_attribute(
+            &enum_def.name,
+            pe_blocked,
+            eq_blocked,
+            hash_blocked,
+        ));
     }
     emitter.writeln(&format!(
         "pub(crate) enum {}{} {{",
@@ -2052,6 +2098,61 @@ impl Emitter {
                     self.emit_expr(callback);
                     self.write("; (__lust_f)(&*__lust_guard) }");
                 }
+            }
+            TypedExprKind::ArcNew(inner) => {
+                self.write("std::sync::Arc::new(");
+                self.emit_expr(inner);
+                self.write(")");
+            }
+            TypedExprKind::ArcMutNew(inner) => {
+                self.write("std::sync::Arc::new(std::sync::Mutex::new(");
+                self.emit_expr(inner);
+                self.write("))");
+            }
+            TypedExprKind::ArcMutSet { cell, value } => {
+                // Evaluate the replacement value before locking so the
+                // self-referential replace shape cannot deadlock.
+                self.write("{ let __lust_val = ");
+                self.emit_expr(value);
+                self.write("; *(");
+                self.emit_expr(cell);
+                self.write(").lock().expect(\"arc-set!: mutex poisoned\") = __lust_val; }");
+            }
+            TypedExprKind::ArcMutWith { cell, callback } => {
+                // The guard lives in the block scope for the whole callback
+                // duration; poisoning propagates as a panic here rather
+                // than reading potentially inconsistent state silently.
+                self.write("{ let mut __lust_guard = (");
+                self.emit_expr(cell);
+                self.write(").lock().expect(\"with-lock: mutex poisoned\"); let __lust_f = ");
+                self.emit_expr(callback);
+                self.write("; (__lust_f)(&mut *__lust_guard) }");
+            }
+            TypedExprKind::ThreadSpawn(closure) => {
+                // The return type is annotated explicitly because rustc
+                // pins an unannotated closure's return type before spawn's
+                // own inference can unify it — a body ending in panic would
+                // otherwise emit JoinHandle<!> and mismatch the resolved
+                // payload type. The annotation is also what makes the
+                // never-to-payload coercion a real coercion site.
+                let payload = match &expression.ty {
+                    crate::types::Type::Thread(inner) => inner.rust_name(),
+                    _ => "()".to_owned(),
+                };
+                self.write("std::thread::spawn({ let __lust_f = ");
+                self.emit_expr(closure);
+                self.write("; move || -> ");
+                self.write(&payload);
+                self.write(" { (__lust_f)() } })");
+            }
+            TypedExprKind::ThreadJoin(handle) => {
+                // join consumes the handle — emission passes the operand
+                // directly, so rustc's move enforcement is the ownership
+                // authority. Panic payloads extract string messages when
+                // the panic carried one.
+                self.write("match (");
+                self.emit_expr(handle);
+                self.write(").join() { Ok(__lust_v) => crate::Result::Ok(__lust_v), Err(__lust_e) => crate::Result::Err(if let Some(__lust_s) = __lust_e.downcast_ref::<&str>() { __lust_s.to_string() } else if let Some(__lust_s) = __lust_e.downcast_ref::<String>() { __lust_s.clone() } else { \"thread panicked\".to_string() }) }");
             }
             TypedExprKind::Clone(base) => {
                 if matches!(base.ty, Type::Ref { .. }) {

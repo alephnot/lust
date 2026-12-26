@@ -59,6 +59,19 @@ pub enum Type {
     /// Single-threaded; borrows are scoped through `with-ref`/`with-mut` and
     /// checked dynamically by `RefCell`.
     RcMut(Box<Type>),
+    /// Thread-safe shared immutable ownership (`std::sync::Arc<T>`): clone
+    /// is a refcount bump and contents are read-only. `Send` when the
+    /// contents are, enforced by rustc on the generated Rust.
+    Arc(Box<Type>),
+    /// Thread-safe interior-mutable shared ownership
+    /// (`std::sync::Arc<std::sync::Mutex<T>>`). Access is scoped through
+    /// `with-lock`, poisoning propagates as panics, and reentrant locking
+    /// on one thread deadlocks rather than panicking — unlike `rc-mut`.
+    ArcMut(Box<Type>),
+    /// A thread join handle (`std::thread::JoinHandle<T>`). Unique
+    /// ownership — never Clone — because joining consumes the handle and
+    /// a thread's result can be claimed exactly once.
+    Thread(Box<Type>),
     /// A hash map (`std::collections::HashMap<K, V>`). Keys must satisfy
     /// `Eq + Hash` in the emitted Rust — floats never can, and user types
     /// derive both only when their contents admit them.
@@ -155,6 +168,8 @@ impl Type {
             Type::Unit
             | Type::Vec(_)
             | Type::RcMut(_)
+            | Type::ArcMut(_)
+            | Type::Thread(_)
             | Type::HashMap(..)
             | Type::HashSet(_)
             | Type::Range(_)
@@ -224,6 +239,18 @@ impl Type {
             ),
             Type::RcMut(inner) => format!(
                 "std::rc::Rc<std::cell::RefCell<{}>>",
+                inner.rust_name_at_lifetime_depth(lifetime.clone(), depth)
+            ),
+            Type::Arc(inner) => format!(
+                "std::sync::Arc<{}>",
+                inner.rust_name_at_lifetime_depth(lifetime.clone(), depth)
+            ),
+            Type::ArcMut(inner) => format!(
+                "std::sync::Arc<std::sync::Mutex<{}>>",
+                inner.rust_name_at_lifetime_depth(lifetime.clone(), depth)
+            ),
+            Type::Thread(inner) => format!(
+                "std::thread::JoinHandle<{}>",
                 inner.rust_name_at_lifetime_depth(lifetime.clone(), depth)
             ),
             Type::HashMap(key, value) => format!(
@@ -316,9 +343,13 @@ impl Type {
     pub fn contains_borrow(&self) -> bool {
         match self {
             Type::Str | Type::Ref { .. } => true,
-            Type::Vec(inner) | Type::Range(inner) | Type::Rc(inner) | Type::RcMut(inner) => {
-                inner.contains_borrow()
-            }
+            Type::Vec(inner)
+            | Type::Range(inner)
+            | Type::Rc(inner)
+            | Type::RcMut(inner)
+            | Type::Arc(inner)
+            | Type::ArcMut(inner)
+            | Type::Thread(inner) => inner.contains_borrow(),
             Type::HashSet(inner) => inner.contains_borrow(),
             Type::HashMap(key, value) => key.contains_borrow() || value.contains_borrow(),
             Type::Generic { args, .. } => args.iter().any(Type::contains_borrow),
@@ -355,6 +386,9 @@ impl Type {
             Type::Vec(inner) => format!("(vec {})", inner.language_name()),
             Type::Rc(inner) => format!("(rc {})", inner.language_name()),
             Type::RcMut(inner) => format!("(rc-mut {})", inner.language_name()),
+            Type::Arc(inner) => format!("(arc {})", inner.language_name()),
+            Type::ArcMut(inner) => format!("(arc-mut {})", inner.language_name()),
+            Type::Thread(inner) => format!("(thread {})", inner.language_name()),
             Type::HashMap(key, value) => format!(
                 "(hashmap {} {})",
                 key.language_name(),
@@ -535,6 +569,149 @@ pub fn unify(left: &Type, right: &Type) -> Option<Type> {
                 ret: Box::new(unify(left_ret, right_ret)?),
             })
         }
+        // Composite containers join structurally through the strict inner
+        // rule: inference atoms (never, error, infer-int/float) resolve,
+        // but the value-level coercions above do not apply inside a
+        // container — Vec<String> is not a supertype of Vec<&str>, so
+        // widening there would miscompile.
+        (Type::Vec(left_inner), Type::Vec(right_inner)) => {
+            Some(Type::Vec(Box::new(unify_strict(left_inner, right_inner)?)))
+        }
+        (Type::Rc(left_inner), Type::Rc(right_inner)) => {
+            Some(Type::Rc(Box::new(unify_strict(left_inner, right_inner)?)))
+        }
+        (Type::RcMut(left_inner), Type::RcMut(right_inner)) => Some(Type::RcMut(Box::new(
+            unify_strict(left_inner, right_inner)?,
+        ))),
+        (Type::Arc(left_inner), Type::Arc(right_inner)) => {
+            Some(Type::Arc(Box::new(unify_strict(left_inner, right_inner)?)))
+        }
+        (Type::ArcMut(left_inner), Type::ArcMut(right_inner)) => Some(Type::ArcMut(Box::new(
+            unify_strict(left_inner, right_inner)?,
+        ))),
+        (Type::Thread(left_inner), Type::Thread(right_inner)) => Some(Type::Thread(Box::new(
+            unify_strict(left_inner, right_inner)?,
+        ))),
+        (Type::HashSet(left_inner), Type::HashSet(right_inner)) => Some(Type::HashSet(Box::new(
+            unify_strict(left_inner, right_inner)?,
+        ))),
+        (Type::Range(left_inner), Type::Range(right_inner)) => Some(Type::Range(Box::new(
+            unify_strict(left_inner, right_inner)?,
+        ))),
+        (Type::HashMap(left_key, left_value), Type::HashMap(right_key, right_value)) => {
+            Some(Type::HashMap(
+                Box::new(unify_strict(left_key, right_key)?),
+                Box::new(unify_strict(left_value, right_value)?),
+            ))
+        }
+        (
+            Type::Generic {
+                name: left_name,
+                args: left_args,
+            },
+            Type::Generic {
+                name: right_name,
+                args: right_args,
+            },
+        ) if left_name == right_name && left_args.len() == right_args.len() => {
+            let mut args = Vec::new();
+            for (left_arg, right_arg) in left_args.iter().zip(right_args) {
+                args.push(unify_strict(left_arg, right_arg)?);
+            }
+            Some(Type::Generic {
+                name: left_name.clone(),
+                args,
+            })
+        }
+        _ => None,
+    }
+}
+
+/// Strict structural join used inside composite containers: inference atoms
+/// (never, error, infer-int/float) resolve, but value-level coercions like
+/// str-to-string do not — container element types are invariant in Rust,
+/// so a coercion valid at the top level is unsound one level down.
+pub fn unify_strict(left: &Type, right: &Type) -> Option<Type> {
+    if left == right {
+        return Some(left.clone());
+    }
+    match (left, right) {
+        (Type::Error, other) | (other, Type::Error) => Some(other.clone()),
+        (Type::Never, other) | (other, Type::Never) => Some(other.clone()),
+        (Type::InferInt, other) if other.is_integer() => Some(other.clone()),
+        (other, Type::InferInt) if other.is_integer() => Some(other.clone()),
+        (Type::InferFloat, other) if other.is_float() => Some(other.clone()),
+        (other, Type::InferFloat) if other.is_float() => Some(other.clone()),
+        (Type::InferInt, Type::InferInt) => Some(Type::InferInt),
+        (Type::InferFloat, Type::InferFloat) => Some(Type::InferFloat),
+        (Type::Vec(left_inner), Type::Vec(right_inner)) => {
+            Some(Type::Vec(Box::new(unify_strict(left_inner, right_inner)?)))
+        }
+        (Type::Rc(left_inner), Type::Rc(right_inner)) => {
+            Some(Type::Rc(Box::new(unify_strict(left_inner, right_inner)?)))
+        }
+        (Type::RcMut(left_inner), Type::RcMut(right_inner)) => Some(Type::RcMut(Box::new(
+            unify_strict(left_inner, right_inner)?,
+        ))),
+        (Type::Arc(left_inner), Type::Arc(right_inner)) => {
+            Some(Type::Arc(Box::new(unify_strict(left_inner, right_inner)?)))
+        }
+        (Type::ArcMut(left_inner), Type::ArcMut(right_inner)) => Some(Type::ArcMut(Box::new(
+            unify_strict(left_inner, right_inner)?,
+        ))),
+        (Type::Thread(left_inner), Type::Thread(right_inner)) => Some(Type::Thread(Box::new(
+            unify_strict(left_inner, right_inner)?,
+        ))),
+        (Type::HashSet(left_inner), Type::HashSet(right_inner)) => Some(Type::HashSet(Box::new(
+            unify_strict(left_inner, right_inner)?,
+        ))),
+        (Type::Range(left_inner), Type::Range(right_inner)) => Some(Type::Range(Box::new(
+            unify_strict(left_inner, right_inner)?,
+        ))),
+        (Type::HashMap(left_key, left_value), Type::HashMap(right_key, right_value)) => {
+            Some(Type::HashMap(
+                Box::new(unify_strict(left_key, right_key)?),
+                Box::new(unify_strict(left_value, right_value)?),
+            ))
+        }
+        (
+            Type::Generic {
+                name: left_name,
+                args: left_args,
+            },
+            Type::Generic {
+                name: right_name,
+                args: right_args,
+            },
+        ) if left_name == right_name && left_args.len() == right_args.len() => {
+            let mut args = Vec::new();
+            for (left_arg, right_arg) in left_args.iter().zip(right_args) {
+                args.push(unify_strict(left_arg, right_arg)?);
+            }
+            Some(Type::Generic {
+                name: left_name.clone(),
+                args,
+            })
+        }
+        (
+            Type::Fn {
+                params: left_params,
+                ret: left_ret,
+            },
+            Type::Fn {
+                params: right_params,
+                ret: right_ret,
+            },
+        ) if left_params.len() == right_params.len() => {
+            let mut params = Vec::new();
+            for (left_param, right_param) in left_params.iter().zip(right_params) {
+                params.push(unify_strict(left_param, right_param)?);
+            }
+            Some(Type::Fn {
+                params,
+                ret: Box::new(unify_strict(left_ret, right_ret)?),
+            })
+        }
         _ => None,
     }
 }
@@ -607,7 +784,11 @@ pub fn parse_type_with_refs(expr: &Expr, refs: &mut Vec<TypeNameRef>) -> Result<
                     ret: Box::new(ret),
                 });
             }
-            if matches!(head, "vec" | "ref" | "mutref" | "rc" | "rc-mut" | "hashset") {
+            if matches!(
+                head,
+                "vec" | "ref" | "mutref" | "rc" | "rc-mut" | "hashset" | "arc" | "arc-mut"
+                    | "thread"
+            ) {
                 if items.len() != 2 {
                     return Err(invalid_type(expr));
                 }
@@ -616,6 +797,9 @@ pub fn parse_type_with_refs(expr: &Expr, refs: &mut Vec<TypeNameRef>) -> Result<
                     "vec" => Ok(Type::Vec(Box::new(inner))),
                     "rc" => Ok(Type::Rc(Box::new(inner))),
                     "rc-mut" => Ok(Type::RcMut(Box::new(inner))),
+                    "arc" => Ok(Type::Arc(Box::new(inner))),
+                    "arc-mut" => Ok(Type::ArcMut(Box::new(inner))),
+                    "thread" => Ok(Type::Thread(Box::new(inner))),
                     "hashset" => Ok(Type::HashSet(Box::new(inner))),
                     "ref" => Ok(Type::Ref {
                         mutable: false,
@@ -665,6 +849,9 @@ pub fn qualify_type_params(ty: &Type, type_params: &[String]) -> Type {
         Type::Vec(inner) => Type::Vec(Box::new(qualify_type_params(inner, type_params))),
         Type::Rc(inner) => Type::Rc(Box::new(qualify_type_params(inner, type_params))),
         Type::RcMut(inner) => Type::RcMut(Box::new(qualify_type_params(inner, type_params))),
+        Type::Arc(inner) => Type::Arc(Box::new(qualify_type_params(inner, type_params))),
+        Type::ArcMut(inner) => Type::ArcMut(Box::new(qualify_type_params(inner, type_params))),
+        Type::Thread(inner) => Type::Thread(Box::new(qualify_type_params(inner, type_params))),
         Type::HashMap(key, value) => Type::HashMap(
             Box::new(qualify_type_params(key, type_params)),
             Box::new(qualify_type_params(value, type_params)),
@@ -701,6 +888,9 @@ pub fn substitute_type(ty: &Type, substitutions: &HashMap<String, Type>) -> Type
         Type::Vec(inner) => Type::Vec(Box::new(substitute_type(inner, substitutions))),
         Type::Rc(inner) => Type::Rc(Box::new(substitute_type(inner, substitutions))),
         Type::RcMut(inner) => Type::RcMut(Box::new(substitute_type(inner, substitutions))),
+        Type::Arc(inner) => Type::Arc(Box::new(substitute_type(inner, substitutions))),
+        Type::ArcMut(inner) => Type::ArcMut(Box::new(substitute_type(inner, substitutions))),
+        Type::Thread(inner) => Type::Thread(Box::new(substitute_type(inner, substitutions))),
         Type::HashMap(key, value) => Type::HashMap(
             Box::new(substitute_type(key, substitutions)),
             Box::new(substitute_type(value, substitutions)),
@@ -738,6 +928,9 @@ pub fn type_param_names(ty: &Type, output: &mut Vec<String>) {
         Type::Vec(inner) => type_param_names(inner, output),
         Type::Rc(inner) => type_param_names(inner, output),
         Type::RcMut(inner) => type_param_names(inner, output),
+        Type::Arc(inner) => type_param_names(inner, output),
+        Type::ArcMut(inner) => type_param_names(inner, output),
+        Type::Thread(inner) => type_param_names(inner, output),
         Type::HashMap(key, value) => {
             type_param_names(key, output);
             type_param_names(value, output);

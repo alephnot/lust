@@ -673,6 +673,23 @@ fn inspect_expr(
             inspect_expr(vector, owner, file, scopes, inspection);
             inspect_expr(comparator, owner, file, scopes, inspection);
         }
+        TypedExprKind::ArcNew(inner) | TypedExprKind::ArcMutNew(inner) => {
+            inspect_expr(inner, owner, file, scopes, inspection);
+        }
+        TypedExprKind::ArcMutSet { cell, value } => {
+            inspect_expr(cell, owner, file, scopes, inspection);
+            inspect_expr(value, owner, file, scopes, inspection);
+        }
+        TypedExprKind::ArcMutWith { cell, callback } => {
+            inspect_expr(cell, owner, file, scopes, inspection);
+            inspect_expr(callback, owner, file, scopes, inspection);
+        }
+        TypedExprKind::ThreadSpawn(closure) => {
+            inspect_expr(closure, owner, file, scopes, inspection);
+        }
+        TypedExprKind::ThreadJoin(handle) => {
+            inspect_expr(handle, owner, file, scopes, inspection);
+        }
         TypedExprKind::Range { lo, hi } => {
             inspect_expr(lo, owner, file, scopes, inspection);
             inspect_expr(hi, owner, file, scopes, inspection);

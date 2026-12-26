@@ -16,7 +16,7 @@ Grounded path from **`v0.1.0`** to a production-ready **`v1.0.0`**.
 
 - [ ] Explicit lifetimes / scoped borrow syntax (unblock reference-typed struct/enum fields, `LST2017`)
 - [x] Single-threaded mutable shared ownership (`(rc-mut T)` / `Rc<RefCell<T>>` with `with-ref`, `with-mut`, `rc-set!`)
-- [ ] Thread-safe shared ownership (`Arc` / `Mutex` alongside threads)
+- [x] Thread-safe shared ownership and threads (`(arc T)` / `(arc-mut T)` / `(thread T)` with `thread-spawn`, `thread-join`, `with-lock`, `arc-set!`)
 - [x] Stored function-typed parameters (`defn` params entering storage via automatic boxing)
 - [x] Trait default methods in `deftrait` (inherited or overridden by `impl`)
 - [ ] Trait associated types
@@ -24,7 +24,7 @@ Grounded path from **`v0.1.0`** to a production-ready **`v1.0.0`**.
 - [x] `HashMap`/`HashSet` with `Hash` capability, derivation lattice, and ownership-shaped iteration
 - [x] Vector sorting: `cmp`/`sort!`/`sort-by!` with the prelude `Ordering` enum and honest float semantics
 - [x] env/time/path primitives: `env-var`, `unix-time-ms`/`mono-time-ms`/`sleep-ms`, textual `std::path` decomposition, `create-dir-all`/`remove-file`
-- [ ] Expanded stdlib: threads, buffered streaming I/O
+- [ ] Expanded stdlib: buffered streaming I/O
 
 ## `v0.4.x` — Macro Hygiene & Diagnostics
 
