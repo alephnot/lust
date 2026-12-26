@@ -5020,3 +5020,75 @@ fn harness_example_tests_lust_programs_meta_circularly() {
         "mismatched output must fail with detail: {stdout}"
     );
 }
+
+#[test]
+fn zip_and_enumerate_move_elements_into_pairs() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("zip.lust");
+    write(
+        &source,
+        r#"(defn main () unit
+  (for ((pair (Pair usize string)) (enumerate (vector string (string "a") (string "b"))))
+    (println (fmt "{}:{}" (field pair first) (field pair second))))
+  (for ((pair (Pair string i64)) (zip (vector string (string "x") (string "y")) (vector i64 1 2 3)))
+    (println (fmt "{}={}" (field pair first) (field pair second)))))
+"#,
+    );
+    let output = run_lust(&["run", source.to_str().unwrap(), "--json"], temp.path());
+    let json = json_stdout(&output);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    // enumerate counts Rust-style; zip truncates at the shorter input —
+    // the third element never pairs
+    assert_eq!(json["stdout"], "0:a\n1:b\nx=1\ny=2\n");
+}
+
+#[test]
+fn zip_enumerate_reject_references_with_cost_visible_guidance() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("zipref.lust");
+    write(
+        &source,
+        r#"(defn main () unit
+  (let ((v (vec i64) (vector i64 1 2)))
+    (println (len (enumerate (ref v))))))
+"#,
+    );
+    let output = run_lust(&["check", source.to_str().unwrap(), "--json"], temp.path());
+    let json = json_stdout(&output);
+    let diagnostics = json["diagnostics"].as_array().unwrap();
+    assert!(
+        diagnostics.iter().any(|d| {
+            d["message"]
+                .as_str()
+                .unwrap_or("")
+                .contains("consumes owned vectors")
+        }),
+        "references must be rejected with ownership guidance: {}",
+        serde_json::to_string_pretty(&json["diagnostics"]).unwrap()
+    );
+}
+
+#[test]
+fn zip_of_empty_is_empty() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("zipempty.lust");
+    write(
+        &source,
+        r#"(defn main () unit
+  (println (len (zip (vector i64) (vector string))))
+  (println (len (enumerate (vector bool)))))
+"#,
+    );
+    let output = run_lust(&["run", source.to_str().unwrap(), "--json"], temp.path());
+    let json = json_stdout(&output);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(json["stdout"], "0\n0\n");
+}

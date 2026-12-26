@@ -91,7 +91,7 @@ fn bounds_satisfy(bounds: &[String], capability: &str) -> bool {
 /// Types the compiler injects before user code: one canonical definition
 /// visible bare in every module, so fallible builtins have a shared type to
 /// return and values cross module boundaries without conversion.
-pub const PRELUDE_TYPE_NAMES: &[&str] = &["Result", "ProcessOutput"];
+pub const PRELUDE_TYPE_NAMES: &[&str] = &["Result", "ProcessOutput", "Pair"];
 
 /// The shared prelude `(Result ok err)` type as instantiated by fallible
 /// builtins. Bare-keyed: one canonical identity in every module.
@@ -344,6 +344,10 @@ impl Checker {
   (status i64)
   (stdout string)
   (stderr string))
+
+(defstruct (Pair A B)
+  (first A)
+  (second B))
 "#;
         let source = crate::source::SourceFile::new("<prelude>", prelude);
         let parsed = crate::parser::parse_source(&source);
@@ -2609,10 +2613,9 @@ impl Checker {
             "println" => self.check_print(expression, args, env, true),
             "lines" | "split" | "split-whitespace" | "join" | "trim" | "replace" | "contains"
             | "slice" | "char-len" | "starts-with" | "ends-with" | "uppercase" | "lowercase"
-            | "read-file" | "run-program" | "write-file" | "file-exists?" | "args" | "exit"
-            | "parse-int" | "int-parses?" | "chars" | "digit?" | "alphabetic?" | "whitespace?" => {
-                self.check_builtin(expression, head, args, env)
-            }
+            | "read-file" | "run-program" | "zip" | "enumerate" | "write-file" | "file-exists?"
+            | "args" | "exit" | "parse-int" | "int-parses?" | "chars" | "digit?"
+            | "alphabetic?" | "whitespace?" => self.check_builtin(expression, head, args, env),
             "assert" => self.check_assert(expression, args, env),
             "panic" => self.check_panic(expression, args, env),
             "sqrt" => self.check_sqrt(expression, args, env, expected),
@@ -5773,6 +5776,8 @@ impl Checker {
             "lowercase" => (Lowercase, 1),
             "read-file" => (ReadFile, 1),
             "run-program" => (RunProgram, 2),
+            "zip" => (Zip, 2),
+            "enumerate" => (Enumerate, 1),
             "write-file" => (WriteFile, 2),
             "file-exists?" => (FileExists, 1),
             "parse-int" => (ParseInt, 1),
@@ -5816,6 +5821,7 @@ impl Checker {
             // slice's trailing operands are integer indices, not text
             crate::typed::BuiltinOp::Slice => &[0],
             crate::typed::BuiltinOp::RunProgram => &[0],
+            crate::typed::BuiltinOp::Zip | crate::typed::BuiltinOp::Enumerate => &[],
             _ => &(0..arity).collect::<Vec<_>>(),
         };
         for &position in string_positions {
@@ -5864,6 +5870,35 @@ impl Checker {
                     )
                     .actual(args_ty.to_string()),
                 );
+            }
+        }
+        // zip/enumerate consume their operands: elements move out into the
+        // result pairs without cloning, which is the entire reason they
+        // exist. References are rejected — borrowing iteration is what
+        // for-over-reference already does.
+        if matches!(
+            op,
+            crate::typed::BuiltinOp::Zip | crate::typed::BuiltinOp::Enumerate
+        ) {
+            let operand_count = if matches!(op, crate::typed::BuiltinOp::Zip) {
+                2
+            } else {
+                1
+            };
+            for position in 0..operand_count {
+                let operand_ty = checked[position].ty.clone();
+                let is_owned_vec = matches!(&operand_ty, Type::Vec(_));
+                if !is_owned_vec && !matches!(operand_ty, Type::Error) {
+                    self.diagnostics.push(
+                        Diagnostic::error(
+                            "LST3004",
+                            format!("{} consumes owned vectors", form),
+                            Some(args[position].span),
+                        )
+                        .actual(operand_ty.to_string())
+                        .help("clone the vector explicitly if you need it afterwards — the cost stays visible"),
+                    );
+                }
             }
         }
         // slice indices follow the vector-indexing rule exactly: any
@@ -5922,6 +5957,30 @@ impl Checker {
             // than panicking; scripts recover the old ergonomics through
             // unwrap/expect, real programs handle or propagate with try.
             ReadFile => result_type(Type::String, Type::String),
+            crate::typed::BuiltinOp::Zip => {
+                let element_types: Vec<Type> = checked
+                    .iter()
+                    .take(2)
+                    .map(|operand| match &operand.ty {
+                        Type::Vec(inner) => (**inner).clone(),
+                        _ => Type::Error,
+                    })
+                    .collect();
+                Type::Vec(Box::new(Type::Generic {
+                    name: "Pair".to_owned(),
+                    args: element_types,
+                }))
+            }
+            crate::typed::BuiltinOp::Enumerate => {
+                let element = match &checked[0].ty {
+                    Type::Vec(inner) => (**inner).clone(),
+                    _ => Type::Error,
+                };
+                Type::Vec(Box::new(Type::Generic {
+                    name: "Pair".to_owned(),
+                    args: vec![Type::Usize, element],
+                }))
+            }
             crate::typed::BuiltinOp::RunProgram => {
                 result_type(Type::Struct("ProcessOutput".to_owned()), Type::String)
             }

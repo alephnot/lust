@@ -258,9 +258,11 @@
         (Err (fmt "arity mismatch: expected {} arguments, received {}" (len params) (len args)))
         (let ((mut local-env (rc PEnv) captured))
           (do
-            (for ((i usize) (range 0 (len args)))
-              (set! local-env
-                (rc (Node (clone (at-ref params i)) (clone (at-ref args i)) (clone local-env)))))
+            ;; zip consumes both vectors, so parameters and arguments move
+            ;; into the chain nodes — the clone-through-ref gymnastics this
+            ;; loop used before zip existed are gone entirely
+            (for ((pair (Pair string Value)) (zip params args))
+              (set! local-env (rc (Node (field pair first) (field pair second) (clone local-env)))))
             (eval-sx (ref body) (ref local-env) globals)))))
     (_ (Err (string "value is not callable")))))
 

@@ -300,6 +300,13 @@ pub enum BuiltinOp {
     Uppercase,
     /// `(lowercase s)`.
     Lowercase,
+    /// `(zip a b)` — consume two vectors into one vector of prelude
+    /// pairs, truncating at the shorter input exactly like Rust's zip.
+    /// Consuming is the point: elements move, never clone.
+    Zip,
+    /// `(enumerate v)` — consume a vector into pairs of usize index and
+    /// element, Rust-enumerate ordering (index first).
+    Enumerate,
     /// `(run-program program args)` — spawn a process, capturing output:
     /// `(Result ProcessOutput string)`, where Ok carries exit status and
     /// both streams regardless of the exit code (a nonzero exit is a

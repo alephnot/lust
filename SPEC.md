@@ -354,6 +354,14 @@ Binary operators — comparison and arithmetic alike — inspect and never consu
 
 A mutable reference coerces into shared-reference expectations: rustc reborrows `&mut` as `&` automatically and the source stays usable — passing a mutref to a `(ref T)` parameter is free and total. The reverse never holds.
 
+### Pairwise iteration: zip and enumerate
+
+`(zip a b)` and `(enumerate v)` consume owned vectors into vectors of the third prelude type, `(Pair A B)` with `first`/`second` fields. zip truncates at the shorter input exactly like Rust; enumerate pairs usize indices with elements in Rust ordering (index first).
+
+Consumption is the point, not a limitation: elements *move* into the pairs, never clone — which is what makes these the answer to the clone-through-ref gymnastics that parallel index iteration forced. `for` over the resulting vector consumes it in turn, so the whole pipeline is move-only. References are rejected with guidance to clone explicitly when the original is still needed — the cost stays visible in the source, as always. Both operations are eager (a fresh vector is allocated); lazy iterator machinery does not exist in the language, and the allocation is the honest price of the ownership simplicity.
+
+`examples/interp.lust` uses zip to bind closure parameters to arguments — the loop that previously cloned through references at every element now moves — and `examples/harness.lust` uses enumerate to skip fixed argument positions while consuming argv.
+
 ### Process execution
 
 `(run-program program args)` spawns a process with stdout/stderr captured, mirroring `std::process::Command::output` exactly. The result is `(Result ProcessOutput string)` where `ProcessOutput` is the second compiler-injected prelude type:

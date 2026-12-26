@@ -52,10 +52,13 @@
         (exit 1))
       (let ((lust string (clone (at-ref argv 1))) (mut failures i64 0))
         (do
-          (for ((i usize) (range 2 (len argv)))
-            (let ((path string (clone (at-ref argv i))))
-              (when (not (report (ref path) (run-test (ref lust) (ref path))))
-                (set! failures (+ failures 1)))))
+          ;; enumerate consumes argv — elements move, no clones — and the
+          ;; compiler-argument positions are skipped by index
+          (for ((pair (Pair usize string)) (enumerate argv))
+            (when (>= (field pair first) 2)
+              (let ((path string (field pair second)))
+                (when (not (report (ref path) (run-test (ref lust) (ref path))))
+                  (set! failures (+ failures 1))))))
           (if (> failures 0)
             (do
               (println (fmt "{} test(s) failed" failures))

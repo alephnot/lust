@@ -253,7 +253,7 @@ fn emit_struct(
 ) {
     // Injected prelude types exist whether or not a program uses them;
     // compiler infrastructure must not surface as dead-code warnings.
-    if struct_def.name == "ProcessOutput" {
+    if matches!(struct_def.name.as_str(), "ProcessOutput" | "Pair") {
         emitter.writeln("#[allow(dead_code)]");
     }
     if !fn_types.contains(&struct_def.name) {
@@ -725,6 +725,21 @@ impl Emitter {
                 self.write("(");
                 self.emit_expr(&args[0]);
                 self.write(").to_lowercase()");
+            }
+            Zip | Enumerate => {
+                // Rust's own adapters do everything: into_iter consumes,
+                // zip truncates at the shorter input, enumerate counts.
+                // The Pair construction lets rustc infer both type
+                // parameters from the elements — no ascription needed.
+                self.write("(");
+                self.emit_expr(&args[0]);
+                if op == Zip {
+                    self.write(").into_iter().zip((");
+                    self.emit_expr(&args[1]);
+                    self.write(").into_iter()).map(|(first, second)| crate::Pair { first, second }).collect::<Vec<_>>()");
+                } else {
+                    self.write(").into_iter().enumerate().map(|(first, second)| crate::Pair { first, second }).collect::<Vec<_>>()");
+                }
             }
             RunProgram => {
                 // std::process::Command::output semantics exactly: a
