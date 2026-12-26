@@ -2629,6 +2629,161 @@ fn user_traits_cross_module_dispatch() {
 }
 
 #[test]
+fn explicit_lifetimes_unblock_borrowed_structs_enums_and_validate_scopes() {
+    let temp = tempfile::tempdir().unwrap();
+    let views_mod = temp.path().join("views.lust");
+    let main = temp.path().join("main.lust");
+    write(
+        &views_mod,
+        r#"(defstruct pub (View 'a)
+  (text (str 'a))
+  (count (ref 'a i64)))
+
+(defn pub make-view ('a) ((s (str 'a)) (n (ref 'a i64))) (View 'a)
+  (make (View 'a) (text s) (count n)))
+"#,
+    );
+    write(
+        &main,
+        r#"(mod views)
+
+(defstruct (PairView 'a 'b)
+  (left (str 'a))
+  (right (str 'b)))
+
+(defstruct (Slice 'a T)
+  (item (ref 'a T))
+  (tag (str 'a)))
+
+(defstruct (MutSlot 'a)
+  (slot (mutref 'a i64)))
+
+(defenum (Borrowed 'a)
+  (Text (str 'a))
+  (Num (ref 'a i64))
+  (Empty))
+
+(defn pick ('a) ((a (str 'a)) (b (str 'a)) (left bool)) (str 'a)
+  (if left a b))
+
+(defn first-only ('a 'b) ((p (PairView 'a 'b))) (str 'a)
+  (field p left))
+
+(defn read-borrowed ('a) ((b (Borrowed 'a))) i64
+  (match b
+    ((Text s) (as (len s) i64))
+    ((Num n) (deref n))
+    ((Empty) 0)))
+
+(defn bump-slot ('a) ((m (MutSlot 'a))) unit
+  (set! (deref (field m slot)) (+ (deref (field m slot)) 10)))
+
+(defn main () unit
+  (let ((n i64 32)
+        (owned string (string "hello"))
+        (ch char 'a'))
+    (println ch)
+    (let ((v (views/View '_) (views/make-view (ref owned) (ref n))))
+      (println (field v text))
+      (println (+ (deref (field v count)) 10)))
+    (let ((sl (Slice '_ i64) (make (Slice '_ i64) (item (ref n)) (tag (ref owned)))))
+      (println (deref (field sl item)))
+      (println (field sl tag)))
+    (let ((b (Borrowed '_) (make (Borrowed '_) (Text (ref owned)))))
+      (println (read-borrowed b)))
+    (let ((p (PairView '_ 'static) (make (PairView '_ 'static) (left (ref owned)) (right "const"))))
+      (println (first-only (clone p)))
+      (println (field p right)))
+    (let ((mut mval i64 5))
+      (let ((ms (MutSlot '_) (make (MutSlot '_) (slot (mutref mval)))))
+        (bump-slot ms))
+      (println mval))
+    (println (pick (ref owned) "fallback" true))))
+"#,
+    );
+    let output = run_lust(&["run", main.to_str().unwrap(), "--json"], temp.path());
+    let json = json_stdout(&output);
+    assert!(output.status.success(), "{json}");
+    assert_eq!(
+        json["stdout"],
+        "a\nhello\n42\n32\nhello\n5\nhello\nconst\n15\nhello\n"
+    );
+
+    // MutSlot holds &'a mut i64, which is not Clone, so derives must drop.
+    let emitted = run_lust(&["emit", main.to_str().unwrap()], temp.path());
+    let code = String::from_utf8_lossy(&emitted.stdout);
+    let pos = code.find("pub(crate) struct MutSlot").unwrap();
+    assert!(!code[..pos].trim_end().ends_with(']'), "{code}");
+
+    // Dangling borrowed struct return is caught by rustc E0515.
+    let dangling = temp.path().join("dangling.lust");
+    write(
+        &dangling,
+        r#"(defstruct (View 'a) (text (str 'a)))
+(defn bad ('a) () (View 'a)
+  (let ((local string (string "temp")))
+    (make (View 'a) (text (ref local)))))
+(defn main () unit pass)
+"#,
+    );
+    let output = run_lust(
+        &["check", dangling.to_str().unwrap(), "--json"],
+        temp.path(),
+    );
+    assert!(!output.status.success());
+    let json = json_stdout(&output);
+    assert!(
+        json["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["backendCode"] == "E0515"),
+        "{json}"
+    );
+
+    // Frontend validation for unannotated refs, undeclared/unused/ordered/
+    // invalid/duplicate lifetimes, and missing lifetime args on use.
+    let bad = temp.path().join("bad_lt.lust");
+    write(
+        &bad,
+        r#"(defstruct Unannotated (r (ref i64)))
+(defstruct (Undeclared 'a) (r (ref 'b i64)))
+(defstruct (Unused 'a) (x i64))
+(defstruct (WrongOrder T 'a) (r (ref 'a T)))
+(defstruct (BadName 'static) (x i64))
+(defstruct (Dup 'a 'a) (r (ref 'a i64)))
+(defstruct (NeedsLt 'a) (s (str 'a)))
+(defn use-bare ((v NeedsLt)) unit pass)
+(defn main () unit
+  (let ((c char 'ab')) pass))
+"#,
+    );
+    let output = run_lust(&["check", bad.to_str().unwrap(), "--json"], temp.path());
+    assert!(!output.status.success());
+    let json = json_stdout(&output);
+    let diags = json["diagnostics"].as_array().unwrap();
+    let has = |code: &str, needle: &str| {
+        diags
+            .iter()
+            .any(|d| d["code"] == code && d["message"].as_str().unwrap_or("").contains(needle))
+    };
+    assert!(has("LST2017", "unannotated references"), "{diags:?}");
+    assert!(has("LST2046", "undeclared lifetime"), "{diags:?}");
+    assert!(
+        has("LST2023", "lifetime parameter ''a' is not used"),
+        "{diags:?}"
+    );
+    assert!(has("LST2046", "must precede type parameters"), "{diags:?}");
+    assert!(
+        has("LST2046", "invalid lifetime parameter name"),
+        "{diags:?}"
+    );
+    assert!(has("LST2020", "duplicate lifetime parameter"), "{diags:?}");
+    assert!(has("LST2046", "requires 1 lifetime argument"), "{diags:?}");
+    assert!(has("LST1009", "invalid character literal"), "{diags:?}");
+}
+
+#[test]
 fn user_traits_associated_types_project_disambiguate_and_diagnose() {
     let temp = tempfile::tempdir().unwrap();
     let traits_mod = temp.path().join("containers.lust");

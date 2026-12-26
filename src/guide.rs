@@ -50,6 +50,7 @@ pub fn guide_json() -> Value {
         },
         "types": {
             "primitives": ["unit", "bool", "char", "i8", "i16", "i32", "i64", "i128", "isize", "u8", "u16", "u32", "u64", "u128", "usize", "f32", "f64", "never"],
+            "lifetimes": "explicit lifetime parameters ('a, 'src; 'static and '_ are built in) may precede type parameters on defstruct/defenum/defn: (defstruct (View 'a) (text (str 'a)) (count (ref 'a i64))), (defstruct (Slice 'a T) (item (ref 'a T))), (defn pick ('a) ((a (str 'a)) (b (str 'a))) (str 'a) ...). Annotate borrows as (str 'a)/(ref 'a T)/(mutref 'a T) and apply types as (View 'a)/(View '_)/(View 'static)/(Slice 'a i64). Unannotated reference fields stay rejected with LST2017; undeclared/missing lifetimes report LST2046; rustc enforces outlives and E0515 escaping borrows. Unannotated str/ref/mutref keep erased implicit lifetimes. Char literals ('a') and lifetime tokens ('a) coexist lexically",
             "stringTypes": {
                 "str": "borrowed string slice; literals are static, lifetimes are implicit in v0 and enforced by rustc",
                 "string": "owned Rust String",
@@ -190,7 +191,7 @@ pub fn guide_json() -> Value {
         "ownership": {
             "model": "Rust ownership, moves, borrowing, lifetimes, and drops are enforced by rustc on generated Rust",
             "visibleCosts": "clone is explicit; vector at requires copy data; use (clone (at-ref xs i)) for intentional copies",
-            "currentLimitation": "Lust does not yet implement ownership inference or explicit lifetime annotations; named structs/enums cannot directly declare reference fields in v0, named-type str fields are static-only, and direct infinitely sized type recursion is rejected"
+            "currentLimitation": "Lust does not yet implement ownership inference; unannotated reference fields in named structs/enums are rejected with LST2017 (add an explicit lifetime parameter such as (defstruct (View 'a) (r (ref 'a T)))), unannotated str fields are static-only, and direct infinitely sized type recursion is rejected"
         },
         "patching": {
             "document": {

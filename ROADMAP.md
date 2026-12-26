@@ -14,7 +14,7 @@ Grounded path from **`v0.1.0`** to a production-ready **`v1.0.0`**.
 
 ## `v0.3.x` — Language Expressiveness & Ownership
 
-- [ ] Explicit lifetimes / scoped borrow syntax (unblock reference-typed struct/enum fields, `LST2017`)
+- [x] Explicit lifetimes / scoped borrow syntax (`'a` / `'static` / `'_` on `defstruct`/`defenum`/`defn`, `(str 'a)` / `(ref 'a T)` / `(mutref 'a T)`, `(View 'a)` applications, unblocking `LST2017`)
 - [x] Single-threaded mutable shared ownership (`(rc-mut T)` / `Rc<RefCell<T>>` with `with-ref`, `with-mut`, `rc-set!`)
 - [x] Thread-safe shared ownership and threads (`(arc T)` / `(arc-mut T)` / `(thread T)` with `thread-spawn`, `thread-join`, `with-lock`, `arc-set!`)
 - [x] Stored function-typed parameters (`defn` params entering storage via automatic boxing)

@@ -159,6 +159,22 @@ fn canonicalize_type(ty: &Type, root: &str, module: &str) -> Type {
                 .map(|argument| canonicalize_type(argument, root, module))
                 .collect(),
         },
+        Type::Lifetime { lifetime, inner } => Type::Lifetime {
+            lifetime: lifetime.clone(),
+            inner: Box::new(canonicalize_type(inner, root, module)),
+        },
+        Type::LifetimeApp {
+            name,
+            lifetimes,
+            args,
+        } => Type::LifetimeApp {
+            name: canonical_name(name),
+            lifetimes: lifetimes.clone(),
+            args: args
+                .iter()
+                .map(|argument| canonicalize_type(argument, root, module))
+                .collect(),
+        },
         Type::Assoc {
             base,
             trait_key,
@@ -185,6 +201,7 @@ struct FunctionSig {
     name_span: Span,
     module: String,
     public: bool,
+    lifetimes: Vec<String>,
     type_params: Vec<CheckedTypeParam>,
     params: Vec<CheckedParam>,
     return_type: Type,
@@ -812,6 +829,10 @@ impl Checker {
     /// references are always Clone/Copy regardless of their target.
     fn capability_satisfied(&self, ty: &Type, capability: &str) -> bool {
         match ty {
+            Type::Lifetime { inner, .. } => self.capability_satisfied(inner, capability),
+            Type::LifetimeApp { args, .. } => args
+                .iter()
+                .all(|argument| self.capability_satisfied(argument, capability)),
             Type::Param(name) => self
                 .current_type_bounds
                 .get(name)
@@ -947,9 +968,9 @@ impl Checker {
         &mut self,
         expression: &Expr,
         kind: &str,
-    ) -> Option<(String, Span, Vec<CheckedTypeParam>)> {
+    ) -> Option<(String, Span, Vec<String>, Vec<CheckedTypeParam>)> {
         if let Some(name) = expression.as_symbol() {
-            return Some((name.to_owned(), expression.span, Vec::new()));
+            return Some((name.to_owned(), expression.span, Vec::new(), Vec::new()));
         }
         let items = expression.as_list()?;
         if items.is_empty() {
@@ -972,7 +993,7 @@ impl Checker {
             self.diagnostics.push(
                 Diagnostic::error(
                     "LST2003",
-                    "parenthesized generic type-name form requires at least one type parameter",
+                    "parenthesized generic type-name form requires at least one lifetime or type parameter",
                     Some(expression.span),
                 )
                 .help("write the bare type name for a non-generic definition"),
@@ -980,8 +1001,47 @@ impl Checker {
             return None;
         }
         let mut seen = HashSet::new();
+        let mut seen_lifetimes = HashSet::new();
+        let mut lifetimes = Vec::new();
         let mut type_params = Vec::new();
         for parameter in &items[1..] {
+            if let Some(lt) = parameter
+                .as_symbol()
+                .filter(|s| crate::types::is_lifetime_token(s))
+            {
+                if !type_params.is_empty() {
+                    self.diagnostics.push(
+                        Diagnostic::error(
+                            "LST2046",
+                            format!("lifetime parameter '{}' must precede type parameters", lt),
+                            Some(parameter.span),
+                        )
+                        .help("write (Name 'a T) instead of (Name T 'a)"),
+                    );
+                    continue;
+                }
+                if !crate::types::is_decl_lifetime_name(lt) {
+                    self.diagnostics.push(
+                        Diagnostic::error(
+                            "LST2046",
+                            format!("invalid lifetime parameter name '{}'", lt),
+                            Some(parameter.span),
+                        )
+                        .help("use names like 'a, 'b, or 'src ('static and '_ cannot be declared)"),
+                    );
+                    continue;
+                }
+                if !seen_lifetimes.insert(lt.to_owned()) {
+                    self.diagnostics.push(Diagnostic::error(
+                        "LST2020",
+                        format!("duplicate lifetime parameter '{}'", lt),
+                        Some(parameter.span),
+                    ));
+                    continue;
+                }
+                lifetimes.push(lt.to_owned());
+                continue;
+            }
             if parameter.as_list().is_some() {
                 self.diagnostics.push(
                     Diagnostic::error(
@@ -1008,13 +1068,146 @@ impl Checker {
                 bounds: Vec::new(),
             });
         }
-        Some((name, items[0].span, type_params))
+        Some((name, items[0].span, lifetimes, type_params))
     }
 
-    fn parse_function_type_params(&mut self, expression: &Expr) -> Vec<CheckedTypeParam> {
+    fn validate_data_field_lifetimes(
+        &mut self,
+        ty: &Type,
+        declared: &[String],
+        span: Span,
+        kind: &str,
+    ) {
+        fn walk(
+            checker: &mut Checker,
+            ty: &Type,
+            declared: &[String],
+            in_explicit_lifetime: bool,
+            span: Span,
+            kind: &str,
+        ) {
+            match ty {
+                Type::Lifetime { lifetime, inner } => {
+                    if lifetime != "'static" && !declared.iter().any(|d| d == lifetime) {
+                        checker.diagnostics.push(
+                            Diagnostic::error(
+                                "LST2046",
+                                format!("undeclared lifetime '{}' in {} field", lifetime, kind),
+                                Some(span),
+                            )
+                            .help(format!(
+                                "declare it on the type header, e.g. (Name {})",
+                                lifetime
+                            )),
+                        );
+                    }
+                    walk(checker, inner, declared, true, span, kind);
+                }
+                Type::LifetimeApp {
+                    lifetimes, args, ..
+                } => {
+                    for lifetime in lifetimes {
+                        if lifetime != "'static" && !declared.iter().any(|d| d == lifetime) {
+                            checker.diagnostics.push(
+                                Diagnostic::error(
+                                    "LST2046",
+                                    format!("undeclared lifetime '{}' in {} field", lifetime, kind),
+                                    Some(span),
+                                )
+                                .help(format!(
+                                    "declare it on the type header, e.g. (Name {})",
+                                    lifetime
+                                )),
+                            );
+                        }
+                    }
+                    for arg in args {
+                        walk(checker, arg, declared, false, span, kind);
+                    }
+                }
+                Type::Ref { inner, .. } => {
+                    if !in_explicit_lifetime {
+                        checker.diagnostics.push(
+                            Diagnostic::error(
+                                "LST2017",
+                                format!("{} fields cannot store unannotated references", kind),
+                                Some(span),
+                            )
+                            .help("declare a lifetime parameter on the type and annotate the reference, e.g. (defstruct (View 'a) (value (ref 'a i64)))"),
+                        );
+                    }
+                    walk(checker, inner, declared, false, span, kind);
+                }
+                Type::Vec(inner)
+                | Type::Rc(inner)
+                | Type::RcMut(inner)
+                | Type::Arc(inner)
+                | Type::ArcMut(inner)
+                | Type::Thread(inner)
+                | Type::HashSet(inner)
+                | Type::Range(inner) => walk(checker, inner, declared, false, span, kind),
+                Type::HashMap(k, v) => {
+                    walk(checker, k, declared, false, span, kind);
+                    walk(checker, v, declared, false, span, kind);
+                }
+                Type::Generic { args, .. } => {
+                    for arg in args {
+                        walk(checker, arg, declared, false, span, kind);
+                    }
+                }
+                Type::Assoc { base, .. } => walk(checker, base, declared, false, span, kind),
+                _ => {}
+            }
+        }
+        walk(self, ty, declared, false, span, kind);
+    }
+
+    fn parse_function_type_params(
+        &mut self,
+        expression: &Expr,
+    ) -> (Vec<String>, Vec<CheckedTypeParam>) {
+        let mut lifetimes = Vec::new();
+        let mut seen_lifetimes = HashSet::new();
         let mut type_params = Vec::new();
         let mut seen = HashSet::new();
         for parameter in expression.as_list().unwrap_or(&[]) {
+            if let Some(lt) = parameter
+                .as_symbol()
+                .filter(|s| crate::types::is_lifetime_token(s))
+            {
+                if !type_params.is_empty() {
+                    self.diagnostics.push(
+                        Diagnostic::error(
+                            "LST2046",
+                            format!("lifetime parameter '{}' must precede type parameters", lt),
+                            Some(parameter.span),
+                        )
+                        .help("write ('a T) instead of (T 'a)"),
+                    );
+                    continue;
+                }
+                if !crate::types::is_decl_lifetime_name(lt) {
+                    self.diagnostics.push(
+                        Diagnostic::error(
+                            "LST2046",
+                            format!("invalid lifetime parameter name '{}'", lt),
+                            Some(parameter.span),
+                        )
+                        .help("use names like 'a, 'b, or 'src ('static and '_ cannot be declared)"),
+                    );
+                    continue;
+                }
+                if !seen_lifetimes.insert(lt.to_owned()) {
+                    self.diagnostics.push(Diagnostic::error(
+                        "LST2020",
+                        format!("duplicate lifetime parameter '{}'", lt),
+                        Some(parameter.span),
+                    ));
+                    continue;
+                }
+                lifetimes.push(lt.to_owned());
+                continue;
+            }
             // Entries are bare `T` or bounded `(T Trait ...)` forms.
             let (name, name_span, bound_exprs) = if let Some(name) = parameter.as_symbol() {
                 (name.to_owned(), parameter.span, &[][..])
@@ -1094,7 +1287,7 @@ impl Checker {
                 bounds,
             });
         }
-        type_params
+        (lifetimes, type_params)
     }
 
     fn parse_struct(&mut self, expression: &Expr) -> Option<CheckedStruct> {
@@ -1123,7 +1316,7 @@ impl Checker {
             );
             return None;
         }
-        let Some((name, name_span, type_params)) =
+        let Some((name, name_span, lifetimes, type_params)) =
             self.parse_type_definition_name(&items[name_index], "struct")
         else {
             self.diagnostics.push(
@@ -1207,16 +1400,12 @@ impl Checker {
                     let root = self.root_module.clone();
                     let module = self.current_module.clone();
                     let ty = canonicalize_type(&ty, &root, &module);
-                    if contains_reference(&ty) {
-                        self.diagnostics.push(
-                            Diagnostic::error(
-                                "LST2017",
-                                "struct fields cannot yet store references",
-                                Some(field_items[1].span),
-                            )
-                            .help("user-defined lifetimes are planned; store owned values or static str in v0"),
-                        );
-                    }
+                    self.validate_data_field_lifetimes(
+                        &ty,
+                        &lifetimes,
+                        field_items[1].span,
+                        "struct",
+                    );
 
                     fields.push(CheckedField {
                         name: field_name,
@@ -1249,11 +1438,29 @@ impl Checker {
             }
         }
 
+        let mut used_lifetimes = Vec::new();
+        for field in &fields {
+            crate::types::collect_lifetime_names(&field.ty, &mut used_lifetimes);
+        }
+        for lt in &lifetimes {
+            if !used_lifetimes.iter().any(|used| used == lt) {
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        "LST2023",
+                        format!("lifetime parameter '{}' is not used in struct '{}'", lt, name),
+                        Some(name_span),
+                    )
+                    .help("remove the lifetime parameter or use it in at least one field; Rust rejects unused lifetime parameters on structs"),
+                );
+            }
+        }
+
         Some(CheckedStruct {
             name,
             name_span,
             module: self.current_module.clone(),
             public,
+            lifetimes,
             type_params,
             fields,
             span: expression.span,
@@ -1286,7 +1493,7 @@ impl Checker {
             );
             return None;
         }
-        let Some((name, name_span, type_params)) =
+        let Some((name, name_span, lifetimes, type_params)) =
             self.parse_type_definition_name(&items[name_index], "enum")
         else {
             self.diagnostics.push(
@@ -1368,18 +1575,12 @@ impl Checker {
                     Ok(ty) => {
                         let ty = qualify_type_params(&ty, &type_param_names);
                         self.canonicalize_refs(ref_start, &type_param_names);
-                        if contains_reference(&ty) {
-                            self.diagnostics.push(
-                                Diagnostic::error(
-                                    "LST2017",
-                                    "enum variant fields cannot yet store references",
-                                    Some(field_type.span),
-                                )
-                                .help(
-                                    "user-defined lifetimes are planned; store owned values or static str in v0",
-                                ),
-                            );
-                        }
+                        self.validate_data_field_lifetimes(
+                            &ty,
+                            &lifetimes,
+                            field_type.span,
+                            "enum variant",
+                        );
 
                         fields.push(CheckedVariantField {
                             ty,
@@ -1419,11 +1620,31 @@ impl Checker {
             }
         }
 
+        let mut used_lifetimes = Vec::new();
+        for variant in &variants {
+            for field in &variant.fields {
+                crate::types::collect_lifetime_names(&field.ty, &mut used_lifetimes);
+            }
+        }
+        for lt in &lifetimes {
+            if !used_lifetimes.iter().any(|used| used == lt) {
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        "LST2023",
+                        format!("lifetime parameter '{}' is not used in enum '{}'", lt, name),
+                        Some(name_span),
+                    )
+                    .help("remove the lifetime parameter or use it in at least one variant field; Rust rejects unused lifetime parameters on enums"),
+                );
+            }
+        }
+
         Some(CheckedEnum {
             name,
             name_span,
             module: self.current_module.clone(),
             public,
+            lifetimes,
             type_params,
             variants,
             span: expression.span,
@@ -2701,7 +2922,9 @@ impl Checker {
         // the head is capitalized, which function parameters (lowercase
         // value identifiers) never are.
         let type_param_entry = |entry: &Expr| {
-            entry.as_symbol().is_some_and(is_type_name)
+            entry
+                .as_symbol()
+                .is_some_and(|s| is_type_name(s) || crate::types::is_lifetime_token(s))
                 || entry.as_list().is_some_and(|entry_items| {
                     !entry_items.is_empty() && entry_items[0].as_symbol().is_some_and(is_type_name)
                 })
@@ -2743,10 +2966,10 @@ impl Checker {
             ));
         }
 
-        let type_params = if has_type_params {
+        let (lifetimes, type_params) = if has_type_params {
             self.parse_function_type_params(&items[2 + base])
         } else {
-            Vec::new()
+            (Vec::new(), Vec::new())
         };
         let type_param_names = type_params
             .iter()
@@ -2871,6 +3094,7 @@ impl Checker {
             name_span: items[1 + base].span,
             module: self.current_module.clone(),
             public,
+            lifetimes,
             type_params,
             params,
             return_type,
@@ -3216,6 +3440,7 @@ impl Checker {
             name_span: signature.name_span,
             module: signature.module.clone(),
             public: signature.public,
+            lifetimes: signature.lifetimes.clone(),
             type_params: signature.type_params.clone(),
             params,
             return_type: signature.return_type.clone(),
@@ -3994,7 +4219,7 @@ impl Checker {
                     return None;
                 }
                 let reference = self.check_expr(&items[1], env, None);
-                let Type::Ref { inner, .. } = reference.ty.clone() else {
+                let Type::Ref { inner, .. } = reference.ty.strip_lifetimes() else {
                     self.diagnostics.push(
                         Diagnostic::error(
                             "LST3004",
@@ -4005,7 +4230,7 @@ impl Checker {
                     );
                     return None;
                 };
-                let target_type = (*inner).clone();
+                let target_type = *inner;
                 Some(TypedExpr {
                     kind: TypedExprKind::Deref(Box::new(reference)),
                     ty: target_type,
@@ -4161,7 +4386,7 @@ impl Checker {
                     false
                 }
             }
-            TypedExprKind::Deref(reference) => match &reference.ty {
+            TypedExprKind::Deref(reference) => match reference.ty.strip_lifetimes() {
                 Type::Ref { mutable: true, .. } => true,
                 Type::Ref { mutable: false, .. } => {
                     self.diagnostics.push(
@@ -4177,8 +4402,8 @@ impl Checker {
                 _ => false,
             },
             TypedExprKind::Field { base, .. } | TypedExprKind::Index { vector: base, .. } => {
-                if let Type::Ref { mutable, .. } = &base.ty {
-                    if *mutable {
+                if let Type::Ref { mutable, .. } = base.ty.strip_lifetimes() {
+                    if mutable {
                         return true;
                     }
                     self.diagnostics.push(
@@ -7645,7 +7870,7 @@ impl Checker {
             return self.arity_error(expression, "deref", 1, args.len());
         }
         let base = self.check_expr(&args[0], env, None);
-        let Type::Ref { inner, .. } = base.ty.clone() else {
+        let Type::Ref { inner, .. } = base.ty.strip_lifetimes() else {
             self.diagnostics.push(
                 Diagnostic::error("LST3004", "deref requires a reference", Some(args[0].span))
                     .actual(base.ty.to_string()),
@@ -8408,10 +8633,7 @@ impl Checker {
             return self.arity_error(expression, form, arity, args.len());
         }
         let stringish = |ty: &Type| {
-            let base = match ty {
-                Type::Ref { inner, .. } => inner.as_ref(),
-                other => other,
-            };
+            let base = peel_references(ty);
             matches!(base, Type::Str | Type::String)
         };
         let mut checked: Vec<TypedExpr> = Vec::new();
@@ -9776,6 +9998,19 @@ fn default_type_inference(ty: &Type) -> Type {
             name: name.clone(),
             args: args.iter().map(default_type_inference).collect(),
         },
+        Type::Lifetime { lifetime, inner } => Type::Lifetime {
+            lifetime: lifetime.clone(),
+            inner: Box::new(default_type_inference(inner)),
+        },
+        Type::LifetimeApp {
+            name,
+            lifetimes,
+            args,
+        } => Type::LifetimeApp {
+            name: name.clone(),
+            lifetimes: lifetimes.clone(),
+            args: args.iter().map(default_type_inference).collect(),
+        },
         Type::Assoc {
             base,
             trait_key,
@@ -9799,12 +10034,12 @@ fn contains_type_param(ty: &Type) -> bool {
 /// references to them through Rust's blanket Fn impls. This is the read
 /// path for closures held in vectors, structs, and enum variants.
 fn callable_type(ty: &Type) -> Option<(Vec<Type>, Box<Type>)> {
-    let function = match ty {
-        Type::Fn { .. } => ty.clone(),
+    let function = match ty.strip_lifetimes() {
+        Type::Fn { params, ret } => Type::Fn { params, ret },
         Type::Ref {
             mutable: false,
             inner,
-        } if matches!(**inner, Type::Fn { .. }) => (**inner).clone(),
+        } if matches!(*inner, Type::Fn { .. }) => *inner,
         _ => return None,
     };
     let Type::Fn { params, ret } = function else {
@@ -10003,30 +10238,47 @@ fn validate_named_type_usage_in(
         }
     };
     match ty {
+        // Also check struct/enum usage without lifetime args when lifetimes exist.
         Type::Struct(name) => {
-            let arity = structs
+            let def_info = structs
                 .get(name)
-                .map(|definition| definition.type_params.len())
+                .map(|definition| (definition.lifetimes.len(), definition.type_params.len()))
                 .or_else(|| {
-                    enums
-                        .get(name)
-                        .map(|definition| definition.type_params.len())
+                    enums.get(name).map(|definition| {
+                        (definition.lifetimes.len(), definition.type_params.len())
+                    })
                 });
-            match arity {
-                Some(0) => check_access(name, diagnostics),
-                Some(expected) => {
-                    diagnostics.push(
-                        Diagnostic::error(
-                            "LST2022",
-                            format!(
-                                "generic type '{}' requires {} type argument(s)",
-                                name, expected
-                            ),
-                            Some(span),
-                        )
-                        .expected(format!("({} ...)", name))
-                        .actual(name.clone()),
-                    );
+            match def_info {
+                Some((0, 0)) => check_access(name, diagnostics),
+                Some((expected_lts, expected_tys)) => {
+                    if expected_lts > 0 {
+                        diagnostics.push(
+                            Diagnostic::error(
+                                "LST2046",
+                                format!(
+                                    "type '{}' requires {} lifetime argument(s)",
+                                    name, expected_lts
+                                ),
+                                Some(span),
+                            )
+                            .expected(format!("({} 'a ...)", name))
+                            .actual(name.clone()),
+                        );
+                    }
+                    if expected_tys > 0 {
+                        diagnostics.push(
+                            Diagnostic::error(
+                                "LST2022",
+                                format!(
+                                    "generic type '{}' requires {} type argument(s)",
+                                    name, expected_tys
+                                ),
+                                Some(span),
+                            )
+                            .expected(format!("({} ...)", name))
+                            .actual(name.clone()),
+                        );
+                    }
                 }
                 None => {
                     diagnostics.push(Diagnostic::error(
@@ -10196,7 +10448,7 @@ fn validate_named_type_usage_in(
             referring_imports,
             root_module,
         ),
-        Type::Ref { inner, .. } => validate_named_type_usage_in(
+        Type::Ref { inner, .. } | Type::Lifetime { inner, .. } => validate_named_type_usage_in(
             inner,
             span,
             structs,
@@ -10207,6 +10459,79 @@ fn validate_named_type_usage_in(
             referring_imports,
             root_module,
         ),
+        Type::LifetimeApp {
+            name,
+            lifetimes,
+            args,
+        } => {
+            let def_info = structs
+                .get(name)
+                .map(|d| (d.lifetimes.len(), d.type_params.len()))
+                .or_else(|| {
+                    enums
+                        .get(name)
+                        .map(|d| (d.lifetimes.len(), d.type_params.len()))
+                });
+            match def_info {
+                Some((expected_lts, expected_tys)) => {
+                    if expected_lts != lifetimes.len() {
+                        diagnostics.push(
+                            Diagnostic::error(
+                                "LST2046",
+                                format!(
+                                    "type '{}' expects {} lifetime argument(s) but received {}",
+                                    name,
+                                    expected_lts,
+                                    lifetimes.len()
+                                ),
+                                Some(span),
+                            )
+                            .expected(expected_lts.to_string())
+                            .actual(lifetimes.len().to_string()),
+                        );
+                    }
+                    if expected_tys != args.len() {
+                        diagnostics.push(
+                            Diagnostic::error(
+                                "LST2021",
+                                format!(
+                                    "type '{}' expects {} type argument(s) but received {}",
+                                    name,
+                                    expected_tys,
+                                    args.len()
+                                ),
+                                Some(span),
+                            )
+                            .expected(expected_tys.to_string())
+                            .actual(args.len().to_string()),
+                        );
+                    }
+                    if expected_lts == lifetimes.len() && expected_tys == args.len() {
+                        check_access(name, diagnostics);
+                    }
+                }
+                None => {
+                    diagnostics.push(Diagnostic::error(
+                        "LST2011",
+                        format!("unknown user-defined type '{}'", name),
+                        Some(span),
+                    ));
+                }
+            }
+            for argument in args {
+                validate_named_type_usage_in(
+                    argument,
+                    span,
+                    structs,
+                    enums,
+                    local_type_params,
+                    diagnostics,
+                    referring_module,
+                    referring_imports,
+                    root_module,
+                );
+            }
+        }
         Type::Assoc { base, .. } => validate_named_type_usage_in(
             base,
             span,
@@ -10312,12 +10637,37 @@ fn infer_type_arguments(
         Type::Ref {
             mutable: parameter_mutable,
             inner: parameter_inner,
-        } => match actual_type {
+        } => match actual_type.strip_lifetimes() {
             Type::Ref {
                 mutable: actual_mutable,
                 inner: actual_inner,
-            } if parameter_mutable == actual_mutable => {
-                infer_type_arguments(parameter_inner, actual_inner, substitutions)
+            } if *parameter_mutable == actual_mutable => {
+                infer_type_arguments(parameter_inner, &actual_inner, substitutions)
+            }
+            _ => false,
+        },
+        Type::Lifetime {
+            inner: parameter_inner,
+            ..
+        } => infer_type_arguments(
+            parameter_inner,
+            &actual_type.strip_lifetimes(),
+            substitutions,
+        ),
+        Type::LifetimeApp {
+            name: parameter_name,
+            args: parameter_args,
+            ..
+        } => match actual_type.named_parts() {
+            Some((actual_name, actual_args))
+                if parameter_name == actual_name && parameter_args.len() == actual_args.len() =>
+            {
+                parameter_args
+                    .iter()
+                    .zip(actual_args)
+                    .all(|(parameter, actual)| {
+                        infer_type_arguments(parameter, actual, substitutions)
+                    })
             }
             _ => false,
         },
@@ -10693,7 +11043,11 @@ fn unify_or_report(
     // boundaries. The join must land exactly on the expected type; otherwise
     // the symmetric rule would incorrectly accept the reverse direction of a
     // one-way coercion (for example owned string where str is expected).
-    if unify(actual, expected).is_some_and(|joined| joined == *expected) {
+    // Explicit lifetimes erase at shape boundaries; rustc enforces them on
+    // the generated Rust.
+    let actual_shape = actual.strip_lifetimes();
+    let expected_shape = expected.strip_lifetimes();
+    if unify(&actual_shape, &expected_shape).is_some_and(|joined| joined == expected_shape) {
         true
     } else {
         diagnostics.push(
@@ -10712,7 +11066,7 @@ fn unify_or_report(
 fn vector_element_type(ty: &Type) -> Option<Type> {
     match ty {
         Type::Vec(inner) => Some((**inner).clone()),
-        Type::Ref { inner, .. } => vector_element_type(inner),
+        Type::Ref { inner, .. } | Type::Lifetime { inner, .. } => vector_element_type(inner),
         _ => None,
     }
 }
@@ -10723,7 +11077,7 @@ fn vector_element_type(ty: &Type) -> Option<Type> {
 fn hashmap_parts(ty: &Type) -> Option<(Type, Type)> {
     match ty {
         Type::HashMap(key, value) => Some(((**key).clone(), (**value).clone())),
-        Type::Ref { inner, .. } => hashmap_parts(inner),
+        Type::Ref { inner, .. } | Type::Lifetime { inner, .. } => hashmap_parts(inner),
         _ => None,
     }
 }
@@ -10731,7 +11085,7 @@ fn hashmap_parts(ty: &Type) -> Option<(Type, Type)> {
 fn hashset_element(ty: &Type) -> Option<Type> {
     match ty {
         Type::HashSet(inner) => Some((**inner).clone()),
-        Type::Ref { inner, .. } => hashset_element(inner),
+        Type::Ref { inner, .. } | Type::Lifetime { inner, .. } => hashset_element(inner),
         _ => None,
     }
 }
@@ -10782,14 +11136,14 @@ fn iteration_item_type(ty: &Type) -> Option<Type> {
 fn is_sequence_like(ty: &Type) -> bool {
     match ty {
         Type::Vec(_) | Type::Str | Type::String | Type::HashMap(..) | Type::HashSet(_) => true,
-        Type::Ref { inner, .. } => is_sequence_like(inner),
+        Type::Ref { inner, .. } | Type::Lifetime { inner, .. } => is_sequence_like(inner),
         _ => false,
     }
 }
 
 fn peel_references(ty: &Type) -> Type {
     match ty {
-        Type::Ref { inner, .. } => peel_references(inner),
+        Type::Ref { inner, .. } | Type::Lifetime { inner, .. } => peel_references(inner),
         other => other.clone(),
     }
 }
@@ -10800,7 +11154,7 @@ fn peel_references(ty: &Type) -> Type {
 /// which deliberately stops at rc since an rc is an owned value, not a borrow.
 fn peel_read_indirections(ty: &Type) -> Type {
     match ty {
-        Type::Ref { inner, .. } => peel_read_indirections(inner),
+        Type::Ref { inner, .. } | Type::Lifetime { inner, .. } => peel_read_indirections(inner),
         Type::Rc(inner) => peel_read_indirections(inner),
         Type::Arc(inner) => peel_read_indirections(inner),
         other => other.clone(),
@@ -10810,7 +11164,7 @@ fn peel_read_indirections(ty: &Type) -> Type {
 fn rc_mut_inner(ty: &Type) -> Option<Type> {
     match ty {
         Type::RcMut(inner) => Some((**inner).clone()),
-        Type::Ref { inner, .. } => rc_mut_inner(inner),
+        Type::Ref { inner, .. } | Type::Lifetime { inner, .. } => rc_mut_inner(inner),
         _ => None,
     }
 }
@@ -10818,25 +11172,8 @@ fn rc_mut_inner(ty: &Type) -> Option<Type> {
 fn arc_mut_inner(ty: &Type) -> Option<Type> {
     match ty {
         Type::ArcMut(inner) => Some((**inner).clone()),
-        Type::Ref { inner, .. } => arc_mut_inner(inner),
+        Type::Ref { inner, .. } | Type::Lifetime { inner, .. } => arc_mut_inner(inner),
         _ => None,
-    }
-}
-
-fn contains_reference(ty: &Type) -> bool {
-    match ty {
-        Type::Vec(inner)
-        | Type::Rc(inner)
-        | Type::RcMut(inner)
-        | Type::Arc(inner)
-        | Type::ArcMut(inner)
-        | Type::Thread(inner)
-        | Type::HashSet(inner) => contains_reference(inner),
-        Type::HashMap(key, value) => contains_reference(key) || contains_reference(value),
-        Type::Ref { .. } => true,
-        Type::Generic { args, .. } => args.iter().any(contains_reference),
-        Type::Assoc { base, .. } => contains_reference(base),
-        _ => false,
     }
 }
 
@@ -10879,6 +11216,22 @@ fn substitute_self(ty: &Type, concrete: &Type) -> Type {
         Type::Ref { mutable, inner } => Type::Ref {
             mutable: *mutable,
             inner: Box::new(substitute_self(inner, concrete)),
+        },
+        Type::Lifetime { lifetime, inner } => Type::Lifetime {
+            lifetime: lifetime.clone(),
+            inner: Box::new(substitute_self(inner, concrete)),
+        },
+        Type::LifetimeApp {
+            name,
+            lifetimes,
+            args,
+        } => Type::LifetimeApp {
+            name: name.clone(),
+            lifetimes: lifetimes.clone(),
+            args: args
+                .iter()
+                .map(|arg| substitute_self(arg, concrete))
+                .collect(),
         },
         Type::Generic { name, args } => Type::Generic {
             name: name.clone(),
@@ -10928,7 +11281,9 @@ fn force_type(expression: &mut TypedExpr, target: &Type) {
     // type-driven boundary. This direction is free; the source borrow stays
     // explicit at the call site because the owned string itself does not
     // coerce. str-to-string below remains the allocating opposite direction.
-    if matches!(target, Type::Str)
+    let target_shape = target.strip_lifetimes();
+    let expr_shape = expression.ty.strip_lifetimes();
+    if matches!(target_shape, Type::Str)
         && (crate::types::reference_to_string(&expression.ty)
             || crate::types::reference_to_str(&expression.ty))
     {
@@ -10942,7 +11297,7 @@ fn force_type(expression: &mut TypedExpr, target: &Type) {
     }
     // Borrowed strings coerce into owned positions at every type-driven
     // boundary; force_type is the funnel those boundaries already use.
-    if matches!(expression.ty, Type::Str) && matches!(target, Type::String) {
+    if matches!(expr_shape, Type::Str) && matches!(target_shape, Type::String) {
         let span = expression.span;
         let inner = std::mem::replace(expression, TypedExpr::error(span));
         expression.kind = TypedExprKind::StringCoerce {

@@ -106,6 +106,19 @@ pub enum Type {
     },
     /// A type parameter scoped to the current generic definition or function.
     Param(String),
+    /// A borrowed type (`str`, `(ref T)`, or `(mutref T)`) annotated with an
+    /// explicit lifetime (`'a`, `'static`, or `'_`).
+    Lifetime {
+        lifetime: String,
+        inner: Box<Type>,
+    },
+    /// A struct or enum application carrying explicit lifetime arguments
+    /// (e.g. `(View 'a)` or `(Slice 'a i64)`).
+    LifetimeApp {
+        name: String,
+        lifetimes: Vec<String>,
+        args: Vec<Type>,
+    },
     /// An associated type projection `(assoc Base Item)` (or
     /// `(assoc Base Trait Item)`). `trait_key` is populated during checking
     /// once the defining trait is resolved from bounds or impls.
@@ -176,6 +189,7 @@ impl Type {
             | Type::F64 => true,
             Type::Range(_) => true,
             Type::Ref { mutable, .. } => !mutable,
+            Type::Lifetime { inner, .. } => inner.is_copy(),
             _ => false,
         }
     }
@@ -192,12 +206,13 @@ impl Type {
             | Type::Range(_)
             | Type::Struct(_)
             | Type::Generic { .. }
+            | Type::LifetimeApp { .. }
             | Type::Param(_)
             | Type::Assoc { .. }
             | Type::Fn { .. }
             | Type::Never
             | Type::Error => false,
-            Type::Ref { inner, .. } => inner.is_display(),
+            Type::Ref { inner, .. } | Type::Lifetime { inner, .. } => inner.is_display(),
             _ => true,
         }
     }
@@ -205,8 +220,57 @@ impl Type {
     pub fn named_parts(&self) -> Option<(&str, &[Type])> {
         match self {
             Type::Struct(name) => Some((name, &[])),
-            Type::Generic { name, args } => Some((name, args)),
+            Type::Generic { name, args } | Type::LifetimeApp { name, args, .. } => {
+                Some((name, args))
+            }
             _ => None,
+        }
+    }
+
+    /// Return this type with explicit lifetime wrappers erased, for shape
+    /// unification and frontend boundary checks. Rust remains the lifetime
+    /// authority on the emitted code.
+    pub fn strip_lifetimes(&self) -> Type {
+        match self {
+            Type::Lifetime { inner, .. } => inner.strip_lifetimes(),
+            Type::LifetimeApp { name, args, .. } if args.is_empty() => Type::Struct(name.clone()),
+            Type::LifetimeApp { name, args, .. } => Type::Generic {
+                name: name.clone(),
+                args: args.iter().map(Type::strip_lifetimes).collect(),
+            },
+            Type::Vec(inner) => Type::Vec(Box::new(inner.strip_lifetimes())),
+            Type::Rc(inner) => Type::Rc(Box::new(inner.strip_lifetimes())),
+            Type::RcMut(inner) => Type::RcMut(Box::new(inner.strip_lifetimes())),
+            Type::Arc(inner) => Type::Arc(Box::new(inner.strip_lifetimes())),
+            Type::ArcMut(inner) => Type::ArcMut(Box::new(inner.strip_lifetimes())),
+            Type::Thread(inner) => Type::Thread(Box::new(inner.strip_lifetimes())),
+            Type::HashMap(k, v) => {
+                Type::HashMap(Box::new(k.strip_lifetimes()), Box::new(v.strip_lifetimes()))
+            }
+            Type::HashSet(inner) => Type::HashSet(Box::new(inner.strip_lifetimes())),
+            Type::Range(inner) => Type::Range(Box::new(inner.strip_lifetimes())),
+            Type::Ref { mutable, inner } => Type::Ref {
+                mutable: *mutable,
+                inner: Box::new(inner.strip_lifetimes()),
+            },
+            Type::Generic { name, args } => Type::Generic {
+                name: name.clone(),
+                args: args.iter().map(Type::strip_lifetimes).collect(),
+            },
+            Type::Assoc {
+                base,
+                trait_key,
+                name,
+            } => Type::Assoc {
+                base: Box::new(base.strip_lifetimes()),
+                trait_key: trait_key.clone(),
+                name: name.clone(),
+            },
+            Type::Fn { params, ret } => Type::Fn {
+                params: params.iter().map(Type::strip_lifetimes).collect(),
+                ret: Box::new(ret.strip_lifetimes()),
+            },
+            other => other.clone(),
         }
     }
 
@@ -310,6 +374,48 @@ impl Type {
             ),
             Type::Param(name) if name == "Self" => "Self".to_owned(),
             Type::Param(name) => crate::ident::rust_type_ident(name),
+            Type::Lifetime { lifetime, inner } => {
+                let lt = rust_lifetime_ident(lifetime);
+                match inner.as_ref() {
+                    Type::Str => format!("&{} str", lt),
+                    Type::Ref {
+                        mutable: true,
+                        inner: ref_inner,
+                    } => format!(
+                        "&{} mut {}",
+                        lt,
+                        ref_inner.rust_name_at_lifetime_depth(lifetime_mode_clone(lifetime), depth)
+                    ),
+                    Type::Ref {
+                        mutable: false,
+                        inner: ref_inner,
+                    } => format!(
+                        "&{} {}",
+                        lt,
+                        ref_inner.rust_name_at_lifetime_depth(lifetime_mode_clone(lifetime), depth)
+                    ),
+                    other => {
+                        other.rust_name_at_lifetime_depth(lifetime_mode_clone(lifetime), depth)
+                    }
+                }
+            }
+            Type::LifetimeApp {
+                name,
+                lifetimes,
+                args,
+            } => {
+                let mut rendered = Vec::with_capacity(lifetimes.len() + args.len());
+                rendered.extend(lifetimes.iter().map(|lt| rust_lifetime_ident(lt)));
+                rendered.extend(
+                    args.iter()
+                        .map(|arg| arg.rust_name_at_lifetime_depth(lifetime.clone(), depth)),
+                );
+                format!(
+                    "{}<{}>",
+                    crate::ident::rust_type_path(name),
+                    rendered.join(", ")
+                )
+            }
             Type::Assoc {
                 base,
                 trait_key,
@@ -391,6 +497,12 @@ impl Type {
             Type::HashSet(inner) => inner.contains_borrow(),
             Type::HashMap(key, value) => key.contains_borrow() || value.contains_borrow(),
             Type::Generic { args, .. } => args.iter().any(Type::contains_borrow),
+            Type::Lifetime { lifetime, inner } => lifetime != "'static" && inner.contains_borrow(),
+            Type::LifetimeApp {
+                lifetimes, args, ..
+            } => {
+                lifetimes.iter().any(|lt| lt != "'static") || args.iter().any(Type::contains_borrow)
+            }
             Type::Assoc { base, .. } => base.contains_borrow(),
             // A closure type's own parameter/return borrows belong to the
             // closure's calling convention, not to the outer value that
@@ -454,6 +566,28 @@ impl Type {
                     .join(" ")
             ),
             Type::Param(name) => name.clone(),
+            Type::Lifetime { lifetime, inner } => match inner.as_ref() {
+                Type::Str => format!("(str {})", lifetime),
+                Type::Ref {
+                    mutable: false,
+                    inner: ref_inner,
+                } => format!("(ref {} {})", lifetime, ref_inner.language_name()),
+                Type::Ref {
+                    mutable: true,
+                    inner: ref_inner,
+                } => format!("(mutref {} {})", lifetime, ref_inner.language_name()),
+                other => other.language_name(),
+            },
+            Type::LifetimeApp {
+                name,
+                lifetimes,
+                args,
+            } => {
+                let mut parts = Vec::with_capacity(lifetimes.len() + args.len());
+                parts.extend(lifetimes.iter().cloned());
+                parts.extend(args.iter().map(Type::language_name));
+                format!("({} {})", name, parts.join(" "))
+            }
             Type::Assoc {
                 base,
                 trait_key: Some(trait_key),
@@ -533,19 +667,20 @@ fn render_fn_type(params: &[Type], ret: &Type, depth: usize, prefix: &str) -> St
 /// terminal here.
 fn reference_terminal(ty: &Type) -> &Type {
     match ty {
-        Type::Ref { inner, .. } => reference_terminal(inner),
+        Type::Ref { inner, .. } | Type::Lifetime { inner, .. } => reference_terminal(inner),
         other => other,
     }
 }
 
 /// Whether a type is a surface reference chain ending at owned string.
 pub fn reference_to_string(ty: &Type) -> bool {
-    matches!(ty, Type::Ref { .. }) && matches!(reference_terminal(ty), Type::String)
+    matches!(ty.strip_lifetimes(), Type::Ref { .. })
+        && matches!(reference_terminal(ty), Type::String)
 }
 
 /// Whether a type is a surface reference chain ending at a string slice.
 pub fn reference_to_str(ty: &Type) -> bool {
-    matches!(ty, Type::Ref { .. }) && matches!(reference_terminal(ty), Type::Str)
+    matches!(ty.strip_lifetimes(), Type::Ref { .. }) && matches!(reference_terminal(ty), Type::Str)
 }
 
 /// Count the surface reference layers around a value. Type::Str itself is
@@ -553,6 +688,7 @@ pub fn reference_to_str(ty: &Type) -> bool {
 pub fn surface_reference_depth(ty: &Type) -> usize {
     match ty {
         Type::Ref { inner, .. } => 1 + surface_reference_depth(inner),
+        Type::Lifetime { inner, .. } => surface_reference_depth(inner),
         _ => 0,
     }
 }
@@ -869,6 +1005,28 @@ pub fn parse_type_with_refs(expr: &Expr, refs: &mut Vec<TypeNameRef>) -> Result<
                     ret: Box::new(ret),
                 });
             }
+            if head == "str" && items.len() == 2 {
+                let Some(lt) = items[1].as_symbol().filter(|s| is_lifetime_token(s)) else {
+                    return Err(invalid_type(expr));
+                };
+                return Ok(Type::Lifetime {
+                    lifetime: lt.to_owned(),
+                    inner: Box::new(Type::Str),
+                });
+            }
+            if matches!(head, "ref" | "mutref")
+                && items.len() == 3
+                && let Some(lt) = items[1].as_symbol().filter(|s| is_lifetime_token(s))
+            {
+                let inner = parse_type_with_refs(&items[2], refs)?;
+                return Ok(Type::Lifetime {
+                    lifetime: lt.to_owned(),
+                    inner: Box::new(Type::Ref {
+                        mutable: head == "mutref",
+                        inner: Box::new(inner),
+                    }),
+                });
+            }
             if matches!(
                 head,
                 "vec" | "ref" | "mutref" | "rc" | "rc-mut" | "hashset" | "arc" | "arc-mut"
@@ -945,9 +1103,24 @@ pub fn parse_type_with_refs(expr: &Expr, refs: &mut Vec<TypeNameRef>) -> Result<
                     span: items[0].span,
                     module: String::new(),
                 });
+                let mut lifetimes = Vec::new();
+                let mut index = 1;
+                while index < items.len()
+                    && let Some(lt) = items[index].as_symbol().filter(|s| is_lifetime_token(s))
+                {
+                    lifetimes.push(lt.to_owned());
+                    index += 1;
+                }
                 let mut args = Vec::new();
-                for argument in &items[1..] {
+                for argument in &items[index..] {
                     args.push(parse_type_with_refs(argument, refs)?);
+                }
+                if !lifetimes.is_empty() {
+                    return Ok(Type::LifetimeApp {
+                        name: head.to_owned(),
+                        lifetimes,
+                        args,
+                    });
                 }
                 return Ok(Type::Generic {
                     name: head.to_owned(),
@@ -982,6 +1155,22 @@ pub fn qualify_type_params(ty: &Type, type_params: &[String]) -> Type {
         },
         Type::Generic { name, args } => Type::Generic {
             name: name.clone(),
+            args: args
+                .iter()
+                .map(|argument| qualify_type_params(argument, type_params))
+                .collect(),
+        },
+        Type::Lifetime { lifetime, inner } => Type::Lifetime {
+            lifetime: lifetime.clone(),
+            inner: Box::new(qualify_type_params(inner, type_params)),
+        },
+        Type::LifetimeApp {
+            name,
+            lifetimes,
+            args,
+        } => Type::LifetimeApp {
+            name: name.clone(),
+            lifetimes: lifetimes.clone(),
             args: args
                 .iter()
                 .map(|argument| qualify_type_params(argument, type_params))
@@ -1035,6 +1224,22 @@ pub fn substitute_type(ty: &Type, substitutions: &HashMap<String, Type>) -> Type
                 .map(|argument| substitute_type(argument, substitutions))
                 .collect(),
         },
+        Type::Lifetime { lifetime, inner } => Type::Lifetime {
+            lifetime: lifetime.clone(),
+            inner: Box::new(substitute_type(inner, substitutions)),
+        },
+        Type::LifetimeApp {
+            name,
+            lifetimes,
+            args,
+        } => Type::LifetimeApp {
+            name: name.clone(),
+            lifetimes: lifetimes.clone(),
+            args: args
+                .iter()
+                .map(|argument| substitute_type(argument, substitutions))
+                .collect(),
+        },
         Type::Assoc {
             base,
             trait_key,
@@ -1073,8 +1278,8 @@ pub fn type_param_names(ty: &Type, output: &mut Vec<String>) {
             type_param_names(value, output);
         }
         Type::HashSet(inner) => type_param_names(inner, output),
-        Type::Ref { inner, .. } => type_param_names(inner, output),
-        Type::Generic { args, .. } => {
+        Type::Ref { inner, .. } | Type::Lifetime { inner, .. } => type_param_names(inner, output),
+        Type::Generic { args, .. } | Type::LifetimeApp { args, .. } => {
             for argument in args {
                 type_param_names(argument, output);
             }
@@ -1124,6 +1329,89 @@ pub fn is_type_reference_name(name: &str) -> bool {
         Some((Some(module), simple)) => is_module_name(module) && is_type_name(simple),
         None => false,
     }
+}
+
+pub fn is_lifetime_token(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix('\'') else {
+        return false;
+    };
+    let mut chars = rest.chars();
+    chars
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+}
+
+pub fn rust_lifetime_ident(name: &str) -> String {
+    let rest = name.strip_prefix('\'').unwrap_or(name);
+    let sanitized: String = rest
+        .chars()
+        .map(|c| if c == '-' { '_' } else { c })
+        .collect();
+    format!("'{}", sanitized)
+}
+
+fn lifetime_mode_clone(lt: &str) -> RustLifetimeMode {
+    if lt == "'static" {
+        RustLifetimeMode::Static
+    } else {
+        RustLifetimeMode::Unified(rust_lifetime_ident(lt))
+    }
+}
+
+pub fn collect_lifetime_names(ty: &Type, output: &mut Vec<String>) {
+    match ty {
+        Type::Lifetime { lifetime, inner } => {
+            if !output.iter().any(|existing| existing == lifetime) {
+                output.push(lifetime.clone());
+            }
+            collect_lifetime_names(inner, output);
+        }
+        Type::LifetimeApp {
+            lifetimes, args, ..
+        } => {
+            for lt in lifetimes {
+                if !output.iter().any(|existing| existing == lt) {
+                    output.push(lt.clone());
+                }
+            }
+            for arg in args {
+                collect_lifetime_names(arg, output);
+            }
+        }
+        Type::Vec(inner)
+        | Type::Rc(inner)
+        | Type::RcMut(inner)
+        | Type::Arc(inner)
+        | Type::ArcMut(inner)
+        | Type::Thread(inner)
+        | Type::HashSet(inner)
+        | Type::Range(inner)
+        | Type::Ref { inner, .. } => collect_lifetime_names(inner, output),
+        Type::HashMap(k, v) => {
+            collect_lifetime_names(k, output);
+            collect_lifetime_names(v, output);
+        }
+        Type::Generic { args, .. } => {
+            for arg in args {
+                collect_lifetime_names(arg, output);
+            }
+        }
+        Type::Assoc { base, .. } => collect_lifetime_names(base, output),
+        Type::Fn { params, ret } => {
+            for param in params {
+                collect_lifetime_names(param, output);
+            }
+            collect_lifetime_names(ret, output);
+        }
+        _ => {}
+    }
+}
+
+/// Whether a type is a valid lifetime parameter name in a declaration (not
+/// `'static` or `'_`).
+pub fn is_decl_lifetime_name(name: &str) -> bool {
+    is_lifetime_token(name) && name != "'static" && name != "'_"
 }
 
 pub fn is_type_name(name: &str) -> bool {

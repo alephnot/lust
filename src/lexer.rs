@@ -77,22 +77,17 @@ pub fn lex(source: &str) -> (Vec<Token>, Vec<Diagnostic>, Vec<Comment>) {
                 // out as a diagnostic and the opening byte is consumed alone.
                 let start = index;
                 index += 1;
-                let mut interior_end = None;
-                let mut scan = index;
-                while scan < bytes.len() {
-                    match bytes[scan] {
-                        b'\\' => {
-                            scan += 2;
-                        }
-                        b'\'' => {
-                            interior_end = Some(scan);
-                            break;
-                        }
-                        b'\n' => break,
-                        _ => scan += 1,
-                    }
-                }
-                if let Some(end) = interior_end {
+                let char_end = if index < bytes.len() && bytes[index] == b'\\' {
+                    (index + 2 < bytes.len() && bytes[index + 2] == b'\'').then_some(index + 2)
+                } else if index < bytes.len() {
+                    source[index..].chars().next().and_then(|c| {
+                        let next = index + c.len_utf8();
+                        (next < bytes.len() && bytes[next] == b'\'').then_some(next)
+                    })
+                } else {
+                    None
+                };
+                if let Some(end) = char_end {
                     let interior = &source[index..end];
                     let parsed = if let Some(escape) = interior.strip_prefix('\\') {
                         match escape {
@@ -129,15 +124,53 @@ pub fn lex(source: &str) -> (Vec<Token>, Vec<Diagnostic>, Vec<Comment>) {
                         }
                     }
                 } else {
-                    diagnostics.push(
-                        Diagnostic::error(
-                            "LST1006",
-                            "unsupported reader character '\''",
-                            Some(Span::new(start, start + 1)),
-                        )
-                        .help("Lust uses explicit forms such as quasiquote/unquote; reader quote is not part of v0 syntax, and char literals need a closing apostrophe"),
-                    );
-                    index += 1;
+                    let mut scan = index;
+                    let mut closed_invalid = None;
+                    while scan < bytes.len() {
+                        match bytes[scan] {
+                            b'\'' => {
+                                closed_invalid = Some(scan);
+                                break;
+                            }
+                            b'\n' | b' ' | b'\t' | b'\r' | b'(' | b')' | b'[' | b']' => break,
+                            _ => scan += 1,
+                        }
+                    }
+                    if let Some(end) = closed_invalid {
+                        let interior = &source[index..end];
+                        diagnostics.push(Diagnostic::error(
+                            "LST1009",
+                            format!("invalid character literal '{interior}'"),
+                            Some(Span::new(start, end + 1)),
+                        ).help("a char literal is exactly one character or one of the escapes \\n \\r \\t \\0 \\\\ \\' between apostrophes"));
+                        index = end + 1;
+                    } else if index < bytes.len()
+                        && (bytes[index].is_ascii_alphabetic() || bytes[index] == b'_')
+                    {
+                        let mut lt_scan = index + 1;
+                        while lt_scan < bytes.len()
+                            && (bytes[lt_scan].is_ascii_alphanumeric()
+                                || bytes[lt_scan] == b'_'
+                                || bytes[lt_scan] == b'-')
+                        {
+                            lt_scan += 1;
+                        }
+                        tokens.push(Token {
+                            kind: TokenKind::Atom(source[start..lt_scan].to_owned()),
+                            span: Span::new(start, lt_scan),
+                        });
+                        index = lt_scan;
+                    } else {
+                        diagnostics.push(
+                            Diagnostic::error(
+                                "LST1006",
+                                "unsupported reader character '\''",
+                                Some(Span::new(start, start + 1)),
+                            )
+                            .help("Lust uses explicit forms such as quasiquote/unquote; reader quote is not part of v0 syntax, and char literals need a closing apostrophe"),
+                        );
+                        index += 1;
+                    }
                 }
             }
             b'{' | b'}' | b'`' | b',' => {

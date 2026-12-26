@@ -66,6 +66,7 @@ pub struct CheckedStruct {
     /// Simple name of the defining module; the root module uses its file stem.
     pub module: String,
     pub public: bool,
+    pub lifetimes: Vec<String>,
     pub type_params: Vec<CheckedTypeParam>,
     pub fields: Vec<CheckedField>,
     pub span: Span,
@@ -86,6 +87,7 @@ pub struct CheckedEnum {
     /// Simple name of the defining module; the root module uses its file stem.
     pub module: String,
     pub public: bool,
+    pub lifetimes: Vec<String>,
     pub type_params: Vec<CheckedTypeParam>,
     pub variants: Vec<CheckedVariant>,
     pub span: Span,
@@ -166,6 +168,7 @@ pub struct CheckedFunction {
     pub name_span: Span,
     pub module: String,
     pub public: bool,
+    pub lifetimes: Vec<String>,
     pub type_params: Vec<CheckedTypeParam>,
     pub params: Vec<CheckedParam>,
     pub return_type: Type,

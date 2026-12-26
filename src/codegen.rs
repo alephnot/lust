@@ -523,9 +523,10 @@ fn type_reaches_fn(ty: &crate::types::Type, fn_types: &std::collections::HashSet
         Type::HashMap(key, value) => {
             type_reaches_fn(key, fn_types) || type_reaches_fn(value, fn_types)
         }
-        Type::Ref { inner, .. } => type_reaches_fn(inner, fn_types),
+        Type::Ref { mutable: true, .. } => true,
+        Type::Ref { inner, .. } | Type::Lifetime { inner, .. } => type_reaches_fn(inner, fn_types),
         Type::Struct(name) => fn_types.contains(name),
-        Type::Generic { name, args } => {
+        Type::Generic { name, args } | Type::LifetimeApp { name, args, .. } => {
             fn_types.contains(name) || args.iter().any(|arg| type_reaches_fn(arg, fn_types))
         }
         Type::Assoc { base, .. } => type_reaches_fn(base, fn_types),
@@ -557,8 +558,10 @@ fn type_tree_any(
         Type::HashMap(key, value) => {
             type_tree_any(key, predicate) || type_tree_any(value, predicate)
         }
-        Type::Ref { inner, .. } => type_tree_any(inner, predicate),
-        Type::Generic { args, .. } => args.iter().any(|arg| type_tree_any(arg, predicate)),
+        Type::Ref { inner, .. } | Type::Lifetime { inner, .. } => type_tree_any(inner, predicate),
+        Type::Generic { args, .. } | Type::LifetimeApp { args, .. } => {
+            args.iter().any(|arg| type_tree_any(arg, predicate))
+        }
         Type::Assoc { base, .. } => type_tree_any(base, predicate),
         _ => false,
     }
@@ -570,7 +573,7 @@ fn collect_user_type_refs(ty: &crate::types::Type, output: &mut Vec<String>) {
     use crate::types::Type;
     match ty {
         Type::Struct(name) => output.push(name.clone()),
-        Type::Generic { name, args } => {
+        Type::Generic { name, args } | Type::LifetimeApp { name, args, .. } => {
             output.push(name.clone());
             for arg in args {
                 collect_user_type_refs(arg, output);
@@ -588,7 +591,9 @@ fn collect_user_type_refs(ty: &crate::types::Type, output: &mut Vec<String>) {
             collect_user_type_refs(key, output);
             collect_user_type_refs(value, output);
         }
-        Type::Ref { inner, .. } => collect_user_type_refs(inner, output),
+        Type::Ref { inner, .. } | Type::Lifetime { inner, .. } => {
+            collect_user_type_refs(inner, output);
+        }
         Type::Assoc { base, .. } => collect_user_type_refs(base, output),
         _ => {}
     }
@@ -679,7 +684,7 @@ fn emit_struct(
     emitter.writeln(&format!(
         "pub(crate) struct {}{} {{",
         rust_type_ident(&struct_def.name),
-        generic_params(&struct_def.type_params)
+        generic_params_with_lifetimes(&struct_def.lifetimes, &struct_def.type_params, false)
     ));
     emitter.indent += 1;
     for field in &struct_def.fields {
@@ -719,7 +724,7 @@ fn emit_enum(
     emitter.writeln(&format!(
         "pub(crate) enum {}{} {{",
         rust_type_ident(&enum_def.name),
-        generic_params(&enum_def.type_params)
+        generic_params_with_lifetimes(&enum_def.lifetimes, &enum_def.type_params, false)
     ));
     emitter.indent += 1;
     for variant in &enum_def.variants {
@@ -876,13 +881,18 @@ fn emit_impl(
 }
 
 fn emit_function(emitter: &mut Emitter, function: &crate::typed::CheckedFunction) {
-    let lifetime = signature_lifetime_mode(&function.params, &function.return_type);
-    let input_mode = input_lifetime_mode(lifetime.clone());
+    let (lifetime, input_mode) = if !function.lifetimes.is_empty() {
+        (RustLifetimeMode::Elided, RustLifetimeMode::Elided)
+    } else {
+        let mode = signature_lifetime_mode(&function.params, &function.return_type);
+        (mode.clone(), input_lifetime_mode(mode))
+    };
     emitter.write("pub(crate) fn ");
     emitter.write_spanned(&rust_value_ident(&function.name), function.span);
-    emitter.write(&generic_params_with_lifetime(
+    emitter.write(&generic_params_with_lifetimes(
+        &function.lifetimes,
         &function.type_params,
-        matches!(lifetime, RustLifetimeMode::Unified(_)),
+        function.lifetimes.is_empty() && matches!(lifetime, RustLifetimeMode::Unified(_)),
     ));
     emitter.write("(");
     for (index, param) in function.params.iter().enumerate() {
@@ -927,17 +937,17 @@ fn rust_trait_path(name: &str) -> String {
     }
 }
 
-fn generic_params(type_params: &[CheckedTypeParam]) -> String {
-    generic_params_with_lifetime(type_params, false)
-}
-
-fn generic_params_with_lifetime(
+fn generic_params_with_lifetimes(
+    lifetimes: &[String],
     type_params: &[CheckedTypeParam],
     unified_lifetime: bool,
 ) -> String {
     let mut parts = Vec::new();
     if unified_lifetime {
         parts.push("'__lust".to_owned());
+    }
+    for lt in lifetimes {
+        parts.push(crate::types::rust_lifetime_ident(lt));
     }
     parts.extend(type_params.iter().map(|param| {
         if param.bounds.is_empty() {
@@ -2118,7 +2128,11 @@ impl Emitter {
                 type_args,
                 fields,
             } => {
-                self.write(&constructor_path(struct_name, type_args));
+                if matches!(expression.ty, Type::LifetimeApp { .. }) {
+                    self.write(&rust_type_path(struct_name));
+                } else {
+                    self.write(&constructor_path(struct_name, type_args));
+                }
                 self.write(" { ");
                 for (index, (name, value)) in fields.iter().enumerate() {
                     if index > 0 {
@@ -2136,11 +2150,19 @@ impl Emitter {
                 variant,
                 args,
             } => {
-                self.write(&format!(
-                    "{}::{}",
-                    constructor_path(enum_name, type_args),
-                    rust_type_ident(variant)
-                ));
+                let path = match &expression.ty {
+                    Type::LifetimeApp { lifetimes, .. } if !type_args.is_empty() => {
+                        let mut parts: Vec<String> = lifetimes
+                            .iter()
+                            .map(|lt| crate::types::rust_lifetime_ident(lt))
+                            .collect();
+                        parts.extend(type_args.iter().map(Type::rust_name));
+                        format!("{}::<{}>", rust_type_path(enum_name), parts.join(", "))
+                    }
+                    Type::LifetimeApp { .. } => rust_type_path(enum_name),
+                    _ => constructor_path(enum_name, type_args),
+                };
+                self.write(&format!("{}::{}", path, rust_type_ident(variant)));
                 if !args.is_empty() {
                     self.write("(");
                     for (index, argument) in args.iter().enumerate() {
