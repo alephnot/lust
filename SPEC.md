@@ -354,6 +354,23 @@ Binary operators — comparison and arithmetic alike — inspect and never consu
 
 A mutable reference coerces into shared-reference expectations: rustc reborrows `&mut` as `&` automatically and the source stays usable — passing a mutref to a `(ref T)` parameter is free and total. The reverse never holds.
 
+### Result combinators
+
+Six transformation forms compose Results without hand-written mirror matches — the shape constructor inference cannot yet handle on its own, because inference is deliberately local and each match arm only witnesses one type parameter:
+
+```lisp
+(map-ok result f)         ;; (Result T E) + (fn (T) U)         -> (Result U E)
+(map-error result f)      ;; (Result T E) + (fn (E) F)         -> (Result T F)
+(and-then result f)       ;; (Result T E) + (fn (T) (Result U E)) -> (Result U E)
+(or-else result f)        ;; (Result T E) + (fn (E) (Result T F)) -> (Result T F)
+(unwrap-or result fallback)   ;; (Result T E) + T -> T
+(unwrap-or-else result f)     ;; (Result T E) + (fn (E) T) -> T
+```
+
+They are compiler forms rather than prelude source because that is what makes them correct: the checker decomposes operand types structurally (no inference variables exist), and emission is a plain Rust match so rustc performs whatever residual inference remains. Operands evaluate exactly once and eagerly, mirroring Rust argument semantics; error types must still match exactly for `and-then`, since implicit conversion remains a non-goal. `map-error` is the composition partner of `try`: convert at subsystem boundaries, propagate inside them.
+
+The six names resolve in the fallback chain, after everything user-defined: a function or closure variable named `unwrap-or` claims the name wholesale (over `Maybe`, say), and the combinator form only fires for programs that never took the name — the same resolution philosophy as variant constructor shorthand.
+
 ### Shared ownership: `(rc T)`
 
 `(rc value)` moves a value into shared ownership, mirroring `std::rc::Rc` — the second indirection primitive after `vec`, and the first that *shares*. v0 is immutable sharing, deliberately: contents are read-only, so cycles cannot even be constructed and every shared structure is a DAG or tree. `(clone x)` on an rc is the refcount bump — correct shallow semantics fall out of `.clone()` being exactly that in Rust, so no machinery pretends otherwise. rc types are owned values rather than references: no lifetimes, `'static`, valid directly in named-type fields (though `(rc (ref T))` inside remains rejected with everything else reference-shaped). Single-threaded, as the language has no threads.

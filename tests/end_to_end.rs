@@ -4616,3 +4616,177 @@ fn rc_of_reference_fields_are_rejected_in_named_types() {
         serde_json::to_string_pretty(&json["diagnostics"]).unwrap()
     );
 }
+
+#[test]
+fn result_combinators_transform_and_chain() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("combinators.lust");
+    write(
+        &source,
+        r#"(defn shout ((s string)) string (uppercase s))
+(defn main () unit
+  (println (map-ok (parse-int "42") (fn ((n i64)) (+ n 1))))
+  (println (map-error (parse-int "xx") (fn ((e string)) (shout e))))
+  (println (and-then (parse-int "3") (fn ((n i64)) (parse-int (fmt "{}" (* n 10))))))
+  (println (and-then (parse-int "zz") (fn ((n i64)) (parse-int (fmt "{}" n)))))
+  (println (unwrap-or (parse-int "zz") 0))
+  (println (unwrap-or-else (parse-int "zz") (fn ((e string)) (as (len e) i64)))))
+"#,
+    );
+    let output = run_lust(&["run", source.to_str().unwrap(), "--json"], temp.path());
+    let json = json_stdout(&output);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        json["stdout"],
+        "Ok(43)\nErr(\"PARSE-INT: INVALID INTEGER 'XX'\")\nOk(30)\nErr(\"parse-int: invalid integer 'zz'\")\n0\n31\n"
+    );
+}
+
+#[test]
+fn result_combinators_compose_in_realistic_chains() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("chain.lust");
+    write(
+        &source,
+        r#"(defn read-config-int ((path string) (fallback i64)) i64
+  (unwrap-or
+    (and-then (read-file path)
+      (fn ((contents string)) (parse-int (trim contents))))
+    fallback))
+(defn main () unit
+  (println (read-config-int (string "/tmp/nonexistent-config-file") 7)))
+"#,
+    );
+    let output = run_lust(&["run", source.to_str().unwrap(), "--json"], temp.path());
+    let json = json_stdout(&output);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(json["stdout"], "7\n");
+}
+
+#[test]
+fn result_combinator_operands_do_not_capture_user_bindings() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("capture.lust");
+    write(
+        &source,
+        r#"(defn main () unit
+  (let ((v i64 100))
+    (println (map-ok (parse-int "1") (fn ((x i64)) (+ x v))))))
+"#,
+    );
+    let output = run_lust(&["run", source.to_str().unwrap(), "--json"], temp.path());
+    let json = json_stdout(&output);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    // the closure must see the user's v=100, not any compiler-generated
+    // binding inside the emitted match arms
+    assert_eq!(json["stdout"], "Ok(101)\n");
+}
+
+#[test]
+fn result_combinator_type_errors_are_frontend_diagnostics() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("comberr.lust");
+    write(
+        &source,
+        r#"(defn main () unit
+  (println (map-ok 5 (fn ((n i64)) n)))
+  (println (map-error (parse-int "1") 7))
+  (println (and-then (parse-int "1") (fn ((n i64)) n))))
+"#,
+    );
+    let output = run_lust(&["check", source.to_str().unwrap(), "--json"], temp.path());
+    let json = json_stdout(&output);
+    let diagnostics = json["diagnostics"].as_array().unwrap();
+    let codes: Vec<&str> = diagnostics
+        .iter()
+        .filter_map(|d| d["code"].as_str())
+        .collect();
+    assert!(
+        codes.contains(&"LST3040"),
+        "non-Result operand must be LST3040: {codes:?}"
+    );
+    assert!(
+        codes.contains(&"LST3041"),
+        "non-function transform must be LST3041: {codes:?}"
+    );
+    assert!(
+        codes.contains(&"LST3042"),
+        "and-then non-Result return must be LST3042: {codes:?}"
+    );
+}
+
+#[test]
+fn user_defined_unwrap_or_shadows_the_builtin_combinator() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("shadowcomb.lust");
+    write(
+        &source,
+        r#"(defenum (Maybe T)
+  (None)
+  (Some T))
+(defn unwrap-or (T) ((value (Maybe T)) (default T)) T
+  (match value
+    ((Some x) x)
+    ((None) default)))
+(defn main () unit
+  (println (unwrap-or (make (Maybe i64) (Some 9)) 3)))
+"#,
+    );
+    let output = run_lust(&["run", source.to_str().unwrap(), "--json"], temp.path());
+    let json = json_stdout(&output);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    // the user's own unwrap-or claims the name wholesale: it resolves for
+    // their Maybe type exactly as written, and the compiler combinator
+    // never interferes — fallback resolution in action
+    assert_eq!(json["stdout"], "9\n");
+
+    // and a Result-shaped call in the same program is a type error against
+    // the user's signature, not a silent dispatch to the builtin
+    let bad = temp.path().join("shadowbad.lust");
+    write(
+        &bad,
+        r#"(defenum (Maybe T)
+  (None)
+  (Some T))
+(defn unwrap-or (T) ((value (Maybe T)) (default T)) T
+  (match value
+    ((Some x) x)
+    ((None) default)))
+(defn main () unit
+  (println (unwrap-or (parse-int "zz") 5)))
+"#,
+    );
+    let output = run_lust(&["check", bad.to_str().unwrap(), "--json"], temp.path());
+    let json = json_stdout(&output);
+    let diagnostics = json["diagnostics"].as_array().unwrap();
+    // the user's generic signature governs the call — the builtin
+    // combinator never fires (no LST3040), and the mismatch is reported
+    // against the user's own parameter type
+    assert!(
+        diagnostics.iter().all(|d| d["code"] != "LST3040")
+            && diagnostics.iter().any(|d| {
+                d["message"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("generic parameter type (Maybe T)")
+            }),
+        "the shadowed name must keep the user's signature: {}",
+        serde_json::to_string_pretty(&json["diagnostics"]).unwrap()
+    );
+}

@@ -590,6 +590,12 @@ fn inspect_expr(
         TypedExprKind::Try(operand) => {
             inspect_expr(operand, owner, file, scopes, inspection);
         }
+        TypedExprKind::ResultCombinator {
+            result, operand, ..
+        } => {
+            inspect_expr(result, owner, file, scopes, inspection);
+            inspect_expr(operand, owner, file, scopes, inspection);
+        }
         TypedExprKind::Call {
             function,
             name_span,

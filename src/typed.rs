@@ -324,6 +324,16 @@ pub enum BuiltinOp {
     IntParses,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Combinator {
+    MapOk,
+    MapError,
+    AndThen,
+    OrElse,
+    UnwrapOr,
+    UnwrapOrElse,
+}
+
 #[derive(Clone, Debug)]
 pub enum TypedExprKind {
     Integer(String),
@@ -366,6 +376,14 @@ pub enum TypedExprKind {
     /// Builtin error propagation: unwraps the Ok value or returns the Err
     /// rebuilt at the enclosing function's own Result instantiation.
     Try(Box<TypedExpr>),
+    /// A Result transformation combinator: the checker decomposes the
+    /// operand types structurally and emission is a Rust match, so rustc
+    /// performs every inference the deliberately-local frontend cannot.
+    ResultCombinator {
+        combinator: Combinator,
+        result: Box<TypedExpr>,
+        operand: Box<TypedExpr>,
+    },
     Call {
         function: String,
         name_span: Span,

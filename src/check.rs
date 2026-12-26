@@ -3579,6 +3579,247 @@ impl Checker {
     /// enclosing function's own Result instantiation, and template macros
     /// have no access to type information. Mirrors what `?` is in Rust —
     /// compiler machinery, not library syntax.
+    /// Result combinators, checked by structural decomposition: the result
+    /// operand must be a `(Result T E)` and the transformation either a
+    /// callable whose shapes unify positionally (map-ok, map-error,
+    /// and-then, or-else, unwrap-or-else) or a plain fallback value
+    /// (unwrap-or). No inference variables exist — every type is extracted
+    /// concrete — and rustc rebuilds any residual inference on the emitted
+    /// match, mirroring how `try` delegates to the backend.
+    fn check_result_combinator(
+        &mut self,
+        expression: &Expr,
+        args: &[Expr],
+        env: &mut Env,
+    ) -> TypedExpr {
+        let head = expression.head_symbol().unwrap_or("");
+        if args.len() != 2 {
+            return self.arity_error(expression, head, 2, args.len());
+        }
+        let combinator = match head {
+            "map-ok" => crate::typed::Combinator::MapOk,
+            "map-error" => crate::typed::Combinator::MapError,
+            "and-then" => crate::typed::Combinator::AndThen,
+            "or-else" => crate::typed::Combinator::OrElse,
+            "unwrap-or" => crate::typed::Combinator::UnwrapOr,
+            "unwrap-or-else" => crate::typed::Combinator::UnwrapOrElse,
+            _ => unreachable!(),
+        };
+        let result = self.check_expr(&args[0], env, None);
+        let operand = self.check_expr(&args[1], env, None);
+        let result_parts = result.ty.named_parts().and_then(|(name, type_args)| {
+            (name == "Result" && type_args.len() == 2)
+                .then(|| (type_args[0].clone(), type_args[1].clone()))
+        });
+        let Some((ok_ty, err_ty)) = result_parts else {
+            if !matches!(result.ty, Type::Error) {
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        "LST3040",
+                        format!("{} requires a Result value, found {}", head, result.ty),
+                        Some(args[0].span),
+                    )
+                    .help("combinators transform the shared prelude (Result T E) type"),
+                );
+            }
+            return TypedExpr::error(expression.span);
+        };
+        let result_named = |inner: Type, error: Type| Type::Generic {
+            name: "Result".to_owned(),
+            args: vec![inner, error],
+        };
+        // Positional shape extraction for callable operands: one parameter
+        // unifying with the value being transformed, return type becoming
+        // (or constraining) the output shape.
+        let mut callable = || -> Option<(Vec<Type>, Box<Type>)> {
+            let extracted = callable_type(&operand.ty);
+            if extracted.is_none() && !matches!(operand.ty, Type::Error) {
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        "LST3041",
+                        format!(
+                            "{} expects a function as its second operand, found {}",
+                            head, operand.ty
+                        ),
+                        Some(args[1].span),
+                    )
+                    .help("pass a closure literal like (fn ((x i64)) ...)"),
+                );
+            }
+            extracted
+        };
+        let ty = match combinator {
+            crate::typed::Combinator::MapOk => {
+                let Some((params, ret)) = callable() else {
+                    return TypedExpr::error(expression.span);
+                };
+                if params.len() != 1 {
+                    self.combinator_arity_error(expression, head, &params);
+                    return TypedExpr::error(expression.span);
+                }
+                unify_or_report(
+                    &mut self.diagnostics,
+                    &params[0],
+                    &ok_ty,
+                    args[1].span,
+                    "map-ok function parameter",
+                );
+                result_named(*ret, err_ty)
+            }
+            crate::typed::Combinator::MapError => {
+                let Some((params, ret)) = callable() else {
+                    return TypedExpr::error(expression.span);
+                };
+                if params.len() != 1 {
+                    self.combinator_arity_error(expression, head, &params);
+                    return TypedExpr::error(expression.span);
+                }
+                unify_or_report(
+                    &mut self.diagnostics,
+                    &params[0],
+                    &err_ty,
+                    args[1].span,
+                    "map-error function parameter",
+                );
+                result_named(ok_ty, *ret)
+            }
+            crate::typed::Combinator::AndThen => {
+                let Some((params, ret)) = callable() else {
+                    return TypedExpr::error(expression.span);
+                };
+                if params.len() != 1 {
+                    self.combinator_arity_error(expression, head, &params);
+                    return TypedExpr::error(expression.span);
+                }
+                unify_or_report(
+                    &mut self.diagnostics,
+                    &params[0],
+                    &ok_ty,
+                    args[1].span,
+                    "and-then function parameter",
+                );
+                let Some((next_ok, next_err)) = ret.named_parts().and_then(|(name, type_args)| {
+                    (name == "Result" && type_args.len() == 2)
+                        .then(|| (type_args[0].clone(), type_args[1].clone()))
+                }) else {
+                    self.diagnostics.push(
+                        Diagnostic::error(
+                            "LST3042",
+                            format!("and-then function must return a Result, found {}", ret),
+                            Some(args[1].span),
+                        )
+                        .help("chain with (fn ((x T)) result-producing-expression)"),
+                    );
+                    return TypedExpr::error(expression.span);
+                };
+                unify_or_report(
+                    &mut self.diagnostics,
+                    &next_err,
+                    &err_ty,
+                    args[1].span,
+                    "and-then error type",
+                );
+                result_named(next_ok, err_ty)
+            }
+            crate::typed::Combinator::OrElse => {
+                let Some((params, ret)) = callable() else {
+                    return TypedExpr::error(expression.span);
+                };
+                if params.len() != 1 {
+                    self.combinator_arity_error(expression, head, &params);
+                    return TypedExpr::error(expression.span);
+                }
+                unify_or_report(
+                    &mut self.diagnostics,
+                    &params[0],
+                    &err_ty,
+                    args[1].span,
+                    "or-else function parameter",
+                );
+                let Some((next_ok, next_err)) = ret.named_parts().and_then(|(name, type_args)| {
+                    (name == "Result" && type_args.len() == 2)
+                        .then(|| (type_args[0].clone(), type_args[1].clone()))
+                }) else {
+                    self.diagnostics.push(
+                        Diagnostic::error(
+                            "LST3042",
+                            format!("or-else function must return a Result, found {}", ret),
+                            Some(args[1].span),
+                        )
+                        .help("recover with (fn ((e E)) result-producing-expression)"),
+                    );
+                    return TypedExpr::error(expression.span);
+                };
+                unify_or_report(
+                    &mut self.diagnostics,
+                    &next_ok,
+                    &ok_ty,
+                    args[1].span,
+                    "or-else value type",
+                );
+                result_named(ok_ty, next_err)
+            }
+            crate::typed::Combinator::UnwrapOr => {
+                unify_or_report(
+                    &mut self.diagnostics,
+                    &operand.ty,
+                    &ok_ty,
+                    args[1].span,
+                    "unwrap-or fallback",
+                );
+                ok_ty.clone()
+            }
+            crate::typed::Combinator::UnwrapOrElse => {
+                let Some((params, ret)) = callable() else {
+                    return TypedExpr::error(expression.span);
+                };
+                if params.len() != 1 {
+                    self.combinator_arity_error(expression, head, &params);
+                    return TypedExpr::error(expression.span);
+                }
+                unify_or_report(
+                    &mut self.diagnostics,
+                    &params[0],
+                    &err_ty,
+                    args[1].span,
+                    "unwrap-or-else function parameter",
+                );
+                unify_or_report(
+                    &mut self.diagnostics,
+                    &ret,
+                    &ok_ty,
+                    args[1].span,
+                    "unwrap-or-else return type",
+                );
+                ok_ty.clone()
+            }
+        };
+        TypedExpr {
+            kind: TypedExprKind::ResultCombinator {
+                combinator,
+                result: Box::new(result),
+                operand: Box::new(operand),
+            },
+            ty,
+            span: expression.span,
+        }
+    }
+
+    fn combinator_arity_error(&mut self, expression: &Expr, head: &str, params: &[Type]) {
+        self.diagnostics.push(
+            Diagnostic::error(
+                "LST3041",
+                format!(
+                    "{} expects a single-parameter function, found {} parameters",
+                    head,
+                    params.len()
+                ),
+                Some(expression.span),
+            )
+            .help("combinator functions take exactly the value being transformed"),
+        );
+    }
+
     fn check_try(&mut self, expression: &Expr, args: &[Expr], env: &mut Env) -> TypedExpr {
         if args.len() != 1 {
             return self.arity_error(expression, "try", 1, args.len());
@@ -6398,6 +6639,16 @@ impl Checker {
                     )
                     .help("only closure values of (fn ...) type are callable"),
                 );
+            // Result combinators resolve in the fallback chain, after every
+            // user-defined meaning of the name: a user function or closure
+            // variable named unwrap-or wins, exactly like constructor
+            // shorthand yields to real functions. The compiler forms exist
+            // for programs that never claim the names.
+            } else if matches!(
+                name,
+                "map-ok" | "map-error" | "and-then" | "or-else" | "unwrap-or" | "unwrap-or-else"
+            ) {
+                return self.check_result_combinator(expression, args, env);
             } else if let Some(constructed) =
                 self.check_variant_shorthand(expression, args, env, name, name_span, expected)
             {
@@ -7653,6 +7904,12 @@ fn default_inference(expression: &mut TypedExpr) {
             }
         }
         TypedExprKind::Try(inner) => default_inference(inner),
+        TypedExprKind::ResultCombinator {
+            result, operand, ..
+        } => {
+            default_inference(result);
+            default_inference(operand);
+        }
         TypedExprKind::Call { args, .. } => {
             for argument in args {
                 default_inference(argument);

@@ -831,6 +831,49 @@ impl Emitter {
                     " { crate::Result::Ok(v) => v, crate::Result::Err(e) => return crate::Result::Err(e) }",
                 );
             }
+            TypedExprKind::ResultCombinator {
+                combinator,
+                result,
+                operand,
+            } => {
+                // Emission is a plain Rust match, so rustc performs the
+                // inference the frontend deliberately avoids. The operand
+                // binds in a block-scoped let first: it must evaluate
+                // exactly once and eagerly, mirroring Rust argument
+                // semantics — and `let` needs no type ascription because
+                // rustc infers it. Bindings use collision-proof names: the
+                // operand is user code evaluated outside the arms, but the
+                // arm bodies invoke it, and ordinary names would capture
+                // user variables the closure references — the unhygienic
+                // macro problem in miniature.
+                use crate::typed::Combinator::*;
+                self.write("{ let __lust_comb = ");
+                self.emit_expr(operand);
+                self.write("; match ");
+                self.emit_expr(result);
+                self.write(" { crate::Result::Ok(__lust_ok) => ");
+                match combinator {
+                    MapOk => self.write("crate::Result::Ok((__lust_comb)(__lust_ok))"),
+                    MapError | OrElse => self.write("crate::Result::Ok(__lust_ok)"),
+                    UnwrapOr | UnwrapOrElse => self.write("__lust_ok"),
+                    AndThen => self.write("(__lust_comb)(__lust_ok)"),
+                }
+                // unwrap-or never inspects the error payload, so its pattern
+                // binds nothing — a uniform binding would be dead code noise
+                // in every program that uses the most common combinator.
+                if matches!(combinator, UnwrapOr) {
+                    self.write(", crate::Result::Err(_) => ");
+                } else {
+                    self.write(", crate::Result::Err(__lust_err) => ");
+                }
+                match combinator {
+                    MapOk | AndThen => self.write("crate::Result::Err(__lust_err)"),
+                    MapError => self.write("crate::Result::Err((__lust_comb)(__lust_err))"),
+                    OrElse | UnwrapOrElse => self.write("(__lust_comb)(__lust_err)"),
+                    UnwrapOr => self.write("__lust_comb"),
+                }
+                self.write(" } }");
+            }
             TypedExprKind::Break => self.write("break"),
             TypedExprKind::Continue => self.write("continue"),
             TypedExprKind::Return(value) => {
