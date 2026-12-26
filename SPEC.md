@@ -347,6 +347,7 @@ Strings are UTF-8 byte sequences, so character access is always explicit — nev
 I/O failures are values rather than panics. Error payloads are owned strings carrying the operation, path, and OS error. `(file-exists? path)` remains useful as a predicate, but it is not a race-free substitute for handling the Result.
 
 - `(read-file path)` — `(Result string string)`; Ok is the file contents as an owned string
+- `(read-dir path)` — `(Result (vec string) string)`; Ok is the sorted list of entry file names
 - `(write-file path contents)` — `(Result unit string)`; writes (creating or truncating) the file on success
 - `(file-exists? path)` — bool
 - `(args)` — command-line arguments as `(vec string)`, program name at index 0, mirroring Rust's `env::args`. `lust run file.lust -- arg ...` forwards trailing arguments to the program

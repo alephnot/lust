@@ -140,7 +140,7 @@ pub fn guide_json() -> Value {
                 "contract": "operands accept str, string, or references of either and are never consumed; results that construct text are owned, while user functions can inspect through str without consuming"
             },
             "io": {
-                "ops": ["(read-file path) -> (Result string string)", "(write-file path contents) -> (Result unit string)", "(file-exists? path) -> bool", "(args) -> (vec string), program name at index 0", "(exit integer-code)"],
+                "ops": ["(read-file path) -> (Result string string)", "(read-dir path) -> (Result (vec string) string), sorted entry names", "(write-file path contents) -> (Result unit string)", "(file-exists? path) -> bool", "(args) -> (vec string), program name at index 0", "(exit integer-code)"],
                 "contract": "I/O failure is an Err value whose owned string carries the operation, path, and OS error; file-exists? is a predicate, not a race-free substitute for handling the Result",
                 "forwarding": "lust run file.lust -- arg ... forwards trailing arguments to the program"
             }

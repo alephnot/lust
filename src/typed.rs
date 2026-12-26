@@ -320,6 +320,9 @@ pub enum BuiltinOp {
     /// `(read-file path)` — `(Result string string)`; Ok is the file
     /// contents, Err carries path and OS error text.
     ReadFile,
+    /// `(read-dir path)` — `(Result (vec string) string)`; Ok is the
+    /// sorted list of entry file names, Err carries path and OS error text.
+    ReadDir,
     /// `(write-file path contents)` — `(Result unit string)` with path and
     /// OS error text on failure.
     WriteFile,

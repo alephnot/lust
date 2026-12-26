@@ -2617,9 +2617,9 @@ impl Checker {
             "println" => self.check_print(expression, args, env, true),
             "lines" | "split" | "split-whitespace" | "join" | "trim" | "replace" | "contains"
             | "slice" | "char-len" | "index-of" | "starts-with" | "ends-with" | "uppercase"
-            | "lowercase" | "read-file" | "run-program" | "zip" | "enumerate" | "write-file"
-            | "file-exists?" | "args" | "exit" | "parse-int" | "int-parses?" | "chars"
-            | "digit?" | "alphabetic?" | "whitespace?" => {
+            | "lowercase" | "read-file" | "read-dir" | "run-program" | "zip" | "enumerate"
+            | "write-file" | "file-exists?" | "args" | "exit" | "parse-int" | "int-parses?"
+            | "chars" | "digit?" | "alphabetic?" | "whitespace?" => {
                 self.check_builtin(expression, head, args, env)
             }
             "assert" => self.check_assert(expression, args, env),
@@ -5977,6 +5977,7 @@ impl Checker {
             "index-of" => (IndexOf, 2),
             "lowercase" => (Lowercase, 1),
             "read-file" => (ReadFile, 1),
+            "read-dir" => (ReadDir, 1),
             "run-program" => (RunProgram, 2),
             "zip" => (Zip, 2),
             "enumerate" => (Enumerate, 1),
@@ -6163,6 +6164,7 @@ impl Checker {
             // than panicking; scripts recover the old ergonomics through
             // unwrap/expect, real programs handle or propagate with try.
             ReadFile => result_type(Type::String, Type::String),
+            ReadDir => result_type(Type::Vec(Box::new(Type::String)), Type::String),
             crate::typed::BuiltinOp::Zip => {
                 let element_types: Vec<Type> = checked
                     .iter()

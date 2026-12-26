@@ -5007,6 +5007,41 @@ fn maybe_combinator_diagnostics_report_shape_mismatches() {
 }
 
 #[test]
+fn read_dir_lists_sorted_entries_and_reports_errors() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().join("entries");
+    std::fs::create_dir(&dir).unwrap();
+    write(&dir.join("zebra.txt"), "z");
+    write(&dir.join("alpha.txt"), "a");
+    let source = temp.path().join("readdir.lust");
+    write(
+        &source,
+        &format!(
+            r#"(defn main () unit
+  (match (read-dir "{}")
+    ((Ok names)
+      (for ((name string) names)
+        (println name)))
+    ((Err e) (println e)))
+  (match (read-dir "{}/missing")
+    ((Ok _) (println "unexpected"))
+    ((Err e) (println (contains e "read-dir")))))
+"#,
+            dir.display(),
+            temp.path().display()
+        ),
+    );
+    let output = run_lust(&["run", source.to_str().unwrap(), "--json"], temp.path());
+    let json = json_stdout(&output);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(json["stdout"], "alpha.txt\nzebra.txt\ntrue\n");
+}
+
+#[test]
 fn slice_uses_character_indices_on_multibyte_text() {
     let temp = tempfile::tempdir().unwrap();
     let source = temp.path().join("slice.lust");

@@ -782,6 +782,11 @@ impl Emitter {
                 self.emit_expr(&args[1]);
                 self.write(").output() { Ok(__lust_out) => crate::Result::Ok(crate::ProcessOutput { status: __lust_out.status.code().unwrap_or(-1) as i64, stdout: String::from_utf8_lossy(&__lust_out.stdout).to_string(), stderr: String::from_utf8_lossy(&__lust_out.stderr).to_string() }), Err(__lust_err) => crate::Result::Err(format!(\"run-program {}: {}\", __lust_prog, __lust_err)) } }");
             }
+            ReadDir => {
+                self.write("{ let __lust_path = ");
+                self.emit_string_operand(&args[0]);
+                self.write("; match std::fs::read_dir(__lust_path) { Ok(__lust_rd) => { let mut __lust_names = Vec::new(); let mut __lust_err: Option<std::io::Error> = None; for __lust_entry in __lust_rd { match __lust_entry { Ok(__lust_e) => __lust_names.push(__lust_e.file_name().to_string_lossy().into_owned()), Err(e) => { __lust_err = Some(e); break; } } } match __lust_err { Some(e) => crate::Result::Err(format!(\"read-dir '{}': {}\", __lust_path, e)), None => { __lust_names.sort(); crate::Result::Ok(__lust_names) } } }, Err(e) => crate::Result::Err(format!(\"read-dir '{}': {}\", __lust_path, e)) } }");
+            }
             ReadFile | WriteFile => {
                 // Fallible I/O yields the shared lust Result rather than
                 // panicking: the std error is stringified into the Err
