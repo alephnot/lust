@@ -1,0 +1,11 @@
+[package]
+name = "webgpu_game"
+version = "0.1.0"
+entry = "src/main.lust"
+
+[build]
+edition = "2024"
+
+[dependencies]
+math = { path = "../../std/math.lust" }
+ecs = { path = "../../std/ecs.lust" }

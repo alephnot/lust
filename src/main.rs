@@ -19,9 +19,25 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Scaffold a new Lust binary, library, or WebGPU project
+    New {
+        /// Directory (and package name) to create
+        dir: PathBuf,
+        /// Create a library package (src/lib.lust)
+        #[arg(long)]
+        lib: bool,
+        /// Create a browser WebGPU starter package with WGSL shader and repr(C) Vertex
+        #[arg(long)]
+        webgpu: bool,
+        #[arg(long)]
+        json: bool,
+    },
     /// Parse, macro-expand, type-check, and rustc-check a program
     Check {
         file: PathBuf,
+        /// Target triple (for example wasm32-unknown-unknown)
+        #[arg(long)]
+        target: Option<String>,
         #[arg(long)]
         json: bool,
         #[arg(long)]
@@ -41,6 +57,9 @@ enum Commands {
         /// Write a schemaVersion=1 .rs -> .lust source map JSON file
         #[arg(long)]
         source_map: Option<PathBuf>,
+        /// Target triple (for example wasm32-unknown-unknown)
+        #[arg(long)]
+        target: Option<String>,
         /// Export pub Lust items as pub Rust items for library crates
         #[arg(long)]
         lib: bool,
@@ -55,13 +74,27 @@ enum Commands {
         /// Write a schemaVersion=1 .rs -> .lust source map JSON file
         #[arg(long)]
         source_map: Option<PathBuf>,
+        /// Target triple (for example wasm32-unknown-unknown)
+        #[arg(long)]
+        target: Option<String>,
         #[arg(long)]
         release: bool,
         /// Build a linkable Rust library (.rlib) exporting pub items
         #[arg(long)]
         lib: bool,
+        /// Emit a self-contained browser bundle (index.html, loader.js, .lustmap.json, wasm)
+        #[arg(long)]
+        web: bool,
         #[arg(long)]
         json: bool,
+    },
+    /// Serve a built web bundle locally with COOP/COEP, application/wasm, and live reload
+    Serve {
+        /// Directory containing index.html and .wasm assets
+        #[arg(default_value = "target/lust/web")]
+        dir: PathBuf,
+        #[arg(long, default_value_t = 8080)]
+        port: u16,
     },
     /// Remap Rust panic/DWARF/PDB stack frames back to .lust lines via a source map
     MapTrace {
@@ -156,6 +189,9 @@ enum Commands {
         /// Skip fenced ```lust doc-tests extracted from comments
         #[arg(long)]
         no_doc: bool,
+        /// Target triple (for example wasm32-unknown-unknown)
+        #[arg(long)]
+        target: Option<String>,
         #[arg(long)]
         json: bool,
     },
@@ -189,34 +225,54 @@ enum Commands {
 fn main() -> ExitCode {
     let cli = Cli::parse();
     match cli.command {
+        Commands::New {
+            dir,
+            lib,
+            webgpu,
+            json,
+        } => cli::new::new_command(&dir, lib, webgpu, json),
         Commands::Check {
             file,
+            target,
             json,
             frontend_only,
-        } => cli::check_command(&file, json, frontend_only),
+        } => cli::check_command(&file, target.as_deref(), json, frontend_only),
         Commands::Expand { file, json } => cli::expand_command(&file, json),
         Commands::Emit {
             file,
             output,
             source_map,
+            target,
             lib,
             json,
-        } => cli::emit_command(&file, output.as_deref(), source_map.as_deref(), lib, json),
+        } => cli::emit_command(
+            &file,
+            output.as_deref(),
+            source_map.as_deref(),
+            target.as_deref(),
+            lib,
+            json,
+        ),
         Commands::Build {
             file,
             output,
             source_map,
+            target,
             release,
             lib,
+            web,
             json,
         } => cli::build_command(
             &file,
             output.as_deref(),
             source_map.as_deref(),
+            target.as_deref(),
             release,
             lib,
+            web,
             json,
         ),
+        Commands::Serve { dir, port } => cli::serve::serve_command(&dir, port),
         Commands::MapTrace { map, trace, json } => {
             cli::map_trace_command(&map, trace.as_deref(), json)
         }
@@ -261,8 +317,16 @@ fn main() -> ExitCode {
             filter,
             seed,
             no_doc,
+            target,
             json,
-        } => cli::test::test_command(&path, filter.as_deref(), seed, no_doc, json),
+        } => cli::test::test_command(
+            &path,
+            filter.as_deref(),
+            seed,
+            no_doc,
+            target.as_deref(),
+            json,
+        ),
         Commands::Cache {
             action,
             bundle,

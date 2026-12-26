@@ -1,6 +1,6 @@
-# Lust v1.0 specification (+ shipped v2.0 extensions)
+# Lust v1.0 specification (+ shipped v2.0 & v3.0 foundation extensions)
 
-This document describes the implemented `v1.0.0` frozen language/protocol contract together with the shipped `v2.0` Scheme nice-to-haves and tooling extensions (`defsyntax`, `defproc`, `defgen`/`yield`, `bigint`/`rational`/`complex`, `sexpr`, `plist`/`pvec`/`pmap`/`pset`, `Condition`/`Restart`, `dynamic-wind`/`unwind-protect`, `lust lsp`, `lust repl`, `lust test`, `lust cache`, and `--source-map` + `lust map-trace`). Anything not listed here should be treated as unimplemented; remaining `v2.0` compiler architecture items live in `ROADMAP.md`.
+This document describes the implemented `v1.0.0` frozen language/protocol contract together with shipped `v2.0` Scheme/tooling extensions and `v3.0` foundation features (`--target`, `cfg`/`cfg-if`, `include-str`/`include-bytes`, `(repr C|transparent)`, `(derive Copy|Pod|Zeroable|Default)`, `(array T N)`, `size-of`/`align-of`/`to-le-bytes`, `f32`/`f64` math builtins, `(pub use mod/item [alias])`, `lust new`, Cargo `[crates]`/`lust.lock`, `lust build --web`, `lust serve`, `std/math.lust`, and `std/ecs.lust`). Anything not listed here should be treated as unimplemented; remaining `v2.0`/`v3.0` items live in `ROADMAP.md`.
 
 ## Lexical syntax
 

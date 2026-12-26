@@ -161,6 +161,9 @@ fn canonicalize_type(ty: &Type, root: &str, module: &str) -> Type {
         Type::PList(inner) => Type::PList(Box::new(canonicalize_type(inner, root, module))),
         Type::PVec(inner) => Type::PVec(Box::new(canonicalize_type(inner, root, module))),
         Type::PSet(inner) => Type::PSet(Box::new(canonicalize_type(inner, root, module))),
+        Type::Array(inner, len) => {
+            Type::Array(Box::new(canonicalize_type(inner, root, module)), *len)
+        }
         Type::Iter(inner) => Type::Iter(Box::new(canonicalize_type(inner, root, module))),
         Type::PMap(k, v) => Type::PMap(
             Box::new(canonicalize_type(k, root, module)),
@@ -324,6 +327,15 @@ struct PendingImpl {
     span: Span,
 }
 
+struct PendingReexport {
+    module: String,
+    imports: Vec<String>,
+    target_module: String,
+    target_name: String,
+    alias: String,
+    span: Span,
+}
+
 #[derive(Clone)]
 struct PendingTraitDefault {
     trait_key: String,
@@ -350,6 +362,11 @@ struct Checker {
     pending_impls: Vec<PendingImpl>,
     /// Default trait method bodies awaiting body checking after registration.
     pending_trait_defaults: Vec<PendingTraitDefault>,
+    /// Module re-exports (`(pub use mod/item [alias])`) awaiting resolution.
+    pending_reexports: Vec<PendingReexport>,
+    /// Resolved canonical re-export aliases (`alias_key -> target_key`).
+    reexports: HashMap<String, String>,
+    checked_reexports: Vec<crate::typed::CheckedReexport>,
     diagnostics: Vec<Diagnostic>,
     current_return: Option<Type>,
     current_yield_type: Option<Type>,
@@ -374,6 +391,7 @@ struct Checker {
     member_references: Vec<MemberReference>,
     lifetime_defs: Vec<crate::typed::LifetimeDef>,
     lifetime_references: Vec<crate::typed::LifetimeRef>,
+    embedded_assets: Vec<std::path::PathBuf>,
     root_module: String,
     current_module: String,
     current_imports: Vec<String>,
@@ -397,6 +415,9 @@ impl Checker {
             impl_assoc_types: HashMap::new(),
             pending_impls: Vec::new(),
             pending_trait_defaults: Vec::new(),
+            pending_reexports: Vec::new(),
+            reexports: HashMap::new(),
+            checked_reexports: Vec::new(),
             diagnostics: Vec::new(),
             current_return: None,
             current_yield_type: None,
@@ -416,6 +437,7 @@ impl Checker {
             member_references: Vec::new(),
             lifetime_defs: Vec::new(),
             lifetime_references: Vec::new(),
+            embedded_assets: Vec::new(),
             root_module: String::new(),
             current_module: String::new(),
             current_imports: Vec::new(),
@@ -596,6 +618,7 @@ impl Checker {
             for expression in module.expressions {
                 match expression.head_symbol() {
                     Some("mod") | Some("defmacro") | Some("defsyntax") | Some("defproc") => {}
+                    Some("pub") => self.parse_pub_use(expression, &module.name, &module.imports),
                     Some("deftrait") => {
                         if let Some((trait_def, defaults)) = self.parse_trait(expression) {
                             let key = canonical_key(&root, &module.name, &trait_def.name);
@@ -907,8 +930,12 @@ impl Checker {
             self.stamp_file(batch, multi_file);
         }
 
+        // Resolve cross-module `(pub use mod/item [alias])` re-exports before
+        // layout checks and body checking so order never matters.
+        self.resolve_reexports();
         // Impl validation pass: traits and types are fully registered now,
         // so impls validate in any definition order.
+        self.validate_layout_attrs();
         for module in modules {
             let batch = self.diagnostics.len();
             self.current_module = module.name.clone();
@@ -1003,6 +1030,9 @@ impl Checker {
             (&a.module, a.span.start, &a.name).cmp(&(&b.module, b.span.start, &b.name))
         });
 
+        let mut embedded_assets = std::mem::take(&mut self.embedded_assets);
+        embedded_assets.sort();
+        embedded_assets.dedup();
         CheckOutput {
             program: CheckedProgram {
                 root_module: root.clone(),
@@ -1017,11 +1047,13 @@ impl Checker {
                 member_references: std::mem::take(&mut self.member_references),
                 lifetime_defs: std::mem::take(&mut self.lifetime_defs),
                 lifetime_references: std::mem::take(&mut self.lifetime_references),
+                embedded_assets,
                 structs: checked_structs,
                 enums: checked_enums,
                 functions: checked_functions,
                 traits: sorted_traits,
                 impls: checked_impls,
+                reexports: std::mem::take(&mut self.checked_reexports),
             },
             diagnostics: self.diagnostics,
         }
@@ -1036,8 +1068,18 @@ impl Checker {
         let module = self.current_module.clone();
         self.canonicalize_refs(ref_start, &type_params);
         let parsed = parsed.map(|ty| canonicalize_type(&ty, &root, &module));
+        let mut reexported_ok = false;
+        let parsed = parsed.map(|ty| {
+            let rewritten = self.apply_reexports_to_type(&ty);
+            if rewritten != ty {
+                reexported_ok = self.check_reexport_type_imports(&ty, expression.span);
+            }
+            rewritten
+        });
         let parsed = parsed.map(|ty| self.resolve_assoc_type(&ty, expression.span));
-        if let Ok(ty) = &parsed {
+        if let Ok(ty) = &parsed
+            && !reexported_ok
+        {
             self.validate_type_use(ty, expression.span);
         }
         parsed
@@ -1278,6 +1320,13 @@ impl Checker {
             }
             Type::PList(inner) | Type::PVec(inner) => {
                 if matches!(capability, "Copy" | "Display") {
+                    false
+                } else {
+                    self.capability_satisfied(inner, capability)
+                }
+            }
+            Type::Array(inner, _) => {
+                if capability == "Display" {
                     false
                 } else {
                     self.capability_satisfied(inner, capability)
@@ -1529,6 +1578,7 @@ impl Checker {
                 | Type::PList(inner)
                 | Type::PVec(inner)
                 | Type::PSet(inner)
+                | Type::Array(inner, _)
                 | Type::Range(inner) => walk(checker, inner, declared, false, span, kind),
                 Type::HashMap(k, v) => {
                     walk(checker, k, declared, false, span, kind);
@@ -1674,6 +1724,529 @@ impl Checker {
         (lifetimes, type_params)
     }
 
+    fn parse_pub_use(&mut self, expression: &Expr, module: &str, imports: &[String]) {
+        let Some(items) = expression.as_list() else {
+            return;
+        };
+        if items.len() < 3 || items.len() > 4 || items[1].as_symbol() != Some("use") {
+            self.diagnostics.push(
+                Diagnostic::error(
+                    "LST6026",
+                    "malformed re-export declaration",
+                    Some(expression.span),
+                )
+                .expected("(pub use mod/item) or (pub use mod/item alias)"),
+            );
+            return;
+        }
+        let Some(target) = items[2].as_symbol() else {
+            self.diagnostics.push(Diagnostic::error(
+                "LST6026",
+                "re-export target must be a module-qualified symbol (mod/item)",
+                Some(items[2].span),
+            ));
+            return;
+        };
+        let Some((target_module, target_name)) = target.rsplit_once('/') else {
+            self.diagnostics.push(
+                Diagnostic::error(
+                    "LST6026",
+                    format!(
+                        "re-export target '{}' must be module-qualified (mod/item)",
+                        target
+                    ),
+                    Some(items[2].span),
+                )
+                .expected("(pub use mod/item)"),
+            );
+            return;
+        };
+        if !crate::types::is_module_name(target_module) {
+            self.diagnostics.push(Diagnostic::error(
+                "LST6026",
+                format!("invalid module name '{}' in re-export", target_module),
+                Some(items[2].span),
+            ));
+            return;
+        }
+        let alias = if items.len() == 4 {
+            match items[3].as_symbol() {
+                Some(a) if is_value_ident(a) || is_type_name(a) => a.to_owned(),
+                _ => {
+                    self.diagnostics.push(Diagnostic::error(
+                        "LST6026",
+                        "re-export alias must be a valid identifier",
+                        Some(items[3].span),
+                    ));
+                    return;
+                }
+            }
+        } else {
+            target_name.to_owned()
+        };
+        self.pending_reexports.push(PendingReexport {
+            module: module.to_owned(),
+            imports: imports.to_vec(),
+            target_module: target_module.to_owned(),
+            target_name: target_name.to_owned(),
+            alias,
+            span: expression.span,
+        });
+    }
+
+    fn resolve_reexport(&self, key: &str) -> String {
+        let mut current = key.to_owned();
+        for _ in 0..16 {
+            let Some(next) = self.reexports.get(&current) else {
+                break;
+            };
+            if next == &current {
+                break;
+            }
+            current = next.clone();
+        }
+        current
+    }
+
+    fn check_reexport_type_imports(&mut self, ty: &Type, span: Span) -> bool {
+        let mut ok = true;
+        let mut check_name = |name: &str| {
+            if let Some((module, _)) = name.rsplit_once('/')
+                && module != self.current_module
+                && !self.current_module.is_empty()
+                && !self.current_imports.iter().any(|imp| imp == module)
+            {
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        "LST6007",
+                        format!("module '{}' is not declared in this file", module),
+                        Some(span),
+                    )
+                    .help(format!("add (mod {}) at top level to reference it", module)),
+                );
+                ok = false;
+            }
+        };
+        let mut stack = vec![ty];
+        while let Some(cur) = stack.pop() {
+            match cur {
+                Type::Struct(name) => check_name(name),
+                Type::Generic { name, args } | Type::LifetimeApp { name, args, .. } => {
+                    check_name(name);
+                    stack.extend(args.iter());
+                }
+                Type::Vec(inner)
+                | Type::Array(inner, _)
+                | Type::Rc(inner)
+                | Type::RcMut(inner)
+                | Type::Arc(inner)
+                | Type::ArcMut(inner)
+                | Type::Thread(inner)
+                | Type::HashSet(inner)
+                | Type::PList(inner)
+                | Type::PVec(inner)
+                | Type::PSet(inner)
+                | Type::Iter(inner)
+                | Type::Ref { inner, .. }
+                | Type::Lifetime { inner, .. } => stack.push(inner),
+                Type::HashMap(k, v) | Type::PMap(k, v) => {
+                    stack.push(k);
+                    stack.push(v);
+                }
+                Type::Fn { params, ret } => {
+                    stack.extend(params.iter());
+                    stack.push(ret);
+                }
+                _ => {}
+            }
+        }
+        ok
+    }
+
+    fn apply_reexports_to_type(&self, ty: &Type) -> Type {
+        if self.reexports.is_empty() {
+            return ty.clone();
+        }
+        match ty {
+            Type::Struct(name) => Type::Struct(self.resolve_reexport(name)),
+            Type::Generic { name, args } => Type::Generic {
+                name: self.resolve_reexport(name),
+                args: args
+                    .iter()
+                    .map(|a| self.apply_reexports_to_type(a))
+                    .collect(),
+            },
+            Type::LifetimeApp {
+                name,
+                lifetimes,
+                args,
+            } => Type::LifetimeApp {
+                name: self.resolve_reexport(name),
+                lifetimes: lifetimes.clone(),
+                args: args
+                    .iter()
+                    .map(|a| self.apply_reexports_to_type(a))
+                    .collect(),
+            },
+            Type::Vec(inner) => Type::Vec(Box::new(self.apply_reexports_to_type(inner))),
+            Type::Array(inner, len) => {
+                Type::Array(Box::new(self.apply_reexports_to_type(inner)), *len)
+            }
+            Type::Rc(inner) => Type::Rc(Box::new(self.apply_reexports_to_type(inner))),
+            Type::RcMut(inner) => Type::RcMut(Box::new(self.apply_reexports_to_type(inner))),
+            Type::Arc(inner) => Type::Arc(Box::new(self.apply_reexports_to_type(inner))),
+            Type::ArcMut(inner) => Type::ArcMut(Box::new(self.apply_reexports_to_type(inner))),
+            Type::Thread(inner) => Type::Thread(Box::new(self.apply_reexports_to_type(inner))),
+            Type::HashSet(inner) => Type::HashSet(Box::new(self.apply_reexports_to_type(inner))),
+            Type::PList(inner) => Type::PList(Box::new(self.apply_reexports_to_type(inner))),
+            Type::PVec(inner) => Type::PVec(Box::new(self.apply_reexports_to_type(inner))),
+            Type::PSet(inner) => Type::PSet(Box::new(self.apply_reexports_to_type(inner))),
+            Type::Iter(inner) => Type::Iter(Box::new(self.apply_reexports_to_type(inner))),
+            Type::HashMap(k, v) => Type::HashMap(
+                Box::new(self.apply_reexports_to_type(k)),
+                Box::new(self.apply_reexports_to_type(v)),
+            ),
+            Type::PMap(k, v) => Type::PMap(
+                Box::new(self.apply_reexports_to_type(k)),
+                Box::new(self.apply_reexports_to_type(v)),
+            ),
+            Type::Ref { mutable, inner } => Type::Ref {
+                mutable: *mutable,
+                inner: Box::new(self.apply_reexports_to_type(inner)),
+            },
+            Type::Lifetime { lifetime, inner } => Type::Lifetime {
+                lifetime: lifetime.clone(),
+                inner: Box::new(self.apply_reexports_to_type(inner)),
+            },
+            Type::Fn { params, ret } => Type::Fn {
+                params: params
+                    .iter()
+                    .map(|p| self.apply_reexports_to_type(p))
+                    .collect(),
+                ret: Box::new(self.apply_reexports_to_type(ret)),
+            },
+            _ => ty.clone(),
+        }
+    }
+
+    fn resolve_reexports(&mut self) {
+        let pending = std::mem::take(&mut self.pending_reexports);
+        if pending.is_empty() {
+            return;
+        }
+        let root = self.root_module.clone();
+        // First pass: register raw edges so transitive chains resolve order-free.
+        for item in &pending {
+            if !item.imports.iter().any(|m| m == &item.target_module)
+                && item.target_module != item.module
+            {
+                let mut diag = Diagnostic::error(
+                    "LST6007",
+                    format!(
+                        "module '{}' is not declared in this file",
+                        item.target_module
+                    ),
+                    Some(item.span),
+                )
+                .help(format!(
+                    "add (mod {}) at top level before re-exporting from it",
+                    item.target_module
+                ));
+                if let Some(p) = self.module_paths.get(&item.module) {
+                    diag.file = Some(p.clone());
+                }
+                self.diagnostics.push(diag);
+                continue;
+            }
+            let alias_key = canonical_key(&root, &item.module, &item.alias);
+            let target_key = canonical_key(&root, &item.target_module, &item.target_name);
+            self.reexports.insert(alias_key, target_key);
+        }
+        // Second pass: validate resolved targets and visibility, and record rust `pub use`.
+        for item in pending {
+            let alias_key = canonical_key(&root, &item.module, &item.alias);
+            if !self.reexports.contains_key(&alias_key) {
+                continue;
+            }
+            let raw_target = canonical_key(&root, &item.target_module, &item.target_name);
+            let resolved = self.resolve_reexport(&raw_target);
+            let (kind, public, target_module, target_name) =
+                if let Some(sig) = self.functions.get(&resolved) {
+                    (
+                        crate::typed::ReexportKind::Function,
+                        sig.public,
+                        sig.module.clone(),
+                        sig.name.clone(),
+                    )
+                } else if let Some(s) = self.structs.get(&resolved) {
+                    (
+                        crate::typed::ReexportKind::Type,
+                        s.public,
+                        s.module.clone(),
+                        s.name.clone(),
+                    )
+                } else if let Some(e) = self.enums.get(&resolved) {
+                    (
+                        crate::typed::ReexportKind::Type,
+                        e.public,
+                        e.module.clone(),
+                        e.name.clone(),
+                    )
+                } else if let Some(t) = self.traits.get(&resolved) {
+                    (
+                        crate::typed::ReexportKind::Trait,
+                        t.public,
+                        t.module.clone(),
+                        t.name.clone(),
+                    )
+                } else {
+                    let mut diag = Diagnostic::error(
+                        "LST6026",
+                        format!(
+                            "cannot re-export unknown item '{}/{}'",
+                            item.target_module, item.target_name
+                        ),
+                        Some(item.span),
+                    );
+                    if let Some(p) = self.module_paths.get(&item.module) {
+                        diag.file = Some(p.clone());
+                    }
+                    self.diagnostics.push(diag);
+                    self.reexports.remove(&alias_key);
+                    continue;
+                };
+            if !public {
+                let mut diag = Diagnostic::error(
+                    "LST6008",
+                    format!(
+                        "cannot re-export private item '{}/{}'",
+                        item.target_module, item.target_name
+                    ),
+                    Some(item.span),
+                )
+                .help("mark the item pub before re-exporting it");
+                if let Some(p) = self.module_paths.get(&item.module) {
+                    diag.file = Some(p.clone());
+                }
+                self.diagnostics.push(diag);
+                self.reexports.remove(&alias_key);
+                continue;
+            }
+            self.reexports.insert(alias_key, resolved);
+            self.checked_reexports.push(crate::typed::CheckedReexport {
+                module: item.module,
+                alias: item.alias,
+                target_module,
+                target_name,
+                kind,
+                public: true,
+            });
+        }
+    }
+
+    fn type_is_copy(&self, ty: &Type) -> bool {
+        if ty.is_copy() {
+            return true;
+        }
+        match ty {
+            Type::Array(inner, _) => self.type_is_copy(inner),
+            Type::Struct(name) => {
+                self.structs
+                    .get(name)
+                    .is_some_and(|s| s.extra_derives.iter().any(|d| d == "Copy" || d == "Pod"))
+                    || self
+                        .enums
+                        .get(name)
+                        .is_some_and(|e| e.extra_derives.iter().any(|d| d == "Copy" || d == "Pod"))
+            }
+            _ => false,
+        }
+    }
+
+    fn parse_layout_attrs(
+        &mut self,
+        items: &[Expr],
+        start: usize,
+    ) -> (usize, Option<crate::typed::ReprKind>, Vec<String>) {
+        let mut idx = start;
+        let mut repr = None;
+        let mut extra_derives = Vec::new();
+        while idx < items.len() {
+            let Some(parts) = items[idx].as_list() else {
+                break;
+            };
+            let Some(head) = parts.first().and_then(Expr::as_symbol) else {
+                break;
+            };
+            match head {
+                "repr" => {
+                    if parts.len() != 2 {
+                        self.diagnostics.push(
+                            Diagnostic::error(
+                                "LST2047",
+                                "repr expects a single layout mode: (repr C) or (repr transparent)",
+                                Some(items[idx].span),
+                            )
+                            .expected("(repr C) or (repr transparent)"),
+                        );
+                    } else {
+                        match parts[1].as_symbol() {
+                            Some("C") => repr = Some(crate::typed::ReprKind::C),
+                            Some("transparent") => repr = Some(crate::typed::ReprKind::Transparent),
+                            _ => self.diagnostics.push(
+                                Diagnostic::error(
+                                    "LST2047",
+                                    "unsupported repr mode (expected 'C' or 'transparent')",
+                                    Some(parts[1].span),
+                                )
+                                .expected("C or transparent"),
+                            ),
+                        }
+                    }
+                    idx += 1;
+                }
+                "derive" => {
+                    if parts.len() < 2 {
+                        self.diagnostics.push(Diagnostic::error(
+                            "LST2047",
+                            "derive requires at least one trait name",
+                            Some(items[idx].span),
+                        ));
+                    } else {
+                        for item in &parts[1..] {
+                            match item.as_symbol() {
+                                Some(name @ ("Copy" | "Pod" | "Zeroable" | "Default")) => {
+                                    if !extra_derives.iter().any(|d| d == name) {
+                                        extra_derives.push(name.to_owned());
+                                    }
+                                }
+                                _ => self.diagnostics.push(Diagnostic::error(
+                                    "LST2047",
+                                    "unsupported derive (expected Copy, Pod, Zeroable, or Default)",
+                                    Some(item.span),
+                                )),
+                            }
+                        }
+                    }
+                    idx += 1;
+                }
+                _ => break,
+            }
+        }
+        (idx, repr, extra_derives)
+    }
+
+    fn is_plain_data_type(&self, ty: &Type, allow_bool_char: bool, depth: usize) -> bool {
+        if depth > 16 {
+            return false;
+        }
+        match ty {
+            Type::I8
+            | Type::I16
+            | Type::I32
+            | Type::I64
+            | Type::I128
+            | Type::Isize
+            | Type::U8
+            | Type::U16
+            | Type::U32
+            | Type::U64
+            | Type::U128
+            | Type::Usize
+            | Type::F32
+            | Type::F64 => true,
+            Type::Bool | Type::Char => allow_bool_char,
+            Type::Array(inner, _) => self.is_plain_data_type(inner, allow_bool_char, depth + 1),
+            Type::Struct(name) => self.structs.get(name).is_some_and(|s| {
+                s.repr.is_some()
+                    && s.fields
+                        .iter()
+                        .all(|f| self.is_plain_data_type(&f.ty, allow_bool_char, depth + 1))
+            }),
+            _ => false,
+        }
+    }
+
+    fn validate_layout_attrs(&mut self) {
+        let struct_keys: Vec<String> = self.structs.keys().cloned().collect();
+        for key in struct_keys {
+            let s = self.structs[&key].clone();
+            if s.repr == Some(crate::typed::ReprKind::Transparent) && s.fields.len() != 1 {
+                self.diagnostics.push(Diagnostic::error(
+                    "LST2047",
+                    format!(
+                        "repr(transparent) struct '{}' must have exactly 1 field (found {})",
+                        s.name,
+                        s.fields.len()
+                    ),
+                    Some(s.span),
+                ));
+            }
+            let has_pod = s.extra_derives.iter().any(|d| d == "Pod");
+            let has_zero = s.extra_derives.iter().any(|d| d == "Zeroable");
+            if has_pod || has_zero {
+                if s.repr.is_none() {
+                    self.diagnostics.push(
+                        Diagnostic::error(
+                            "LST2047",
+                            format!(
+                                "struct '{}' deriving Pod/Zeroable must declare (repr C) or (repr transparent)",
+                                s.name
+                            ),
+                            Some(s.span),
+                        )
+                        .help("add (repr C) immediately after the struct name"),
+                    );
+                }
+                let allow_bool_char = !has_pod;
+                for field in &s.fields {
+                    if !self.is_plain_data_type(&field.ty, allow_bool_char, 0) {
+                        self.diagnostics.push(Diagnostic::error(
+                            "LST2047",
+                            format!(
+                                "field '{}' of type '{}' in struct '{}' is not valid for {}",
+                                field.name,
+                                field.ty,
+                                s.name,
+                                if has_pod { "Pod" } else { "Zeroable" }
+                            ),
+                            Some(field.span),
+                        ));
+                    }
+                }
+            }
+        }
+        let enum_keys: Vec<String> = self.enums.keys().cloned().collect();
+        for key in enum_keys {
+            let e = self.enums[&key].clone();
+            if e.repr == Some(crate::typed::ReprKind::Transparent)
+                && (e.variants.len() != 1 || e.variants[0].fields.len() != 1)
+            {
+                self.diagnostics.push(Diagnostic::error(
+                    "LST2047",
+                    format!(
+                        "repr(transparent) enum '{}' must have exactly 1 single-field variant",
+                        e.name
+                    ),
+                    Some(e.span),
+                ));
+            }
+            if e.extra_derives
+                .iter()
+                .any(|d| d == "Pod" || d == "Zeroable")
+            {
+                self.diagnostics.push(Diagnostic::error(
+                    "LST2047",
+                    format!(
+                        "enum '{}' cannot derive Pod/Zeroable directly; use a (repr C) struct for GPU buffers",
+                        e.name
+                    ),
+                    Some(e.span),
+                ));
+            }
+        }
+    }
+
     fn parse_struct(&mut self, expression: &Expr) -> Option<CheckedStruct> {
         let items = expression.as_list()?;
         if items.len() < 2 {
@@ -1728,9 +2301,10 @@ impl Checker {
             );
         }
 
+        let (fields_start, repr, extra_derives) = self.parse_layout_attrs(items, name_index + 1);
         let mut fields = Vec::new();
         let mut seen = HashSet::new();
-        for field_expr in &items[name_index + 1..] {
+        for field_expr in &items[fields_start..] {
             let Some(field_items) = field_expr.as_list() else {
                 self.diagnostics.push(
                     Diagnostic::error(
@@ -1844,6 +2418,8 @@ impl Checker {
             name_span,
             module: self.current_module.clone(),
             public,
+            repr,
+            extra_derives,
             lifetimes,
             type_params,
             fields,
@@ -1905,9 +2481,10 @@ impl Checker {
             );
         }
 
+        let (variants_start, repr, extra_derives) = self.parse_layout_attrs(items, name_index + 1);
         let mut variants = Vec::new();
         let mut seen = HashSet::new();
-        for variant_expr in &items[name_index + 1..] {
+        for variant_expr in &items[variants_start..] {
             let Some(variant_items) = variant_expr.as_list() else {
                 self.diagnostics.push(
                     Diagnostic::error(
@@ -2028,6 +2605,8 @@ impl Checker {
             name_span,
             module: self.current_module.clone(),
             public,
+            repr,
+            extra_derives,
             lifetimes,
             type_params,
             variants,
@@ -2184,6 +2763,10 @@ impl Checker {
                 span,
                 depth + 1,
             ))),
+            Type::Array(inner, len) => Type::Array(
+                Box::new(self.resolve_assoc_type_depth(inner, span, depth + 1)),
+                *len,
+            ),
             Type::PSet(inner) => Type::PSet(Box::new(self.resolve_assoc_type_depth(
                 inner,
                 span,
@@ -2414,6 +2997,10 @@ impl Checker {
             Type::PVec(inner) => {
                 Type::PVec(Box::new(self.normalize_assoc_type_depth(inner, depth + 1)))
             }
+            Type::Array(inner, len) => Type::Array(
+                Box::new(self.normalize_assoc_type_depth(inner, depth + 1)),
+                *len,
+            ),
             Type::PSet(inner) => {
                 Type::PSet(Box::new(self.normalize_assoc_type_depth(inner, depth + 1)))
             }
@@ -4958,6 +5545,17 @@ impl Checker {
             "assert" => self.check_assert(expression, args, env),
             "panic" => self.check_panic(expression, args, env),
             "sqrt" => self.check_sqrt(expression, args, env, expected),
+            "sin" | "cos" | "tan" | "asin" | "acos" | "atan" | "atan2" | "pow" | "exp" | "log"
+            | "floor" | "ceil" | "round" | "abs" | "min" | "max" | "clamp" | "lerp"
+            | "to-radians" | "to-degrees" | "pi" | "tau" => {
+                self.check_math(expression, head, args, env, expected)
+            }
+            "include-str" => self.check_include_asset(expression, args, false),
+            "include-bytes" => self.check_include_asset(expression, args, true),
+            "array" | "array-repeat" | "array-len" | "array-get" | "array-set!"
+            | "array-to-vec" | "size-of" | "align-of" | "to-le-bytes" => {
+                self.check_array_or_layout_op(expression, head, args, env)
+            }
             "string" => self.check_string(expression, args, env),
             "not" => self.check_not(expression, args, env),
             "and" | "or" => self.check_logical(expression, args, env, head),
@@ -13377,6 +13975,512 @@ impl Checker {
         }
     }
 
+    fn check_math(
+        &mut self,
+        expression: &Expr,
+        head: &str,
+        args: &[Expr],
+        env: &mut Env,
+        expected: Option<&Type>,
+    ) -> TypedExpr {
+        use crate::typed::MathOp::*;
+        let (op, arity) = match head {
+            "sin" => (Sin, 1),
+            "cos" => (Cos, 1),
+            "tan" => (Tan, 1),
+            "asin" => (Asin, 1),
+            "acos" => (Acos, 1),
+            "atan" => (Atan, 1),
+            "exp" => (Exp, 1),
+            "log" => (Log, 1),
+            "floor" => (Floor, 1),
+            "ceil" => (Ceil, 1),
+            "round" => (Round, 1),
+            "abs" => (Abs, 1),
+            "to-radians" => (ToRadians, 1),
+            "to-degrees" => (ToDegrees, 1),
+            "atan2" => (Atan2, 2),
+            "pow" => (Pow, 2),
+            "min" => (Min, 2),
+            "max" => (Max, 2),
+            "clamp" => (Clamp, 3),
+            "lerp" => (Lerp, 3),
+            "pi" => (Pi, 0),
+            "tau" => (Tau, 0),
+            _ => unreachable!(),
+        };
+        if args.len() != arity {
+            return self.arity_error(expression, head, arity, args.len());
+        }
+        if matches!(op, Pi | Tau) {
+            let ty = expected
+                .filter(|t| t.is_float())
+                .cloned()
+                .unwrap_or(Type::F64);
+            return TypedExpr {
+                kind: TypedExprKind::Math {
+                    op,
+                    args: Vec::new(),
+                },
+                ty,
+                span: expression.span,
+            };
+        }
+        let allows_int = matches!(op, Min | Max | Clamp);
+        let allows_signed_int = matches!(op, Abs);
+        let expected_num = expected
+            .filter(|t| {
+                t.is_float()
+                    || (allows_int && t.is_integer())
+                    || (allows_signed_int && t.is_integer())
+            })
+            .cloned();
+        let mut checked = Vec::with_capacity(args.len());
+        let mut common_ty = expected_num.clone();
+        for (i, arg) in args.iter().enumerate() {
+            let hint = common_ty.as_ref().or(if !allows_int && !allows_signed_int {
+                Some(&Type::F64)
+            } else {
+                None
+            });
+            let mut val = self.check_expr(arg, env, hint);
+            let is_signed = matches!(
+                val.ty,
+                Type::I8 | Type::I16 | Type::I32 | Type::I64 | Type::I128 | Type::Isize
+            );
+            let ok = if val.ty.is_float()
+                || (allows_int && val.ty.is_integer())
+                || (allows_signed_int && is_signed)
+            {
+                true
+            } else if matches!(val.ty, Type::InferFloat) {
+                force_type(
+                    &mut val,
+                    common_ty
+                        .as_ref()
+                        .filter(|t| t.is_float())
+                        .unwrap_or(&Type::F64),
+                );
+                true
+            } else if (allows_int || allows_signed_int) && matches!(val.ty, Type::InferInt) {
+                force_type(
+                    &mut val,
+                    common_ty
+                        .as_ref()
+                        .filter(|t| t.is_integer())
+                        .unwrap_or(&Type::I64),
+                );
+                true
+            } else {
+                false
+            };
+            if !ok && !matches!(val.ty, Type::Error) {
+                let want = if allows_int {
+                    "numeric (integer or floating-point)"
+                } else if allows_signed_int {
+                    "signed integer or floating-point"
+                } else {
+                    "floating-point (f32 or f64)"
+                };
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        "LST3004",
+                        format!("{} requires a {} operand", head, want),
+                        Some(arg.span),
+                    )
+                    .actual(val.ty.to_string()),
+                );
+            }
+            if i == 0 && !matches!(val.ty, Type::Error) {
+                common_ty = Some(val.ty.clone());
+            } else if let Some(ref target_ty) = common_ty
+                && !matches!(val.ty, Type::Error)
+                && val.ty != *target_ty
+            {
+                unify_or_report(&mut self.diagnostics, &val.ty, target_ty, arg.span, head);
+            }
+            checked.push(val);
+        }
+        let ty = common_ty.unwrap_or(Type::Error);
+        TypedExpr {
+            kind: TypedExprKind::Math { op, args: checked },
+            ty,
+            span: expression.span,
+        }
+    }
+
+    fn check_include_asset(
+        &mut self,
+        expression: &Expr,
+        args: &[Expr],
+        as_bytes: bool,
+    ) -> TypedExpr {
+        let form = if as_bytes {
+            "include-bytes"
+        } else {
+            "include-str"
+        };
+        if args.len() != 1 {
+            return self.arity_error(expression, form, 1, args.len());
+        }
+        let crate::ast::ExprKind::String(raw_path) = &args[0].kind else {
+            self.diagnostics.push(Diagnostic::error(
+                "LST6024",
+                format!("{} requires a string literal relative path", form),
+                Some(args[0].span),
+            ));
+            return TypedExpr::error(expression.span);
+        };
+        if raw_path.is_empty() || raw_path.contains('\0') {
+            self.diagnostics.push(Diagnostic::error(
+                "LST6024",
+                format!("invalid embedded asset path '{}'", raw_path),
+                Some(args[0].span),
+            ));
+            return TypedExpr::error(expression.span);
+        }
+        let rel = std::path::Path::new(raw_path);
+        if rel.is_absolute()
+            || rel
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            self.diagnostics.push(
+                Diagnostic::error(
+                    "LST6024",
+                    format!(
+                        "embedded asset path '{}' must be relative without '..'",
+                        raw_path
+                    ),
+                    Some(args[0].span),
+                )
+                .help("place shaders and assets inside the package directory"),
+            );
+            return TypedExpr::error(expression.span);
+        }
+        if self.current_path.is_empty() {
+            self.diagnostics.push(Diagnostic::error(
+                "LST6024",
+                format!("{} requires a file-backed source module", form),
+                Some(expression.span),
+            ));
+            return TypedExpr::error(expression.span);
+        }
+        let source_path = std::path::Path::new(&self.current_path);
+        let base_dir = source_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| std::path::Path::new("."));
+        let joined = base_dir.join(rel);
+        let (Ok(canon_base), Ok(canon_asset)) = (base_dir.canonicalize(), joined.canonicalize())
+        else {
+            self.diagnostics.push(Diagnostic::error(
+                "LST6024",
+                format!(
+                    "embedded asset '{}' not found (resolved from '{}')",
+                    raw_path,
+                    base_dir.display()
+                ),
+                Some(args[0].span),
+            ));
+            return TypedExpr::error(expression.span);
+        };
+        if !canon_asset.starts_with(&canon_base) {
+            self.diagnostics.push(Diagnostic::error(
+                "LST6024",
+                format!("embedded asset '{}' escapes module directory", raw_path),
+                Some(args[0].span),
+            ));
+            return TypedExpr::error(expression.span);
+        }
+        if !canon_asset.is_file() {
+            self.diagnostics.push(Diagnostic::error(
+                "LST6024",
+                format!("embedded asset '{}' is not a regular file", raw_path),
+                Some(args[0].span),
+            ));
+            return TypedExpr::error(expression.span);
+        }
+        if !as_bytes && std::fs::read_to_string(&canon_asset).is_err() {
+            self.diagnostics.push(Diagnostic::error(
+                "LST6024",
+                format!("include-str asset '{}' is not valid UTF-8", raw_path),
+                Some(args[0].span),
+            ));
+            return TypedExpr::error(expression.span);
+        }
+        let abs_str = canon_asset.display().to_string();
+        self.embedded_assets.push(canon_asset);
+        if as_bytes {
+            TypedExpr {
+                kind: TypedExprKind::IncludeBytes(abs_str),
+                ty: Type::Vec(Box::new(Type::U8)),
+                span: expression.span,
+            }
+        } else {
+            TypedExpr {
+                kind: TypedExprKind::IncludeStr(abs_str),
+                ty: Type::Str,
+                span: expression.span,
+            }
+        }
+    }
+
+    fn expect_array_elem(&mut self, ty: &Type, form: &str, span: Span) -> Type {
+        match peel_references(ty) {
+            Type::Array(inner, _) => (*inner).clone(),
+            Type::Error => Type::Error,
+            other => {
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        "LST3004",
+                        format!("{} requires a fixed-size (array T N)", form),
+                        Some(span),
+                    )
+                    .actual(other.to_string()),
+                );
+                Type::Error
+            }
+        }
+    }
+
+    fn coerce_usize_index(&mut self, expr: &Expr, env: &mut Env, label: &str) -> TypedExpr {
+        let mut index = self.check_expr(expr, env, Some(&Type::Usize));
+        default_inference(&mut index);
+        if index.ty.is_integer() {
+            TypedExpr {
+                kind: TypedExprKind::IndexCoerce {
+                    expr: Box::new(index),
+                },
+                ty: Type::Usize,
+                span: expr.span,
+            }
+        } else {
+            unify_or_report(
+                &mut self.diagnostics,
+                &index.ty,
+                &Type::Usize,
+                expr.span,
+                label,
+            );
+            index
+        }
+    }
+
+    fn check_array_or_layout_op(
+        &mut self,
+        expression: &Expr,
+        head: &str,
+        args: &[Expr],
+        env: &mut Env,
+    ) -> TypedExpr {
+        match head {
+            "array" => {
+                if args.is_empty() {
+                    return self.arity_error(expression, "array", 1, 0);
+                }
+                let elem_ty = match self.parse_scoped_type(&args[0]) {
+                    Ok(t) => t,
+                    Err(diag) => {
+                        self.diagnostics.push(diag);
+                        return TypedExpr::error(expression.span);
+                    }
+                };
+                let mut elements = Vec::with_capacity(args.len() - 1);
+                for arg in &args[1..] {
+                    let mut val = self.check_expr(arg, env, Some(&elem_ty));
+                    default_inference(&mut val);
+                    unify_or_report(
+                        &mut self.diagnostics,
+                        &val.ty,
+                        &elem_ty,
+                        arg.span,
+                        "array element",
+                    );
+                    elements.push(val);
+                }
+                let len = elements.len();
+                TypedExpr {
+                    kind: TypedExprKind::ArrayLiteral {
+                        element_type: elem_ty.clone(),
+                        elements,
+                    },
+                    ty: Type::Array(Box::new(elem_ty), len),
+                    span: expression.span,
+                }
+            }
+            "array-repeat" => {
+                if args.len() != 3 {
+                    return self.arity_error(expression, "array-repeat", 3, args.len());
+                }
+                let elem_ty = match self.parse_scoped_type(&args[0]) {
+                    Ok(t) => t,
+                    Err(diag) => {
+                        self.diagnostics.push(diag);
+                        return TypedExpr::error(expression.span);
+                    }
+                };
+                let mut value = self.check_expr(&args[1], env, Some(&elem_ty));
+                default_inference(&mut value);
+                unify_or_report(
+                    &mut self.diagnostics,
+                    &value.ty,
+                    &elem_ty,
+                    args[1].span,
+                    "array-repeat value",
+                );
+                if !self.type_is_copy(&elem_ty) && !matches!(elem_ty, Type::Error) {
+                    self.diagnostics.push(Diagnostic::error(
+                        "LST3019",
+                        format!(
+                            "array-repeat requires a Copy element type (found '{}')",
+                            elem_ty
+                        ),
+                        Some(args[0].span),
+                    ));
+                }
+                let Some(len) = (match &args[2].kind {
+                    crate::ast::ExprKind::Integer(raw) => {
+                        raw.replace('_', "").parse::<usize>().ok()
+                    }
+                    _ => None,
+                }) else {
+                    self.diagnostics.push(Diagnostic::error(
+                        "LST2048",
+                        "array-repeat length must be a non-negative integer literal",
+                        Some(args[2].span),
+                    ));
+                    return TypedExpr::error(expression.span);
+                };
+                TypedExpr {
+                    kind: TypedExprKind::ArrayRepeat {
+                        element_type: elem_ty.clone(),
+                        value: Box::new(value),
+                        len,
+                    },
+                    ty: Type::Array(Box::new(elem_ty), len),
+                    span: expression.span,
+                }
+            }
+            "array-len" | "array-to-vec" => {
+                if args.len() != 1 {
+                    return self.arity_error(expression, head, 1, args.len());
+                }
+                let arr = self.check_expr(&args[0], env, None);
+                let elem_ty = self.expect_array_elem(&arr.ty, head, args[0].span);
+                if head == "array-len" {
+                    TypedExpr {
+                        kind: TypedExprKind::ArrayLen(Box::new(arr)),
+                        ty: Type::Usize,
+                        span: expression.span,
+                    }
+                } else {
+                    TypedExpr {
+                        kind: TypedExprKind::ArrayToVec(Box::new(arr)),
+                        ty: Type::Vec(Box::new(elem_ty)),
+                        span: expression.span,
+                    }
+                }
+            }
+            "array-get" => {
+                if args.len() != 2 {
+                    return self.arity_error(expression, "array-get", 2, args.len());
+                }
+                let arr = self.check_expr(&args[0], env, None);
+                let elem_ty = self.expect_array_elem(&arr.ty, "array-get", args[0].span);
+                if !self.type_is_copy(&elem_ty) && !matches!(elem_ty, Type::Error) {
+                    self.diagnostics.push(Diagnostic::error(
+                        "LST3019",
+                        format!("array-get copies element of non-Copy type '{}'", elem_ty),
+                        Some(expression.span),
+                    ));
+                }
+                let index = self.coerce_usize_index(&args[1], env, "array-get index");
+                TypedExpr {
+                    kind: TypedExprKind::ArrayGet {
+                        array: Box::new(arr),
+                        index: Box::new(index),
+                    },
+                    ty: elem_ty,
+                    span: expression.span,
+                }
+            }
+            "array-set!" => {
+                if args.len() != 3 {
+                    return self.arity_error(expression, "array-set!", 3, args.len());
+                }
+                let Some(place) = self.check_place(&args[0], env) else {
+                    return TypedExpr::error(expression.span);
+                };
+                let elem_ty = self.expect_array_elem(&place.ty, "array-set!", args[0].span);
+                let index = self.coerce_usize_index(&args[1], env, "array-set! index");
+                let mut value = self.check_expr(&args[2], env, Some(&elem_ty));
+                default_inference(&mut value);
+                unify_or_report(
+                    &mut self.diagnostics,
+                    &value.ty,
+                    &elem_ty,
+                    args[2].span,
+                    "array-set! value",
+                );
+                TypedExpr {
+                    kind: TypedExprKind::ArraySet {
+                        array: Box::new(place),
+                        index: Box::new(index),
+                        value: Box::new(value),
+                    },
+                    ty: Type::Unit,
+                    span: expression.span,
+                }
+            }
+            "size-of" | "align-of" => {
+                if args.len() != 1 {
+                    return self.arity_error(expression, head, 1, args.len());
+                }
+                let ty = match self.parse_scoped_type(&args[0]) {
+                    Ok(t) => t,
+                    Err(diag) => {
+                        self.diagnostics.push(diag);
+                        return TypedExpr::error(expression.span);
+                    }
+                };
+                let kind = if head == "size-of" {
+                    TypedExprKind::SizeOf(ty)
+                } else {
+                    TypedExprKind::AlignOf(ty)
+                };
+                TypedExpr {
+                    kind,
+                    ty: Type::Usize,
+                    span: expression.span,
+                }
+            }
+            "to-le-bytes" => {
+                if args.len() != 1 {
+                    return self.arity_error(expression, "to-le-bytes", 1, args.len());
+                }
+                let mut val = self.check_expr(&args[0], env, None);
+                default_inference(&mut val);
+                if !val.ty.is_numeric() && !matches!(val.ty, Type::Error) {
+                    self.diagnostics.push(
+                        Diagnostic::error(
+                            "LST3004",
+                            "to-le-bytes requires a numeric scalar (integer or float)",
+                            Some(args[0].span),
+                        )
+                        .actual(val.ty.to_string()),
+                    );
+                }
+                TypedExpr {
+                    kind: TypedExprKind::ToLeBytes(Box::new(val)),
+                    ty: Type::Vec(Box::new(Type::U8)),
+                    span: expression.span,
+                }
+            }
+            _ => unreachable!(),
+        }
+    }
+
     fn check_string(&mut self, expression: &Expr, args: &[Expr], env: &mut Env) -> TypedExpr {
         if args.len() != 1 {
             return self.arity_error(expression, "string", 1, args.len());
@@ -13742,7 +14846,7 @@ impl Checker {
                 );
                 return None;
             }
-            let key = canonical_key(&self.root_module, module, simple);
+            let key = self.resolve_reexport(&canonical_key(&self.root_module, module, simple));
             let is_private = self.functions.get(&key).is_some_and(|sig| !sig.public)
                 || self
                     .multi_arity_public
@@ -13777,7 +14881,7 @@ impl Checker {
             if module == self.current_module {
                 canonical_key(&self.root_module, &self.current_module, simple)
             } else if self.current_imports.iter().any(|import| import == module) {
-                let key = canonical_key(&self.root_module, module, simple);
+                let key = self.resolve_reexport(&canonical_key(&self.root_module, module, simple));
                 let is_private = self.functions.get(&key).is_some_and(|sig| !sig.public)
                     || self
                         .multi_arity_public
@@ -14691,6 +15795,7 @@ fn default_type_inference(ty: &Type) -> Type {
         Type::PList(inner) => Type::PList(Box::new(default_type_inference(inner))),
         Type::PVec(inner) => Type::PVec(Box::new(default_type_inference(inner))),
         Type::PSet(inner) => Type::PSet(Box::new(default_type_inference(inner))),
+        Type::Array(inner, len) => Type::Array(Box::new(default_type_inference(inner)), *len),
         Type::Iter(inner) => Type::Iter(Box::new(default_type_inference(inner))),
         Type::PMap(k, v) => Type::PMap(
             Box::new(default_type_inference(k)),
@@ -15139,6 +16244,7 @@ fn validate_named_type_usage_in(
         | Type::PList(inner)
         | Type::PVec(inner)
         | Type::PSet(inner)
+        | Type::Array(inner, _)
         | Type::Iter(inner) => validate_named_type_usage_in(
             inner,
             span,
@@ -15366,6 +16472,12 @@ fn infer_type_arguments(
         },
         Type::PSet(parameter_inner) => match actual_type {
             Type::PSet(actual_inner) => {
+                infer_type_arguments(parameter_inner, actual_inner, substitutions)
+            }
+            _ => false,
+        },
+        Type::Array(parameter_inner, param_len) => match actual_type {
+            Type::Array(actual_inner, actual_len) if param_len == actual_len => {
                 infer_type_arguments(parameter_inner, actual_inner, substitutions)
             }
             _ => false,
@@ -15854,7 +16966,7 @@ fn hashset_element(ty: &Type) -> Option<Type> {
 
 fn iteration_item_type(ty: &Type) -> Option<Type> {
     match ty {
-        Type::Vec(inner) => Some((**inner).clone()),
+        Type::Vec(inner) | Type::Array(inner, _) => Some((**inner).clone()),
         Type::Range(inner) | Type::Iter(inner) => Some((**inner).clone()),
         Type::HashMap(key, value) => Some(Type::Generic {
             name: "Pair".to_owned(),
@@ -15862,7 +16974,7 @@ fn iteration_item_type(ty: &Type) -> Option<Type> {
         }),
         Type::HashSet(inner) => Some((**inner).clone()),
         Type::Ref { mutable, inner } => match &**inner {
-            Type::Vec(element) => Some(Type::Ref {
+            Type::Vec(element) | Type::Array(element, _) => Some(Type::Ref {
                 mutable: *mutable,
                 inner: Box::new((**element).clone()),
             }),
@@ -15897,7 +17009,12 @@ fn iteration_item_type(ty: &Type) -> Option<Type> {
 
 fn is_sequence_like(ty: &Type) -> bool {
     match ty {
-        Type::Vec(_) | Type::Str | Type::String | Type::HashMap(..) | Type::HashSet(_) => true,
+        Type::Vec(_)
+        | Type::Array(..)
+        | Type::Str
+        | Type::String
+        | Type::HashMap(..)
+        | Type::HashSet(_) => true,
         Type::Ref { inner, .. } | Type::Lifetime { inner, .. } => is_sequence_like(inner),
         _ => false,
     }
@@ -15978,6 +17095,7 @@ fn substitute_self(ty: &Type, concrete: &Type) -> Type {
         Type::PList(inner) => Type::PList(Box::new(substitute_self(inner, concrete))),
         Type::PVec(inner) => Type::PVec(Box::new(substitute_self(inner, concrete))),
         Type::PSet(inner) => Type::PSet(Box::new(substitute_self(inner, concrete))),
+        Type::Array(inner, len) => Type::Array(Box::new(substitute_self(inner, concrete)), *len),
         Type::Iter(inner) => Type::Iter(Box::new(substitute_self(inner, concrete))),
         Type::PMap(k, v) => Type::PMap(
             Box::new(substitute_self(k, concrete)),
@@ -16134,6 +17252,10 @@ fn default_inference(expression: &mut TypedExpr) {
         | TypedExprKind::Bool(_)
         | TypedExprKind::Char(_)
         | TypedExprKind::String(_)
+        | TypedExprKind::IncludeStr(_)
+        | TypedExprKind::IncludeBytes(_)
+        | TypedExprKind::SizeOf(_)
+        | TypedExprKind::AlignOf(_)
         | TypedExprKind::Pass
         | TypedExprKind::Variable(_)
         | TypedExprKind::FnValue { .. }
@@ -16141,6 +17263,33 @@ fn default_inference(expression: &mut TypedExpr) {
         | TypedExprKind::Continue => {}
         TypedExprKind::Yield(inner) | TypedExprKind::GenNext(inner) => {
             default_inference(inner);
+        }
+        TypedExprKind::Math { args, .. } => {
+            for arg in args {
+                default_inference(arg);
+            }
+        }
+        TypedExprKind::ArrayLiteral { elements, .. } => {
+            for elem in elements {
+                default_inference(elem);
+            }
+        }
+        TypedExprKind::ArrayRepeat { value, .. } => default_inference(value),
+        TypedExprKind::ArrayLen(arr)
+        | TypedExprKind::ArrayToVec(arr)
+        | TypedExprKind::ToLeBytes(arr) => default_inference(arr),
+        TypedExprKind::ArrayGet { array, index } => {
+            default_inference(array);
+            default_inference(index);
+        }
+        TypedExprKind::ArraySet {
+            array,
+            index,
+            value,
+        } => {
+            default_inference(array);
+            default_inference(index);
+            default_inference(value);
         }
         TypedExprKind::WithRestarts {
             max_retries,
@@ -16498,6 +17647,10 @@ fn walk_expr_captures(expr: &TypedExpr, local_scope: &HashSet<String>, ctx: &mut
         | TypedExprKind::Char(_)
         | TypedExprKind::String(_)
         | TypedExprKind::Pass
+        | TypedExprKind::IncludeStr(_)
+        | TypedExprKind::IncludeBytes(_)
+        | TypedExprKind::SizeOf(_)
+        | TypedExprKind::AlignOf(_)
         | TypedExprKind::Break
         | TypedExprKind::Continue
         | TypedExprKind::HashMapNew
@@ -16505,6 +17658,37 @@ fn walk_expr_captures(expr: &TypedExpr, local_scope: &HashSet<String>, ctx: &mut
         | TypedExprKind::FnValue { .. } => {}
         TypedExprKind::Yield(inner) | TypedExprKind::GenNext(inner) => {
             walk_expr_captures(inner, local_scope, ctx);
+        }
+        TypedExprKind::Math { args, .. } => {
+            for arg in args {
+                walk_expr_captures(arg, local_scope, ctx);
+            }
+        }
+        TypedExprKind::ArrayLiteral { elements, .. } => {
+            for elem in elements {
+                walk_expr_captures(elem, local_scope, ctx);
+            }
+        }
+        TypedExprKind::ArrayRepeat { value, .. } => {
+            walk_expr_captures(value, local_scope, ctx);
+        }
+        TypedExprKind::ArrayLen(arr)
+        | TypedExprKind::ArrayToVec(arr)
+        | TypedExprKind::ToLeBytes(arr) => {
+            walk_expr_captures(arr, local_scope, ctx);
+        }
+        TypedExprKind::ArrayGet { array, index } => {
+            walk_expr_captures(array, local_scope, ctx);
+            walk_expr_captures(index, local_scope, ctx);
+        }
+        TypedExprKind::ArraySet {
+            array,
+            index,
+            value,
+        } => {
+            walk_expr_captures(array, local_scope, ctx);
+            walk_expr_captures(index, local_scope, ctx);
+            walk_expr_captures(value, local_scope, ctx);
         }
         TypedExprKind::WithRestarts {
             max_retries,
@@ -16843,7 +18027,50 @@ fn collect_expr_type_and_lifetime_refs(
         | TypedExprKind::Break
         | TypedExprKind::Continue
         | TypedExprKind::HashMapNew
-        | TypedExprKind::HashSetNew => {}
+        | TypedExprKind::HashSetNew
+        | TypedExprKind::IncludeStr(_)
+        | TypedExprKind::IncludeBytes(_) => {}
+        TypedExprKind::SizeOf(ty) | TypedExprKind::AlignOf(ty) => {
+            collect_type_param_names(ty, type_params);
+            collect_lifetime_names(ty, lifetimes);
+        }
+        TypedExprKind::ArrayLiteral {
+            element_type,
+            elements,
+        } => {
+            collect_type_param_names(element_type, type_params);
+            collect_lifetime_names(element_type, lifetimes);
+            for elem in elements {
+                collect_expr_type_and_lifetime_refs(elem, type_params, lifetimes);
+            }
+        }
+        TypedExprKind::ArrayRepeat {
+            element_type,
+            value,
+            ..
+        } => {
+            collect_type_param_names(element_type, type_params);
+            collect_lifetime_names(element_type, lifetimes);
+            collect_expr_type_and_lifetime_refs(value, type_params, lifetimes);
+        }
+        TypedExprKind::ArrayLen(arr)
+        | TypedExprKind::ArrayToVec(arr)
+        | TypedExprKind::ToLeBytes(arr) => {
+            collect_expr_type_and_lifetime_refs(arr, type_params, lifetimes);
+        }
+        TypedExprKind::ArrayGet { array, index } => {
+            collect_expr_type_and_lifetime_refs(array, type_params, lifetimes);
+            collect_expr_type_and_lifetime_refs(index, type_params, lifetimes);
+        }
+        TypedExprKind::ArraySet {
+            array,
+            index,
+            value,
+        } => {
+            collect_expr_type_and_lifetime_refs(array, type_params, lifetimes);
+            collect_expr_type_and_lifetime_refs(index, type_params, lifetimes);
+            collect_expr_type_and_lifetime_refs(value, type_params, lifetimes);
+        }
         TypedExprKind::FnValue { type_args, .. } => {
             for arg in type_args {
                 collect_type_param_names(arg, type_params);
@@ -16852,6 +18079,11 @@ fn collect_expr_type_and_lifetime_refs(
         }
         TypedExprKind::Yield(inner) | TypedExprKind::GenNext(inner) => {
             collect_expr_type_and_lifetime_refs(inner, type_params, lifetimes);
+        }
+        TypedExprKind::Math { args, .. } => {
+            for arg in args {
+                collect_expr_type_and_lifetime_refs(arg, type_params, lifetimes);
+            }
         }
         TypedExprKind::WithRestarts {
             max_retries,

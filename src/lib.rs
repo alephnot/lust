@@ -3,6 +3,7 @@
 
 pub mod ast;
 pub mod backend;
+pub mod cargo_graph;
 pub mod check;
 pub mod codegen;
 pub mod diagnostic;
@@ -18,5 +19,7 @@ pub mod patch;
 pub mod pipeline;
 pub mod project;
 pub mod source;
+pub mod target;
 pub mod typed;
 pub mod types;
+pub mod web;

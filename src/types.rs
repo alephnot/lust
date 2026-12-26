@@ -114,6 +114,8 @@ pub enum Type {
     PMap(Box<Type>, Box<Type>),
     /// Persistent immutable set (`crate::LustPSet<T>`).
     PSet(Box<Type>),
+    /// Fixed-size stack array (`[T; N]`) for zero-copy GPU vertex/uniform layout.
+    Array(Box<Type>, usize),
     /// A half-open integer range `[lo, hi)` — the numeric iteration value.
     /// The type is internal-only in v0: range values appear as `for`
     /// iterables but cannot be named in surface type annotations, since
@@ -216,6 +218,7 @@ impl Type {
             | Type::F32
             | Type::F64 => true,
             Type::Range(_) => true,
+            Type::Array(inner, _) => inner.is_copy(),
             Type::Ref { mutable, .. } => !mutable,
             Type::Lifetime { inner, .. } => inner.is_copy(),
             _ => false,
@@ -235,6 +238,7 @@ impl Type {
             | Type::PVec(_)
             | Type::PMap(..)
             | Type::PSet(_)
+            | Type::Array(..)
             | Type::Range(_)
             | Type::Iter(_)
             | Type::Struct(_)
@@ -287,6 +291,7 @@ impl Type {
                 Type::PMap(Box::new(k.strip_lifetimes()), Box::new(v.strip_lifetimes()))
             }
             Type::PSet(inner) => Type::PSet(Box::new(inner.strip_lifetimes())),
+            Type::Array(inner, len) => Type::Array(Box::new(inner.strip_lifetimes()), *len),
             Type::Range(inner) => Type::Range(Box::new(inner.strip_lifetimes())),
             Type::Iter(inner) => Type::Iter(Box::new(inner.strip_lifetimes())),
             Type::Ref { mutable, inner } => Type::Ref {
@@ -406,6 +411,11 @@ impl Type {
             Type::PSet(inner) => format!(
                 "crate::LustPSet<{}>",
                 inner.rust_name_at_lifetime_depth(lifetime.clone(), depth)
+            ),
+            Type::Array(inner, len) => format!(
+                "[{}; {}]",
+                inner.rust_name_at_lifetime_depth(lifetime.clone(), depth),
+                len
             ),
             Type::Range(inner) => format!(
                 "std::ops::Range<{}>",
@@ -560,9 +570,11 @@ impl Type {
             | Type::ArcMut(inner)
             | Type::Thread(inner) => inner.contains_borrow(),
             Type::HashSet(inner) => inner.contains_borrow(),
-            Type::PList(inner) | Type::PVec(inner) | Type::PSet(inner) | Type::Iter(inner) => {
-                inner.contains_borrow()
-            }
+            Type::PList(inner)
+            | Type::PVec(inner)
+            | Type::PSet(inner)
+            | Type::Array(inner, _)
+            | Type::Iter(inner) => inner.contains_borrow(),
             Type::PMap(k, v) => k.contains_borrow() || v.contains_borrow(),
             Type::HashMap(key, value) => key.contains_borrow() || value.contains_borrow(),
             Type::Generic { args, .. } => args.iter().any(Type::contains_borrow),
@@ -625,6 +637,7 @@ impl Type {
             Type::PVec(inner) => format!("(pvec {})", inner.language_name()),
             Type::PMap(k, v) => format!("(pmap {} {})", k.language_name(), v.language_name()),
             Type::PSet(inner) => format!("(pset {})", inner.language_name()),
+            Type::Array(inner, len) => format!("(array {} {})", inner.language_name(), len),
             Type::Range(inner) => format!("(range {})", inner.language_name()),
             Type::Iter(inner) => format!("(iter {})", inner.language_name()),
             Type::Ref { mutable, inner } => {
@@ -927,6 +940,14 @@ fn unify_strict_composite(left: &Type, right: &Type) -> Option<Type> {
         (Type::PSet(left_inner), Type::PSet(right_inner)) => {
             Some(Type::PSet(Box::new(unify_strict(left_inner, right_inner)?)))
         }
+        (Type::Array(left_inner, left_len), Type::Array(right_inner, right_len))
+            if left_len == right_len =>
+        {
+            Some(Type::Array(
+                Box::new(unify_strict(left_inner, right_inner)?),
+                *left_len,
+            ))
+        }
         (Type::PMap(lk, lv), Type::PMap(rk, rv)) => Some(Type::PMap(
             Box::new(unify_strict(lk, rk)?),
             Box::new(unify_strict(lv, rv)?),
@@ -1131,6 +1152,25 @@ pub fn parse_type_with_refs(expr: &Expr, refs: &mut Vec<TypeNameRef>) -> Result<
                     _ => unreachable!(),
                 };
             }
+            if head == "array" {
+                if items.len() != 3 {
+                    return Err(invalid_type(expr));
+                }
+                let inner = parse_type_with_refs(&items[1], refs)?;
+                let len = match &items[2].kind {
+                    ExprKind::Integer(raw) => raw.replace('_', "").parse::<usize>().ok(),
+                    _ => None,
+                }
+                .ok_or_else(|| {
+                    Diagnostic::error(
+                        "LST2048",
+                        "fixed-size array length must be a non-negative integer literal",
+                        Some(items[2].span),
+                    )
+                    .expected("(array T N)")
+                })?;
+                return Ok(Type::Array(Box::new(inner), len));
+            }
             if head == "pmap" {
                 if items.len() != 3 {
                     return Err(invalid_type(expr));
@@ -1260,6 +1300,9 @@ pub fn qualify_type_params(ty: &Type, type_params: &[String]) -> Type {
         Type::PList(inner) => Type::PList(Box::new(qualify_type_params(inner, type_params))),
         Type::PVec(inner) => Type::PVec(Box::new(qualify_type_params(inner, type_params))),
         Type::PSet(inner) => Type::PSet(Box::new(qualify_type_params(inner, type_params))),
+        Type::Array(inner, len) => {
+            Type::Array(Box::new(qualify_type_params(inner, type_params)), *len)
+        }
         Type::Iter(inner) => Type::Iter(Box::new(qualify_type_params(inner, type_params))),
         Type::PMap(k, v) => Type::PMap(
             Box::new(qualify_type_params(k, type_params)),
@@ -1332,6 +1375,9 @@ pub fn substitute_type(ty: &Type, substitutions: &HashMap<String, Type>) -> Type
         Type::PList(inner) => Type::PList(Box::new(substitute_type(inner, substitutions))),
         Type::PVec(inner) => Type::PVec(Box::new(substitute_type(inner, substitutions))),
         Type::PSet(inner) => Type::PSet(Box::new(substitute_type(inner, substitutions))),
+        Type::Array(inner, len) => {
+            Type::Array(Box::new(substitute_type(inner, substitutions)), *len)
+        }
         Type::Iter(inner) => Type::Iter(Box::new(substitute_type(inner, substitutions))),
         Type::PMap(k, v) => Type::PMap(
             Box::new(substitute_type(k, substitutions)),
@@ -1421,6 +1467,7 @@ pub fn lifetime_names(ty: &Type, output: &mut Vec<String>) {
         | Type::PList(inner)
         | Type::PVec(inner)
         | Type::PSet(inner)
+        | Type::Array(inner, _)
         | Type::Iter(inner) => lifetime_names(inner, output),
         Type::PMap(k, v) => {
             lifetime_names(k, output);
@@ -1468,6 +1515,7 @@ pub fn type_param_names(ty: &Type, output: &mut Vec<String>) {
         | Type::PList(inner)
         | Type::PVec(inner)
         | Type::PSet(inner)
+        | Type::Array(inner, _)
         | Type::Iter(inner) => type_param_names(inner, output),
         Type::PMap(k, v) => {
             type_param_names(k, output);
@@ -1584,6 +1632,7 @@ pub fn collect_lifetime_names(ty: &Type, output: &mut Vec<String>) {
         | Type::PList(inner)
         | Type::PVec(inner)
         | Type::PSet(inner)
+        | Type::Array(inner, _)
         | Type::Range(inner)
         | Type::Iter(inner)
         | Type::Ref { inner, .. } => collect_lifetime_names(inner, output),

@@ -37,9 +37,18 @@ pub fn compile_source(path: impl Into<String>, text: impl Into<String>) -> Compi
     let mut rust = None;
 
     if !has_errors(&diagnostics) {
-        let expansion = expand_program(&parsed.expressions);
-        expanded = expansion.expressions;
+        let cfg = crate::target::CfgContext::default();
+        let (filtered, cfg_diags) = crate::target::filter_cfg_forms(&parsed.expressions, &cfg);
+        diagnostics.extend(cfg_diags);
+        let expansion = expand_program(&filtered);
+        let mut nested_cfg_diags = Vec::new();
+        expanded = expansion
+            .expressions
+            .iter()
+            .map(|expr| crate::target::eval_cfg_in_expr(expr, &cfg, &mut nested_cfg_diags))
+            .collect();
         diagnostics.extend(expansion.diagnostics);
+        diagnostics.extend(nested_cfg_diags);
     }
 
     if !has_errors(&diagnostics) {
@@ -107,7 +116,21 @@ pub fn compile_project_with_overlays(
     path: &std::path::Path,
     overlays: std::collections::HashMap<String, String>,
 ) -> CompileResult {
-    let project = crate::project::load_project_with_overlays(path, overlays);
+    compile_project_with_options(path, overlays, None, false)
+}
+
+pub fn compile_project_with_options(
+    path: &std::path::Path,
+    overlays: std::collections::HashMap<String, String>,
+    target_override: Option<&crate::target::TargetSpec>,
+    release_override: bool,
+) -> CompileResult {
+    let project = crate::project::load_project_with_options(
+        path,
+        overlays,
+        target_override,
+        release_override,
+    );
     let mut files = project.files();
     let mut diagnostics = project.manifest_diagnostics.clone();
     if let Some(manifest) = &project.manifest {

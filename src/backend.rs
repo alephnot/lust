@@ -321,11 +321,15 @@ fn cache_key(
     release: bool,
     library: bool,
     crate_name: &str,
+    target: Option<&str>,
     extern_crates: &[(String, std::path::PathBuf)],
 ) -> String {
     let mut hasher = Sha256::new();
     hasher.update(env!("CARGO_PKG_VERSION").as_bytes());
     hasher.update(rustc_version().as_bytes());
+    let target_tag = target.unwrap_or("host");
+    hasher.update((target_tag.len() as u64).to_le_bytes());
+    hasher.update(target_tag.as_bytes());
     hasher.update((rust.edition.len() as u64).to_le_bytes());
     hasher.update(rust.edition.as_bytes());
     hasher.update((crate_name.len() as u64).to_le_bytes());
@@ -350,6 +354,16 @@ fn cache_key(
             hasher.update(digest.as_bytes());
         } else {
             hasher.update(path.display().to_string().as_bytes());
+        }
+    }
+    let mut sorted_assets: Vec<_> = rust.embedded_assets.iter().collect();
+    sorted_assets.sort();
+    for path in sorted_assets {
+        let p = path.display().to_string();
+        hasher.update((p.len() as u64).to_le_bytes());
+        hasher.update(p.as_bytes());
+        if let Some(digest) = file_sha256(path) {
+            hasher.update(digest.as_bytes());
         }
     }
     let digest = hasher.finalize();
@@ -384,6 +398,40 @@ pub fn rustc_check_or_build_with_externs(
     library: bool,
     extern_crates: &[(String, std::path::PathBuf)],
 ) -> std::io::Result<RustcResult> {
+    rustc_check_or_build_with_target(
+        generated_path,
+        rust,
+        output_binary,
+        out_dir,
+        release,
+        library,
+        extern_crates,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn rustc_check_or_build_with_target(
+    generated_path: &Path,
+    rust: &RustOutput,
+    output_binary: Option<&Path>,
+    out_dir: &Path,
+    release: bool,
+    library: bool,
+    extern_crates: &[(String, std::path::PathBuf)],
+    target: Option<&crate::target::TargetSpec>,
+) -> std::io::Result<RustcResult> {
+    if let Some(spec) = target
+        && let Err(diag) = spec.ensure_installed()
+    {
+        return Ok(RustcResult {
+            success: false,
+            diagnostics: vec![diag],
+            stdout: String::new(),
+            stderr: String::new(),
+        });
+    }
+    let target_triple = target.and_then(|t| t.effective_triple());
     let crate_name = resolve_crate_name(output_binary, library);
     let key = cache_key(
         rust,
@@ -391,6 +439,7 @@ pub fn rustc_check_or_build_with_externs(
         release,
         library,
         &crate_name,
+        target_triple,
         extern_crates,
     );
     let cache_dir = if let Ok(dir) = std::env::var("LUST_CACHE_DIR")
@@ -436,6 +485,9 @@ pub fn rustc_check_or_build_with_externs(
         .arg("--error-format=json")
         .arg("--crate-name")
         .arg(&crate_name);
+    if let Some(triple) = target_triple {
+        command.arg("--target").arg(triple);
+    }
     for (name, path) in extern_crates {
         command
             .arg("--extern")

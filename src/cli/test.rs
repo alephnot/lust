@@ -1,8 +1,9 @@
 use super::output::{exit_for, io_diagnostic};
-use lust::backend::rustc_check_or_build_with_externs;
+use lust::backend::rustc_check_or_build_with_target;
 use lust::codegen::emit_test_runner_rust;
 use lust::diagnostic::{Diagnostic, SCHEMA_VERSION, Severity};
-use lust::pipeline::compile_project_path_with_overlay;
+use lust::pipeline::compile_project_with_options;
+use lust::target::TargetSpec;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::fs;
@@ -130,6 +131,7 @@ pub fn test_command(
     filter: Option<&str>,
     seed: Option<u64>,
     no_doc: bool,
+    target_triple: Option<&str>,
     json_output: bool,
 ) -> ExitCode {
     let start = Instant::now();
@@ -140,8 +142,21 @@ pub fn test_command(
     let mut passed = 0usize;
     let mut failed = 0usize;
     let mut skipped = 0usize;
+    let parsed_target = match target_triple {
+        Some(raw) => match TargetSpec::from_triple(raw) {
+            Ok(spec) => Some(spec),
+            Err(diag) => {
+                diag_values.push(diag_to_json(&diag, &target.display().to_string(), ""));
+                diagnostics.push(diag);
+                None
+            }
+        },
+        None => None,
+    };
 
-    if !target.exists() {
+    if target_triple.is_some() && parsed_target.is_none() {
+        // Invalid --target triple already recorded.
+    } else if !target.exists() {
         let diag = Diagnostic::error(
             "LST0001",
             format!("test path '{}' does not exist", target.display()),
@@ -163,15 +178,15 @@ pub fn test_command(
                 .map(|t| extract_doc_tests(&t))
                 .unwrap_or_default()
         };
-        let augmented;
-        let overlay = if doc_suffix.is_empty() {
-            None
+        let overlay_map: HashMap<String, String> = if doc_suffix.is_empty() {
+            HashMap::new()
         } else {
             let base = fs::read_to_string(file).unwrap_or_default();
-            augmented = format!("{}\n{}", base, doc_suffix);
-            Some((file.as_path(), augmented.as_str()))
+            let augmented = format!("{}\n{}", base, doc_suffix);
+            HashMap::from([(file.display().to_string(), augmented)])
         };
-        let mut result = compile_project_path_with_overlay(file, overlay);
+        let mut result =
+            compile_project_with_options(file, overlay_map, parsed_target.as_ref(), false);
         if result.has_errors() {
             for diag in &result.diagnostics {
                 let diag_file = diag
@@ -249,7 +264,7 @@ pub fn test_command(
         }
         let binary = tempdir.path().join("lust_test_bin");
         let results_file = tempdir.path().join("results.jsonl");
-        let build_res = match rustc_check_or_build_with_externs(
+        let build_res = match rustc_check_or_build_with_target(
             &generated,
             &rust,
             Some(&binary),
@@ -257,6 +272,7 @@ pub fn test_command(
             false,
             false,
             &externs,
+            parsed_target.as_ref(),
         ) {
             Ok(r) => r,
             Err(error) => {

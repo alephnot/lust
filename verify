@@ -20,4 +20,7 @@ done
 echo "checking examples/logtool"
 cargo run --quiet -- check examples/logtool --json >/tmp/lust-verify-check.json
 python3 -c 'import json,sys; d=json.load(open("/tmp/lust-verify-check.json")); sys.exit(0 if d["ok"] and not d["diagnostics"] else 1)'
+echo "checking examples/webgpu_game"
+cargo run --quiet -- check examples/webgpu_game --json >/tmp/lust-verify-check.json
+python3 -c 'import json,sys; d=json.load(open("/tmp/lust-verify-check.json")); sys.exit(0 if d["ok"] and not d["diagnostics"] else 1)'
 echo "lust verification ok"

@@ -20,6 +20,76 @@ pub struct Manifest {
     pub build: BuildConfig,
     pub dependencies: Vec<Dependency>,
     pub extern_crates: Vec<ExternCrate>,
+    pub crates: Vec<CrateDep>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CrateDep {
+    pub name: String,
+    pub version: Option<String>,
+    pub path: Option<PathBuf>,
+    pub git: Option<String>,
+    pub tag: Option<String>,
+    pub rev: Option<String>,
+    pub features: Vec<String>,
+}
+
+impl CrateDep {
+    pub fn to_cargo_toml_value(&self, base_dir: &Path) -> String {
+        let mut parts = Vec::new();
+        if let Some(v) = &self.version {
+            parts.push(format!("version = \"{}\"", v));
+        }
+        if let Some(p) = &self.path {
+            let abs = if p.is_absolute() {
+                p.clone()
+            } else {
+                base_dir
+                    .join(p)
+                    .canonicalize()
+                    .unwrap_or_else(|_| base_dir.join(p))
+            };
+            parts.push(format!("path = \"{}\"", abs.display()));
+        }
+        if let Some(g) = &self.git {
+            parts.push(format!("git = \"{}\"", g));
+        }
+        if let Some(t) = &self.tag {
+            parts.push(format!("tag = \"{}\"", t));
+        }
+        if let Some(r) = &self.rev {
+            parts.push(format!("rev = \"{}\"", r));
+        }
+        if !self.features.is_empty() {
+            let feats = self
+                .features
+                .iter()
+                .map(|f| format!("\"{}\"", f))
+                .collect::<Vec<_>>()
+                .join(", ");
+            parts.push(format!("features = [{}]", feats));
+        }
+        format!("{{ {} }}", parts.join(", "))
+    }
+
+    pub fn to_lock_spec(&self) -> String {
+        if let Some(v) = &self.version {
+            format!("registry:{}", v)
+        } else if let Some(g) = &self.git {
+            format!(
+                "git:{}#{}",
+                g,
+                self.rev
+                    .as_deref()
+                    .or(self.tag.as_deref())
+                    .unwrap_or("HEAD")
+            )
+        } else if let Some(p) = &self.path {
+            format!("path:{}", p.display())
+        } else {
+            "unspecified".to_owned()
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -40,6 +110,7 @@ pub struct BuildConfig {
     pub edition: String,
     pub release: bool,
     pub rustc_version: Option<String>,
+    pub target: Option<String>,
 }
 
 impl Default for BuildConfig {
@@ -48,6 +119,7 @@ impl Default for BuildConfig {
             edition: "2024".to_owned(),
             release: false,
             rustc_version: None,
+            target: None,
         }
     }
 }
@@ -217,7 +289,10 @@ pub fn load_manifest(path: &Path) -> (Option<Manifest>, Vec<Diagnostic>) {
                 );
                 continue;
             };
-            if !matches!(name, "package" | "build" | "dependencies" | "extern") {
+            if !matches!(
+                name,
+                "package" | "build" | "dependencies" | "extern" | "crates"
+            ) {
                 push_error(
                     &mut diagnostics,
                     format!("unknown manifest section '[{}]'", name),
@@ -338,6 +413,13 @@ pub fn load_manifest(path: &Path) -> (Option<Manifest>, Vec<Diagnostic>) {
                     Ok(v) => manifest.build.rustc_version = Some(v),
                     Err(msg) => push_error(&mut diagnostics, msg, line_span),
                 },
+                "target" => match parse_toml_string(value) {
+                    Ok(v) => match crate::target::TargetSpec::from_triple(&v) {
+                        Ok(_) => manifest.build.target = Some(v),
+                        Err(err) => push_error(&mut diagnostics, err.message, line_span),
+                    },
+                    Err(msg) => push_error(&mut diagnostics, msg, line_span),
+                },
                 other => push_error(
                     &mut diagnostics,
                     format!("unknown key '{}' in [build]", other),
@@ -404,6 +486,23 @@ pub fn load_manifest(path: &Path) -> (Option<Manifest>, Vec<Diagnostic>) {
                     name: key.to_owned(),
                     path: rlib_path,
                 });
+            }
+            "crates" => {
+                if !is_value_ident(key) || key.contains('-') {
+                    push_error(
+                        &mut diagnostics,
+                        format!(
+                            "invalid crate name '{}' (use lowercase ASCII Rust identifier)",
+                            key
+                        ),
+                        line_span,
+                    );
+                    continue;
+                }
+                match parse_crate_dep(key, value) {
+                    Ok(dep) => manifest.crates.push(dep),
+                    Err(msg) => push_error(&mut diagnostics, msg, line_span),
+                }
             }
             _ => {}
         }
@@ -593,4 +692,113 @@ fn parse_dependency_path(raw: &str) -> Result<String, String> {
         }
     }
     path_value.ok_or_else(|| "dependency table must include a 'path' string".to_owned())
+}
+
+fn parse_crate_dep(name: &str, raw: &str) -> Result<CrateDep, String> {
+    if raw.starts_with('"') {
+        let version = parse_toml_string(raw)?;
+        return Ok(CrateDep {
+            name: name.to_owned(),
+            version: Some(version),
+            path: None,
+            git: None,
+            tag: None,
+            rev: None,
+            features: Vec::new(),
+        });
+    }
+    let body = raw
+        .strip_prefix('{')
+        .and_then(|s| s.strip_suffix('}'))
+        .ok_or_else(|| {
+            format!(
+                "expected version string or inline table {{ version = \"...\", features = [...] }}, found '{}'",
+                raw
+            )
+        })?
+        .trim();
+    let mut dep = CrateDep {
+        name: name.to_owned(),
+        version: None,
+        path: None,
+        git: None,
+        tag: None,
+        rev: None,
+        features: Vec::new(),
+    };
+    let mut i = 0usize;
+    let bytes = body.as_bytes();
+    while i < bytes.len() {
+        while i < bytes.len() && (bytes[i].is_ascii_whitespace() || bytes[i] == b',') {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let key_start = i;
+        while i < bytes.len() && bytes[i] != b'=' {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            return Err(format!("malformed [crates] entry for '{}'", name));
+        }
+        let key = body[key_start..i].trim();
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let val_start = i;
+        let mut depth = 0usize;
+        let mut in_str = false;
+        let mut esc = false;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if in_str {
+                if esc {
+                    esc = false;
+                } else if b == b'\\' {
+                    esc = true;
+                } else if b == b'"' {
+                    in_str = false;
+                }
+            } else if b == b'"' {
+                in_str = true;
+            } else if b == b'[' {
+                depth += 1;
+            } else if b == b']' {
+                depth = depth.saturating_sub(1);
+            } else if b == b',' && depth == 0 {
+                break;
+            }
+            i += 1;
+        }
+        let val = body[val_start..i].trim();
+        match key {
+            "version" => dep.version = Some(parse_toml_string(val)?),
+            "path" => dep.path = Some(PathBuf::from(parse_toml_string(val)?)),
+            "git" => dep.git = Some(parse_toml_string(val)?),
+            "tag" => dep.tag = Some(parse_toml_string(val)?),
+            "rev" => dep.rev = Some(parse_toml_string(val)?),
+            "features" => {
+                let inner = val
+                    .strip_prefix('[')
+                    .and_then(|s| s.strip_suffix(']'))
+                    .ok_or_else(|| "features must be a string array [...]".to_owned())?;
+                for feat in inner.split(',') {
+                    let feat = feat.trim();
+                    if !feat.is_empty() {
+                        dep.features.push(parse_toml_string(feat)?);
+                    }
+                }
+            }
+            other => return Err(format!("unsupported [crates] attribute '{}'", other)),
+        }
+    }
+    if dep.version.is_none() && dep.path.is_none() && dep.git.is_none() {
+        return Err(format!(
+            "[crates] entry '{}' must specify version, path, or git",
+            name
+        ));
+    }
+    Ok(dep)
 }

@@ -7,6 +7,23 @@ pub struct ModuleInfo {
     pub path: String,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReexportKind {
+    Function,
+    Type,
+    Trait,
+}
+
+#[derive(Clone, Debug)]
+pub struct CheckedReexport {
+    pub module: String,
+    pub alias: String,
+    pub target_module: String,
+    pub target_name: String,
+    pub kind: ReexportKind,
+    pub public: bool,
+}
+
 #[derive(Clone, Debug)]
 pub struct CheckedProgram {
     /// Name of the crate-root module; its definitions use bare keys.
@@ -17,6 +34,7 @@ pub struct CheckedProgram {
     pub functions: Vec<CheckedFunction>,
     pub traits: Vec<CheckedTrait>,
     pub impls: Vec<CheckedImpl>,
+    pub reexports: Vec<CheckedReexport>,
     /// Every user-type name occurrence in type syntax, in no particular
     /// order; macro-duplicated annotations may repeat a span.
     pub type_references: Vec<TypeNameRef>,
@@ -26,6 +44,9 @@ pub struct CheckedProgram {
     pub lifetime_defs: Vec<LifetimeDef>,
     /// Every occurrence of a declared lifetime parameter within its owner.
     pub lifetime_references: Vec<LifetimeRef>,
+    /// Canonical paths of compile-time embedded assets (`include-str`,
+    /// `include-bytes`), sorted and deduplicated for deterministic cache keys.
+    pub embedded_assets: Vec<std::path::PathBuf>,
 }
 
 #[derive(Clone, Debug)]
@@ -79,6 +100,12 @@ pub struct CheckedBound {
     pub span: Span,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReprKind {
+    C,
+    Transparent,
+}
+
 #[derive(Clone, Debug)]
 pub struct CheckedStruct {
     pub name: String,
@@ -86,6 +113,8 @@ pub struct CheckedStruct {
     /// Simple name of the defining module; the root module uses its file stem.
     pub module: String,
     pub public: bool,
+    pub repr: Option<ReprKind>,
+    pub extra_derives: Vec<String>,
     pub lifetimes: Vec<String>,
     pub type_params: Vec<CheckedTypeParam>,
     pub fields: Vec<CheckedField>,
@@ -107,6 +136,8 @@ pub struct CheckedEnum {
     /// Simple name of the defining module; the root module uses its file stem.
     pub module: String,
     pub public: bool,
+    pub repr: Option<ReprKind>,
+    pub extra_derives: Vec<String>,
     pub lifetimes: Vec<String>,
     pub type_params: Vec<CheckedTypeParam>,
     pub variants: Vec<CheckedVariant>,
@@ -374,6 +405,32 @@ pub enum BinaryOp {
 /// operations never consume their receiver (emission is method-call style,
 /// which auto-borrows in Rust) and always return owned data, because the
 /// language has no lifetimes to express borrowing results.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MathOp {
+    Sin,
+    Cos,
+    Tan,
+    Asin,
+    Acos,
+    Atan,
+    Atan2,
+    Pow,
+    Exp,
+    Log,
+    Floor,
+    Ceil,
+    Round,
+    Abs,
+    Min,
+    Max,
+    Clamp,
+    Lerp,
+    ToRadians,
+    ToDegrees,
+    Pi,
+    Tau,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BuiltinOp {
     /// `(lines s)` — split into lines, owned results.
@@ -1046,6 +1103,47 @@ pub enum TypedExprKind {
     Assert(Box<TypedExpr>),
     Panic(Box<TypedExpr>),
     Sqrt(Box<TypedExpr>),
+    /// Scalar math builtins and constants (`sin`, `cos`, `atan2`, `clamp`, `lerp`, `pi`, `tau`, ...).
+    Math {
+        op: MathOp,
+        args: Vec<TypedExpr>,
+    },
+    /// Compile-time embedded UTF-8 file (`include-str "path"`) storing its canonical path.
+    IncludeStr(String),
+    /// Compile-time embedded raw bytes (`include-bytes "path"`) storing its canonical path.
+    IncludeBytes(String),
+    /// Fixed-size stack array literal `(array T e0 e1 ...)` -> `[e0, e1, ...]`.
+    ArrayLiteral {
+        element_type: Type,
+        elements: Vec<TypedExpr>,
+    },
+    /// Fixed-size array repeat `(array-repeat T val N)` -> `[val; N]`.
+    ArrayRepeat {
+        element_type: Type,
+        value: Box<TypedExpr>,
+        len: usize,
+    },
+    /// `(array-len arr)` -> compile-time `Nusize`.
+    ArrayLen(Box<TypedExpr>),
+    /// `(array-get arr idx)` -> `arr[idx]`.
+    ArrayGet {
+        array: Box<TypedExpr>,
+        index: Box<TypedExpr>,
+    },
+    /// `(array-set! place idx val)` -> `place[idx] = val;`.
+    ArraySet {
+        array: Box<TypedExpr>,
+        index: Box<TypedExpr>,
+        value: Box<TypedExpr>,
+    },
+    /// `(array-to-vec arr)` -> `arr.to_vec()`.
+    ArrayToVec(Box<TypedExpr>),
+    /// `(size-of T)` -> `std::mem::size_of::<T>()`.
+    SizeOf(Type),
+    /// `(align-of T)` -> `std::mem::align_of::<T>()`.
+    AlignOf(Type),
+    /// `(to-le-bytes x)` -> `x.to_le_bytes().to_vec()`.
+    ToLeBytes(Box<TypedExpr>),
     /// A closure literal. Parameters are always annotated; the return type
     /// is inferred from the body. `move_capture` selects Rust's move capture
     /// mode, needed when the closure outlives its creation scope.

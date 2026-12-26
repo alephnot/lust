@@ -28,6 +28,7 @@ pub struct RustOutput {
     pub source_text: String,
     pub modules: Vec<GeneratedModule>,
     pub edition: String,
+    pub embedded_assets: Vec<std::path::PathBuf>,
 }
 
 #[derive(Clone, Debug)]
@@ -442,6 +443,9 @@ fn scan_program_tower_usage(program: &CheckedProgram) -> (bool, bool, bool, bool
                 *plist = true;
                 scan_ty(inner, big, rat, cx, sx, plist, pmap);
             }
+            Type::Array(inner, _) => {
+                scan_ty(inner, big, rat, cx, sx, plist, pmap);
+            }
             Type::PSet(inner) => {
                 *pmap = true;
                 scan_ty(inner, big, rat, cx, sx, plist, pmap);
@@ -639,7 +643,7 @@ fn scan_program_tower_usage(program: &CheckedProgram) -> (bool, bool, bool, bool
             | TypedExprKind::Clone(inner) => {
                 scan_expr(inner, big, rat, cx, sx, plist, pmap);
             }
-            TypedExprKind::Format { args, .. } => {
+            TypedExprKind::Format { args, .. } | TypedExprKind::Math { args, .. } => {
                 for a in args {
                     scan_expr(a, big, rat, cx, sx, plist, pmap);
                 }
@@ -647,11 +651,44 @@ fn scan_program_tower_usage(program: &CheckedProgram) -> (bool, bool, bool, bool
             TypedExprKind::Vector {
                 element_type,
                 elements,
+            }
+            | TypedExprKind::ArrayLiteral {
+                element_type,
+                elements,
             } => {
                 scan_ty(element_type, big, rat, cx, sx, plist, pmap);
                 for e in elements {
                     scan_expr(e, big, rat, cx, sx, plist, pmap);
                 }
+            }
+            TypedExprKind::ArrayRepeat {
+                element_type,
+                value,
+                ..
+            } => {
+                scan_ty(element_type, big, rat, cx, sx, plist, pmap);
+                scan_expr(value, big, rat, cx, sx, plist, pmap);
+            }
+            TypedExprKind::ArrayLen(arr)
+            | TypedExprKind::ArrayToVec(arr)
+            | TypedExprKind::ToLeBytes(arr) => {
+                scan_expr(arr, big, rat, cx, sx, plist, pmap);
+            }
+            TypedExprKind::ArrayGet { array, index } => {
+                scan_expr(array, big, rat, cx, sx, plist, pmap);
+                scan_expr(index, big, rat, cx, sx, plist, pmap);
+            }
+            TypedExprKind::ArraySet {
+                array,
+                index,
+                value,
+            } => {
+                scan_expr(array, big, rat, cx, sx, plist, pmap);
+                scan_expr(index, big, rat, cx, sx, plist, pmap);
+                scan_expr(value, big, rat, cx, sx, plist, pmap);
+            }
+            TypedExprKind::SizeOf(ty) | TypedExprKind::AlignOf(ty) => {
+                scan_ty(ty, big, rat, cx, sx, plist, pmap);
             }
             _ => {}
         }
@@ -2328,6 +2365,36 @@ fn emit_rust_internal(
                 &hash_blocked,
             );
         }
+        for reexport in program
+            .reexports
+            .iter()
+            .filter(|r| &r.module == module_name)
+        {
+            let target_key = if reexport.target_module == program.root_module {
+                reexport.target_name.clone()
+            } else {
+                format!("{}/{}", reexport.target_module, reexport.target_name)
+            };
+            let target_path = match reexport.kind {
+                crate::typed::ReexportKind::Function => rust_value_path(&target_key),
+                crate::typed::ReexportKind::Type | crate::typed::ReexportKind::Trait => {
+                    rust_type_path(&target_key)
+                }
+            };
+            let alias = match reexport.kind {
+                crate::typed::ReexportKind::Function => rust_value_ident(&reexport.alias),
+                crate::typed::ReexportKind::Type | crate::typed::ReexportKind::Trait => {
+                    rust_type_ident(&reexport.alias)
+                }
+            };
+            let vis = vis_prefix(reexport.public, emitter.export_pub);
+            emitter.writeln("#[allow(unused_imports)]");
+            if reexport.alias == reexport.target_name {
+                emitter.writeln(&format!("{}use {};", vis, target_path));
+            } else {
+                emitter.writeln(&format!("{}use {} as {};", vis, target_path, alias));
+            }
+        }
         for trait_def in program
             .traits
             .iter()
@@ -2552,6 +2619,7 @@ fn emit_rust_internal(
         source_text: source_text.to_owned(),
         modules,
         edition: "2024".to_owned(),
+        embedded_assets: program.embedded_assets.clone(),
     }
 }
 
@@ -2580,9 +2648,11 @@ fn type_reaches_fn(ty: &crate::types::Type, fn_types: &std::collections::HashSet
         Type::Vec(inner) => type_reaches_fn(inner, fn_types),
         Type::Rc(inner) | Type::RcMut(inner) => type_reaches_fn(inner, fn_types),
         Type::Arc(inner) | Type::ArcMut(inner) => type_reaches_fn(inner, fn_types),
-        Type::HashSet(inner) | Type::PList(inner) | Type::PVec(inner) | Type::PSet(inner) => {
-            type_reaches_fn(inner, fn_types)
-        }
+        Type::HashSet(inner)
+        | Type::PList(inner)
+        | Type::PVec(inner)
+        | Type::PSet(inner)
+        | Type::Array(inner, _) => type_reaches_fn(inner, fn_types),
         Type::PMap(k, v) => type_reaches_fn(k, fn_types) || type_reaches_fn(v, fn_types),
         Type::HashMap(key, value) => {
             type_reaches_fn(key, fn_types) || type_reaches_fn(value, fn_types)
@@ -2618,6 +2688,7 @@ fn type_tree_any(
         | Type::ArcMut(inner)
         | Type::Thread(inner)
         | Type::HashSet(inner)
+        | Type::Array(inner, _)
         | Type::Range(inner) => type_tree_any(inner, predicate),
         Type::HashMap(key, value) => {
             type_tree_any(key, predicate) || type_tree_any(value, predicate)
@@ -2650,6 +2721,7 @@ fn collect_user_type_refs(ty: &crate::types::Type, output: &mut Vec<String>) {
         | Type::ArcMut(inner)
         | Type::Thread(inner)
         | Type::HashSet(inner)
+        | Type::Array(inner, _)
         | Type::Range(inner) => collect_user_type_refs(inner, output),
         Type::HashMap(key, value) => {
             collect_user_type_refs(key, output);
@@ -2742,6 +2814,54 @@ fn vis_prefix(public: bool, export_pub: bool) -> &'static str {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn emit_layout_attrs(
+    emitter: &mut Emitter,
+    name: &str,
+    repr: Option<crate::typed::ReprKind>,
+    extra_derives: &[String],
+    has_fn_type: bool,
+    pe_blocked: &std::collections::HashSet<String>,
+    eq_blocked: &std::collections::HashSet<String>,
+    hash_blocked: &std::collections::HashSet<String>,
+) {
+    if let Some(repr) = repr {
+        let attr = match repr {
+            crate::typed::ReprKind::C => "#[repr(C)]",
+            crate::typed::ReprKind::Transparent => "#[repr(transparent)]",
+        };
+        emitter.writeln(attr);
+    }
+    if !has_fn_type {
+        let mut attr = derive_attribute(name, pe_blocked, eq_blocked, hash_blocked);
+        if !extra_derives.is_empty() {
+            let mut extras: Vec<&str> = Vec::new();
+            let needs_copy = extra_derives
+                .iter()
+                .any(|d| matches!(d.as_str(), "Copy" | "Pod"));
+            if needs_copy {
+                extras.push("Copy");
+            }
+            for d in extra_derives {
+                match d.as_str() {
+                    "Copy" => {}
+                    "Pod" => extras.push("bytemuck::Pod"),
+                    "Zeroable" => extras.push("bytemuck::Zeroable"),
+                    other => extras.push(other),
+                }
+            }
+            if !extras.is_empty() {
+                attr.pop(); // strip trailing ']'
+                attr.pop(); // strip trailing ')'
+                attr.push_str(", ");
+                attr.push_str(&extras.join(", "));
+                attr.push_str(")]");
+            }
+        }
+        emitter.writeln(&attr);
+    }
+}
+
 fn emit_struct(
     emitter: &mut Emitter,
     struct_def: &crate::typed::CheckedStruct,
@@ -2758,14 +2878,16 @@ fn emit_struct(
     ) {
         emitter.writeln("#[allow(dead_code)]");
     }
-    if !fn_types.contains(&struct_def.name) {
-        emitter.writeln(&derive_attribute(
-            &struct_def.name,
-            pe_blocked,
-            eq_blocked,
-            hash_blocked,
-        ));
-    }
+    emit_layout_attrs(
+        emitter,
+        &struct_def.name,
+        struct_def.repr,
+        &struct_def.extra_derives,
+        fn_types.contains(&struct_def.name),
+        pe_blocked,
+        eq_blocked,
+        hash_blocked,
+    );
     let vis = vis_prefix(struct_def.public, emitter.export_pub);
     emitter.writeln(&format!(
         "{}struct {}{} {{",
@@ -2804,14 +2926,16 @@ fn emit_enum(
     ) {
         emitter.writeln("#[allow(dead_code)]");
     }
-    if !fn_types.contains(&enum_def.name) {
-        emitter.writeln(&derive_attribute(
-            &enum_def.name,
-            pe_blocked,
-            eq_blocked,
-            hash_blocked,
-        ));
-    }
+    emit_layout_attrs(
+        emitter,
+        &enum_def.name,
+        enum_def.repr,
+        &enum_def.extra_derives,
+        fn_types.contains(&enum_def.name),
+        pe_blocked,
+        eq_blocked,
+        hash_blocked,
+    );
     emitter.writeln(&format!(
         "{}enum {}{} {{",
         vis_prefix(enum_def.public, emitter.export_pub),
@@ -5972,6 +6096,139 @@ impl Emitter {
                 self.write("(");
                 self.emit_expr(value);
                 self.write(").sqrt()");
+            }
+            TypedExprKind::IncludeStr(path) => {
+                self.write(&format!("include_str!({})", escape_string(path)));
+            }
+            TypedExprKind::IncludeBytes(path) => {
+                self.write(&format!("include_bytes!({}).to_vec()", escape_string(path)));
+            }
+            TypedExprKind::ArrayLiteral { elements, .. } => {
+                self.write("[");
+                for (i, elem) in elements.iter().enumerate() {
+                    if i > 0 {
+                        self.write(", ");
+                    }
+                    self.emit_expr(elem);
+                }
+                self.write("]");
+            }
+            TypedExprKind::ArrayRepeat { value, len, .. } => {
+                self.write("[");
+                self.emit_expr(value);
+                self.write(&format!("; {}]", len));
+            }
+            TypedExprKind::ArrayLen(arr) => {
+                self.write("(");
+                self.emit_expr(arr);
+                self.write(").len()");
+            }
+            TypedExprKind::ArrayGet { array, index } => {
+                self.write("(");
+                self.emit_expr(array);
+                self.write(")[");
+                self.emit_expr(index);
+                self.write("]");
+            }
+            TypedExprKind::ArraySet {
+                array,
+                index,
+                value,
+            } => {
+                self.write("{ ");
+                self.emit_expr(array);
+                self.write("[");
+                self.emit_expr(index);
+                self.write("] = ");
+                self.emit_expr(value);
+                self.write("; }");
+            }
+            TypedExprKind::ArrayToVec(arr) => {
+                self.write("(");
+                self.emit_expr(arr);
+                self.write(").to_vec()");
+            }
+            TypedExprKind::SizeOf(ty) => {
+                self.write(&format!("std::mem::size_of::<{}>()", ty.rust_name()));
+            }
+            TypedExprKind::AlignOf(ty) => {
+                self.write(&format!("std::mem::align_of::<{}>()", ty.rust_name()));
+            }
+            TypedExprKind::ToLeBytes(val) => {
+                self.write("(");
+                self.emit_expr(val);
+                self.write(").to_le_bytes().to_vec()");
+            }
+            TypedExprKind::Math { op, args } => {
+                use crate::typed::MathOp::*;
+                let is_f32 = expression.ty == Type::F32;
+                match op {
+                    Pi => self.write(if is_f32 {
+                        "std::f32::consts::PI"
+                    } else {
+                        "std::f64::consts::PI"
+                    }),
+                    Tau => self.write(if is_f32 {
+                        "std::f32::consts::TAU"
+                    } else {
+                        "std::f64::consts::TAU"
+                    }),
+                    Sin | Cos | Tan | Asin | Acos | Atan | Exp | Log | Floor | Ceil | Round
+                    | Abs | ToRadians | ToDegrees => {
+                        let method = match op {
+                            Sin => "sin",
+                            Cos => "cos",
+                            Tan => "tan",
+                            Asin => "asin",
+                            Acos => "acos",
+                            Atan => "atan",
+                            Exp => "exp",
+                            Log => "ln",
+                            Floor => "floor",
+                            Ceil => "ceil",
+                            Round => "round",
+                            Abs => "abs",
+                            ToRadians => "to_radians",
+                            ToDegrees => "to_degrees",
+                            _ => unreachable!(),
+                        };
+                        self.write("(");
+                        self.emit_expr(&args[0]);
+                        self.write(&format!(").{}()", method));
+                    }
+                    Atan2 | Pow | Min | Max => {
+                        let method = match op {
+                            Atan2 => "atan2",
+                            Pow => "powf",
+                            Min => "min",
+                            Max => "max",
+                            _ => unreachable!(),
+                        };
+                        self.write("(");
+                        self.emit_expr(&args[0]);
+                        self.write(&format!(").{}(", method));
+                        self.emit_expr(&args[1]);
+                        self.write(")");
+                    }
+                    Clamp => {
+                        self.write("(");
+                        self.emit_expr(&args[0]);
+                        self.write(").clamp(");
+                        self.emit_expr(&args[1]);
+                        self.write(", ");
+                        self.emit_expr(&args[2]);
+                        self.write(")");
+                    }
+                    Lerp => {
+                        self.write("{ let __lust_a = ");
+                        self.emit_expr(&args[0]);
+                        self.write("; let __lust_b = ");
+                        self.emit_expr(&args[1]);
+                        self.write("; let __lust_t = ");
+                        self.emit_expr(&args[2]);
+                        self.write("; __lust_a + (__lust_b - __lust_a) * __lust_t }");
+                    }
+                }
             }
         }
         self.record(start, expression.span);

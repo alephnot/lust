@@ -1,0 +1,176 @@
+//! Zero-dependency local HTTP dev server (`lust serve <dir>`) for browser
+//! WebGPU bundles: serves `application/wasm` MIME types, COOP/COEP headers for
+//! `SharedArrayBuffer`/threads, strict path-traversal rejection, and a live
+//! reload SSE stream (`/__lust_reload`).
+
+use std::fs;
+use std::io::{BufRead, BufReader, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::{Component, Path, PathBuf};
+use std::process::ExitCode;
+use std::time::{Duration, SystemTime};
+
+fn content_type_for(path: &Path) -> &'static str {
+    match path.extension().and_then(|e| e.to_str()).unwrap_or("") {
+        "html" | "htm" => "text/html; charset=utf-8",
+        "js" | "mjs" => "application/javascript; charset=utf-8",
+        "wasm" => "application/wasm",
+        "json" => "application/json; charset=utf-8",
+        "css" => "text/css; charset=utf-8",
+        "svg" => "image/svg+xml",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "wgsl" | "txt" => "text/plain; charset=utf-8",
+        _ => "application/octet-stream",
+    }
+}
+
+pub fn resolve_safe_path(root: &Path, req_path: &str) -> Option<PathBuf> {
+    let clean = req_path.split('?').next().unwrap_or(req_path);
+    let trimmed = clean.trim_start_matches('/');
+    let rel = if trimmed.is_empty() {
+        Path::new("index.html")
+    } else {
+        Path::new(trimmed)
+    };
+    if rel.is_absolute()
+        || rel
+            .components()
+            .any(|c| matches!(c, Component::ParentDir | Component::Prefix(_)))
+    {
+        return None;
+    }
+    let canon_root = root.canonicalize().ok()?;
+    let candidate = canon_root.join(rel).canonicalize().ok()?;
+    if !candidate.starts_with(&canon_root) || !candidate.is_file() {
+        return None;
+    }
+    Some(candidate)
+}
+
+fn dir_latest_mtime(root: &Path) -> SystemTime {
+    let mut latest = SystemTime::UNIX_EPOCH;
+    let Ok(entries) = fs::read_dir(root) else {
+        return latest;
+    };
+    for entry in entries.flatten() {
+        if let Ok(meta) = entry.metadata()
+            && let Ok(m) = meta.modified()
+            && m > latest
+        {
+            latest = m;
+        }
+    }
+    latest
+}
+
+fn send_response(stream: &mut TcpStream, status: &str, mime: &str, body: &[u8]) {
+    let header = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nCross-Origin-Opener-Policy: same-origin\r\nCross-Origin-Embedder-Policy: require-corp\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    let _ = stream.write_all(header.as_bytes());
+    let _ = stream.write_all(body);
+    let _ = stream.flush();
+}
+
+fn handle_client(mut stream: TcpStream, root: PathBuf) {
+    let Ok(clone) = stream.try_clone() else {
+        return;
+    };
+    let mut reader = BufReader::new(clone);
+    let mut request_line = String::new();
+    if reader.read_line(&mut request_line).is_err() || request_line.is_empty() {
+        return;
+    }
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next().unwrap_or("");
+    let raw_path = parts.next().unwrap_or("/");
+    if method != "GET" && method != "HEAD" {
+        send_response(
+            &mut stream,
+            "405 Method Not Allowed",
+            "text/plain",
+            b"method not allowed",
+        );
+        return;
+    }
+    if raw_path.starts_with("/__lust_reload") {
+        let header = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\nCross-Origin-Opener-Policy: same-origin\r\nCross-Origin-Embedder-Policy: require-corp\r\n\r\n: connected\n\n";
+        if stream.write_all(header.as_bytes()).is_err() {
+            return;
+        }
+        let mut last = dir_latest_mtime(&root);
+        loop {
+            std::thread::sleep(Duration::from_millis(500));
+            let now = dir_latest_mtime(&root);
+            if now > last {
+                last = now;
+                if stream.write_all(b"data: reload\n\n").is_err() || stream.flush().is_err() {
+                    break;
+                }
+            } else if stream.write_all(b": keepalive\n\n").is_err() {
+                break;
+            }
+        }
+        return;
+    }
+    let Some(file_path) = resolve_safe_path(&root, raw_path) else {
+        send_response(&mut stream, "404 Not Found", "text/plain", b"not found");
+        return;
+    };
+    match fs::read(&file_path) {
+        Ok(bytes) => {
+            let body = if method == "HEAD" {
+                &[][..]
+            } else {
+                &bytes[..]
+            };
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: {}\r\nContent-Length: {}\r\nCross-Origin-Opener-Policy: same-origin\r\nCross-Origin-Embedder-Policy: require-corp\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+                content_type_for(&file_path),
+                bytes.len()
+            );
+            let _ = stream.write_all(header.as_bytes());
+            if !body.is_empty() {
+                let _ = stream.write_all(body);
+            }
+            let _ = stream.flush();
+        }
+        Err(_) => send_response(
+            &mut stream,
+            "500 Internal Server Error",
+            "text/plain",
+            b"read error",
+        ),
+    }
+}
+
+pub fn serve_command(dir: &Path, port: u16) -> ExitCode {
+    if !dir.is_dir() {
+        eprintln!(
+            "error[LST0001]: serve directory '{}' does not exist",
+            dir.display()
+        );
+        return ExitCode::FAILURE;
+    }
+    let addr = format!("127.0.0.1:{}", port);
+    let listener = match TcpListener::bind(&addr) {
+        Ok(l) => l,
+        Err(err) => {
+            eprintln!("error[LST0001]: failed to bind {}: {}", addr, err);
+            return ExitCode::FAILURE;
+        }
+    };
+    println!(
+        "lust serve listening at http://{} (root: {}, COOP/COEP + application/wasm + live reload)",
+        addr,
+        dir.display()
+    );
+    let root = dir.to_path_buf();
+    for stream in listener.incoming().flatten() {
+        let root_clone = root.clone();
+        std::thread::spawn(move || handle_client(stream, root_clone));
+    }
+    ExitCode::SUCCESS
+}

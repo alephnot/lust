@@ -74,7 +74,33 @@ pub fn load_project_with_overlay(path: &Path, overlay: Option<(&Path, &str)>) ->
 /// Multi-file patch verification uses this to type-check a cross-file
 /// transaction before writing any of it.
 pub fn load_project_with_overlays(path: &Path, overlays: HashMap<String, String>) -> Project {
-    let (entry, manifest, manifest_diagnostics) = crate::manifest::resolve_entry(path);
+    load_project_with_options(path, overlays, None, false)
+}
+
+/// Load the module graph with overlays and target/release context for
+/// `(cfg ...)` and `(cfg-if ...)` conditional compilation.
+pub fn load_project_with_options(
+    path: &Path,
+    overlays: HashMap<String, String>,
+    target_override: Option<&crate::target::TargetSpec>,
+    release_override: bool,
+) -> Project {
+    let (entry, manifest, mut manifest_diagnostics) = crate::manifest::resolve_entry(path);
+    let effective_target = if let Some(target) = target_override {
+        target.clone()
+    } else if let Some(raw) = manifest.as_ref().and_then(|m| m.build.target.as_deref()) {
+        match crate::target::TargetSpec::from_triple(raw) {
+            Ok(spec) => spec,
+            Err(diag) => {
+                manifest_diagnostics.push(diag);
+                crate::target::TargetSpec::host()
+            }
+        }
+    } else {
+        crate::target::TargetSpec::host()
+    };
+    let effective_release = release_override || manifest.as_ref().is_some_and(|m| m.build.release);
+    let cfg = crate::target::CfgContext::new(effective_target, effective_release);
     if !entry.is_file()
         && !overlays.contains_key(&entry.display().to_string())
         && manifest.is_some()
@@ -103,6 +129,7 @@ pub fn load_project_with_overlays(path: &Path, overlays: HashMap<String, String>
         indices: HashMap::new(),
         overlay: overlays,
         manifest: manifest.clone(),
+        cfg: cfg.clone(),
     };
     loader.load(&entry, None, &root_dir);
     let mut project = Project {
@@ -111,7 +138,7 @@ pub fn load_project_with_overlays(path: &Path, overlays: HashMap<String, String>
         manifest,
         manifest_diagnostics,
     };
-    expand_project(&mut project);
+    expand_project(&mut project, &cfg);
     project
 }
 
@@ -121,7 +148,7 @@ pub fn load_project_with_overlays(path: &Path, overlays: HashMap<String, String>
 /// then each file expands with the public macros of its direct imports
 /// seeded under module-qualified names. Because registration completes
 /// before any expansion, circular module graphs expand consistently.
-fn expand_project(project: &mut Project) {
+fn expand_project(project: &mut Project, cfg: &crate::target::CfgContext) {
     // Registration: module name -> macro name -> definition.
     let mut registry: HashMap<String, HashMap<String, crate::expand::MacroDef>> = HashMap::new();
     for module in &project.modules {
@@ -162,9 +189,16 @@ fn expand_project(project: &mut Project) {
         let home = module.name.clone();
         let expansion =
             crate::expand::expand_program_with_seed(&module.expressions, seed, Some(&home));
+        let mut cfg_diagnostics = Vec::new();
+        let expressions: Vec<crate::ast::Expr> = expansion
+            .expressions
+            .iter()
+            .map(|expr| crate::target::eval_cfg_in_expr(expr, cfg, &mut cfg_diagnostics))
+            .collect();
         let module = &mut project.modules[index];
-        module.expressions = expansion.expressions;
+        module.expressions = expressions;
         module.diagnostics.extend(expansion.diagnostics);
+        module.diagnostics.extend(cfg_diagnostics);
     }
 }
 
@@ -174,6 +208,7 @@ struct Loader {
     indices: HashMap<String, usize>,
     overlay: HashMap<String, String>,
     manifest: Option<Manifest>,
+    cfg: crate::target::CfgContext,
 }
 
 impl Loader {
@@ -253,11 +288,14 @@ impl Loader {
         let source = SourceFile::new(path.display().to_string(), text);
         let parsed = parse_source(&source);
         let mut diagnostics = parsed.diagnostics;
+        let (filtered_expressions, cfg_diagnostics) =
+            crate::target::filter_cfg_forms(&parsed.expressions, &self.cfg);
+        diagnostics.extend(cfg_diagnostics);
 
         // Module declarations are scanned on surface syntax: they are
         // module-system directives, not macro-expandable forms.
         let mut imports = Vec::new();
-        for expression in &parsed.expressions {
+        for expression in &filtered_expressions {
             let Some(items) = expression.as_list() else {
                 continue;
             };
@@ -332,7 +370,7 @@ impl Loader {
         // Expansion is deferred to the project-wide pass: macro registration
         // needs every file parsed before any file expands, so that circular
         // imports cannot order-depend. Parsed forms are stashed for now.
-        self.modules[index].expressions = parsed.expressions;
+        self.modules[index].expressions = filtered_expressions;
         self.modules[index].imports = imports;
         self.modules[index].source = source;
         self.modules[index].diagnostics = diagnostics;

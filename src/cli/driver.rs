@@ -1,9 +1,27 @@
 use super::output::io_diagnostic;
-use lust::backend::rustc_check_or_build_with_externs;
+use lust::backend::rustc_check_or_build_with_target;
 use lust::diagnostic::Diagnostic;
 use lust::pipeline::{CompileResult, compile_source, validate_entrypoint};
+use lust::target::TargetSpec;
 use std::fs;
 use std::path::{Path, PathBuf};
+
+pub fn resolve_target(
+    explicit: Option<&str>,
+    result: &CompileResult,
+) -> Result<Option<TargetSpec>, Diagnostic> {
+    if let Some(raw) = explicit {
+        return TargetSpec::from_triple(raw).map(Some);
+    }
+    if let Some(raw) = result
+        .manifest
+        .as_ref()
+        .and_then(|m| m.build.target.as_deref())
+    {
+        return TargetSpec::from_triple(raw).map(Some);
+    }
+    Ok(None)
+}
 
 fn extern_crates_of(result: &CompileResult) -> Vec<(String, PathBuf)> {
     result
@@ -20,11 +38,28 @@ fn extern_crates_of(result: &CompileResult) -> Vec<(String, PathBuf)> {
 }
 
 pub fn attach_backend_diagnostics(result: &mut CompileResult) {
+    attach_backend_diagnostics_for_target(result, None);
+}
+
+pub fn attach_backend_diagnostics_for_target(
+    result: &mut CompileResult,
+    target_override: Option<&TargetSpec>,
+) {
     if result.has_errors() {
         return;
     }
     let Some(rust) = &result.rust else {
         return;
+    };
+    let effective_target = match target_override {
+        Some(spec) => Some(spec.clone()),
+        None => match resolve_target(None, result) {
+            Ok(spec) => spec,
+            Err(diag) => {
+                result.diagnostics.push(diag);
+                return;
+            }
+        },
     };
     let externs = extern_crates_of(result);
     match tempfile::tempdir() {
@@ -36,7 +71,7 @@ pub fn attach_backend_diagnostics(result: &mut CompileResult) {
                     .push(io_diagnostic(&generated, "write generated Rust", &error));
                 return;
             }
-            match rustc_check_or_build_with_externs(
+            match rustc_check_or_build_with_target(
                 &generated,
                 rust,
                 None,
@@ -44,6 +79,7 @@ pub fn attach_backend_diagnostics(result: &mut CompileResult) {
                 false,
                 !lust::pipeline::has_entrypoint(result),
                 &externs,
+                effective_target.as_ref(),
             ) {
                 Ok(rustc) => {
                     let mut backend_diagnostics = rustc.diagnostics;
@@ -116,7 +152,17 @@ pub fn build_internal_with_options(
     release: bool,
     library: bool,
 ) -> (CompileResult, PathBuf, PathBuf) {
-    let mut result = compile_file(file);
+    build_internal_for_target(file, output, release, library, None)
+}
+
+pub fn build_internal_for_target(
+    file: &Path,
+    output: Option<&Path>,
+    release: bool,
+    library: bool,
+    target_override: Option<&TargetSpec>,
+) -> (CompileResult, PathBuf, PathBuf) {
+    let mut result = compile_file_with_options(file, target_override, release);
     if !library {
         result.diagnostics.extend(validate_entrypoint(&result));
     }
@@ -126,6 +172,16 @@ pub fn build_internal_with_options(
             .manifest
             .as_ref()
             .is_some_and(|manifest| manifest.build.release);
+    let effective_target = match target_override {
+        Some(spec) => Some(spec.clone()),
+        None => match resolve_target(None, &result) {
+            Ok(spec) => spec,
+            Err(diag) => {
+                result.diagnostics.push(diag);
+                None
+            }
+        },
+    };
     let stem = result
         .manifest
         .as_ref()
@@ -143,6 +199,11 @@ pub fn build_internal_with_options(
     let binary = output.map(Path::to_path_buf).unwrap_or_else(|| {
         if library {
             build_dir.join(format!("lib{}.rlib", lust::ident::rust_value_ident(&stem)))
+        } else if effective_target
+            .as_ref()
+            .is_some_and(TargetSpec::is_wasm_target)
+        {
+            build_dir.join(format!("{}.wasm", stem))
         } else {
             build_dir.join(&stem)
         }
@@ -189,13 +250,54 @@ pub fn build_internal_with_options(
         ));
         return (result, binary, generated);
     }
+    if let Some(manifest) = result.manifest.as_ref()
+        && !manifest.crates.is_empty()
+    {
+        match lust::cargo_graph::generate_cargo_project(
+            manifest,
+            rust,
+            &build_dir,
+            library,
+            effective_target
+                .as_ref()
+                .is_some_and(TargetSpec::is_wasm_target),
+        ) {
+            Ok(cargo_project) => {
+                let target_triple = effective_target
+                    .as_ref()
+                    .and_then(TargetSpec::effective_triple);
+                if let Some(spec) = effective_target.as_ref()
+                    && let Err(diag) = spec.ensure_installed()
+                {
+                    result.diagnostics.push(diag);
+                    return (result, binary, cargo_project.root_rs);
+                }
+                if let Err(diag) = lust::cargo_graph::build_cargo_project(
+                    &cargo_project,
+                    target_triple,
+                    effective_release,
+                ) {
+                    result.diagnostics.push(diag);
+                }
+                return (result, binary, cargo_project.root_rs);
+            }
+            Err(error) => {
+                result.diagnostics.push(io_diagnostic(
+                    &build_dir,
+                    "generate Cargo project",
+                    &error,
+                ));
+                return (result, binary, generated);
+            }
+        }
+    }
     if let Err(error) = rust.write_to_root(&generated) {
         result
             .diagnostics
             .push(io_diagnostic(&generated, "write generated Rust", &error));
         return (result, binary, generated);
     }
-    match rustc_check_or_build_with_externs(
+    match rustc_check_or_build_with_target(
         &generated,
         rust,
         Some(&binary),
@@ -203,6 +305,7 @@ pub fn build_internal_with_options(
         effective_release,
         library,
         &externs,
+        effective_target.as_ref(),
     ) {
         Ok(rustc) => {
             let mut backend_diagnostics = rustc.diagnostics;
@@ -217,8 +320,21 @@ pub fn build_internal_with_options(
 }
 
 pub fn compile_file(file: &Path) -> CompileResult {
+    compile_file_with_options(file, None, false)
+}
+
+pub fn compile_file_with_options(
+    file: &Path,
+    target_override: Option<&TargetSpec>,
+    release_override: bool,
+) -> CompileResult {
     if file.exists() {
-        lust::pipeline::compile_project_path(file)
+        lust::pipeline::compile_project_with_options(
+            file,
+            std::collections::HashMap::new(),
+            target_override,
+            release_override,
+        )
     } else {
         compile_source(file.display().to_string(), String::new()).with_io_error(io_diagnostic(
             file,

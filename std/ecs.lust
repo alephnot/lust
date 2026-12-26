@@ -1,0 +1,55 @@
+(defstruct pub Entity (repr C) (derive Copy)
+  (index u32)
+  (generation u32))
+
+(defstruct pub World
+  (generations (vec u32))
+  (alive (vec bool))
+  (free-list (vec u32)))
+
+(defn pub world-new () World
+  (make World
+    (generations (vector u32))
+    (alive (vector bool))
+    (free-list (vector u32))))
+
+(defn pub spawn! ((w (mutref World))) Entity
+  (if (> (len (field (deref w) free-list)) 0)
+    (let ((idx u32 (pop! (field (deref w) free-list)))
+          (i usize (as idx usize))
+          (gen u32 (at (field (deref w) generations) i)))
+      (set! (at (field (deref w) alive) i) true)
+      (make Entity (index idx) (generation gen)))
+    (let ((idx u32 (as (len (field (deref w) generations)) u32)))
+      (push! (field (deref w) generations) 0)
+      (push! (field (deref w) alive) true)
+      (make Entity (index idx) (generation 0)))))
+
+(defn pub is-alive ((w (ref World)) (e Entity)) bool
+  (let ((i usize (as (field e index) usize)))
+    (if (< i (len (field (deref w) generations)))
+      (and (at (field (deref w) alive) i)
+           (= (at (field (deref w) generations) i) (field e generation)))
+      false)))
+
+(defn pub despawn! ((w (mutref World)) (e Entity)) bool
+  (let ((i usize (as (field e index) usize)))
+    (if (and (< i (len (field (deref w) generations)))
+             (and (at (field (deref w) alive) i)
+                  (= (at (field (deref w) generations) i) (field e generation))))
+      (do
+        (set! (at (field (deref w) alive) i) false)
+        (set! (at (field (deref w) generations) i) (+ (field e generation) 1))
+        (push! (field (deref w) free-list) (field e index))
+        true)
+      false)))
+
+(defn pub alive-count ((w (ref World))) usize
+  (let ((mut n usize 0)
+        (mut i usize 0))
+    (while (< i (len (field (deref w) alive)))
+      (if (at (field (deref w) alive) i)
+        (set! n (+ n 1))
+        pass)
+      (set! i (+ i 1)))
+    n))

@@ -1,0 +1,141 @@
+(defstruct pub Vec2 (repr C) (derive Copy)
+  (x f32)
+  (y f32))
+
+(defstruct pub Vec3 (repr C) (derive Copy)
+  (x f32)
+  (y f32)
+  (z f32))
+
+(defstruct pub Vec4 (repr C) (derive Copy)
+  (x f32)
+  (y f32)
+  (z f32)
+  (w f32))
+
+(defstruct pub Quat (repr C) (derive Copy)
+  (x f32)
+  (y f32)
+  (z f32)
+  (w f32))
+
+(defstruct pub Mat4 (repr C) (derive Copy)
+  (cols (array f32 16)))
+
+(defn pub vec2 ((x f32) (y f32)) Vec2
+  (make Vec2 (x x) (y y)))
+
+(defn pub vec2-add ((a Vec2) (b Vec2)) Vec2
+  (make Vec2 (x (+ (field a x) (field b x))) (y (+ (field a y) (field b y)))))
+
+(defn pub vec2-sub ((a Vec2) (b Vec2)) Vec2
+  (make Vec2 (x (- (field a x) (field b x))) (y (- (field a y) (field b y)))))
+
+(defn pub vec2-scale ((a Vec2) (s f32)) Vec2
+  (make Vec2 (x (* (field a x) s)) (y (* (field a y) s))))
+
+(defn pub vec2-dot ((a Vec2) (b Vec2)) f32
+  (+ (* (field a x) (field b x)) (* (field a y) (field b y))))
+
+(defn pub vec2-len ((a Vec2)) f32
+  (sqrt (vec2-dot a a)))
+
+(defn pub vec2-norm ((a Vec2)) Vec2
+  (let ((l f32 (vec2-len a)))
+    (if (> l 0.0) (vec2-scale a (/ 1.0 l)) (vec2 0.0 0.0))))
+
+(defn pub vec3 ((x f32) (y f32) (z f32)) Vec3
+  (make Vec3 (x x) (y y) (z z)))
+
+(defn pub vec3-add ((a Vec3) (b Vec3)) Vec3
+  (make Vec3
+    (x (+ (field a x) (field b x)))
+    (y (+ (field a y) (field b y)))
+    (z (+ (field a z) (field b z)))))
+
+(defn pub vec3-sub ((a Vec3) (b Vec3)) Vec3
+  (make Vec3
+    (x (- (field a x) (field b x)))
+    (y (- (field a y) (field b y)))
+    (z (- (field a z) (field b z)))))
+
+(defn pub vec3-scale ((a Vec3) (s f32)) Vec3
+  (make Vec3 (x (* (field a x) s)) (y (* (field a y) s)) (z (* (field a z) s))))
+
+(defn pub vec3-dot ((a Vec3) (b Vec3)) f32
+  (+ (+ (* (field a x) (field b x)) (* (field a y) (field b y)))
+     (* (field a z) (field b z))))
+
+(defn pub vec3-cross ((a Vec3) (b Vec3)) Vec3
+  (make Vec3
+    (x (- (* (field a y) (field b z)) (* (field a z) (field b y))))
+    (y (- (* (field a z) (field b x)) (* (field a x) (field b z))))
+    (z (- (* (field a x) (field b y)) (* (field a y) (field b x))))))
+
+(defn pub vec3-len ((a Vec3)) f32
+  (sqrt (vec3-dot a a)))
+
+(defn pub vec3-norm ((a Vec3)) Vec3
+  (let ((l f32 (vec3-len a)))
+    (if (> l 0.0) (vec3-scale a (/ 1.0 l)) (vec3 0.0 0.0 0.0))))
+
+(defn pub vec4 ((x f32) (y f32) (z f32) (w f32)) Vec4
+  (make Vec4 (x x) (y y) (z z) (w w)))
+
+(defn pub quat-identity () Quat
+  (make Quat (x 0.0) (y 0.0) (z 0.0) (w 1.0)))
+
+(defn pub quat-from-axis-angle ((axis Vec3) (radians f32)) Quat
+  (let ((n Vec3 (vec3-norm axis))
+        (half f32 (* radians 0.5))
+        (s f32 (sin half))
+        (c f32 (cos half)))
+    (make Quat (x (* (field n x) s)) (y (* (field n y) s)) (z (* (field n z) s)) (w c))))
+
+(defn pub mat4-identity () Mat4
+  (make Mat4
+    (cols
+      (array f32
+        1.0 0.0 0.0 0.0
+        0.0 1.0 0.0 0.0
+        0.0 0.0 1.0 0.0
+        0.0 0.0 0.0 1.0))))
+
+(defn pub mat4-translation ((t Vec3)) Mat4
+  (make Mat4
+    (cols
+      (array f32
+        1.0 0.0 0.0 0.0
+        0.0 1.0 0.0 0.0
+        0.0 0.0 1.0 0.0
+        (field t x) (field t y) (field t z) 1.0))))
+
+(defn pub mat4-perspective ((fov-y f32) (aspect f32) (near f32) (far f32)) Mat4
+  (let ((f f32 (/ 1.0 (tan (* fov-y 0.5))))
+        (nf f32 (/ 1.0 (- near far))))
+    (make Mat4
+      (cols
+        (array f32
+          (/ f aspect) 0.0 0.0 0.0
+          0.0 f 0.0 0.0
+          0.0 0.0 (* far nf) -1.0
+          0.0 0.0 (* (* far near) nf) 0.0)))))
+
+(defn pub mat4-mul ((a Mat4) (b Mat4)) Mat4
+  (let ((ac (array f32 16) (field a cols))
+        (bc (array f32 16) (field b cols))
+        (mut out (array f32 16) (array-repeat f32 0.0 16))
+        (mut col usize 0))
+    (while (< col 4)
+      (let ((mut row usize 0))
+        (while (< row 4)
+          (let ((mut sum f32 0.0)
+                (mut k usize 0))
+            (while (< k 4)
+              (set! sum (+ sum (* (array-get ac (+ (* k 4) row))
+                                  (array-get bc (+ (* col 4) k)))))
+              (set! k (+ k 1)))
+            (array-set! out (+ (* col 4) row) sum))
+          (set! row (+ row 1))))
+      (set! col (+ col 1)))
+    (make Mat4 (cols out))))

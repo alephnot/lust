@@ -13,7 +13,7 @@
   <img alt="Roadmap" src="https://img.shields.io/badge/v2.0-Scheme%20%26%20Tooling%20complete-38bdf8?style=flat-square">
   <img alt="Backend" src="https://img.shields.io/badge/backend-rustc%20(native)-1e293b?style=flat-square">
   <img alt="Protocol" src="https://img.shields.io/badge/protocol-JSON%20%C2%B7%20MCP%20%C2%B7%20LSP-a855f7?style=flat-square">
-  <img alt="Tests" src="https://img.shields.io/badge/tests-124%20unit%20%2B%20234%20e2e-22c55e?style=flat-square">
+  <img alt="Tests" src="https://img.shields.io/badge/tests-124%20unit%20%2B%20235%20e2e-22c55e?style=flat-square">
 </p>
 
 ---
@@ -26,7 +26,7 @@ It is not merely parentheses around Rust syntax, and it does not reimplement a g
 2. Rust should own the hard parts of systems semantics — type checking, ownership, borrowing, drops, optimization, and native code generation;
 3. the compiler should expose a frozen machine protocol (JSON, MCP, LSP, source maps) rather than only human terminal text.
 
-Status: **`v1.0.0`** core contract frozen (`Cargo.toml` `1.0.0`, `schemaVersion: 1`, MCP stdio `2025-06-18`, locked `LST0001`/`LST1xxx`–`LST8xxx` diagnostic registry, bidirectional Rust interop, reproducible builds, `examples/logtool/`), with **all `v2.0` Scheme nice-to-haves and tooling milestones shipped on `master`** (`letrec`, proper tail calls, `defsyntax`, `defproc`, `defgen`/`yield`, numeric tower, persistent collections, `sexpr`, `Condition`/`Restart`, `dynamic-wind`/`unwind-protect`, `lust lsp`, `lust repl`, `lust test` with property/doc-tests, `lust cache` + offline bundles, and `--source-map` + `lust map-trace`). The banner (`assets/banner.svg`) reflects active `ROADMAP.md` status (`v2.0-dev`) via `scripts/generate_banner.py`.
+Status: **`v1.0.0`** core contract frozen (`Cargo.toml` `1.0.0`, `schemaVersion: 1`, MCP stdio `2025-06-18`, locked `LST0001`/`LST1xxx`–`LST8xxx` diagnostic registry, bidirectional Rust interop, reproducible builds, `examples/logtool/`), with **all `v2.0` Scheme nice-to-haves and tooling milestones shipped on `master`** (`letrec`, proper tail calls, `defsyntax`, `defproc`, `defgen`/`yield`, numeric tower, persistent collections, `sexpr`, `Condition`/`Restart`, `dynamic-wind`/`unwind-protect`, `lust lsp`, `lust repl`, `lust test` with property/doc-tests, `lust cache` + offline bundles, and `--source-map` + `lust map-trace`). The banner (`assets/banner.svg`) reflects active `ROADMAP.md` status (`v3.0-dev`) via `scripts/generate_banner.py`.
 
 ## What works today
 
@@ -220,9 +220,11 @@ rustc dominates end-to-end latency as expected; the frontend adds single-digit-m
 - `src/patch.rs` — transactional patch engine (byte-exact spans, definition operations, graph-aware rename)
 - `src/lsp_server.rs` — zero-dependency Content-Length stdio LSP server
 - `src/mcp_server.rs` — MCP stdio server (`2025-06-18`) exposing all 10 compiler tools
-- `src/main.rs`, `src/cli/` — `lust` CLI dispatch (`test.rs`, `repl.rs`, `fix.rs`, `patch.rs`, `driver.rs`, `output.rs`)
+- `src/target.rs`, `src/cargo_graph.rs`, `src/web.rs` — target triples & `cfg`/`cfg-if` conditional compilation, Cargo `[crates]` graph & `lust.lock` generation, and `lust build --web` browser bundle emission
+- `src/main.rs`, `src/cli/` — `lust` CLI dispatch (`new.rs`, `serve.rs`, `test.rs`, `repl.rs`, `fix.rs`, `patch.rs`, `driver.rs`, `output.rs`)
+- `std/` — pure-Lust `std/math.lust` (`Vec2`/`Vec3`/`Vec4`/`Mat4`/`Quat`) and `std/ecs.lust` (generational-handle ECS)
 - `tests/end_to_end.rs` — end-to-end compiler, interop, MCP, and repair tests
-- `examples/` — runnable language examples, including the multi-file `examples/logtool/` CLI
+- `examples/` — runnable language examples, including `examples/logtool/` and `examples/webgpu_game/`
 - `bench/` — runtime parity and compile-latency benchmark suite (`python3 bench/run.py --check`)
 - `scripts/generate_banner.py` — auto-generates and XML-validates `assets/banner.svg` from `Cargo.toml` and `ROADMAP.md` (`--check` runs in `./verify`)
 - `verify` — full local verification gate (banner, fmt, clippy, tests, examples, bench kernels, `examples/logtool`)
@@ -257,7 +259,7 @@ Protocol and roadmap versions are tracked separately:
 
 - **JSON envelope & source maps** use `schemaVersion` (`1`), which permits additive optional fields; breaking changes increment `SCHEMA_VERSION` in `src/diagnostic.rs`.
 - **MCP server** tracks `MCP_PROTOCOL_VERSION` (`2025-06-18`).
-- **Pre-release banner** (`assets/banner.svg`) is auto-generated from `Cargo.toml` and `ROADMAP.md` by `scripts/generate_banner.py` (showing `v2.0-dev` while `v2.0` roadmap milestones are in progress, and checked by `./verify`).
+- **Pre-release banner** (`assets/banner.svg`) is auto-generated from `Cargo.toml` and `ROADMAP.md` by `scripts/generate_banner.py` (showing `v3.0-dev` while `v3.0` roadmap milestones are in progress, and checked by `./verify`).
 
 ## Roadmap
 

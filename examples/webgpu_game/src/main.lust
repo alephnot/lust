@@ -1,0 +1,76 @@
+(mod math)
+(mod ecs)
+
+(pub use math/Vec2)
+(pub use math/Vec3)
+(pub use math/Mat4)
+(pub use math/mat4-identity)
+(pub use math/mat4-perspective)
+(pub use ecs/Entity)
+(pub use ecs/World)
+
+(defstruct pub Vertex (repr C) (derive Copy)
+  (pos (array f32 2))
+  (color (array f32 3)))
+
+(defstruct pub Uniforms (repr C) (derive Copy)
+  (mvp (array f32 16))
+  (time f32)
+  (pad (array f32 3)))
+
+(defn platform-label () str
+  (cfg-if
+    (wasm "browser-webgpu")
+    (else "native-headless")))
+
+(defn shader-wgsl () str
+  (include-str "shader.wgsl"))
+
+(defn quad-vertices () (array Vertex 3)
+  (array Vertex
+    (make Vertex (pos (array f32 0.0 0.6)) (color (array f32 1.0 0.3 0.3)))
+    (make Vertex (pos (array f32 -0.6 -0.6)) (color (array f32 0.3 1.0 0.4)))
+    (make Vertex (pos (array f32 0.6 -0.6)) (color (array f32 0.3 0.5 1.0)))))
+
+(defn step-sim ((w (mutref ecs/World)) (pos math/Vec2) (vel math/Vec2) (dt f32)) math/Vec2
+  (let ((_alive usize (ecs/alive-count (ref (deref w)))))
+    (math/vec2-add pos (math/vec2-scale vel dt))))
+
+(defn main () unit
+  (let ((mut world ecs/World (ecs/world-new))
+        (player ecs/Entity (ecs/spawn! (mutref world)))
+        (mut pos math/Vec2 (math/vec2 0.0 0.0))
+        (vel math/Vec2 (math/vec2 1.5 2.0))
+        (v2n math/Vec2 (math/vec2-norm (math/vec2-sub vel pos)))
+        (v3a math/Vec3 (math/vec3 1.0 0.0 0.0))
+        (v3b math/Vec3 (math/vec3 0.0 1.0 0.0))
+        (v3c math/Vec3 (math/vec3-norm (math/vec3-cross (math/vec3-add v3a (math/vec3-sub v3b v3b)) v3b)))
+        (_v4 math/Vec4 (math/vec4 0.25 0.72 0.98 1.0))
+        (_q0 math/Quat (math/quat-identity))
+        (q1 math/Quat (math/quat-from-axis-angle v3c (to-radians 90.0)))
+        (ident math/Mat4 (math/mat4-identity))
+        (proj math/Mat4 (math/mat4-perspective (to-radians 60.0) 1.777778 0.1 100.0))
+        (trans math/Mat4 (math/mat4-translation (math/vec3 0.0 0.0 -4.0)))
+        (mvp math/Mat4 (math/mat4-mul (math/mat4-mul ident proj) trans))
+        (verts (array Vertex 3) (quad-vertices))
+        (wgsl str (shader-wgsl))
+        (uniform-bytes usize (size-of Uniforms))
+        (t-bytes (vec u8) (to-le-bytes 1.0)))
+    (set! pos (step-sim (mutref world) pos vel 0.016))
+    (assert (> (math/vec2-len v2n) 0.99))
+    (assert (> (field v3c z) 0.99))
+    (assert (> (field q1 w) 0.7))
+    (assert (ecs/is-alive (ref world) player))
+    (assert (= uniform-bytes 80))
+    (assert (= (len t-bytes) 8))
+    (assert (= (array-len verts) 3))
+    (assert (> (len wgsl) 0))
+    (assert (ecs/despawn! (mutref world) player))
+    (assert (not (ecs/is-alive (ref world) player)))
+    (let ((_u Uniforms (make Uniforms (mvp (field mvp cols)) (time 0.016) (pad (array-repeat f32 0.0 3)))))
+      (println (fmt "platform={} verts={} vertex_bytes={} pos_x={} shader_bytes={}"
+        (platform-label)
+        (array-len verts)
+        (* (array-len verts) (size-of Vertex))
+        (field pos x)
+        (len wgsl))))))

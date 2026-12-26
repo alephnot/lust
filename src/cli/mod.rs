@@ -1,13 +1,15 @@
 pub mod driver;
 pub mod fix;
+pub mod new;
 pub mod output;
 pub mod patch;
 pub mod repl;
+pub mod serve;
 pub mod test;
 
 use self::driver::{
-    apply_library_emit, attach_backend_diagnostics, build_internal, build_internal_with_options,
-    compile_file,
+    apply_library_emit, attach_backend_diagnostics_for_target, build_internal,
+    build_internal_for_target, compile_file, compile_file_with_options,
 };
 use self::output::{
     exit_for, finish, io_diagnostic, print_command_json, print_human_diagnostics, read_source,
@@ -18,7 +20,7 @@ use lust::inspect::{inspect_program, inspection_json_in};
 use lust::parser::parse_source;
 use serde_json::{Map, Value, json};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
 pub fn cache_command(
@@ -269,10 +271,58 @@ pub fn cache_command(
     ExitCode::SUCCESS
 }
 
-pub fn check_command(file: &Path, json_output: bool, frontend_only: bool) -> ExitCode {
+fn target_error(command: &str, file: &Path, diag: Diagnostic, json_output: bool) -> ExitCode {
+    let empty = lust::source::SourceFile::new(file.display().to_string(), String::new());
+    if json_output {
+        print_command_json(command, file, &empty, &[diag], false, Map::new());
+    } else {
+        print_human_diagnostics(&empty, &[diag]);
+    }
+    ExitCode::FAILURE
+}
+
+fn write_source_map(
+    files: &std::collections::HashMap<String, lust::source::SourceFile>,
+    diagnostics: &mut Vec<Diagnostic>,
+    map_path: &Path,
+    rust: &lust::codegen::RustOutput,
+    root_file_name: &str,
+    lust_file: &Path,
+    extra: &mut Map<String, Value>,
+) {
+    let mod_sources: std::collections::HashMap<String, String> = files
+        .iter()
+        .map(|(k, sf)| (k.clone(), sf.text.clone()))
+        .collect();
+    let map_val = rust.source_map_json(
+        root_file_name,
+        &lust_file.display().to_string(),
+        &mod_sources,
+    );
+    let encoded = serde_json::to_string_pretty(&map_val).expect("source map serializes");
+    if let Err(error) = fs::write(map_path, encoded) {
+        diagnostics.push(io_diagnostic(map_path, "write source map", &error));
+    } else {
+        extra.insert(
+            "sourceMap".to_owned(),
+            json!(map_path.display().to_string()),
+        );
+    }
+}
+
+pub fn check_command(
+    file: &Path,
+    target: Option<&str>,
+    json_output: bool,
+    frontend_only: bool,
+) -> ExitCode {
     // check deliberately skips entrypoint validation: module files are
     // compilable units without a main, and build/run enforce the entrypoint.
-    let mut result = compile_file(file);
+    let parsed_target = match lust::target::TargetSpec::from_opt(target) {
+        Ok(spec) => target.map(|_| spec),
+        Err(diag) => return target_error("check", file, diag, json_output),
+    };
+    let mut result = compile_file_with_options(file, parsed_target.as_ref(), false);
     let mut extra = Map::new();
     extra.insert(
         "mode".to_owned(),
@@ -282,9 +332,12 @@ pub fn check_command(file: &Path, json_output: bool, frontend_only: bool) -> Exi
             "frontend+rustc"
         }),
     );
+    if let Some(spec) = &parsed_target {
+        extra.insert("target".to_owned(), json!(spec.cache_tag()));
+    }
 
     if !frontend_only {
-        attach_backend_diagnostics(&mut result);
+        attach_backend_diagnostics_for_target(&mut result, parsed_target.as_ref());
     }
     finish("check", file, &result, json_output, extra)
 }
@@ -340,14 +393,22 @@ pub fn emit_command(
     file: &Path,
     output: Option<&Path>,
     source_map: Option<&Path>,
+    target: Option<&str>,
     library: bool,
     json_output: bool,
 ) -> ExitCode {
-    let mut result = compile_file(file);
+    let parsed_target = match lust::target::TargetSpec::from_opt(target) {
+        Ok(spec) => target.map(|_| spec),
+        Err(diag) => return target_error("emit", file, diag, json_output),
+    };
+    let mut result = compile_file_with_options(file, parsed_target.as_ref(), false);
     if library {
         apply_library_emit(&mut result);
     }
     let mut extra = Map::new();
+    if let Some(spec) = &parsed_target {
+        extra.insert("target".to_owned(), json!(spec.cache_tag()));
+    }
     if !result.has_errors()
         && let Some(rust) = &result.rust
     {
@@ -356,24 +417,15 @@ pub fn emit_command(
                 .and_then(|p| p.file_name())
                 .and_then(|n| n.to_str())
                 .unwrap_or("main.rs");
-            let mod_sources: std::collections::HashMap<String, String> = result
-                .files
-                .iter()
-                .map(|(k, sf)| (k.clone(), sf.text.clone()))
-                .collect();
-            let map_val =
-                rust.source_map_json(root_name, &file.display().to_string(), &mod_sources);
-            let encoded = serde_json::to_string_pretty(&map_val).expect("source map serializes");
-            if let Err(error) = fs::write(map_path, encoded) {
-                result
-                    .diagnostics
-                    .push(io_diagnostic(map_path, "write source map", &error));
-            } else {
-                extra.insert(
-                    "sourceMap".to_owned(),
-                    json!(map_path.display().to_string()),
-                );
-            }
+            write_source_map(
+                &result.files,
+                &mut result.diagnostics,
+                map_path,
+                rust,
+                root_name,
+                file,
+                &mut extra,
+            );
         }
         if let Some(output) = output {
             match rust.write_to_root(output) {
@@ -446,21 +498,44 @@ pub fn emit_command(
     finish("emit", file, &result, json_output, extra)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn build_command(
     file: &Path,
     output: Option<&Path>,
     source_map: Option<&Path>,
+    target: Option<&str>,
     release: bool,
     library: bool,
+    web: bool,
     json_output: bool,
 ) -> ExitCode {
+    let effective_target_str = if web && target.is_none() {
+        Some("wasm32-unknown-unknown")
+    } else {
+        target
+    };
+    let parsed_target = match lust::target::TargetSpec::from_opt(effective_target_str) {
+        Ok(spec) => effective_target_str.map(|_| spec),
+        Err(diag) => return target_error("build", file, diag, json_output),
+    };
+    let wasm_out = if web { None } else { output };
     let (mut result, binary, generated) =
-        build_internal_with_options(file, output, release, library);
+        build_internal_for_target(file, wasm_out, release, library, parsed_target.as_ref());
     let mut extra = Map::new();
-    if let Some(map_path) = source_map
+    if web
         && !result.has_errors()
         && let Some(rust) = &result.rust
     {
+        let bundle_dir = output
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("target/lust/web"));
+        let stem = result
+            .manifest
+            .as_ref()
+            .and_then(|m| m.package.name.as_deref())
+            .or_else(|| file.file_stem().and_then(|s| s.to_str()))
+            .filter(|s| lust::manifest::is_safe_package_name(s))
+            .unwrap_or("app");
         let root_name = generated
             .file_name()
             .and_then(|n| n.to_str())
@@ -470,18 +545,52 @@ pub fn build_command(
             .iter()
             .map(|(k, sf)| (k.clone(), sf.text.clone()))
             .collect();
-        let map_val = rust.source_map_json(root_name, &file.display().to_string(), &mod_sources);
-        let encoded = serde_json::to_string_pretty(&map_val).expect("source map serializes");
-        if let Err(error) = fs::write(map_path, encoded) {
-            result
-                .diagnostics
-                .push(io_diagnostic(map_path, "write source map", &error));
-        } else {
-            extra.insert(
-                "sourceMap".to_owned(),
-                json!(map_path.display().to_string()),
-            );
+        match lust::web::emit_web_bundle(
+            &bundle_dir,
+            stem,
+            &binary,
+            rust,
+            root_name,
+            &file.display().to_string(),
+            &mod_sources,
+        ) {
+            Ok(report) => {
+                extra.insert(
+                    "webBundle".to_owned(),
+                    json!({
+                        "dir": report.bundle_dir.display().to_string(),
+                        "indexHtml": report.index_html.display().to_string(),
+                        "loaderJs": report.loader_js.display().to_string(),
+                        "sourceMap": report.source_map.display().to_string(),
+                        "wasm": report.wasm_file.display().to_string(),
+                        "wasmBindgen": report.wasm_bindgen_used,
+                        "wasmOpt": report.wasm_opt_used,
+                    }),
+                );
+            }
+            Err(diag) => result.diagnostics.push(diag),
         }
+    }
+    if let Some(map_path) = source_map
+        && !result.has_errors()
+        && let Some(rust) = &result.rust
+    {
+        let root_name = generated
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("main.rs");
+        write_source_map(
+            &result.files,
+            &mut result.diagnostics,
+            map_path,
+            rust,
+            root_name,
+            file,
+            &mut extra,
+        );
+    }
+    if let Some(spec) = &parsed_target {
+        extra.insert("target".to_owned(), json!(spec.cache_tag()));
     }
     extra.insert("binary".to_owned(), json!(binary.display().to_string()));
     extra.insert(
@@ -490,6 +599,7 @@ pub fn build_command(
     );
     extra.insert("release".to_owned(), json!(release));
     extra.insert("library".to_owned(), json!(library));
+    extra.insert("web".to_owned(), json!(web));
     finish("build", file, &result, json_output, extra)
 }
 

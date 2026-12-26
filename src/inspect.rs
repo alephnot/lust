@@ -789,6 +789,41 @@ fn inspect_expr(
         TypedExprKind::Yield(inner) | TypedExprKind::GenNext(inner) => {
             inspect_expr(inner, owner, file, scopes, inspection);
         }
+        TypedExprKind::Math { args, .. } => {
+            for arg in args {
+                inspect_expr(arg, owner, file, scopes, inspection);
+            }
+        }
+        TypedExprKind::IncludeStr(_)
+        | TypedExprKind::IncludeBytes(_)
+        | TypedExprKind::SizeOf(_)
+        | TypedExprKind::AlignOf(_) => {}
+        TypedExprKind::ArrayLiteral { elements, .. } => {
+            for elem in elements {
+                inspect_expr(elem, owner, file, scopes, inspection);
+            }
+        }
+        TypedExprKind::ArrayRepeat { value, .. } => {
+            inspect_expr(value, owner, file, scopes, inspection);
+        }
+        TypedExprKind::ArrayLen(arr)
+        | TypedExprKind::ArrayToVec(arr)
+        | TypedExprKind::ToLeBytes(arr) => {
+            inspect_expr(arr, owner, file, scopes, inspection);
+        }
+        TypedExprKind::ArrayGet { array, index } => {
+            inspect_expr(array, owner, file, scopes, inspection);
+            inspect_expr(index, owner, file, scopes, inspection);
+        }
+        TypedExprKind::ArraySet {
+            array,
+            index,
+            value,
+        } => {
+            inspect_expr(array, owner, file, scopes, inspection);
+            inspect_expr(index, owner, file, scopes, inspection);
+            inspect_expr(value, owner, file, scopes, inspection);
+        }
         TypedExprKind::WithRestarts {
             max_retries,
             action,

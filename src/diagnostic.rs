@@ -75,6 +75,11 @@ pub const DIAGNOSTIC_CODES: &[(&str, &str)] = &[
         "LST2046",
         "invalid, ordered, undeclared, or missing lifetime parameter",
     ),
+    (
+        "LST2047",
+        "invalid repr/derive attribute or GPU layout constraint violation",
+    ),
+    ("LST2048", "invalid fixed-size array length"),
     ("LST3001", "unknown variable"),
     ("LST3002", "unknown function or builtin"),
     ("LST3003", "form arity or structural syntax mismatch"),
@@ -158,6 +163,20 @@ pub const DIAGNOSTIC_CODES: &[(&str, &str)] = &[
     (
         "LST6021",
         "active rustc does not match manifest rustc_version pin",
+    ),
+    (
+        "LST6022",
+        "invalid or unavailable compilation target triple",
+    ),
+    (
+        "LST6023",
+        "malformed or invalid cfg/cfg-if conditional compilation form",
+    ),
+    ("LST6024", "invalid or missing embedded asset path"),
+    ("LST6025", "Cargo crate dependency graph or lust.lock error"),
+    (
+        "LST6026",
+        "malformed or invalid module re-export (use/pub use)",
     ),
     ("LST7001", "no applicable fix available"),
     ("LST7002", "selected fixes overlap"),
