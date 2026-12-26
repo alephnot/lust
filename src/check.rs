@@ -5993,8 +5993,12 @@ impl Checker {
             "exit" => (Exit, 1),
             _ => unreachable!("dispatch guarantees a builtin form"),
         };
-        // slice is the one variadic builtin: (slice s lo) or (slice s lo hi)
-        let arity_valid = if matches!(op, crate::typed::BuiltinOp::Slice) {
+        // slice and run-program accept an optional 3rd argument:
+        // (slice s lo [hi]) and (run-program program args [stdin])
+        let arity_valid = if matches!(
+            op,
+            crate::typed::BuiltinOp::Slice | crate::typed::BuiltinOp::RunProgram
+        ) {
             args.len() == 2 || args.len() == 3
         } else {
             args.len() == arity
@@ -6093,6 +6097,16 @@ impl Checker {
         // run-program's argument vector: owned strings, since the process
         // boundary is an execution handoff rather than a borrow
         if matches!(op, crate::typed::BuiltinOp::RunProgram) {
+            if args.len() == 3 && !stringish(&checked[2].ty) {
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        "LST3004",
+                        "run-program stdin requires a string operand",
+                        Some(args[2].span),
+                    )
+                    .actual(checked[2].ty.to_string()),
+                );
+            }
             let args_ty = &checked[1].ty;
             let base = match args_ty {
                 Type::Ref { inner, .. } => inner.as_ref(),

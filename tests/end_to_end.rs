@@ -5007,6 +5007,30 @@ fn maybe_combinator_diagnostics_report_shape_mismatches() {
 }
 
 #[test]
+fn run_program_pipes_optional_stdin() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("runstdin.lust");
+    write(
+        &source,
+        r#"(defn main () unit
+  (match (run-program "cat" (vector string) "hello from stdin\n")
+    ((Ok out)
+      (println (field out status))
+      (print (field out stdout)))
+    ((Err e) (println e))))
+"#,
+    );
+    let output = run_lust(&["run", source.to_str().unwrap(), "--json"], temp.path());
+    let json = json_stdout(&output);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(json["stdout"], "0\nhello from stdin\n");
+}
+
+#[test]
 fn index_of_searches_vectors_without_consuming() {
     let temp = tempfile::tempdir().unwrap();
     let source = temp.path().join("vecidx.lust");

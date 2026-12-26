@@ -794,11 +794,21 @@ impl Emitter {
                 // streams are lossy-decoded because they are arbitrary
                 // bytes and the alternative is a second error channel
                 // nobody wants on a test harness.
-                self.write("{ let __lust_prog = ");
-                self.emit_string_operand(&args[0]);
-                self.write("; match std::process::Command::new(__lust_prog).args(&");
-                self.emit_expr(&args[1]);
-                self.write(").output() { Ok(__lust_out) => crate::Result::Ok(crate::ProcessOutput { status: __lust_out.status.code().unwrap_or(-1) as i64, stdout: String::from_utf8_lossy(&__lust_out.stdout).to_string(), stderr: String::from_utf8_lossy(&__lust_out.stderr).to_string() }), Err(__lust_err) => crate::Result::Err(format!(\"run-program {}: {}\", __lust_prog, __lust_err)) } }");
+                if args.len() == 3 {
+                    self.write("{ let __lust_prog = ");
+                    self.emit_string_operand(&args[0]);
+                    self.write("; let __lust_stdin = ");
+                    self.emit_string_operand(&args[2]);
+                    self.write("; match std::process::Command::new(__lust_prog).args(&");
+                    self.emit_expr(&args[1]);
+                    self.write(").stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn() { Ok(mut __lust_child) => { use std::io::Write; if let Some(mut __lust_in) = __lust_child.stdin.take() { let _ = __lust_in.write_all(__lust_stdin.as_bytes()); } match __lust_child.wait_with_output() { Ok(__lust_out) => crate::Result::Ok(crate::ProcessOutput { status: __lust_out.status.code().unwrap_or(-1) as i64, stdout: String::from_utf8_lossy(&__lust_out.stdout).to_string(), stderr: String::from_utf8_lossy(&__lust_out.stderr).to_string() }), Err(__lust_err) => crate::Result::Err(format!(\"run-program {}: {}\", __lust_prog, __lust_err)) } }, Err(__lust_err) => crate::Result::Err(format!(\"run-program {}: {}\", __lust_prog, __lust_err)) } }");
+                } else {
+                    self.write("{ let __lust_prog = ");
+                    self.emit_string_operand(&args[0]);
+                    self.write("; match std::process::Command::new(__lust_prog).args(&");
+                    self.emit_expr(&args[1]);
+                    self.write(").output() { Ok(__lust_out) => crate::Result::Ok(crate::ProcessOutput { status: __lust_out.status.code().unwrap_or(-1) as i64, stdout: String::from_utf8_lossy(&__lust_out.stdout).to_string(), stderr: String::from_utf8_lossy(&__lust_out.stderr).to_string() }), Err(__lust_err) => crate::Result::Err(format!(\"run-program {}: {}\", __lust_prog, __lust_err)) } }");
+                }
             }
             ReadDir => {
                 self.write("{ let __lust_path = ");
