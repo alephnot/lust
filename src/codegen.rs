@@ -225,17 +225,40 @@ pub fn emit_test_runner_rust(
     (output, skipped, selected)
 }
 
-fn scan_program_tower_usage(program: &CheckedProgram) -> (bool, bool, bool, bool) {
+fn scan_program_tower_usage(program: &CheckedProgram) -> (bool, bool, bool, bool, bool, bool) {
     let mut big = false;
     let mut rat = false;
     let mut cx = false;
     let mut sx = false;
-    fn scan_ty(ty: &Type, big: &mut bool, rat: &mut bool, cx: &mut bool, sx: &mut bool) {
+    let mut plist = false;
+    let mut pmap = false;
+    fn scan_ty(
+        ty: &Type,
+        big: &mut bool,
+        rat: &mut bool,
+        cx: &mut bool,
+        sx: &mut bool,
+        plist: &mut bool,
+        pmap: &mut bool,
+    ) {
         match ty {
             Type::BigInt => *big = true,
             Type::Rational => *rat = true,
             Type::Complex => *cx = true,
             Type::SExpr => *sx = true,
+            Type::PList(inner) => {
+                *plist = true;
+                scan_ty(inner, big, rat, cx, sx, plist, pmap);
+            }
+            Type::PSet(inner) => {
+                *pmap = true;
+                scan_ty(inner, big, rat, cx, sx, plist, pmap);
+            }
+            Type::PMap(k, v) => {
+                *pmap = true;
+                scan_ty(k, big, rat, cx, sx, plist, pmap);
+                scan_ty(v, big, rat, cx, sx, plist, pmap);
+            }
             Type::Vec(inner)
             | Type::Rc(inner)
             | Type::RcMut(inner)
@@ -245,42 +268,59 @@ fn scan_program_tower_usage(program: &CheckedProgram) -> (bool, bool, bool, bool
             | Type::HashSet(inner)
             | Type::Range(inner)
             | Type::Ref { inner, .. }
-            | Type::Lifetime { inner, .. } => scan_ty(inner, big, rat, cx, sx),
+            | Type::Lifetime { inner, .. } => scan_ty(inner, big, rat, cx, sx, plist, pmap),
             Type::HashMap(k, v) => {
-                scan_ty(k, big, rat, cx, sx);
-                scan_ty(v, big, rat, cx, sx);
+                scan_ty(k, big, rat, cx, sx, plist, pmap);
+                scan_ty(v, big, rat, cx, sx, plist, pmap);
             }
             Type::Generic { args, .. } | Type::LifetimeApp { args, .. } => {
                 for a in args {
-                    scan_ty(a, big, rat, cx, sx);
+                    scan_ty(a, big, rat, cx, sx, plist, pmap);
                 }
             }
             Type::Fn { params, ret } => {
                 for p in params {
-                    scan_ty(p, big, rat, cx, sx);
+                    scan_ty(p, big, rat, cx, sx, plist, pmap);
                 }
-                scan_ty(ret, big, rat, cx, sx);
+                scan_ty(ret, big, rat, cx, sx, plist, pmap);
             }
-            Type::Assoc { base, .. } => scan_ty(base, big, rat, cx, sx),
+            Type::Assoc { base, .. } => scan_ty(base, big, rat, cx, sx, plist, pmap),
             _ => {}
         }
     }
     for s in &program.structs {
         for f in &s.fields {
-            scan_ty(&f.ty, &mut big, &mut rat, &mut cx, &mut sx);
+            scan_ty(
+                &f.ty, &mut big, &mut rat, &mut cx, &mut sx, &mut plist, &mut pmap,
+            );
         }
     }
     for e in &program.enums {
         for v in &e.variants {
             for f in &v.fields {
-                scan_ty(&f.ty, &mut big, &mut rat, &mut cx, &mut sx);
+                scan_ty(
+                    &f.ty, &mut big, &mut rat, &mut cx, &mut sx, &mut plist, &mut pmap,
+                );
             }
         }
     }
-    fn scan_expr(expr: &TypedExpr, big: &mut bool, rat: &mut bool, cx: &mut bool, sx: &mut bool) {
-        scan_ty(&expr.ty, big, rat, cx, sx);
+    fn scan_expr(
+        expr: &TypedExpr,
+        big: &mut bool,
+        rat: &mut bool,
+        cx: &mut bool,
+        sx: &mut bool,
+        plist: &mut bool,
+        pmap: &mut bool,
+    ) {
+        scan_ty(&expr.ty, big, rat, cx, sx, plist, pmap);
         match &expr.kind {
             TypedExprKind::SExprQuote(_) | TypedExprKind::SExprOp { .. } => *sx = true,
+            TypedExprKind::Persistent { args, .. } => {
+                for a in args {
+                    scan_expr(a, big, rat, cx, sx, plist, pmap);
+                }
+            }
             TypedExprKind::NumericTower { op, .. } => {
                 use crate::typed::NumericTowerOp as N;
                 match op {
@@ -317,38 +357,38 @@ fn scan_program_tower_usage(program: &CheckedProgram) -> (bool, bool, bool, bool
             }
             TypedExprKind::Do(items) => {
                 for item in items {
-                    scan_expr(item, big, rat, cx, sx);
+                    scan_expr(item, big, rat, cx, sx, plist, pmap);
                 }
             }
             TypedExprKind::Let { bindings, body } => {
                 for b in bindings {
-                    scan_ty(&b.ty, big, rat, cx, sx);
-                    scan_expr(&b.value, big, rat, cx, sx);
+                    scan_ty(&b.ty, big, rat, cx, sx, plist, pmap);
+                    scan_expr(&b.value, big, rat, cx, sx, plist, pmap);
                 }
-                scan_expr(body, big, rat, cx, sx);
+                scan_expr(body, big, rat, cx, sx, plist, pmap);
             }
             TypedExprKind::Letrec { bindings, body, .. } => {
                 for b in bindings {
                     for p in &b.params {
-                        scan_ty(&p.ty, big, rat, cx, sx);
+                        scan_ty(&p.ty, big, rat, cx, sx, plist, pmap);
                     }
-                    scan_ty(&b.return_type, big, rat, cx, sx);
-                    scan_expr(&b.body, big, rat, cx, sx);
+                    scan_ty(&b.return_type, big, rat, cx, sx, plist, pmap);
+                    scan_expr(&b.body, big, rat, cx, sx, plist, pmap);
                 }
-                scan_expr(body, big, rat, cx, sx);
+                scan_expr(body, big, rat, cx, sx, plist, pmap);
             }
             TypedExprKind::If {
                 condition,
                 then_branch,
                 else_branch,
             } => {
-                scan_expr(condition, big, rat, cx, sx);
-                scan_expr(then_branch, big, rat, cx, sx);
-                scan_expr(else_branch, big, rat, cx, sx);
+                scan_expr(condition, big, rat, cx, sx, plist, pmap);
+                scan_expr(then_branch, big, rat, cx, sx, plist, pmap);
+                scan_expr(else_branch, big, rat, cx, sx, plist, pmap);
             }
             TypedExprKind::While { condition, body } => {
-                scan_expr(condition, big, rat, cx, sx);
-                scan_expr(body, big, rat, cx, sx);
+                scan_expr(condition, big, rat, cx, sx, plist, pmap);
+                scan_expr(body, big, rat, cx, sx, plist, pmap);
             }
             TypedExprKind::For {
                 binding_type,
@@ -356,50 +396,50 @@ fn scan_program_tower_usage(program: &CheckedProgram) -> (bool, bool, bool, bool
                 body,
                 ..
             } => {
-                scan_ty(binding_type, big, rat, cx, sx);
-                scan_expr(iterable, big, rat, cx, sx);
-                scan_expr(body, big, rat, cx, sx);
+                scan_ty(binding_type, big, rat, cx, sx, plist, pmap);
+                scan_expr(iterable, big, rat, cx, sx, plist, pmap);
+                scan_expr(body, big, rat, cx, sx, plist, pmap);
             }
             TypedExprKind::Match { scrutinee, arms } => {
-                scan_expr(scrutinee, big, rat, cx, sx);
+                scan_expr(scrutinee, big, rat, cx, sx, plist, pmap);
                 for arm in arms {
                     if let Some(g) = &arm.guard {
-                        scan_expr(g, big, rat, cx, sx);
+                        scan_expr(g, big, rat, cx, sx, plist, pmap);
                     }
-                    scan_expr(&arm.body, big, rat, cx, sx);
+                    scan_expr(&arm.body, big, rat, cx, sx, plist, pmap);
                 }
             }
             TypedExprKind::Closure { params, body, .. } => {
                 for p in params {
-                    scan_ty(&p.ty, big, rat, cx, sx);
+                    scan_ty(&p.ty, big, rat, cx, sx, plist, pmap);
                 }
-                scan_expr(body, big, rat, cx, sx);
+                scan_expr(body, big, rat, cx, sx, plist, pmap);
             }
             TypedExprKind::DynamicWind {
                 before,
                 thunk,
                 after,
             } => {
-                scan_expr(before, big, rat, cx, sx);
-                scan_expr(thunk, big, rat, cx, sx);
-                scan_expr(after, big, rat, cx, sx);
+                scan_expr(before, big, rat, cx, sx, plist, pmap);
+                scan_expr(thunk, big, rat, cx, sx, plist, pmap);
+                scan_expr(after, big, rat, cx, sx, plist, pmap);
             }
             TypedExprKind::UnwindProtect { body, cleanup } => {
-                scan_expr(body, big, rat, cx, sx);
-                scan_expr(cleanup, big, rat, cx, sx);
+                scan_expr(body, big, rat, cx, sx, plist, pmap);
+                scan_expr(cleanup, big, rat, cx, sx, plist, pmap);
             }
             TypedExprKind::Call { args, .. } | TypedExprKind::LetrecCall { args, .. } => {
                 for a in args {
-                    scan_expr(a, big, rat, cx, sx);
+                    scan_expr(a, big, rat, cx, sx, plist, pmap);
                 }
             }
             TypedExprKind::Vector {
                 element_type,
                 elements,
             } => {
-                scan_ty(element_type, big, rat, cx, sx);
+                scan_ty(element_type, big, rat, cx, sx, plist, pmap);
                 for e in elements {
-                    scan_expr(e, big, rat, cx, sx);
+                    scan_expr(e, big, rat, cx, sx, plist, pmap);
                 }
             }
             _ => {}
@@ -407,13 +447,486 @@ fn scan_program_tower_usage(program: &CheckedProgram) -> (bool, bool, bool, bool
     }
     for f in &program.functions {
         for p in &f.params {
-            scan_ty(&p.ty, &mut big, &mut rat, &mut cx, &mut sx);
+            scan_ty(
+                &p.ty, &mut big, &mut rat, &mut cx, &mut sx, &mut plist, &mut pmap,
+            );
         }
-        scan_ty(&f.return_type, &mut big, &mut rat, &mut cx, &mut sx);
-        scan_expr(&f.body, &mut big, &mut rat, &mut cx, &mut sx);
+        scan_ty(
+            &f.return_type,
+            &mut big,
+            &mut rat,
+            &mut cx,
+            &mut sx,
+            &mut plist,
+            &mut pmap,
+        );
+        scan_expr(
+            &f.body, &mut big, &mut rat, &mut cx, &mut sx, &mut plist, &mut pmap,
+        );
     }
-    (big, rat, cx, sx)
+    (big, rat, cx, sx, plist, pmap)
 }
+
+const LUST_PLIST_RUNTIME: &str = r#"#[allow(dead_code)]
+#[derive(Clone, Debug)]
+pub(crate) struct LustPList<T> {
+    head: Option<std::rc::Rc<LustPListNode<T>>>,
+    len: usize,
+}
+
+#[allow(dead_code)]
+#[derive(Debug)]
+struct LustPListNode<T> {
+    value: T,
+    next: Option<std::rc::Rc<LustPListNode<T>>>,
+}
+
+#[allow(dead_code)]
+impl<T> LustPList<T> {
+    fn empty() -> Self {
+        Self { head: None, len: 0 }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    fn cons(value: T, tail: &Self) -> Self {
+        Self {
+            head: Some(std::rc::Rc::new(LustPListNode {
+                value,
+                next: tail.head.clone(),
+            })),
+            len: tail.len + 1,
+        }
+    }
+
+    fn from_vec(items: Vec<T>) -> Self {
+        let mut out = Self::empty();
+        for item in items.into_iter().rev() {
+            out = Self::cons(item, &out);
+        }
+        out
+    }
+
+    fn head(&self) -> crate::Maybe<T>
+    where
+        T: Clone,
+    {
+        match &self.head {
+            Some(node) => crate::Maybe::Some(node.value.clone()),
+            None => crate::Maybe::None,
+        }
+    }
+
+    fn tail(&self) -> crate::Maybe<Self> {
+        match &self.head {
+            Some(node) => crate::Maybe::Some(Self {
+                head: node.next.clone(),
+                len: self.len - 1,
+            }),
+            None => crate::Maybe::None,
+        }
+    }
+
+    fn to_vec(&self) -> Vec<T>
+    where
+        T: Clone,
+    {
+        let mut out = Vec::with_capacity(self.len);
+        let mut cur = self.head.as_ref();
+        while let Some(node) = cur {
+            out.push(node.value.clone());
+            cur = node.next.as_ref();
+        }
+        out
+    }
+}
+
+impl<T: PartialEq> PartialEq for LustPList<T> {
+    fn eq(&self, other: &Self) -> bool {
+        if self.len != other.len {
+            return false;
+        }
+        let mut a = self.head.as_ref();
+        let mut b = other.head.as_ref();
+        while let (Some(na), Some(nb)) = (a, b) {
+            if na.value != nb.value {
+                return false;
+            }
+            a = na.next.as_ref();
+            b = nb.next.as_ref();
+        }
+        true
+    }
+}
+
+impl<T: Eq> Eq for LustPList<T> {}
+
+impl<T: std::hash::Hash> std::hash::Hash for LustPList<T> {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.len.hash(state);
+        let mut cur = self.head.as_ref();
+        while let Some(node) = cur {
+            node.value.hash(state);
+            cur = node.next.as_ref();
+        }
+    }
+}
+"#;
+
+const LUST_PMAP_RUNTIME: &str = r#"#[allow(dead_code)]
+#[derive(Clone, Debug)]
+pub(crate) struct LustPMap<K, V> {
+    root: std::rc::Rc<LustPMapNode<K, V>>,
+    len: usize,
+}
+
+#[allow(dead_code)]
+#[derive(Debug)]
+enum LustPMapNode<K, V> {
+    Empty,
+    Leaf { hash: u64, key: K, val: V },
+    Collision { hash: u64, entries: Vec<(K, V)> },
+    Branch { bitmap: u32, children: Vec<std::rc::Rc<LustPMapNode<K, V>>> },
+}
+
+#[allow(dead_code)]
+impl<K: Eq + std::hash::Hash + Clone, V: Clone> LustPMap<K, V> {
+    const BITS: u32 = 5;
+    const MASK: u64 = (1 << Self::BITS) - 1;
+
+    fn hash_key(key: &K) -> u64 {
+        use std::hash::Hasher;
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        key.hash(&mut h);
+        h.finish()
+    }
+
+    fn empty() -> Self {
+        Self { root: std::rc::Rc::new(LustPMapNode::Empty), len: 0 }
+    }
+
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    fn contains_key(&self, key: &K) -> bool {
+        matches!(self.get(key), crate::Maybe::Some(_))
+    }
+
+    fn get(&self, key: &K) -> crate::Maybe<V> {
+        let hash = Self::hash_key(key);
+        let mut cur = self.root.as_ref();
+        let mut shift = 0u32;
+        loop {
+            match cur {
+                LustPMapNode::Empty => return crate::Maybe::None,
+                LustPMapNode::Leaf { hash: lh, key: lk, val } => {
+                    return if *lh == hash && lk == key {
+                        crate::Maybe::Some(val.clone())
+                    } else {
+                        crate::Maybe::None
+                    };
+                }
+                LustPMapNode::Collision { hash: ch, entries } => {
+                    if *ch != hash {
+                        return crate::Maybe::None;
+                    }
+                    return match entries.iter().find(|(ek, _)| ek == key) {
+                        Some((_, v)) => crate::Maybe::Some(v.clone()),
+                        None => crate::Maybe::None,
+                    };
+                }
+                LustPMapNode::Branch { bitmap, children } => {
+                    let bit = 1u32 << ((hash >> shift) & Self::MASK);
+                    if bitmap & bit == 0 {
+                        return crate::Maybe::None;
+                    }
+                    let idx = (bitmap & (bit - 1)).count_ones() as usize;
+                    cur = children[idx].as_ref();
+                    shift += Self::BITS;
+                }
+            }
+        }
+    }
+
+    fn insert_node(
+        node: &std::rc::Rc<LustPMapNode<K, V>>,
+        hash: u64,
+        key: K,
+        val: V,
+        shift: u32,
+    ) -> (std::rc::Rc<LustPMapNode<K, V>>, bool) {
+        match node.as_ref() {
+            LustPMapNode::Empty => {
+                (std::rc::Rc::new(LustPMapNode::Leaf { hash, key, val }), true)
+            }
+            LustPMapNode::Leaf { hash: lh, key: lk, val: lv } => {
+                if *lh == hash && lk == &key {
+                    return (
+                        std::rc::Rc::new(LustPMapNode::Leaf { hash, key, val }),
+                        false,
+                    );
+                }
+                if *lh == hash {
+                    return (
+                        std::rc::Rc::new(LustPMapNode::Collision {
+                            hash,
+                            entries: vec![(lk.clone(), lv.clone()), (key, val)],
+                        }),
+                        true,
+                    );
+                }
+                let mut branch = std::rc::Rc::new(LustPMapNode::Branch {
+                    bitmap: 0,
+                    children: Vec::new(),
+                });
+                let (b1, _) = Self::insert_node(&branch, *lh, lk.clone(), lv.clone(), shift);
+                branch = b1;
+                let (b2, added) = Self::insert_node(&branch, hash, key, val, shift);
+                (b2, added)
+            }
+            LustPMapNode::Collision { hash: ch, entries } => {
+                if *ch == hash {
+                    let mut next = entries.clone();
+                    if let Some(slot) = next.iter_mut().find(|(ek, _)| ek == &key) {
+                        slot.1 = val;
+                        return (
+                            std::rc::Rc::new(LustPMapNode::Collision { hash, entries: next }),
+                            false,
+                        );
+                    }
+                    next.push((key, val));
+                    return (
+                        std::rc::Rc::new(LustPMapNode::Collision { hash, entries: next }),
+                        true,
+                    );
+                }
+                let bit_old = 1u32 << ((*ch >> shift) & Self::MASK);
+                let branch = std::rc::Rc::new(LustPMapNode::Branch {
+                    bitmap: bit_old,
+                    children: vec![node.clone()],
+                });
+                Self::insert_node(&branch, hash, key, val, shift)
+            }
+            LustPMapNode::Branch { bitmap, children } => {
+                let bit = 1u32 << ((hash >> shift) & Self::MASK);
+                let idx = (bitmap & (bit - 1)).count_ones() as usize;
+                if bitmap & bit == 0 {
+                    let mut next_children = children.clone();
+                    next_children.insert(
+                        idx,
+                        std::rc::Rc::new(LustPMapNode::Leaf { hash, key, val }),
+                    );
+                    (
+                        std::rc::Rc::new(LustPMapNode::Branch {
+                            bitmap: bitmap | bit,
+                            children: next_children,
+                        }),
+                        true,
+                    )
+                } else {
+                    let (updated, added) =
+                        Self::insert_node(&children[idx], hash, key, val, shift + Self::BITS);
+                    let mut next_children = children.clone();
+                    next_children[idx] = updated;
+                    (
+                        std::rc::Rc::new(LustPMapNode::Branch {
+                            bitmap: *bitmap,
+                            children: next_children,
+                        }),
+                        added,
+                    )
+                }
+            }
+        }
+    }
+
+    fn insert(&self, key: K, val: V) -> Self {
+        let hash = Self::hash_key(&key);
+        let (root, added) = Self::insert_node(&self.root, hash, key, val, 0);
+        Self { root, len: self.len + usize::from(added) }
+    }
+
+    fn remove_node(
+        node: &std::rc::Rc<LustPMapNode<K, V>>,
+        hash: u64,
+        key: &K,
+        shift: u32,
+    ) -> (std::rc::Rc<LustPMapNode<K, V>>, bool) {
+        match node.as_ref() {
+            LustPMapNode::Empty => (node.clone(), false),
+            LustPMapNode::Leaf { hash: lh, key: lk, .. } => {
+                if *lh == hash && lk == key {
+                    (std::rc::Rc::new(LustPMapNode::Empty), true)
+                } else {
+                    (node.clone(), false)
+                }
+            }
+            LustPMapNode::Collision { hash: ch, entries } => {
+                if *ch != hash {
+                    return (node.clone(), false);
+                }
+                let Some(pos) = entries.iter().position(|(ek, _)| ek == key) else {
+                    return (node.clone(), false);
+                };
+                let mut next = entries.clone();
+                next.remove(pos);
+                let rebuilt = if next.len() == 1 {
+                    let (k, v) = next.pop().unwrap();
+                    std::rc::Rc::new(LustPMapNode::Leaf { hash, key: k, val: v })
+                } else {
+                    std::rc::Rc::new(LustPMapNode::Collision { hash, entries: next })
+                };
+                (rebuilt, true)
+            }
+            LustPMapNode::Branch { bitmap, children } => {
+                let bit = 1u32 << ((hash >> shift) & Self::MASK);
+                if bitmap & bit == 0 {
+                    return (node.clone(), false);
+                }
+                let idx = (bitmap & (bit - 1)).count_ones() as usize;
+                let (updated, removed) =
+                    Self::remove_node(&children[idx], hash, key, shift + Self::BITS);
+                if !removed {
+                    return (node.clone(), false);
+                }
+                if matches!(updated.as_ref(), LustPMapNode::Empty) {
+                    let mut next_children = children.clone();
+                    next_children.remove(idx);
+                    let next_bitmap = bitmap & !bit;
+                    if next_children.is_empty() {
+                        return (std::rc::Rc::new(LustPMapNode::Empty), true);
+                    }
+                    if next_children.len() == 1
+                        && matches!(
+                            next_children[0].as_ref(),
+                            LustPMapNode::Leaf { .. } | LustPMapNode::Collision { .. }
+                        )
+                    {
+                        return (next_children.pop().unwrap(), true);
+                    }
+                    return (
+                        std::rc::Rc::new(LustPMapNode::Branch {
+                            bitmap: next_bitmap,
+                            children: next_children,
+                        }),
+                        true,
+                    );
+                }
+                let mut next_children = children.clone();
+                next_children[idx] = updated;
+                (
+                    std::rc::Rc::new(LustPMapNode::Branch {
+                        bitmap: *bitmap,
+                        children: next_children,
+                    }),
+                    true,
+                )
+            }
+        }
+    }
+
+    fn remove(&self, key: &K) -> Self {
+        let hash = Self::hash_key(key);
+        let (root, removed) = Self::remove_node(&self.root, hash, key, 0);
+        Self { root, len: self.len - usize::from(removed) }
+    }
+
+    fn collect_entries(node: &LustPMapNode<K, V>, out: &mut Vec<(K, V)>) {
+        match node {
+            LustPMapNode::Empty => {}
+            LustPMapNode::Leaf { key, val, .. } => out.push((key.clone(), val.clone())),
+            LustPMapNode::Collision { entries, .. } => {
+                for (k, v) in entries {
+                    out.push((k.clone(), v.clone()));
+                }
+            }
+            LustPMapNode::Branch { children, .. } => {
+                for c in children {
+                    Self::collect_entries(c.as_ref(), out);
+                }
+            }
+        }
+    }
+
+    fn keys(&self) -> Vec<K> {
+        let mut raw = Vec::with_capacity(self.len);
+        Self::collect_entries(self.root.as_ref(), &mut raw);
+        raw.into_iter().map(|(k, _)| k).collect()
+    }
+
+    fn entries(&self) -> Vec<crate::Pair<K, V>> {
+        let mut raw = Vec::with_capacity(self.len);
+        Self::collect_entries(self.root.as_ref(), &mut raw);
+        raw.into_iter()
+            .map(|(first, second)| crate::Pair { first, second })
+            .collect()
+    }
+}
+
+impl<K: Eq + std::hash::Hash + Clone, V: PartialEq + Clone> PartialEq for LustPMap<K, V> {
+    fn eq(&self, other: &Self) -> bool {
+        if self.len != other.len {
+            return false;
+        }
+        let mut raw = Vec::with_capacity(self.len);
+        Self::collect_entries(self.root.as_ref(), &mut raw);
+        raw.iter().all(|(k, v)| match other.get(k) {
+            crate::Maybe::Some(ov) => &ov == v,
+            crate::Maybe::None => false,
+        })
+    }
+}
+
+impl<K: Eq + std::hash::Hash + Clone, V: Eq + Clone> Eq for LustPMap<K, V> {}
+
+#[allow(dead_code)]
+#[derive(Clone, Debug)]
+pub(crate) struct LustPSet<T> {
+    inner: LustPMap<T, ()>,
+}
+
+#[allow(dead_code)]
+impl<T: Eq + std::hash::Hash + Clone> LustPSet<T> {
+    fn empty() -> Self {
+        Self { inner: LustPMap::empty() }
+    }
+
+    fn insert(&self, item: T) -> Self {
+        Self { inner: self.inner.insert(item, ()) }
+    }
+
+    fn remove(&self, item: &T) -> Self {
+        Self { inner: self.inner.remove(item) }
+    }
+
+    fn contains(&self, item: &T) -> bool {
+        self.inner.contains_key(item)
+    }
+
+    fn len(&self) -> usize {
+        self.inner.len()
+    }
+
+    fn to_vec(&self) -> Vec<T> {
+        self.inner.keys()
+    }
+}
+
+impl<T: Eq + std::hash::Hash + Clone> PartialEq for LustPSet<T> {
+    fn eq(&self, other: &Self) -> bool {
+        self.inner == other.inner
+    }
+}
+
+impl<T: Eq + std::hash::Hash + Clone> Eq for LustPSet<T> {}
+"#;
 
 const LUST_SEXPR_RUNTIME: &str = r#"#[allow(dead_code)]
 #[derive(Clone, PartialEq, Debug)]
@@ -1417,7 +1930,7 @@ fn emit_rust_internal(
             "#[allow(dead_code)]\nstruct __LustWindGuard<F: FnOnce()>(Option<F>);\n#[allow(dead_code)]\nimpl<F: FnOnce()> Drop for __LustWindGuard<F> {\n    fn drop(&mut self) {\n        if let Some(after) = self.0.take() {\n            after();\n        }\n    }\n}\n",
         );
     }
-    let (sig_big, sig_rat, sig_cx, sig_sx) = scan_program_tower_usage(program);
+    let (sig_big, sig_rat, sig_cx, sig_sx, sig_plist, sig_pmap) = scan_program_tower_usage(program);
     let need_rat = emitter.rational_helper_used || sig_rat;
     let need_big = emitter.bigint_helper_used || sig_big || need_rat;
     let need_cx = emitter.complex_helper_used || sig_cx;
@@ -1432,6 +1945,12 @@ fn emit_rust_internal(
     }
     if sig_sx {
         emitter.writeln(LUST_SEXPR_RUNTIME);
+    }
+    if sig_plist {
+        emitter.writeln(LUST_PLIST_RUNTIME);
+    }
+    if sig_pmap {
+        emitter.writeln(LUST_PMAP_RUNTIME);
     }
     if emitter.index_of_helper_used {
         // The byte index Rust's find returns is converted to a character
@@ -1516,7 +2035,10 @@ fn type_reaches_fn(ty: &crate::types::Type, fn_types: &std::collections::HashSet
         Type::Vec(inner) => type_reaches_fn(inner, fn_types),
         Type::Rc(inner) | Type::RcMut(inner) => type_reaches_fn(inner, fn_types),
         Type::Arc(inner) | Type::ArcMut(inner) => type_reaches_fn(inner, fn_types),
-        Type::HashSet(inner) => type_reaches_fn(inner, fn_types),
+        Type::HashSet(inner) | Type::PList(inner) | Type::PSet(inner) => {
+            type_reaches_fn(inner, fn_types)
+        }
+        Type::PMap(k, v) => type_reaches_fn(k, fn_types) || type_reaches_fn(v, fn_types),
         Type::HashMap(key, value) => {
             type_reaches_fn(key, fn_types) || type_reaches_fn(value, fn_types)
         }
@@ -1636,6 +2158,8 @@ fn derive_blockers() -> (
                 | Type::Complex
                 | Type::HashMap(..)
                 | Type::HashSet(_)
+                | Type::PMap(..)
+                | Type::PSet(_)
                 | Type::RcMut(_)
                 | Type::ArcMut(_)
                 | Type::Thread(_)
@@ -3471,6 +3995,7 @@ impl Emitter {
             TypedExprKind::NumericTower { op, args } => self.emit_numeric_tower(*op, args),
             TypedExprKind::SExprQuote(tmpl) => self.emit_sexpr_template(tmpl),
             TypedExprKind::SExprOp { op, args } => self.emit_sexpr_op(*op, args),
+            TypedExprKind::Persistent { op, args } => self.emit_persistent(*op, args),
             TypedExprKind::DynamicWind {
                 before,
                 thunk,
@@ -4524,6 +5049,153 @@ impl Emitter {
             fresh
         } else {
             rust_value_ident(name)
+        }
+    }
+
+    fn emit_persistent(&mut self, op: crate::typed::PersistentOp, args: &[TypedExpr]) {
+        use crate::typed::PersistentOp as P;
+        let emit_ref = |this: &mut Self, expr: &TypedExpr| {
+            if matches!(expr.ty.strip_lifetimes(), crate::types::Type::Ref { .. }) {
+                this.emit_expr(expr);
+            } else {
+                this.write("&");
+                this.emit_expr(expr);
+            }
+        };
+        let emit_key_ref = |this: &mut Self, expr: &TypedExpr| {
+            let s = expr.ty.strip_lifetimes();
+            if matches!(s, crate::types::Type::Ref { .. }) {
+                this.emit_expr(expr);
+            } else {
+                this.write("&");
+                this.emit_expr(expr);
+            }
+        };
+        match op {
+            P::PListNew => {
+                if args.is_empty() {
+                    self.write("crate::LustPList::empty()");
+                } else {
+                    self.write("crate::LustPList::from_vec(vec![");
+                    for (i, a) in args.iter().enumerate() {
+                        if i > 0 {
+                            self.write(", ");
+                        }
+                        self.emit_expr(a);
+                    }
+                    self.write("])");
+                }
+            }
+            P::PListCons => {
+                self.write("crate::LustPList::cons(");
+                self.emit_expr(&args[0]);
+                self.write(", ");
+                emit_ref(self, &args[1]);
+                self.write(")");
+            }
+            P::PListHead => {
+                self.write("crate::LustPList::head(");
+                emit_ref(self, &args[0]);
+                self.write(")");
+            }
+            P::PListTail => {
+                self.write("crate::LustPList::tail(");
+                emit_ref(self, &args[0]);
+                self.write(")");
+            }
+            P::PListEmpty => {
+                self.write("crate::LustPList::is_empty(");
+                emit_ref(self, &args[0]);
+                self.write(")");
+            }
+            P::PListLen => {
+                self.write("crate::LustPList::len(");
+                emit_ref(self, &args[0]);
+                self.write(")");
+            }
+            P::PListToVec => {
+                self.write("crate::LustPList::to_vec(");
+                emit_ref(self, &args[0]);
+                self.write(")");
+            }
+            P::PMapNew => self.write("crate::LustPMap::empty()"),
+            P::PMapInsert => {
+                self.write("crate::LustPMap::insert(");
+                emit_ref(self, &args[0]);
+                self.write(", ");
+                self.emit_expr(&args[1]);
+                self.write(", ");
+                self.emit_expr(&args[2]);
+                self.write(")");
+            }
+            P::PMapRemove => {
+                self.write("crate::LustPMap::remove(");
+                emit_ref(self, &args[0]);
+                self.write(", ");
+                emit_key_ref(self, &args[1]);
+                self.write(")");
+            }
+            P::PMapGet => {
+                self.write("crate::LustPMap::get(");
+                emit_ref(self, &args[0]);
+                self.write(", ");
+                emit_key_ref(self, &args[1]);
+                self.write(")");
+            }
+            P::PMapContains => {
+                self.write("crate::LustPMap::contains_key(");
+                emit_ref(self, &args[0]);
+                self.write(", ");
+                emit_key_ref(self, &args[1]);
+                self.write(")");
+            }
+            P::PMapLen => {
+                self.write("crate::LustPMap::len(");
+                emit_ref(self, &args[0]);
+                self.write(")");
+            }
+            P::PMapKeys => {
+                self.write("crate::LustPMap::keys(");
+                emit_ref(self, &args[0]);
+                self.write(")");
+            }
+            P::PMapEntries => {
+                self.write("crate::LustPMap::entries(");
+                emit_ref(self, &args[0]);
+                self.write(")");
+            }
+            P::PSetNew => self.write("crate::LustPSet::empty()"),
+            P::PSetInsert => {
+                self.write("crate::LustPSet::insert(");
+                emit_ref(self, &args[0]);
+                self.write(", ");
+                self.emit_expr(&args[1]);
+                self.write(")");
+            }
+            P::PSetRemove => {
+                self.write("crate::LustPSet::remove(");
+                emit_ref(self, &args[0]);
+                self.write(", ");
+                emit_key_ref(self, &args[1]);
+                self.write(")");
+            }
+            P::PSetContains => {
+                self.write("crate::LustPSet::contains(");
+                emit_ref(self, &args[0]);
+                self.write(", ");
+                emit_key_ref(self, &args[1]);
+                self.write(")");
+            }
+            P::PSetLen => {
+                self.write("crate::LustPSet::len(");
+                emit_ref(self, &args[0]);
+                self.write(")");
+            }
+            P::PSetToVec => {
+                self.write("crate::LustPSet::to_vec(");
+                emit_ref(self, &args[0]);
+                self.write(")");
+            }
         }
     }
 

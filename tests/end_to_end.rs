@@ -11720,3 +11720,169 @@ fn value_level_quote_quasiquote_and_sexpr_builders() {
         "LST4006",
     );
 }
+
+#[test]
+fn persistent_collections_plist_pmap_hamt_and_pset() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("persistent.lust");
+    write(
+        &source,
+        r#"(defmacro must-some (expr)
+  (quasiquote (match (unquote expr) ((Some v) v) ((None) (panic "expected Some")))))
+
+(defn main () unit
+  ;; 1) plist: O(1) structural sharing, immutability, equality, HashMap key
+  (let ((l0 (plist i64) (plist i64))
+        (l1 (plist i64) (plist i64 2 3))
+        (l2 (plist i64) (plist-cons 1 l1))
+        (l3 (plist i64) (plist-cons 99 l1)))
+    (assert (plist-empty? l0))
+    (assert (= (plist-len l0) 0))
+    (assert (= (plist-len l1) 2))
+    (assert (= (plist-len l2) 3))
+    (assert (= (plist-len l3) 3))
+    (assert (= (must-some (plist-head l2)) 1))
+    (assert (= (must-some (plist-head l3)) 99))
+    (assert (= (must-some (plist-head l1)) 2))
+    (assert (= (must-some (plist-tail l2)) l1))
+    (assert (match (plist-head l0) ((Some _) false) ((None) true)))
+    (assert (match (plist-tail l0) ((Some _) false) ((None) true)))
+    (let ((v (vec i64) (plist-to-vec l2)))
+      (assert (= (len v) 3))
+      (assert (= (at v 0) 1))
+      (assert (= (at v 1) 2))
+      (assert (= (at v 2) 3)))
+    (let ((mut hm (hashmap (plist i64) i64) (hashmap (plist i64) i64)))
+      (map-insert! hm (clone l2) 77)
+      (assert (= (unwrap-or (map-get hm (plist i64 1 2 3)) 0) 77))))
+
+  ;; 2) pmap (32-way bitmap HAMT): persistence, overwrite, remove, multi-level branching, order-independent Eq
+  (let ((m0 (pmap string i64) (pmap string i64))
+        (m1 (pmap string i64) (pmap-insert m0 (string "a") 1))
+        (m2 (pmap string i64) (pmap-insert m1 (string "b") 2))
+        (m3 (pmap string i64) (pmap-insert m2 (string "a") 10))
+        (m4 (pmap string i64) (pmap-remove m3 (string "b")))
+        (alt (pmap string i64) (pmap-insert (pmap-insert m0 (string "b") 2) (string "a") 1)))
+    (assert (= (pmap-len m0) 0))
+    (assert (= (pmap-len m1) 1))
+    (assert (= (pmap-len m2) 2))
+    (assert (= (pmap-len m3) 2))
+    (assert (= (pmap-len m4) 1))
+    (assert (= (must-some (pmap-get m1 (string "a"))) 1))
+    (assert (= (must-some (pmap-get m2 (string "a"))) 1))
+    (assert (= (must-some (pmap-get m3 (string "a"))) 10))
+    (assert (pmap-contains? m2 (string "b")))
+    (assert (not (pmap-contains? m4 (string "b"))))
+    (assert (= m2 alt))
+    (assert (= (len (pmap-keys m2)) 2))
+    (assert (= (len (pmap-entries m2)) 2)))
+
+  ;; Stress HAMT across many integer keys (forces multi-level bitmap branches + collapses on remove)
+  (let ((mut big (pmap i64 i64) (pmap i64 i64)))
+    (for ((i i64) (range 0 200))
+      (set! big (pmap-insert big i (* i 3))))
+    (let ((snapshot (pmap i64 i64) (clone big)))
+      (assert (= (pmap-len big) 200))
+      (for ((i i64) (range 0 100))
+        (set! big (pmap-remove big i)))
+      (assert (= (pmap-len big) 100))
+      (assert (= (pmap-len snapshot) 200))
+      (assert (= (must-some (pmap-get snapshot 42)) 126))
+      (assert (not (pmap-contains? big 42)))
+      (assert (= (must-some (pmap-get big 150)) 450))))
+
+  ;; 3) pset: persistent immutable set backed by HAMT
+  (let ((s0 (pset i64) (pset i64))
+        (s1 (pset i64) (pset-insert s0 10))
+        (s2 (pset i64) (pset-insert s1 20))
+        (s3 (pset i64) (pset-insert s2 10))
+        (s4 (pset i64) (pset-remove s3 10))
+        (s_alt (pset i64) (pset-insert (pset-insert s0 20) 10)))
+    (assert (= (pset-len s0) 0))
+    (assert (= (pset-len s1) 1))
+    (assert (= (pset-len s2) 2))
+    (assert (= (pset-len s3) 2))
+    (assert (= (pset-len s4) 1))
+    (assert (pset-contains? s2 10))
+    (assert (not (pset-contains? s4 10)))
+    (assert (= s2 s_alt))
+    (assert (= (len (pset-to-vec s2)) 2)))
+
+  (println "persistent-ok"))
+"#,
+    );
+    let output = run_lust(&["run", source.to_str().unwrap(), "--json"], temp.path());
+    let json = json_stdout(&output);
+    assert!(
+        output.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(json["exitCode"], 0, "stderr: {}", json["stderr"]);
+    assert_eq!(json["stdout"], "persistent-ok\n");
+    assert!(
+        json["diagnostics"].as_array().unwrap().is_empty(),
+        "unexpected diagnostics: {}",
+        json["diagnostics"]
+    );
+
+    // Zero bloat: plain programs emit no persistent collection runtimes.
+    let plain = temp.path().join("plain_p.lust");
+    write(&plain, "(defn main () unit (println \"hi\"))\n");
+    let emitted = run_lust(&["emit", plain.to_str().unwrap()], temp.path());
+    assert!(emitted.status.success());
+    let rust_text = String::from_utf8_lossy(&emitted.stdout);
+    assert!(!rust_text.contains("LustPList"));
+    assert!(!rust_text.contains("LustPMap"));
+    assert!(!rust_text.contains("LustPSet"));
+
+    // Diagnostics: wrong types and reserved macro shadowing.
+    let check_code = |name: &str, src: &str, expected: &str| {
+        let p = temp.path().join(name);
+        write(&p, src);
+        let out = run_lust(&["check", p.to_str().unwrap(), "--json"], temp.path());
+        assert!(!out.status.success(), "expected failure for {name}");
+        let j = json_stdout(&out);
+        let codes: Vec<&str> = j["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|d| d["code"].as_str())
+            .collect();
+        assert!(
+            codes.contains(&expected),
+            "expected {expected} for {name}, got {codes:?}: {j}"
+        );
+    };
+    check_code(
+        "plist_bad_elem.lust",
+        "(defn main () unit (let ((xs (plist i64) (plist i64 \"bad\"))) pass))",
+        "LST3004",
+    );
+    check_code(
+        "pmap_bad_key.lust",
+        "(defn main () unit (let ((m (pmap i64 i64) (pmap-insert (pmap i64 i64) \"bad\" 1))) pass))",
+        "LST3004",
+    );
+    check_code(
+        "pset_bad_arg.lust",
+        "(defn main () unit (let ((s (pset i64) (pset-insert (plist i64) 1))) pass))",
+        "LST3004",
+    );
+    check_code(
+        "shadow_plist.lust",
+        "(defmacro plist (x) (quasiquote (unquote x))) (defn main () unit pass)",
+        "LST4006",
+    );
+    check_code(
+        "shadow_pmap.lust",
+        "(defmacro pmap (x) (quasiquote (unquote x))) (defn main () unit pass)",
+        "LST4006",
+    );
+    check_code(
+        "shadow_pset.lust",
+        "(defmacro pset (x) (quasiquote (unquote x))) (defn main () unit pass)",
+        "LST4006",
+    );
+}

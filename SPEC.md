@@ -431,6 +431,11 @@ Programs that do not reference these types emit zero runtime helper code. No imp
 
 - `sexpr` — opt-in runtime s-expression value (`LustSExpr`: `Sym`, `Int`, `Float`, `Str`, `Bool`, `Char`, `List`; `Clone`, `PartialEq`, `Display`, `Debug`, demand-emitted with zero bloat when unused). Built with `(quote datum)` and value-level `(quasiquote template)` supporting nested `quasiquote`, `(unquote expr)` (`sexpr` or `(ref sexpr)`), and `(unquote-splicing expr)` (`(vec sexpr)` or `(ref (vec sexpr))` inside lists). Explicit constructors/accessors: `sexpr-sym`, `sexpr-int`, `sexpr-float`, `sexpr-str`, `sexpr-bool`, `sexpr-char`, `sexpr-list`, `sexpr-to-string`, `sexpr-tag`, `sexpr-items` -> `(Maybe (vec sexpr))`.
 
+- `(plist T)` / `(pmap K V)` / `(pset T)` — opt-in persistent immutable collections with `std::rc::Rc` structural sharing and demand-emitted pure-Rust runtimes (zero bloat when unused; non-consuming ops):
+  - `(plist T elem ...)`, `plist-cons`, `plist-head` -> `(Maybe T)`, `plist-tail` -> `(Maybe (plist T))`, `plist-empty?`, `plist-len` (O(1)), `plist-to-vec`. Implements `Clone`, `PartialEq`, `Eq`, `Hash`, `Debug`.
+  - `(pmap K V)` (32-way bitmap-indexed HAMT), `pmap-insert`, `pmap-remove`, `pmap-get` -> `(Maybe V)`, `pmap-contains?`, `pmap-len` (O(1)), `pmap-keys`, `pmap-entries` -> `(vec (Pair K V))`. Order-independent `PartialEq`/`Eq`; `K: Eq + Hash + Clone`, `V: Clone`.
+  - `(pset T)`, `pset-insert`, `pset-remove`, `pset-contains?`, `pset-len`, `pset-to-vec` (backed by `LustPMap<T, ()>`).
+
 ### Streaming I/O: `reader` and `writer`
 
 Whole-file `read-file`/`write-file` slurp; the streaming half is two opaque move-only handle types. `reader` is a buffered input stream (`Box<dyn BufRead + Send>` in emission — one type because files and stdin both satisfy the trait object, and `Send` keeps handles mobile across threads), `writer` the buffered output counterpart. Both close by dropping (RAII) — there is no `close` form because there is nothing to leak.

@@ -552,6 +552,31 @@ pub enum SExprOp {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PersistentOp {
+    PListNew,
+    PListCons,
+    PListHead,
+    PListTail,
+    PListEmpty,
+    PListLen,
+    PListToVec,
+    PMapNew,
+    PMapInsert,
+    PMapRemove,
+    PMapGet,
+    PMapContains,
+    PMapLen,
+    PMapKeys,
+    PMapEntries,
+    PSetNew,
+    PSetInsert,
+    PSetRemove,
+    PSetContains,
+    PSetLen,
+    PSetToVec,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NumericTowerOp {
     BigIntFromInt,
     ParseBigInt,
@@ -649,6 +674,11 @@ pub enum TypedExprKind {
     /// Opt-in numeric tower operations (`bigint`, `rational`, `complex`).
     NumericTower {
         op: NumericTowerOp,
+        args: Vec<TypedExpr>,
+    },
+    /// Persistent immutable collection operations (`plist`, `pmap`, `pset`).
+    Persistent {
+        op: PersistentOp,
         args: Vec<TypedExpr>,
     },
     /// Value-level `(quote ...)` or `(quasiquote ...)` building a `sexpr`.

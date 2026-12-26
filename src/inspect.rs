@@ -786,7 +786,9 @@ fn inspect_expr(
             span: expression.span,
             file: file.to_owned(),
         }),
-        TypedExprKind::NumericTower { args, .. } | TypedExprKind::SExprOp { args, .. } => {
+        TypedExprKind::NumericTower { args, .. }
+        | TypedExprKind::SExprOp { args, .. }
+        | TypedExprKind::Persistent { args, .. } => {
             for arg in args {
                 inspect_expr(arg, owner, file, scopes, inspection);
             }
