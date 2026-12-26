@@ -151,6 +151,7 @@ fn canonicalize_type(ty: &Type, root: &str, module: &str) -> Type {
         ),
         Type::HashSet(inner) => Type::HashSet(Box::new(canonicalize_type(inner, root, module))),
         Type::PList(inner) => Type::PList(Box::new(canonicalize_type(inner, root, module))),
+        Type::PVec(inner) => Type::PVec(Box::new(canonicalize_type(inner, root, module))),
         Type::PSet(inner) => Type::PSet(Box::new(canonicalize_type(inner, root, module))),
         Type::PMap(k, v) => Type::PMap(
             Box::new(canonicalize_type(k, root, module)),
@@ -1239,7 +1240,7 @@ impl Checker {
                     self.capability_satisfied(inner, capability)
                 }
             }
-            Type::PList(inner) => {
+            Type::PList(inner) | Type::PVec(inner) => {
                 if matches!(capability, "Copy" | "Display") {
                     false
                 } else {
@@ -1490,6 +1491,7 @@ impl Checker {
                 | Type::Thread(inner)
                 | Type::HashSet(inner)
                 | Type::PList(inner)
+                | Type::PVec(inner)
                 | Type::PSet(inner)
                 | Type::Range(inner) => walk(checker, inner, declared, false, span, kind),
                 Type::HashMap(k, v) => {
@@ -2141,6 +2143,11 @@ impl Checker {
                 span,
                 depth + 1,
             ))),
+            Type::PVec(inner) => Type::PVec(Box::new(self.resolve_assoc_type_depth(
+                inner,
+                span,
+                depth + 1,
+            ))),
             Type::PSet(inner) => Type::PSet(Box::new(self.resolve_assoc_type_depth(
                 inner,
                 span,
@@ -2367,6 +2374,9 @@ impl Checker {
             }
             Type::PList(inner) => {
                 Type::PList(Box::new(self.normalize_assoc_type_depth(inner, depth + 1)))
+            }
+            Type::PVec(inner) => {
+                Type::PVec(Box::new(self.normalize_assoc_type_depth(inner, depth + 1)))
             }
             Type::PSet(inner) => {
                 Type::PSet(Box::new(self.normalize_assoc_type_depth(inner, depth + 1)))
@@ -4786,11 +4796,11 @@ impl Checker {
                 self.check_sexpr_op(expression, head, args, env)
             }
             "plist" | "plist-cons" | "plist-head" | "plist-tail" | "plist-empty?" | "plist-len"
-            | "plist-to-vec" | "pmap" | "pmap-insert" | "pmap-remove" | "pmap-get"
-            | "pmap-contains?" | "pmap-len" | "pmap-keys" | "pmap-entries" | "pset"
-            | "pset-insert" | "pset-remove" | "pset-contains?" | "pset-len" | "pset-to-vec" => {
-                self.check_persistent(expression, head, args, env)
-            }
+            | "plist-to-vec" | "pvec" | "pvec-push" | "pvec-pop" | "pvec-get" | "pvec-set"
+            | "pvec-len" | "pvec-empty?" | "pvec-to-vec" | "pmap" | "pmap-insert"
+            | "pmap-remove" | "pmap-get" | "pmap-contains?" | "pmap-len" | "pmap-keys"
+            | "pmap-entries" | "pset" | "pset-insert" | "pset-remove" | "pset-contains?"
+            | "pset-len" | "pset-to-vec" => self.check_persistent(expression, head, args, env),
             _ => {
                 // Local letrec functions and callable local variables shadow
                 // the top-level function namespace in callee position: lexical
@@ -5775,6 +5785,197 @@ impl Checker {
                     _ => (P::PListToVec, Type::Vec(Box::new(elem_ty))),
                 };
                 (op, vec![list], ty)
+            }
+            "pvec" => {
+                if args.is_empty() {
+                    self.diagnostics.push(
+                        Diagnostic::error(
+                            "LST3003",
+                            "pvec requires an element type",
+                            Some(expression.span),
+                        )
+                        .expected("(pvec Type elem ...)"),
+                    );
+                    return TypedExpr::error(expression.span);
+                }
+                let elem_ty = match self.parse_scoped_type(&args[0]) {
+                    Ok(t) => t,
+                    Err(d) => {
+                        self.diagnostics.push(d);
+                        Type::Error
+                    }
+                };
+                let mut elements = Vec::with_capacity(args.len() - 1);
+                for arg in &args[1..] {
+                    let mut t = self.check_expr(arg, env, Some(&elem_ty));
+                    unify_or_report(
+                        &mut self.diagnostics,
+                        &t.ty,
+                        &elem_ty,
+                        arg.span,
+                        "pvec element",
+                    );
+                    force_type(&mut t, &elem_ty);
+                    default_inference(&mut t);
+                    elements.push(t);
+                }
+                (P::PVecNew, elements, Type::PVec(Box::new(elem_ty)))
+            }
+            "pvec-push" => {
+                if !check_arity(self, 2) {
+                    return TypedExpr::error(expression.span);
+                }
+                let vec_expr = self.check_expr(&args[0], env, None);
+                let elem_ty = match peel_references(&vec_expr.ty) {
+                    Type::PVec(inner) => *inner,
+                    Type::Error => Type::Error,
+                    other => {
+                        self.diagnostics.push(
+                            Diagnostic::error(
+                                "LST3004",
+                                format!("pvec-push expects (pvec T), found {}", other),
+                                Some(args[0].span),
+                            )
+                            .expected("(pvec T)")
+                            .actual(other.to_string()),
+                        );
+                        Type::Error
+                    }
+                };
+                let mut item = self.check_expr(&args[1], env, Some(&elem_ty));
+                unify_or_report(
+                    &mut self.diagnostics,
+                    &item.ty,
+                    &elem_ty,
+                    args[1].span,
+                    "pvec-push element",
+                );
+                force_type(&mut item, &elem_ty);
+                default_inference(&mut item);
+                (
+                    P::PVecPush,
+                    vec![vec_expr, item],
+                    Type::PVec(Box::new(elem_ty)),
+                )
+            }
+            "pvec-get" => {
+                if !check_arity(self, 2) {
+                    return TypedExpr::error(expression.span);
+                }
+                let vec_expr = self.check_expr(&args[0], env, None);
+                let elem_ty = match peel_references(&vec_expr.ty) {
+                    Type::PVec(inner) => *inner,
+                    Type::Error => Type::Error,
+                    other => {
+                        self.diagnostics.push(
+                            Diagnostic::error(
+                                "LST3004",
+                                format!("pvec-get expects (pvec T), found {}", other),
+                                Some(args[0].span),
+                            )
+                            .expected("(pvec T)")
+                            .actual(other.to_string()),
+                        );
+                        Type::Error
+                    }
+                };
+                let mut idx = self.check_expr(&args[1], env, Some(&Type::Usize));
+                if !(idx.ty.strip_lifetimes().is_integer()
+                    || matches!(idx.ty, Type::InferInt | Type::Error))
+                {
+                    self.diagnostics.push(
+                        Diagnostic::error(
+                            "LST3004",
+                            format!("pvec-get index must be an integer, found {}", idx.ty),
+                            Some(args[1].span),
+                        )
+                        .expected("usize")
+                        .actual(idx.ty.to_string()),
+                    );
+                }
+                default_inference(&mut idx);
+                (P::PVecGet, vec![vec_expr, idx], maybe_ty(elem_ty))
+            }
+            "pvec-set" => {
+                if !check_arity(self, 3) {
+                    return TypedExpr::error(expression.span);
+                }
+                let vec_expr = self.check_expr(&args[0], env, None);
+                let elem_ty = match peel_references(&vec_expr.ty) {
+                    Type::PVec(inner) => *inner,
+                    Type::Error => Type::Error,
+                    other => {
+                        self.diagnostics.push(
+                            Diagnostic::error(
+                                "LST3004",
+                                format!("pvec-set expects (pvec T), found {}", other),
+                                Some(args[0].span),
+                            )
+                            .expected("(pvec T)")
+                            .actual(other.to_string()),
+                        );
+                        Type::Error
+                    }
+                };
+                let mut idx = self.check_expr(&args[1], env, Some(&Type::Usize));
+                if !(idx.ty.strip_lifetimes().is_integer()
+                    || matches!(idx.ty, Type::InferInt | Type::Error))
+                {
+                    self.diagnostics.push(
+                        Diagnostic::error(
+                            "LST3004",
+                            format!("pvec-set index must be an integer, found {}", idx.ty),
+                            Some(args[1].span),
+                        )
+                        .expected("usize")
+                        .actual(idx.ty.to_string()),
+                    );
+                }
+                default_inference(&mut idx);
+                let mut item = self.check_expr(&args[2], env, Some(&elem_ty));
+                unify_or_report(
+                    &mut self.diagnostics,
+                    &item.ty,
+                    &elem_ty,
+                    args[2].span,
+                    "pvec-set element",
+                );
+                force_type(&mut item, &elem_ty);
+                default_inference(&mut item);
+                (
+                    P::PVecSet,
+                    vec![vec_expr, idx, item],
+                    Type::PVec(Box::new(elem_ty)),
+                )
+            }
+            "pvec-pop" | "pvec-len" | "pvec-empty?" | "pvec-to-vec" => {
+                if !check_arity(self, 1) {
+                    return TypedExpr::error(expression.span);
+                }
+                let vec_expr = self.check_expr(&args[0], env, None);
+                let elem_ty = match peel_references(&vec_expr.ty) {
+                    Type::PVec(inner) => *inner,
+                    Type::Error => Type::Error,
+                    other => {
+                        self.diagnostics.push(
+                            Diagnostic::error(
+                                "LST3004",
+                                format!("{} expects (pvec T), found {}", head, other),
+                                Some(args[0].span),
+                            )
+                            .expected("(pvec T)")
+                            .actual(other.to_string()),
+                        );
+                        Type::Error
+                    }
+                };
+                let (op, ty) = match head {
+                    "pvec-pop" => (P::PVecPop, maybe_ty(Type::PVec(Box::new(elem_ty)))),
+                    "pvec-len" => (P::PVecLen, Type::Usize),
+                    "pvec-empty?" => (P::PVecEmpty, Type::Bool),
+                    _ => (P::PVecToVec, Type::Vec(Box::new(elem_ty))),
+                };
+                (op, vec![vec_expr], ty)
             }
             "pmap" => {
                 if !check_arity(self, 2) {
@@ -13811,6 +14012,7 @@ fn default_type_inference(ty: &Type) -> Type {
         ),
         Type::HashSet(inner) => Type::HashSet(Box::new(default_type_inference(inner))),
         Type::PList(inner) => Type::PList(Box::new(default_type_inference(inner))),
+        Type::PVec(inner) => Type::PVec(Box::new(default_type_inference(inner))),
         Type::PSet(inner) => Type::PSet(Box::new(default_type_inference(inner))),
         Type::PMap(k, v) => Type::PMap(
             Box::new(default_type_inference(k)),
@@ -14255,7 +14457,7 @@ fn validate_named_type_usage_in(
                 root_module,
             );
         }
-        Type::HashSet(inner) | Type::PList(inner) | Type::PSet(inner) => {
+        Type::HashSet(inner) | Type::PList(inner) | Type::PVec(inner) | Type::PSet(inner) => {
             validate_named_type_usage_in(
                 inner,
                 span,
@@ -14472,6 +14674,12 @@ fn infer_type_arguments(
         },
         Type::PList(parameter_inner) => match actual_type {
             Type::PList(actual_inner) => {
+                infer_type_arguments(parameter_inner, actual_inner, substitutions)
+            }
+            _ => false,
+        },
+        Type::PVec(parameter_inner) => match actual_type {
+            Type::PVec(actual_inner) => {
                 infer_type_arguments(parameter_inner, actual_inner, substitutions)
             }
             _ => false,
@@ -15088,6 +15296,7 @@ fn substitute_self(ty: &Type, concrete: &Type) -> Type {
         ),
         Type::HashSet(inner) => Type::HashSet(Box::new(substitute_self(inner, concrete))),
         Type::PList(inner) => Type::PList(Box::new(substitute_self(inner, concrete))),
+        Type::PVec(inner) => Type::PVec(Box::new(substitute_self(inner, concrete))),
         Type::PSet(inner) => Type::PSet(Box::new(substitute_self(inner, concrete))),
         Type::PMap(k, v) => Type::PMap(
             Box::new(substitute_self(k, concrete)),

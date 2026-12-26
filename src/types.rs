@@ -108,6 +108,8 @@ pub enum Type {
     HashSet(Box<Type>),
     /// Persistent immutable cons list (`crate::LustPList<T>`).
     PList(Box<Type>),
+    /// Persistent immutable 32-way radix trie vector (`crate::LustPVec<T>`).
+    PVec(Box<Type>),
     /// Persistent immutable 32-way HAMT map (`crate::LustPMap<K, V>`).
     PMap(Box<Type>, Box<Type>),
     /// Persistent immutable set (`crate::LustPSet<T>`).
@@ -228,6 +230,7 @@ impl Type {
             | Type::HashMap(..)
             | Type::HashSet(_)
             | Type::PList(_)
+            | Type::PVec(_)
             | Type::PMap(..)
             | Type::PSet(_)
             | Type::Range(_)
@@ -276,6 +279,7 @@ impl Type {
             }
             Type::HashSet(inner) => Type::HashSet(Box::new(inner.strip_lifetimes())),
             Type::PList(inner) => Type::PList(Box::new(inner.strip_lifetimes())),
+            Type::PVec(inner) => Type::PVec(Box::new(inner.strip_lifetimes())),
             Type::PMap(k, v) => {
                 Type::PMap(Box::new(k.strip_lifetimes()), Box::new(v.strip_lifetimes()))
             }
@@ -384,6 +388,10 @@ impl Type {
             ),
             Type::PList(inner) => format!(
                 "crate::LustPList<{}>",
+                inner.rust_name_at_lifetime_depth(lifetime.clone(), depth)
+            ),
+            Type::PVec(inner) => format!(
+                "crate::LustPVec<{}>",
                 inner.rust_name_at_lifetime_depth(lifetime.clone(), depth)
             ),
             Type::PMap(k, v) => format!(
@@ -544,7 +552,7 @@ impl Type {
             | Type::ArcMut(inner)
             | Type::Thread(inner) => inner.contains_borrow(),
             Type::HashSet(inner) => inner.contains_borrow(),
-            Type::PList(inner) | Type::PSet(inner) => inner.contains_borrow(),
+            Type::PList(inner) | Type::PVec(inner) | Type::PSet(inner) => inner.contains_borrow(),
             Type::PMap(k, v) => k.contains_borrow() || v.contains_borrow(),
             Type::HashMap(key, value) => key.contains_borrow() || value.contains_borrow(),
             Type::Generic { args, .. } => args.iter().any(Type::contains_borrow),
@@ -604,6 +612,7 @@ impl Type {
             ),
             Type::HashSet(inner) => format!("(hashset {})", inner.language_name()),
             Type::PList(inner) => format!("(plist {})", inner.language_name()),
+            Type::PVec(inner) => format!("(pvec {})", inner.language_name()),
             Type::PMap(k, v) => format!("(pmap {} {})", k.language_name(), v.language_name()),
             Type::PSet(inner) => format!("(pset {})", inner.language_name()),
             Type::Range(inner) => format!("(range {})", inner.language_name()),
@@ -901,6 +910,9 @@ fn unify_strict_composite(left: &Type, right: &Type) -> Option<Type> {
         (Type::PList(left_inner), Type::PList(right_inner)) => Some(Type::PList(Box::new(
             unify_strict(left_inner, right_inner)?,
         ))),
+        (Type::PVec(left_inner), Type::PVec(right_inner)) => {
+            Some(Type::PVec(Box::new(unify_strict(left_inner, right_inner)?)))
+        }
         (Type::PSet(left_inner), Type::PSet(right_inner)) => {
             Some(Type::PSet(Box::new(unify_strict(left_inner, right_inner)?)))
         }
@@ -1074,8 +1086,8 @@ pub fn parse_type_with_refs(expr: &Expr, refs: &mut Vec<TypeNameRef>) -> Result<
             }
             if matches!(
                 head,
-                "vec" | "ref" | "mutref" | "rc" | "rc-mut" | "hashset" | "plist" | "pset"
-                | "arc" | "arc-mut"
+                "vec" | "ref" | "mutref" | "rc" | "rc-mut" | "hashset" | "plist" | "pvec"
+                | "pset" | "arc" | "arc-mut"
                     | "thread"
             ) {
                 if items.len() != 2 {
@@ -1091,6 +1103,7 @@ pub fn parse_type_with_refs(expr: &Expr, refs: &mut Vec<TypeNameRef>) -> Result<
                     "thread" => Ok(Type::Thread(Box::new(inner))),
                     "hashset" => Ok(Type::HashSet(Box::new(inner))),
                     "plist" => Ok(Type::PList(Box::new(inner))),
+                    "pvec" => Ok(Type::PVec(Box::new(inner))),
                     "pset" => Ok(Type::PSet(Box::new(inner))),
                     "ref" => Ok(Type::Ref {
                         mutable: false,
@@ -1230,6 +1243,7 @@ pub fn qualify_type_params(ty: &Type, type_params: &[String]) -> Type {
         ),
         Type::HashSet(inner) => Type::HashSet(Box::new(qualify_type_params(inner, type_params))),
         Type::PList(inner) => Type::PList(Box::new(qualify_type_params(inner, type_params))),
+        Type::PVec(inner) => Type::PVec(Box::new(qualify_type_params(inner, type_params))),
         Type::PSet(inner) => Type::PSet(Box::new(qualify_type_params(inner, type_params))),
         Type::PMap(k, v) => Type::PMap(
             Box::new(qualify_type_params(k, type_params)),
@@ -1300,6 +1314,7 @@ pub fn substitute_type(ty: &Type, substitutions: &HashMap<String, Type>) -> Type
         ),
         Type::HashSet(inner) => Type::HashSet(Box::new(substitute_type(inner, substitutions))),
         Type::PList(inner) => Type::PList(Box::new(substitute_type(inner, substitutions))),
+        Type::PVec(inner) => Type::PVec(Box::new(substitute_type(inner, substitutions))),
         Type::PSet(inner) => Type::PSet(Box::new(substitute_type(inner, substitutions))),
         Type::PMap(k, v) => Type::PMap(
             Box::new(substitute_type(k, substitutions)),
@@ -1387,6 +1402,7 @@ pub fn lifetime_names(ty: &Type, output: &mut Vec<String>) {
         | Type::Thread(inner)
         | Type::HashSet(inner)
         | Type::PList(inner)
+        | Type::PVec(inner)
         | Type::PSet(inner) => lifetime_names(inner, output),
         Type::PMap(k, v) => {
             lifetime_names(k, output);
@@ -1430,7 +1446,7 @@ pub fn type_param_names(ty: &Type, output: &mut Vec<String>) {
             type_param_names(key, output);
             type_param_names(value, output);
         }
-        Type::HashSet(inner) | Type::PList(inner) | Type::PSet(inner) => {
+        Type::HashSet(inner) | Type::PList(inner) | Type::PVec(inner) | Type::PSet(inner) => {
             type_param_names(inner, output)
         }
         Type::PMap(k, v) => {
@@ -1545,9 +1561,12 @@ pub fn collect_lifetime_names(ty: &Type, output: &mut Vec<String>) {
         | Type::ArcMut(inner)
         | Type::Thread(inner)
         | Type::HashSet(inner)
+        | Type::PList(inner)
+        | Type::PVec(inner)
+        | Type::PSet(inner)
         | Type::Range(inner)
         | Type::Ref { inner, .. } => collect_lifetime_names(inner, output),
-        Type::HashMap(k, v) => {
+        Type::HashMap(k, v) | Type::PMap(k, v) => {
             collect_lifetime_names(k, output);
             collect_lifetime_names(v, output);
         }

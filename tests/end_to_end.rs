@@ -11808,6 +11808,40 @@ fn persistent_collections_plist_pmap_hamt_and_pset() {
     (assert (= s2 s_alt))
     (assert (= (len (pset-to-vec s2)) 2)))
 
+  ;; 4) pvec (32-way radix trie): structural sharing, 3-level growth (1500 items), set, pop, HashMap key
+  (let ((v0 (pvec i64) (pvec i64))
+        (v1 (pvec i64) (pvec i64 10 20 30))
+        (v2 (pvec i64) (pvec-push v1 40))
+        (v3 (pvec i64) (pvec-set v2 1 999)))
+    (assert (pvec-empty? v0))
+    (assert (= (pvec-len v0) 0))
+    (assert (= (pvec-len v1) 3))
+    (assert (= (pvec-len v2) 4))
+    (assert (= (must-some (pvec-get v1 1)) 20))
+    (assert (= (must-some (pvec-get v3 1)) 999))
+    (assert (match (pvec-get v1 99) ((Some _) false) ((None) true)))
+    (assert (match (pvec-pop v0) ((Some _) false) ((None) true)))
+    (assert (= (must-some (pvec-pop v2)) v1))
+    (assert (= (len (pvec-to-vec v3)) 4))
+    (let ((mut pvmap (hashmap (pvec i64) i64) (hashmap (pvec i64) i64)))
+      (map-insert! pvmap (clone v1) 55)
+      (assert (= (unwrap-or (map-get pvmap (pvec i64 10 20 30)) 0) 55))))
+  (let ((mut pv (pvec i64) (pvec i64)))
+    (for ((i i64) (range 0 1500))
+      (set! pv (pvec-push pv i)))
+    (let ((snap (pvec i64) (clone pv))
+          (edited (pvec i64) (pvec-set pv 1025 77777)))
+      (assert (= (pvec-len pv) 1500))
+      (assert (= (must-some (pvec-get snap 0)) 0))
+      (assert (= (must-some (pvec-get snap 1025)) 1025))
+      (assert (= (must-some (pvec-get edited 1025)) 77777))
+      (assert (= (must-some (pvec-get snap 1499)) 1499))
+      (for ((_i i64) (range 0 1470))
+        (set! pv (must-some (pvec-pop pv))))
+      (assert (= (pvec-len pv) 30))
+      (assert (= (must-some (pvec-get pv 29)) 29))
+      (assert (= (pvec-len snap) 1500))))
+
   (println "persistent-ok"))
 "#,
     );
@@ -11834,6 +11868,7 @@ fn persistent_collections_plist_pmap_hamt_and_pset() {
     assert!(emitted.status.success());
     let rust_text = String::from_utf8_lossy(&emitted.stdout);
     assert!(!rust_text.contains("LustPList"));
+    assert!(!rust_text.contains("LustPVec"));
     assert!(!rust_text.contains("LustPMap"));
     assert!(!rust_text.contains("LustPSet"));
 
@@ -11883,6 +11918,16 @@ fn persistent_collections_plist_pmap_hamt_and_pset() {
     check_code(
         "shadow_pset.lust",
         "(defmacro pset (x) (quasiquote (unquote x))) (defn main () unit pass)",
+        "LST4006",
+    );
+    check_code(
+        "pvec_bad_elem.lust",
+        "(defn main () unit (let ((xs (pvec i64) (pvec i64 \"bad\"))) pass))",
+        "LST3004",
+    );
+    check_code(
+        "shadow_pvec.lust",
+        "(defmacro pvec (x) (quasiquote (unquote x))) (defn main () unit pass)",
         "LST4006",
     );
 }

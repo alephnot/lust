@@ -246,7 +246,7 @@ fn scan_program_tower_usage(program: &CheckedProgram) -> (bool, bool, bool, bool
             Type::Rational => *rat = true,
             Type::Complex => *cx = true,
             Type::SExpr => *sx = true,
-            Type::PList(inner) => {
+            Type::PList(inner) | Type::PVec(inner) => {
                 *plist = true;
                 scan_ty(inner, big, rat, cx, sx, plist, pmap);
             }
@@ -575,6 +575,282 @@ impl<T: std::hash::Hash> std::hash::Hash for LustPList<T> {
             node.value.hash(state);
             cur = node.next.as_ref();
         }
+    }
+}
+
+#[allow(dead_code)]
+#[derive(Clone, Debug)]
+pub(crate) struct LustPVec<T> {
+    root: Option<std::rc::Rc<LustPVecNode<T>>>,
+    len: usize,
+    shift: u32,
+}
+
+#[allow(dead_code)]
+#[derive(Debug)]
+enum LustPVecNode<T> {
+    Branch(Vec<std::rc::Rc<LustPVecNode<T>>>),
+    Leaf(Vec<T>),
+}
+
+#[allow(dead_code)]
+impl<T> LustPVec<T> {
+    const BITS: u32 = 5;
+    const WIDTH: usize = 1 << Self::BITS;
+    const MASK: usize = Self::WIDTH - 1;
+
+    fn empty() -> Self {
+        Self { root: None, len: 0, shift: 0 }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    fn from_vec(items: Vec<T>) -> Self
+    where
+        T: Clone,
+    {
+        let mut out = Self::empty();
+        for item in items {
+            out = out.push(item);
+        }
+        out
+    }
+
+    fn get(&self, idx: usize) -> crate::Maybe<T>
+    where
+        T: Clone,
+    {
+        if idx >= self.len {
+            return crate::Maybe::None;
+        }
+        let Some(mut cur) = self.root.as_ref() else {
+            return crate::Maybe::None;
+        };
+        let mut s = self.shift;
+        while s > 0 {
+            match cur.as_ref() {
+                LustPVecNode::Branch(children) => {
+                    cur = &children[(idx >> s) & Self::MASK];
+                    s -= Self::BITS;
+                }
+                LustPVecNode::Leaf(_) => unreachable!(),
+            }
+        }
+        match cur.as_ref() {
+            LustPVecNode::Leaf(items) => crate::Maybe::Some(items[idx & Self::MASK].clone()),
+            LustPVecNode::Branch(_) => unreachable!(),
+        }
+    }
+
+    fn set_node(
+        node: &std::rc::Rc<LustPVecNode<T>>,
+        idx: usize,
+        val: T,
+        shift: u32,
+    ) -> std::rc::Rc<LustPVecNode<T>>
+    where
+        T: Clone,
+    {
+        match node.as_ref() {
+            LustPVecNode::Leaf(items) => {
+                let mut next = items.clone();
+                next[idx & Self::MASK] = val;
+                std::rc::Rc::new(LustPVecNode::Leaf(next))
+            }
+            LustPVecNode::Branch(children) => {
+                let slot = (idx >> shift) & Self::MASK;
+                let mut next = children.clone();
+                next[slot] = Self::set_node(&children[slot], idx, val, shift - Self::BITS);
+                std::rc::Rc::new(LustPVecNode::Branch(next))
+            }
+        }
+    }
+
+    fn set(&self, idx: usize, val: T) -> Self
+    where
+        T: Clone,
+    {
+        if idx >= self.len {
+            panic!("pvec-set: index {} out of bounds for length {}", idx, self.len);
+        }
+        let root = Self::set_node(self.root.as_ref().unwrap(), idx, val, self.shift);
+        Self { root: Some(root), len: self.len, shift: self.shift }
+    }
+
+    fn new_path(shift: u32, val: T) -> std::rc::Rc<LustPVecNode<T>> {
+        if shift == 0 {
+            std::rc::Rc::new(LustPVecNode::Leaf(vec![val]))
+        } else {
+            std::rc::Rc::new(LustPVecNode::Branch(vec![Self::new_path(shift - Self::BITS, val)]))
+        }
+    }
+
+    fn push_node(
+        node: &std::rc::Rc<LustPVecNode<T>>,
+        idx: usize,
+        val: T,
+        shift: u32,
+    ) -> std::rc::Rc<LustPVecNode<T>>
+    where
+        T: Clone,
+    {
+        match node.as_ref() {
+            LustPVecNode::Leaf(items) => {
+                let mut next = items.clone();
+                next.push(val);
+                std::rc::Rc::new(LustPVecNode::Leaf(next))
+            }
+            LustPVecNode::Branch(children) => {
+                let slot = (idx >> shift) & Self::MASK;
+                let mut next = children.clone();
+                if slot < children.len() {
+                    next[slot] = Self::push_node(&children[slot], idx, val, shift - Self::BITS);
+                } else {
+                    next.push(Self::new_path(shift - Self::BITS, val));
+                }
+                std::rc::Rc::new(LustPVecNode::Branch(next))
+            }
+        }
+    }
+
+    fn push(&self, val: T) -> Self
+    where
+        T: Clone,
+    {
+        let Some(root) = &self.root else {
+            return Self {
+                root: Some(std::rc::Rc::new(LustPVecNode::Leaf(vec![val]))),
+                len: 1,
+                shift: 0,
+            };
+        };
+        let cap = 1usize << (self.shift + Self::BITS);
+        if self.len >= cap {
+            let new_shift = self.shift + Self::BITS;
+            let new_root = std::rc::Rc::new(LustPVecNode::Branch(vec![
+                root.clone(),
+                Self::new_path(self.shift, val),
+            ]));
+            return Self { root: Some(new_root), len: self.len + 1, shift: new_shift };
+        }
+        Self {
+            root: Some(Self::push_node(root, self.len, val, self.shift)),
+            len: self.len + 1,
+            shift: self.shift,
+        }
+    }
+
+    fn pop_node(
+        node: &std::rc::Rc<LustPVecNode<T>>,
+        last_idx: usize,
+        shift: u32,
+    ) -> Option<std::rc::Rc<LustPVecNode<T>>>
+    where
+        T: Clone,
+    {
+        match node.as_ref() {
+            LustPVecNode::Leaf(items) => {
+                if items.len() <= 1 {
+                    None
+                } else {
+                    let mut next = items.clone();
+                    next.pop();
+                    Some(std::rc::Rc::new(LustPVecNode::Leaf(next)))
+                }
+            }
+            LustPVecNode::Branch(children) => {
+                let slot = (last_idx >> shift) & Self::MASK;
+                let mut next = children.clone();
+                match Self::pop_node(&children[slot], last_idx, shift - Self::BITS) {
+                    Some(updated) => next[slot] = updated,
+                    None => {
+                        next.pop();
+                    }
+                }
+                if next.is_empty() {
+                    None
+                } else {
+                    Some(std::rc::Rc::new(LustPVecNode::Branch(next)))
+                }
+            }
+        }
+    }
+
+    fn pop(&self) -> crate::Maybe<Self>
+    where
+        T: Clone,
+    {
+        if self.len == 0 {
+            return crate::Maybe::None;
+        }
+        if self.len == 1 {
+            return crate::Maybe::Some(Self::empty());
+        }
+        let mut root = Self::pop_node(self.root.as_ref().unwrap(), self.len - 1, self.shift);
+        let mut shift = self.shift;
+        while shift > 0 {
+            let single = match root.as_ref() {
+                Some(node) => match node.as_ref() {
+                    LustPVecNode::Branch(children) if children.len() == 1 => {
+                        Some(children[0].clone())
+                    }
+                    _ => None,
+                },
+                None => None,
+            };
+            if let Some(child) = single {
+                root = Some(child);
+                shift -= Self::BITS;
+            } else {
+                break;
+            }
+        }
+        crate::Maybe::Some(Self { root, len: self.len - 1, shift })
+    }
+
+    fn collect(node: &LustPVecNode<T>, out: &mut Vec<T>)
+    where
+        T: Clone,
+    {
+        match node {
+            LustPVecNode::Leaf(items) => out.extend(items.iter().cloned()),
+            LustPVecNode::Branch(children) => {
+                for c in children {
+                    Self::collect(c.as_ref(), out);
+                }
+            }
+        }
+    }
+
+    fn to_vec(&self) -> Vec<T>
+    where
+        T: Clone,
+    {
+        let mut out = Vec::with_capacity(self.len);
+        if let Some(root) = &self.root {
+            Self::collect(root.as_ref(), &mut out);
+        }
+        out
+    }
+}
+
+impl<T: PartialEq + Clone> PartialEq for LustPVec<T> {
+    fn eq(&self, other: &Self) -> bool {
+        self.len == other.len && self.to_vec() == other.to_vec()
+    }
+}
+
+impl<T: Eq + Clone> Eq for LustPVec<T> {}
+
+impl<T: std::hash::Hash + Clone> std::hash::Hash for LustPVec<T> {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.to_vec().hash(state);
     }
 }
 "#;
@@ -2035,7 +2311,7 @@ fn type_reaches_fn(ty: &crate::types::Type, fn_types: &std::collections::HashSet
         Type::Vec(inner) => type_reaches_fn(inner, fn_types),
         Type::Rc(inner) | Type::RcMut(inner) => type_reaches_fn(inner, fn_types),
         Type::Arc(inner) | Type::ArcMut(inner) => type_reaches_fn(inner, fn_types),
-        Type::HashSet(inner) | Type::PList(inner) | Type::PSet(inner) => {
+        Type::HashSet(inner) | Type::PList(inner) | Type::PVec(inner) | Type::PSet(inner) => {
             type_reaches_fn(inner, fn_types)
         }
         Type::PMap(k, v) => type_reaches_fn(k, fn_types) || type_reaches_fn(v, fn_types),
@@ -5115,6 +5391,63 @@ impl Emitter {
             }
             P::PListToVec => {
                 self.write("crate::LustPList::to_vec(");
+                emit_ref(self, &args[0]);
+                self.write(")");
+            }
+            P::PVecNew => {
+                if args.is_empty() {
+                    self.write("crate::LustPVec::empty()");
+                } else {
+                    self.write("crate::LustPVec::from_vec(vec![");
+                    for (i, a) in args.iter().enumerate() {
+                        if i > 0 {
+                            self.write(", ");
+                        }
+                        self.emit_expr(a);
+                    }
+                    self.write("])");
+                }
+            }
+            P::PVecPush => {
+                self.write("crate::LustPVec::push(");
+                emit_ref(self, &args[0]);
+                self.write(", ");
+                self.emit_expr(&args[1]);
+                self.write(")");
+            }
+            P::PVecPop => {
+                self.write("crate::LustPVec::pop(");
+                emit_ref(self, &args[0]);
+                self.write(")");
+            }
+            P::PVecGet => {
+                self.write("crate::LustPVec::get(");
+                emit_ref(self, &args[0]);
+                self.write(", (");
+                self.emit_expr(&args[1]);
+                self.write(") as usize)");
+            }
+            P::PVecSet => {
+                self.write("crate::LustPVec::set(");
+                emit_ref(self, &args[0]);
+                self.write(", (");
+                self.emit_expr(&args[1]);
+                self.write(") as usize, ");
+                self.emit_expr(&args[2]);
+                self.write(")");
+            }
+            P::PVecLen => {
+                self.write("crate::LustPVec::len(");
+                emit_ref(self, &args[0]);
+                self.write(")");
+            }
+            P::PVecEmpty => {
+                self.write("crate::LustPVec::is_empty(");
+                emit_ref(self, &args[0]);
+                self.write(")");
+            }
+            P::PVecToVec => {
+                self.write("crate::LustPVec::to_vec(");
                 emit_ref(self, &args[0]);
                 self.write(")");
             }
