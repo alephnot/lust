@@ -361,6 +361,8 @@ pub enum Combinator {
     OrElse,
     UnwrapOr,
     UnwrapOrElse,
+    Ok,
+    OkOr,
 }
 
 #[derive(Clone, Debug)]
@@ -402,17 +404,20 @@ pub enum TypedExprKind {
     Break,
     Continue,
     Return(Option<Box<TypedExpr>>),
-    /// Builtin error propagation: unwraps the Ok value or returns the Err
-    /// rebuilt at the enclosing function's own Result instantiation.
-    Try(Box<TypedExpr>),
-    /// A Result transformation combinator: the checker decomposes the
+    /// Builtin error propagation: unwraps Ok/Some or returns Err/None
+    /// rebuilt at the enclosing function's own Result/Maybe instantiation.
+    Try {
+        operand: Box<TypedExpr>,
+        is_maybe: bool,
+    },
+    /// A Result/Maybe transformation combinator: the checker decomposes the
     /// operand types structurally and emission is a Rust match, so rustc
     /// performs every inference the deliberately-local frontend cannot.
     ResultCombinator {
         combinator: Combinator,
         is_maybe: bool,
         result: Box<TypedExpr>,
-        operand: Box<TypedExpr>,
+        operand: Option<Box<TypedExpr>>,
     },
     Call {
         function: String,

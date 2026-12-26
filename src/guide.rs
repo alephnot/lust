@@ -53,7 +53,7 @@ pub fn guide_json() -> Value {
                 "string": "owned Rust String",
                 "coercion": "str coerces into string positions automatically with a mechanical allocation; references ending at string coerce freely into str, but owned string never coerces or moves implicitly — write (ref owned). References around str also peel mechanically. Function returns of str use conservative implicit lifetime tying; named-type str fields are static-only storage in v0"
             },
-            "resultCombinators": "(map-ok r f), (map-error r f), (and-then r f), (or-else r f), (unwrap-or r fallback), (unwrap-or-else r f) — Result transformation without mirror matches (which local constructor inference cannot type). compiler forms: structural decomposition in the checker, rustc infers the emitted match. operands evaluate once, eagerly; error types must match exactly — convert with map-error at boundaries",
+            "resultCombinators": "(map-ok r f), (map-error r f), (and-then r f), (or-else r f), (unwrap-or r fallback), (unwrap-or-else r f), (map-some m f), (ok r), (ok-or m err) — Result/Maybe transformation and conversion without mirror matches (which local constructor inference cannot type). compiler forms: structural decomposition in the checker, rustc infers the emitted match. operands evaluate once, eagerly; error types must match exactly — convert with map-error at boundaries",
             "rc": "(rc value) moves into shared ownership (std::rc::Rc) — immutable sharing only in v0: contents read-only, cycles unconstructable. clone is the refcount bump. valid directly in named-type fields; recursion through rc is finite-sized (linked structures). field access and match read through it transparently; match bindings are borrows like through a shared reference",
             "constructors": {
                 "(vec T)": "owned Vec<T>",
@@ -109,7 +109,7 @@ pub fn guide_json() -> Value {
             "for": "(for ((name Type) iterable) body ...); owned vectors yield T, (ref vec) yields (ref T), and (mutref vec) yields (mutref T); use (mut name Type) for an assignable loop variable",
             "range": "(range lo hi) is the numeric iterable: half-open [lo, hi), empty when lo >= hi, negative bounds count upward; bounds unify to one integer type — (range 0 (len xs)) counts in usize so loop variables index directly. Valid as a for iterable; cannot be named in type annotations in v0",
             "return": "(return expr) or (return)",
-            "try": "(try result-expr) unwraps Ok or returns Err early from the enclosing Result-returning function; the operand and function error types must match exactly, with no conversion in v0; not supported inside closures",
+            "try": "(try expr) unwraps Ok/Some or returns Err/None early from the enclosing Result/Maybe-returning function; Result operand and function error types must match exactly, with no conversion in v0; bridge with (ok r) or (ok-or m err); not supported inside closures",
             "vector": "(vector Type element ...)",
             "at": "(at vector index); any integer index type widens to usize mechanically; reading requires copy element types, but at is a valid mutable assignment place for any element type",
             "at-ref": "(at-ref vector index) returns (ref T)",

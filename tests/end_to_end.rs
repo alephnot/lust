@@ -5117,6 +5117,171 @@ fn maybe_combinator_diagnostics_report_shape_mismatches() {
 }
 
 #[test]
+fn result_maybe_bridge_helpers_and_maybe_try_run() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("bridge.lust");
+    write(
+        &source,
+        r#"(defn find-plus-one ((text string) (needle string)) (Maybe usize)
+  (let ((idx usize (try (index-of (ref text) (ref needle)))))
+    (Some (+ idx 1))))
+
+(defn parse-maybe ((s string)) (Maybe i64)
+  (ok (parse-int s)))
+
+(defn find-required ((text string) (needle string)) (Result usize string)
+  (ok-or (index-of (ref text) (ref needle)) "missing"))
+
+(defn find-code ((text string) (needle string)) (Result usize u16)
+  (ok-or (index-of (ref text) (ref needle)) 404))
+
+(defn parse-via-maybe ((s string)) (Maybe i64)
+  (let ((n i64 (try (ok (parse-int s)))))
+    (Some (* n 2))))
+
+(defn find-via-result ((text string) (needle string)) (Result usize string)
+  (let ((idx usize (try (ok-or (index-of (ref text) (ref needle)) (string "not found")))))
+    (Ok (+ idx 10))))
+
+(defn main () unit
+  (println (unwrap-or (find-plus-one (string "a=b") (string "=")) 0))
+  (println (unwrap-or (find-plus-one (string "abc") (string "=")) 99))
+  (println (unwrap-or (parse-maybe (string "42")) -1))
+  (println (unwrap-or (parse-maybe (string "nope")) -1))
+  (match (find-required (string "abc") (string "b"))
+    ((Ok i) (println i))
+    ((Err e) (println e)))
+  (match (find-required (string "abc") (string "z"))
+    ((Ok i) (println i))
+    ((Err e) (println e)))
+  (match (find-code (string "abc") (string "z"))
+    ((Ok i) (println i))
+    ((Err c) (println c)))
+  (println (unwrap-or (parse-via-maybe (string "21")) 0))
+  (println (unwrap-or (parse-via-maybe (string "x")) 77))
+  (match (find-via-result (string "a:b") (string ":"))
+    ((Ok i) (println i))
+    ((Err e) (println e)))
+  (match (find-via-result (string "ab") (string ":"))
+    ((Ok i) (println i))
+    ((Err e) (println e))))
+"#,
+    );
+    let output = run_lust(&["run", source.to_str().unwrap(), "--json"], temp.path());
+    let json = json_stdout(&output);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        json["stdout"],
+        "2\n99\n42\n-1\n1\nmissing\n404\n42\n77\n11\nnot found\n"
+    );
+}
+
+#[test]
+fn result_maybe_bridge_and_try_diagnostics() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("bad_bridge.lust");
+    write(
+        &source,
+        r#"(defn ok-on-maybe () (Maybe i64)
+  (ok (make (Maybe i64) (Some 1))))
+
+(defn ok-or-on-result () (Result i64 string)
+  (ok-or (parse-int "1") "bad"))
+
+(defn ok-or-on-int () (Result i64 string)
+  (ok-or 1 "bad"))
+
+(defn ok-wrong-arity () (Maybe i64)
+  (ok (parse-int "1") (parse-int "2")))
+
+(defn try-maybe-in-result () (Result i64 string)
+  (let ((x i64 (try (make (Maybe i64) (Some 1)))))
+    (Ok x)))
+
+(defn try-result-in-maybe () (Maybe i64)
+  (let ((x i64 (try (parse-int "1"))))
+    (Some x)))
+
+(defn try-maybe-in-closure () (Maybe i64)
+  (let ((f (fn (i64) i64) (fn ((x i64)) (try (make (Maybe i64) (Some x))))))
+    (Some (f 1))))
+"#,
+    );
+    let output = run_lust(&["check", source.to_str().unwrap(), "--json"], temp.path());
+    assert!(!output.status.success());
+    let json = json_stdout(&output);
+    let diagnostics = json["diagnostics"].as_array().unwrap();
+    let has = |code: &str, needle: &str| {
+        diagnostics.iter().any(|d| {
+            d["code"] == code
+                && (d["message"].as_str().unwrap_or("").contains(needle)
+                    || d["help"].as_str().unwrap_or("").contains(needle))
+        })
+    };
+    assert!(
+        has("LST3040", "already a Maybe"),
+        "{}",
+        serde_json::to_string_pretty(diagnostics).unwrap()
+    );
+    assert!(
+        has("LST3040", "map-error"),
+        "{}",
+        serde_json::to_string_pretty(diagnostics).unwrap()
+    );
+    assert!(
+        has("LST3040", "ok-or requires a Maybe value"),
+        "{}",
+        serde_json::to_string_pretty(diagnostics).unwrap()
+    );
+    assert!(
+        has("LST3003", "ok"),
+        "{}",
+        serde_json::to_string_pretty(diagnostics).unwrap()
+    );
+    assert!(
+        has("LST3037", "ok-or"),
+        "{}",
+        serde_json::to_string_pretty(diagnostics).unwrap()
+    );
+    assert!(
+        has("LST3037", "(ok expr)"),
+        "{}",
+        serde_json::to_string_pretty(diagnostics).unwrap()
+    );
+    assert!(
+        has("LST3012", "try"),
+        "{}",
+        serde_json::to_string_pretty(diagnostics).unwrap()
+    );
+
+    // User-defined `ok` shadows the bridge combinator cleanly.
+    let shadow = temp.path().join("shadow_ok.lust");
+    write(
+        &shadow,
+        r#"(defn ok (T) ((v T)) (Result T string)
+  (Ok v))
+
+(defn main () unit
+  (match (ok 9)
+    ((Ok n) (println n))
+    ((Err e) (println e))))
+"#,
+    );
+    let output = run_lust(&["run", shadow.to_str().unwrap(), "--json"], temp.path());
+    let json = json_stdout(&output);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(json["stdout"], "9\n");
+}
+
+#[test]
 fn backend_cache_skips_redundant_check_and_build() {
     let temp = tempfile::tempdir().unwrap();
     let source = temp.path().join("cached.lust");

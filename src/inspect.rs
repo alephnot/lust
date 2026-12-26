@@ -587,14 +587,16 @@ fn inspect_expr(
                 inspect_expr(value, owner, file, scopes, inspection);
             }
         }
-        TypedExprKind::Try(operand) => {
+        TypedExprKind::Try { operand, .. } => {
             inspect_expr(operand, owner, file, scopes, inspection);
         }
         TypedExprKind::ResultCombinator {
             result, operand, ..
         } => {
             inspect_expr(result, owner, file, scopes, inspection);
-            inspect_expr(operand, owner, file, scopes, inspection);
+            if let Some(operand) = operand {
+                inspect_expr(operand, owner, file, scopes, inspection);
+            }
         }
         TypedExprKind::Call {
             function,

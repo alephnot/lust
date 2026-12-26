@@ -3666,11 +3666,9 @@ impl Checker {
         expression: &Expr,
         args: &[Expr],
         env: &mut Env,
+        expected: Option<&Type>,
     ) -> TypedExpr {
         let head = expression.head_symbol().unwrap_or("");
-        if args.len() != 2 {
-            return self.arity_error(expression, head, 2, args.len());
-        }
         let combinator = match head {
             "map-ok" => crate::typed::Combinator::MapOk,
             "map-error" => crate::typed::Combinator::MapError,
@@ -3679,11 +3677,60 @@ impl Checker {
             "or-else" => crate::typed::Combinator::OrElse,
             "unwrap-or" => crate::typed::Combinator::UnwrapOr,
             "unwrap-or-else" => crate::typed::Combinator::UnwrapOrElse,
+            "ok" => crate::typed::Combinator::Ok,
+            "ok-or" => crate::typed::Combinator::OkOr,
             _ => unreachable!(),
         };
+        let expected_arity = if combinator == crate::typed::Combinator::Ok {
+            1
+        } else {
+            2
+        };
+        if args.len() != expected_arity {
+            return self.arity_error(expression, head, expected_arity, args.len());
+        }
         let result = self.check_expr(&args[0], env, None);
-        let operand_expected = (combinator == crate::typed::Combinator::UnwrapOr)
-            .then(|| {
+        if combinator == crate::typed::Combinator::Ok {
+            let result_parts = result.ty.named_parts().and_then(|(name, type_args)| {
+                (name == "Result" && type_args.len() == 2).then(|| type_args[0].clone())
+            });
+            let Some(ok_ty) = result_parts else {
+                if !matches!(result.ty, Type::Error) {
+                    let help =
+                        if result.ty.named_parts().is_some_and(|(name, type_args)| {
+                            name == "Maybe" && type_args.len() == 1
+                        }) {
+                            "value is already a Maybe"
+                        } else {
+                            "ok converts the shared prelude (Result T E) type into (Maybe T)"
+                        };
+                    self.diagnostics.push(
+                        Diagnostic::error(
+                            "LST3040",
+                            format!("ok requires a Result value, found {}", result.ty),
+                            Some(args[0].span),
+                        )
+                        .help(help),
+                    );
+                }
+                return TypedExpr::error(expression.span);
+            };
+            return TypedExpr {
+                kind: TypedExprKind::ResultCombinator {
+                    combinator,
+                    is_maybe: false,
+                    result: Box::new(result),
+                    operand: None,
+                },
+                ty: Type::Generic {
+                    name: "Maybe".to_owned(),
+                    args: vec![ok_ty],
+                },
+                span: expression.span,
+            };
+        }
+        let operand_expected = match combinator {
+            crate::typed::Combinator::UnwrapOr => {
                 result.ty.named_parts().and_then(|(name, type_args)| {
                     if (name == "Maybe" && type_args.len() == 1)
                         || (name == "Result" && type_args.len() == 2)
@@ -3693,9 +3740,21 @@ impl Checker {
                         None
                     }
                 })
-            })
-            .flatten();
-        let operand = self.check_expr(&args[1], env, operand_expected.as_ref());
+            }
+            crate::typed::Combinator::OkOr => expected.and_then(|ty| {
+                ty.named_parts().and_then(|(name, type_args)| {
+                    (name == "Result" && type_args.len() == 2).then(|| type_args[1].clone())
+                })
+            }),
+            _ => None,
+        };
+        let mut operand = self.check_expr(&args[1], env, operand_expected.as_ref());
+        if combinator == crate::typed::Combinator::OkOr
+            && let Some(err_expected) = &operand_expected
+            && unify(&operand.ty, err_expected).is_some_and(|joined| joined == *err_expected)
+        {
+            force_type(&mut operand, err_expected);
+        }
         let maybe_inner = result.ty.named_parts().and_then(|(name, type_args)| {
             (name == "Maybe" && type_args.len() == 1).then(|| type_args[0].clone())
         });
@@ -3713,6 +3772,22 @@ impl Checker {
                     .help("for (Maybe T), use map-some"),
                 );
                 return TypedExpr::error(expression.span);
+            }
+            if combinator == crate::typed::Combinator::OkOr {
+                let err_ty = operand.ty.clone();
+                return TypedExpr {
+                    kind: TypedExprKind::ResultCombinator {
+                        combinator,
+                        is_maybe: true,
+                        result: Box::new(result),
+                        operand: Some(Box::new(operand)),
+                    },
+                    ty: Type::Generic {
+                        name: "Result".to_owned(),
+                        args: vec![some_ty, err_ty],
+                    },
+                    span: expression.span,
+                };
             }
             let maybe_named = |inner: Type| Type::Generic {
                 name: "Maybe".to_owned(),
@@ -3860,7 +3935,10 @@ impl Checker {
                     );
                     some_ty
                 }
-                crate::typed::Combinator::MapOk | crate::typed::Combinator::MapError => {
+                crate::typed::Combinator::MapOk
+                | crate::typed::Combinator::MapError
+                | crate::typed::Combinator::Ok
+                | crate::typed::Combinator::OkOr => {
                     unreachable!()
                 }
             };
@@ -3869,11 +3947,33 @@ impl Checker {
                     combinator,
                     is_maybe: true,
                     result: Box::new(result),
-                    operand: Box::new(operand),
+                    operand: Some(Box::new(operand)),
                 },
                 ty,
                 span: expression.span,
             };
+        }
+        if combinator == crate::typed::Combinator::OkOr {
+            if !matches!(result.ty, Type::Error) {
+                let help = if result
+                    .ty
+                    .named_parts()
+                    .is_some_and(|(name, type_args)| name == "Result" && type_args.len() == 2)
+                {
+                    "for (Result T E), use map-error or or-else"
+                } else {
+                    "ok-or converts the shared prelude (Maybe T) type into (Result T E)"
+                };
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        "LST3040",
+                        format!("ok-or requires a Maybe value, found {}", result.ty),
+                        Some(args[0].span),
+                    )
+                    .help(help),
+                );
+            }
+            return TypedExpr::error(expression.span);
         }
         let result_parts = result.ty.named_parts().and_then(|(name, type_args)| {
             (name == "Result" && type_args.len() == 2)
@@ -3917,7 +4017,9 @@ impl Checker {
             extracted
         };
         let ty = match combinator {
-            crate::typed::Combinator::MapSome => unreachable!(),
+            crate::typed::Combinator::MapSome
+            | crate::typed::Combinator::Ok
+            | crate::typed::Combinator::OkOr => unreachable!(),
             crate::typed::Combinator::MapOk => {
                 let Some((params, ret)) = callable() else {
                     return TypedExpr::error(expression.span);
@@ -4068,7 +4170,7 @@ impl Checker {
                 combinator,
                 is_maybe: false,
                 result: Box::new(result),
-                operand: Box::new(operand),
+                operand: Some(Box::new(operand)),
             },
             ty,
             span: expression.span,
@@ -4105,53 +4207,85 @@ impl Checker {
             );
         }
         let operand = self.check_expr(&args[0], env, None);
-        let (ok_ty, err_ty) = match &operand.ty {
+        let (ok_ty, err_ty, is_maybe) = match &operand.ty {
             Type::Generic { name, args } if name == "Result" && args.len() == 2 => {
-                (args[0].clone(), args[1].clone())
+                (args[0].clone(), Some(args[1].clone()), false)
+            }
+            Type::Generic { name, args } if name == "Maybe" && args.len() == 1 => {
+                (args[0].clone(), None, true)
             }
             other => {
                 self.diagnostics.push(
                     Diagnostic::error(
                         "LST3035",
-                        "try requires a (Result ok err) operand",
+                        "try requires a (Result ok err) or (Maybe T) operand",
                         Some(args[0].span),
                     )
-                    .expected("(Result ok err)")
+                    .expected("(Result ok err) or (Maybe T)")
                     .actual(other.to_string()),
                 );
                 return TypedExpr::error(expression.span);
             }
         };
         let return_type = self.current_return.clone().unwrap_or(Type::Error);
-        match &return_type {
-            Type::Generic { name, args } if name == "Result" && args.len() == 2 => {
-                if args[1] != err_ty {
-                    self.diagnostics.push(
-                        Diagnostic::error(
-                            "LST3036",
-                            "try error type does not match the function's error type",
-                            Some(expression.span),
-                        )
-                        .expected(args[1].to_string())
-                        .actual(err_ty.to_string())
-                        .help("error type conversion does not exist in v0; map the error explicitly with match"),
-                    );
+        if is_maybe {
+            match &return_type {
+                Type::Generic { name, args } if name == "Maybe" && args.len() == 1 => {}
+                other => {
+                    let mut diagnostic = Diagnostic::error(
+                        "LST3037",
+                        "try on a (Maybe T) requires the enclosing function to return a (Maybe U)",
+                        Some(expression.span),
+                    )
+                    .expected("(Maybe U) return type")
+                    .actual(other.to_string());
+                    if matches!(other, Type::Generic { name, args } if name == "Result" && args.len() == 2)
+                    {
+                        diagnostic = diagnostic
+                            .help("use (ok-or expr err) to convert (Maybe T) to (Result T E)");
+                    }
+                    self.diagnostics.push(diagnostic);
                 }
             }
-            other => {
-                self.diagnostics.push(
-                    Diagnostic::error(
+        } else {
+            let err_ty = err_ty.unwrap();
+            match &return_type {
+                Type::Generic { name, args } if name == "Result" && args.len() == 2 => {
+                    if args[1] != err_ty {
+                        self.diagnostics.push(
+                            Diagnostic::error(
+                                "LST3036",
+                                "try error type does not match the function's error type",
+                                Some(expression.span),
+                            )
+                            .expected(args[1].to_string())
+                            .actual(err_ty.to_string())
+                            .help("error type conversion does not exist in v0; map the error explicitly with match"),
+                        );
+                    }
+                }
+                other => {
+                    let mut diagnostic = Diagnostic::error(
                         "LST3037",
                         "try requires the enclosing function to return a (Result ok err)",
                         Some(expression.span),
                     )
                     .expected("(Result ok err) return type")
-                    .actual(other.to_string()),
-                );
+                    .actual(other.to_string());
+                    if matches!(other, Type::Generic { name, args } if name == "Maybe" && args.len() == 1)
+                    {
+                        diagnostic =
+                            diagnostic.help("use (ok expr) to convert (Result T E) to (Maybe T)");
+                    }
+                    self.diagnostics.push(diagnostic);
+                }
             }
         }
         TypedExpr {
-            kind: TypedExprKind::Try(Box::new(operand)),
+            kind: TypedExprKind::Try {
+                operand: Box::new(operand),
+                is_maybe,
+            },
             ty: ok_ty,
             span: expression.span,
         }
@@ -7110,8 +7244,10 @@ impl Checker {
                     | "or-else"
                     | "unwrap-or"
                     | "unwrap-or-else"
+                    | "ok"
+                    | "ok-or"
             ) {
-                return self.check_result_combinator(expression, args, env);
+                return self.check_result_combinator(expression, args, env, expected);
             } else if let Some(constructed) =
                 self.check_variant_shorthand(expression, args, env, name, name_span, expected)
             {
@@ -8366,12 +8502,14 @@ fn default_inference(expression: &mut TypedExpr) {
                 default_inference(value);
             }
         }
-        TypedExprKind::Try(inner) => default_inference(inner),
+        TypedExprKind::Try { operand, .. } => default_inference(operand),
         TypedExprKind::ResultCombinator {
             result, operand, ..
         } => {
             default_inference(result);
-            default_inference(operand);
+            if let Some(operand) = operand {
+                default_inference(operand);
+            }
         }
         TypedExprKind::Call { args, .. } => {
             for argument in args {

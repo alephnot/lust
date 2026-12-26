@@ -159,6 +159,8 @@ The compiler injects one shared generic enum before user code:
 
 When the operand is `(Result ok err)`, `try` evaluates to the `ok` value on success. On failure it returns early from the enclosing function, rebuilding the error at that function's own `Result` instantiation. The enclosing function must return a `Result`, and its error type must be exactly the operand's error type. The Ok types may differ — that is the normal propagation case, as above. There is no implicit error conversion in v0; convert deliberately with `match` when two error types differ.
 
+When the operand is `(Maybe T)`, `try` evaluates to the `T` value for `Some` and returns `None` early from the enclosing function, which must return a `(Maybe U)`. Mixing `Result` and `Maybe` inside `try` is a frontend `LST3037` error suggesting `(ok expr)` or `(ok-or expr err)`.
+
 `try` is compiler machinery rather than a macro for the same reason `?` is not a Rust macro: the correct expansion is type-directed. It is not supported inside closures in v0 because closures cannot return early (`LST3012`). The operand/context diagnostics are `LST3035` through `LST3037`.
 
 Two prelude macros provide the deliberate panic boundary useful in scripts:
@@ -431,9 +433,18 @@ Five parallel forms compose `(Maybe T)` values:
 (unwrap-or-else maybe f)      ;; (Maybe T) + (fn () T) -> T
 ```
 
+Two bridge forms convert between `Result` and `Maybe`:
+
+```lisp
+(ok result)                   ;; (Result T E) -> (Maybe T)   (discards E)
+(ok-or maybe err)             ;; (Maybe T) + E -> (Result T E)
+```
+
+For `ok-or`, an enclosing `(Result T E)` expected type propagates `E` into the error operand, so literal `"missing"` coerces into `string` and integer literals infer `E` automatically.
+
 They are compiler forms rather than prelude source because that is what makes them correct: the checker decomposes operand types structurally (no inference variables exist), and emission is a plain Rust match so rustc performs whatever residual inference remains. Operands evaluate exactly once and eagerly, mirroring Rust argument semantics; error types must still match exactly for `and-then`, since implicit conversion remains a non-goal. `map-error` is the composition partner of `try`: convert at subsystem boundaries, propagate inside them.
 
-The six names resolve in the fallback chain, after everything user-defined: a function or closure variable named `unwrap-or` claims the name wholesale (over `Maybe`, say), and the combinator form only fires for programs that never took the name — the same resolution philosophy as variant constructor shorthand.
+The combinator names resolve in the fallback chain, after everything user-defined: a function or closure variable named `unwrap-or` or `ok` claims the name wholesale (over `Maybe`, say), and the combinator form only fires for programs that never took the name — the same resolution philosophy as variant constructor shorthand.
 
 ### Shared ownership: `(rc T)`
 

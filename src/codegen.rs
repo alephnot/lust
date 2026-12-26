@@ -1109,16 +1109,22 @@ impl Emitter {
                 self.write(" ");
                 self.emit_expression_block(body);
             }
-            TypedExprKind::Try(operand) => {
-                // Rust's own inference rebuilds crate::Result::Err at the
-                // enclosing function's instantiation in return position, so
-                // emission needs no type ascription. Qualify every variant:
-                // module bodies do not have the crate-root enum in scope.
+            TypedExprKind::Try { operand, is_maybe } => {
+                // Rust's own inference rebuilds Err/None at the enclosing
+                // function's instantiation in return position, so emission
+                // needs no type ascription. Qualify every variant: module
+                // bodies do not have the crate-root enum in scope.
                 self.write("match ");
                 self.emit_expr(operand);
-                self.write(
-                    " { crate::Result::Ok(v) => v, crate::Result::Err(e) => return crate::Result::Err(e) }",
-                );
+                if *is_maybe {
+                    self.write(
+                        " { crate::Maybe::Some(v) => v, crate::Maybe::None => return crate::Maybe::None }",
+                    );
+                } else {
+                    self.write(
+                        " { crate::Result::Ok(v) => v, crate::Result::Err(e) => return crate::Result::Err(e) }",
+                    );
+                }
             }
             TypedExprKind::ResultCombinator {
                 combinator,
@@ -1127,16 +1133,25 @@ impl Emitter {
                 operand,
             } => {
                 // Emission is a plain Rust match, so rustc performs the
-                // inference the frontend deliberately avoids. The operand
-                // binds in a block-scoped let first: it must evaluate
-                // exactly once and eagerly, mirroring Rust argument
-                // semantics — and `let` needs no type ascription because
-                // rustc infers it. Bindings use collision-proof names: the
-                // operand is user code evaluated outside the arms, but the
-                // arm bodies invoke it, and ordinary names would capture
-                // user variables the closure references — the unhygienic
-                // macro problem in miniature.
+                // inference the frontend deliberately avoids. Binary
+                // combinators bind their operand in a block-scoped let first:
+                // it must evaluate exactly once and eagerly, mirroring Rust
+                // argument semantics — and `let` needs no type ascription
+                // because rustc infers it. Bindings use collision-proof
+                // names: the operand is user code evaluated outside the arms,
+                // but the arm bodies invoke it, and ordinary names would
+                // capture user variables the closure references — the
+                // unhygienic macro problem in miniature.
                 use crate::typed::Combinator::*;
+                let Some(operand) = operand else {
+                    debug_assert_eq!(*combinator, Ok);
+                    self.write("match ");
+                    self.emit_expr(result);
+                    self.write(
+                        " { crate::Result::Ok(__lust_ok) => crate::Maybe::Some(__lust_ok), crate::Result::Err(_) => crate::Maybe::None }",
+                    );
+                    return;
+                };
                 self.write("{ let __lust_comb = ");
                 self.emit_expr(operand);
                 self.write("; match ");
@@ -1148,14 +1163,16 @@ impl Emitter {
                         AndThen => self.write("(__lust_comb)(__lust_some)"),
                         OrElse => self.write("crate::Maybe::Some(__lust_some)"),
                         UnwrapOr | UnwrapOrElse => self.write("__lust_some"),
-                        MapOk | MapError => unreachable!(),
+                        OkOr => self.write("crate::Result::Ok(__lust_some)"),
+                        MapOk | MapError | Ok => unreachable!(),
                     }
                     self.write(", crate::Maybe::None => ");
                     match combinator {
                         MapSome | AndThen => self.write("crate::Maybe::None"),
                         OrElse | UnwrapOrElse => self.write("(__lust_comb)()"),
                         UnwrapOr => self.write("__lust_comb"),
-                        MapOk | MapError => unreachable!(),
+                        OkOr => self.write("crate::Result::Err(__lust_comb)"),
+                        MapOk | MapError | Ok => unreachable!(),
                     }
                 } else {
                     self.write(" { crate::Result::Ok(__lust_ok) => ");
@@ -1164,7 +1181,7 @@ impl Emitter {
                         MapError | OrElse => self.write("crate::Result::Ok(__lust_ok)"),
                         UnwrapOr | UnwrapOrElse => self.write("__lust_ok"),
                         AndThen => self.write("(__lust_comb)(__lust_ok)"),
-                        MapSome => unreachable!(),
+                        MapSome | Ok | OkOr => unreachable!(),
                     }
                     // unwrap-or never inspects the error payload, so its pattern
                     // binds nothing — a uniform binding would be dead code noise
@@ -1179,7 +1196,7 @@ impl Emitter {
                         MapError => self.write("crate::Result::Err((__lust_comb)(__lust_err))"),
                         OrElse | UnwrapOrElse => self.write("(__lust_comb)(__lust_err)"),
                         UnwrapOr => self.write("__lust_comb"),
-                        MapSome => unreachable!(),
+                        MapSome | Ok | OkOr => unreachable!(),
                     }
                 }
                 self.write(" } }");
