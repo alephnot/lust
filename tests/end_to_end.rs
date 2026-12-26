@@ -1999,6 +1999,116 @@ fn closures_compile_and_run() {
 }
 
 #[test]
+fn closure_return_annotations_break_the_constructor_inference_wall() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("annotated.lust");
+    write(
+        &source,
+        "(defn main () unit\n  ;; the wall: (Ok x) cannot infer E from the body alone; the annotation\n  ;; seeds the expected type so constructor shorthand solves it\n  (let ((f (fn (i64) (Result i64 string)) (fn ((x i64)) -> (Result i64 string) (Ok x))))\n    (match (f 41)\n      ((Ok v) (println v))\n      ((Err e) (println e))))\n  ;; nested generic payloads infer through the annotation\n  (let ((g (fn (i64) (Result (vec i64) string))\n           (fn ((x i64)) -> (Result (vec i64) string) (Ok (vector i64 x 1 2)))))\n    (match (g 9)\n      ((Ok v) (println (len v)))\n      ((Err e) (println e))))\n  ;; currying: annotation is itself a closure type\n  (let ((adder (fn (i64) (fn (i64) i64)) (fn ((x i64)) -> (fn (i64) i64) (fn move ((y i64)) (+ x y)))))\n    (println ((adder 10) 5)))\n  ;; move combines with the annotation\n  (let ((k i64 7))\n    (let ((h (fn (i64) i64) (fn move ((x i64)) -> i64 (+ x k))))\n      (println (h 1))))\n  ;; str literals coerce into an owned string annotation\n  (let ((s (fn (i64) string) (fn ((x i64)) -> string \"hello\")))\n    (println (s 1)))\n  ;; integer literals default in the annotation's direction\n  (let ((u (fn (i64) usize) (fn ((x i64)) -> usize 42)))\n    (println (u 1))))\n",
+    );
+    let output = run_lust(&["run", source.to_str().unwrap(), "--json"], temp.path());
+    let json = json_stdout(&output);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(json["stdout"], "41\n3\n15\n8\nhello\n42\n");
+}
+
+#[test]
+fn closure_return_annotation_errors_are_frontend_diagnostics() {
+    let temp = tempfile::tempdir().unwrap();
+
+    // body/annotation mismatch is a frontend LST3004, not a rustc error
+    let source = temp.path().join("mismatch.lust");
+    write(
+        &source,
+        "(defn main () unit\n  (let ((f (fn (i64) string) (fn ((x i64)) -> string (+ x 1))))\n    (println 1)))\n",
+    );
+    let output = run_lust(&["check", source.to_str().unwrap(), "--json"], temp.path());
+    let json = json_stdout(&output);
+    assert!(!output.status.success());
+    let diagnostics = json["diagnostics"].as_array().unwrap();
+    assert!(
+        diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic["code"] == "LST3004"
+                && diagnostic["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("closure result")
+                && diagnostic["expected"] == "string"
+                && diagnostic["actual"] == "i64"),
+        "{diagnostics:?}"
+    );
+    assert!(
+        !diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic["code"] == "LST5001"),
+        "{diagnostics:?}"
+    );
+
+    // annotation without a body is a shape error
+    let source = temp.path().join("missing.lust");
+    write(
+        &source,
+        "(defn main () unit\n  (let ((f (fn (i64) i64) (fn ((x i64)) -> i64)))\n    (println 1)))\n",
+    );
+    let output = run_lust(&["check", source.to_str().unwrap(), "--json"], temp.path());
+    let json = json_stdout(&output);
+    assert!(!output.status.success());
+    let diagnostics = json["diagnostics"].as_array().unwrap();
+    assert!(
+        diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic["code"] == "LST3003"
+                && diagnostic["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("return annotation requires")),
+        "{diagnostics:?}"
+    );
+
+    // malformed annotation types name the closure context
+    let source = temp.path().join("badtype.lust");
+    write(
+        &source,
+        "(defn main () unit\n  (let ((f (fn (i64) i64) (fn ((x i64)) -> (vec) (+ x 1))))\n    (println 1)))\n",
+    );
+    let output = run_lust(&["check", source.to_str().unwrap(), "--json"], temp.path());
+    let json = json_stdout(&output);
+    assert!(!output.status.success());
+    let diagnostics = json["diagnostics"].as_array().unwrap();
+    assert!(
+        diagnostics.iter().any(|diagnostic| diagnostic["message"]
+            .as_str()
+            .unwrap()
+            .contains("invalid closure return annotation")),
+        "{diagnostics:?}"
+    );
+
+    // an annotation conflicting with the outer expectation unifies structurally
+    let source = temp.path().join("conflict.lust");
+    write(
+        &source,
+        "(defn main () unit\n  (let ((f (fn (i64) i64) (fn ((x i64)) -> string \"hi\")))\n    (println 1)))\n",
+    );
+    let output = run_lust(&["check", source.to_str().unwrap(), "--json"], temp.path());
+    let json = json_stdout(&output);
+    assert!(!output.status.success());
+    let diagnostics = json["diagnostics"].as_array().unwrap();
+    assert!(
+        diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic["code"] == "LST3004"
+                && diagnostic["expected"] == "(fn (i64) i64)"
+                && diagnostic["actual"] == "(fn (i64) string)"),
+        "{diagnostics:?}"
+    );
+}
+
+#[test]
 fn user_defined_generic_map_and_fold() {
     let temp = tempfile::tempdir().unwrap();
     let source = temp.path().join("higher.lust");

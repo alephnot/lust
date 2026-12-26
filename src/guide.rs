@@ -119,7 +119,7 @@ pub fn guide_json() -> Value {
             "make": "(make Type (field value) ...) for structs; (make Enum (Variant value...)) for enums, or the shorthand (Variant value ...) directly — type arguments infer from payloads plus expected-type context like generic calls; unqualified resolution sees the current module's enums plus prelude Result, ambiguity across several visible enums errors unless the expected type names one, unsolved parameters error pointing at make (LST3039), and constructor sites participate in graph rename",
             "match": "(match value-or-ref ((pattern) body...) ...); patterns are recursive: bindings, _, integer/string/bool literals, (or pattern ...), (Variant nested...). Arms may guard: (pattern when bool-expr body...). bool pairs are exhaustive; integer/str matches need a catch-all; guards never count toward coverage",
             "field": "(field struct-or-ref field-name)",
-            "fn": "(fn ((name Type) ...) body ...) creates a closure capturing lexically; use (fn move ...) when it outlives its creation scope; parameters require annotations and the return type is inferred from the final body expression",
+            "fn": "(fn ((name Type) ...) body ...) creates a closure capturing lexically; use (fn move ...) when it outlives its creation scope; parameters require annotations and the return type is inferred from the final body expression unless annotated as (fn ((name Type) ...) -> Type body ...), which seeds constructor inference in the body",
             "closureCall": "(f arg ...) calls any expression of (fn ...) type in callee position — variables, parameters, or inline literals",
             "ref": "(ref expr)",
             "mutref": "(mutref expr)",

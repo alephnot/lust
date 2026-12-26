@@ -2680,7 +2680,7 @@ impl Checker {
                     Some(expression.span),
                 )
                 .expected(
-                    "(fn ((name Type) ...) body ...) or (fn move ((name Type) ...) body ...)",
+                    "(fn ((name Type) ...) body ...), (fn move ((name Type) ...) body ...), or (fn ((name Type) ...) -> Type body ...)",
                 ),
             );
             return TypedExpr::error(expression.span);
@@ -2750,6 +2750,42 @@ impl Checker {
             });
         }
 
+        // Optional return annotation: `(fn ((x i64)) -> Type body ...)`. The
+        // `->` atom can never be a value identifier (they must start with a
+        // letter or underscore), so the marker is unambiguous in every
+        // program. The annotation seeds the body's expected type, which is
+        // what lets context-free constructors inside closure bodies infer:
+        // `(fn ((y i64)) -> (Result i64 string) (Ok y))` solves E = string
+        // from the annotation rather than hitting the local-inference wall.
+        let mut body_args = &args[1..];
+        let mut return_annotation = None;
+        if body_args.first().is_some_and(|arg| arg.is_symbol("->")) {
+            if body_args.len() < 3 {
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        "LST3003",
+                        "fn return annotation requires a type and at least one body expression",
+                        Some(body_args[0].span),
+                    )
+                    .expected("(fn ((name Type) ...) -> Type body ...)"),
+                );
+                return TypedExpr::error(expression.span);
+            }
+            match self.parse_scoped_type(&body_args[1]) {
+                Ok(ty) => return_annotation = Some(ty),
+                Err(mut diagnostic) => {
+                    // A malformed annotation still consumes the type form:
+                    // the body below it is unambiguous either way, and
+                    // falling back to inference gives the best cascade.
+                    diagnostic.message =
+                        format!("invalid closure return annotation: {}", diagnostic.message);
+                    self.diagnostics.push(diagnostic);
+                    return_annotation = Some(Type::Error);
+                }
+            }
+            body_args = &body_args[2..];
+        }
+
         env.push_scope();
         for param in &params {
             env.insert(
@@ -2766,14 +2802,29 @@ impl Checker {
             );
         }
         self.closure_depth += 1;
-        let mut body = self.check_sequence(&args[1..], env, None, expression.span);
+        let mut body =
+            self.check_sequence(body_args, env, return_annotation.as_ref(), expression.span);
+        if let Some(annotation) = &return_annotation {
+            // The annotation is a directional coercion boundary exactly like
+            // a defn return type: mismatches are frontend errors, and
+            // force_type inserts the str-to-string/borrow coercion nodes
+            // codegen relies on.
+            unify_or_report(
+                &mut self.diagnostics,
+                &body.ty,
+                annotation,
+                body.span,
+                "closure result",
+            );
+            force_type(&mut body, annotation);
+        }
         // closure return types emit as Box<dyn Fn>: a body producing a
         // closure value must land in boxed representation.
         box_coerce(&mut body, env, &mut self.diagnostics);
         self.closure_depth -= 1;
         env.pop_scope();
 
-        let ret = body.ty.clone();
+        let ret = return_annotation.unwrap_or_else(|| body.ty.clone());
         let ty = Type::Fn {
             params: params.iter().map(|param| param.ty.clone()).collect(),
             ret: Box::new(ret),

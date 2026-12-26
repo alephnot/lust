@@ -315,7 +315,7 @@ Current module limitations:
 - comparison `= != < <= > >=`
 - boolean `and or not`
 - numeric `sqrt`
-- `(fn ((name Type) ...) body ...)` — a closure literal; `(fn move ((name Type) ...) body ...)` captures by move
+- `(fn ((name Type) ...) body ...)` — a closure literal; `(fn move ((name Type) ...) body ...)` captures by move; `(fn ((name Type) ...) -> Type body ...)` annotates the return type explicitly
 - `(f arg ...)` where `f` is any expression of `(fn ...)` type — a variable, field access, or closure literal
 
 ### Strings
@@ -454,7 +454,7 @@ Reading is transparent where Rust autoderef is: field access and match both read
 
 ## Closures
 
-`(fn ((name Type) ...) body ...)` creates an anonymous function. Parameters are always annotated; the return type is inferred from the body, whose final expression is the value. Closures capture their lexical environment and follow ordinary Rust ownership: captures borrow by default, so a closure that outlives its creation scope must be written `(fn move ((name Type) ...) body ...)` to capture by move. When rustc reports a capture lifetime escape, the diagnostic suggests the `move` form.
+`(fn ((name Type) ...) body ...)` creates an anonymous function. Parameters are always annotated; the return type is inferred from the body, whose final expression is the value. An explicit return annotation `(fn ((name Type) ...) -> Type body ...)` is available for the cases inference cannot reach: the `->` atom can never be a value identifier, so the marker is unambiguous in every program. The annotation seeds the body's expected type — `(fn ((y i64)) -> (Result i64 string) (Ok y))` solves the constructor's type parameters from the annotation instead of hitting the local-inference wall — and acts as a directional coercion boundary exactly like a defn return type: mismatches are frontend `LST3004` errors, borrowed strings coerce into owned positions, and integer literals default in the annotation's direction. The annotation composes with `move` (which still leads the form) and may itself be a closure type for currying. Closures capture their lexical environment and follow ordinary Rust ownership: captures borrow by default, so a closure that outlives its creation scope must be written `(fn move ((name Type) ...) body ...)` to capture by move. When rustc reports a capture lifetime escape, the diagnostic suggests the `move` form.
 
 Closure types are written `(fn (T ...) R)` and appear as parameter and return types:
 
