@@ -195,7 +195,7 @@ rustc dominates end-to-end latency as expected; the frontend adds single-digit-m
 - `src/inspect.rs` — resolved symbol/reference graph
 - `src/format.rs` — canonical formatter
 - `src/guide.rs` — embedded machine-readable language guide
-- `src/main.rs` — `lust` CLI and command envelopes
+- `src/main.rs`, `src/cli/` — `lust` CLI dispatch, command handlers, driver orchestration, and envelopes
 - `tests/end_to_end.rs` — end-to-end compiler/repair tests
 - `examples/` — runnable language examples
 

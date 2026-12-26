@@ -9,16 +9,16 @@
 //! text content and as structuredContent, so MCP clients and shell-driving
 //! agents share one contract.
 
-use crate::{
-    attach_backend_diagnostics, build_internal, command_json_value, compile_file, patch_execute,
-    validate_entrypoint,
-};
+use crate::cli::driver::{attach_backend_diagnostics, build_internal, compile_file};
+use crate::cli::output::command_json_value;
+use crate::cli::patch::patch_execute;
 use lust::diagnostic::Severity;
 use lust::expand::expand_program;
 use lust::format::{format_program, format_program_with_comments};
 use lust::guide::guide_json;
 use lust::inspect::{inspect_program, inspection_json};
 use lust::parser::parse_source;
+use lust::pipeline::validate_entrypoint;
 use lust::source::SourceFile;
 use serde_json::{Map, Value, json};
 use std::io::{BufRead, Write};
