@@ -155,6 +155,9 @@ pub fn inspect_program(program: &CheckedProgram) -> Inspection {
             let clause_key = qualified(root, &function.module, &function.name);
             let base_key = qualified(root, &function.module, base_name);
             overload_base_map.insert(clause_key, base_key.clone());
+            if function.overload_wrapper {
+                continue;
+            }
             let joined_params = function
                 .params
                 .iter()
@@ -173,6 +176,9 @@ pub fn inspect_program(program: &CheckedProgram) -> Inspection {
         }
     }
     for function in &program.functions {
+        if function.overload_wrapper {
+            continue;
+        }
         let (function_id, def_name, signature) =
             if let Some((base_name, _)) = &function.overload_group {
                 let base_key = qualified(root, &function.module, base_name);

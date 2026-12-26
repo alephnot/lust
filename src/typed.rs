@@ -179,6 +179,9 @@ pub struct CheckedFunction {
     /// When `Some`, this function is one arity clause `(base_name, arity)` of
     /// a multi-arity `defn`.
     pub overload_group: Option<(String, usize)>,
+    /// True for synthesized forwarding wrappers emitted for optional/default
+    /// `defn` parameters.
+    pub overload_wrapper: bool,
     pub span: Span,
 }
 

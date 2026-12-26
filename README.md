@@ -6,7 +6,7 @@
   <a href="Cargo.toml"><img alt="Version" src="https://img.shields.io/badge/version-v1.0.0-f97316?style=flat-square"></a>
   <img alt="Status" src="https://img.shields.io/badge/status-v1.0.0-38bdf8?style=flat-square">
   <img alt="Backend" src="https://img.shields.io/badge/backend-rustc%20(native)-1e293b?style=flat-square">
-  <img alt="Tests" src="https://img.shields.io/badge/tests-124%20unit%20%2B%20218%20e2e-22c55e?style=flat-square">
+  <img alt="Tests" src="https://img.shields.io/badge/tests-124%20unit%20%2B%20219%20e2e-22c55e?style=flat-square">
 </p>
 
 <p align="center">
@@ -30,7 +30,7 @@ Status: **`v1.0.0`** — frozen `schemaVersion: 1` JSON envelope, frozen MCP std
 The examples in `examples/` compile and run. Implemented language features include:
 
 - explicitly typed functions, structs, and enums, including an initial generics slice
-- sequential `let` / `let*` bindings with irrefutable destructuring (`(pair a b)` and `(Struct field (mut f) (f pat) _)` across `let`, `let*`, internal `define`, and `for`, including nesting, hygiene, and field `rename`), internal `define` value and function definitions (consecutive function `define`s group into `letrec`), `letrec` local recursive and mutually-recursive helper functions (zero-allocation Rust inner `fn` lowering with explicit capture forwarding), multi-arity `defn` clauses, proper tail-call lowering (`loop`/`continue` for self-recursion and enum state-machine dispatchers for mutual tail-recursive `defn`/`letrec` SCCs), `case` shorthand over literal `match`, mutable locals, generalized `set!` places, `if`, `while`, ownership-aware `for`, `return`, `break`, and `continue`
+- sequential `let` / `let*` bindings with irrefutable destructuring (`(pair a b)` and `(Struct field (mut f) (f pat) _)` across `let`, `let*`, internal `define`, and `for`, including nesting, hygiene, and field `rename`), internal `define` value and function definitions (consecutive function `define`s group into `letrec`), `letrec` local recursive and mutually-recursive helper functions (zero-allocation Rust inner `fn` lowering with explicit capture forwarding), multi-arity `defn` clauses, optional/default (`(name Type default)`) and rest (`(& name (vec T))`) `defn` parameters, proper tail-call lowering (`loop`/`continue` for self-recursion and enum state-machine dispatchers for mutual tail-recursive `defn`/`letrec` SCCs), `case` shorthand over literal `match`, mutable locals, generalized `set!` places, `if`, `while`, ownership-aware `for`, `return`, `break`, and `continue`
 - integer, float, boolean, string, vector, reference, and mutable-reference types
 - explicit `ref`, `mutref`, `deref`, and `clone`
 - vector construction/indexing/iteration/pushing, struct construction and field access

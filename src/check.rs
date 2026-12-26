@@ -206,10 +206,12 @@ struct FunctionSig {
     lifetimes: Vec<String>,
     type_params: Vec<CheckedTypeParam>,
     params: Vec<CheckedParam>,
+    rest_elem_type: Option<Type>,
     return_type: Type,
     body: Vec<Expr>,
     extern_path: Option<String>,
     overload_group: Option<(String, usize)>,
+    overload_wrapper: bool,
     span: Span,
 }
 
@@ -710,8 +712,11 @@ impl Checker {
                             overloads.sort_by_key(|(arity, _)| *arity);
                             self.multi_arity_fns.insert(base_key.clone(), overloads);
                             self.multi_arity_public.insert(base_key, public);
-                        } else if let Some(function) = self.parse_function_signature(expression) {
-                            let key = canonical_key(&root, &module.name, &function.name);
+                        } else if let Some((function, wrappers)) =
+                            self.parse_defn_with_defaults(expression)
+                        {
+                            let base_name = function.name.clone();
+                            let key = canonical_key(&root, &module.name, &base_name);
                             if !value_names.insert(key.clone()) {
                                 self.diagnostics.push(Diagnostic::error(
                                     "LST2006",
@@ -719,6 +724,10 @@ impl Checker {
                                     Some(function.span),
                                 ));
                             }
+                            let has_wrappers = !wrappers.is_empty();
+                            let public = function.public;
+                            let fixed_count = function.params.len()
+                                - usize::from(function.rest_elem_type.is_some());
                             if self
                                 .functions
                                 .insert(key.clone(), function.clone())
@@ -730,7 +739,21 @@ impl Checker {
                                     Some(function.span),
                                 ));
                             } else {
-                                function_order.push(key);
+                                function_order.push(key.clone());
+                            }
+                            if has_wrappers {
+                                let mut overloads = Vec::with_capacity(wrappers.len() + 1);
+                                for wrapper in wrappers {
+                                    let w_arity = wrapper.params.len();
+                                    let w_key = canonical_key(&root, &module.name, &wrapper.name);
+                                    self.functions.insert(w_key.clone(), wrapper);
+                                    function_order.push(w_key.clone());
+                                    overloads.push((w_arity, w_key));
+                                }
+                                overloads.push((fixed_count, key.clone()));
+                                overloads.sort_by_key(|(arity, _)| *arity);
+                                self.multi_arity_fns.insert(key.clone(), overloads);
+                                self.multi_arity_public.insert(key, public);
                             }
                         }
                     }
@@ -3071,6 +3094,14 @@ impl Checker {
     }
 
     fn parse_function_signature(&mut self, expression: &Expr) -> Option<FunctionSig> {
+        self.parse_defn_with_defaults(expression)
+            .map(|(sig, _)| sig)
+    }
+
+    fn parse_defn_with_defaults(
+        &mut self,
+        expression: &Expr,
+    ) -> Option<(FunctionSig, Vec<FunctionSig>)> {
         let items = expression.as_list()?;
         let public = items.get(1).and_then(Expr::as_symbol) == Some("pub");
         let base = if public { 1 } else { 0 };
@@ -3145,26 +3176,128 @@ impl Checker {
             return None;
         };
         let mut params = Vec::new();
+        let mut defaults: Vec<(usize, Expr)> = Vec::new();
+        let mut rest_elem_type: Option<Type> = None;
+        let mut saw_optional = false;
+        let mut saw_rest = false;
         let mut seen = HashSet::new();
         for param_expr in param_items {
             let Some(parts) = param_expr.as_list() else {
                 self.diagnostics.push(Diagnostic::error(
                     "LST2003",
-                    "parameter must be a (name Type) list",
+                    "parameter must be a (name Type), (name Type default), or (& name (vec T)) list",
                     Some(param_expr.span),
                 ));
                 continue;
             };
-            if parts.len() != 2 {
+            let is_rest = parts.first().is_some_and(|p| p.is_symbol("&"));
+            if is_rest {
+                if saw_rest {
+                    self.diagnostics.push(Diagnostic::error(
+                        "LST2003",
+                        "function may declare at most one rest parameter",
+                        Some(param_expr.span),
+                    ));
+                    continue;
+                }
+                if parts.len() != 3 {
+                    self.diagnostics.push(
+                        Diagnostic::error(
+                            "LST2003",
+                            "rest parameter must be (& name (vec T))",
+                            Some(param_expr.span),
+                        )
+                        .expected("(& name (vec T))"),
+                    );
+                    continue;
+                }
+                let Some(param_name) = parts[1].as_symbol().map(str::to_owned) else {
+                    self.diagnostics.push(Diagnostic::error(
+                        "LST2003",
+                        "rest parameter name must be a symbol",
+                        Some(parts[1].span),
+                    ));
+                    continue;
+                };
+                if !is_value_ident(&param_name) {
+                    self.diagnostics.push(Diagnostic::error(
+                        "LST2008",
+                        format!("invalid parameter identifier '{}'", param_name),
+                        Some(parts[1].span),
+                    ));
+                }
+                if !seen.insert(param_name.clone()) {
+                    self.diagnostics.push(Diagnostic::error(
+                        "LST2010",
+                        format!("duplicate parameter '{}'", param_name),
+                        Some(parts[1].span),
+                    ));
+                }
+                let ref_start = self.type_references.len();
+                match parse_type_with_refs(&parts[2], &mut self.type_references) {
+                    Ok(ty) => {
+                        self.canonicalize_refs(ref_start, &type_param_names);
+                        let qualified = qualify_type_params(&ty, &type_param_names);
+                        let root = self.root_module.clone();
+                        let module = self.current_module.clone();
+                        let canonical_ty = canonicalize_type(&qualified, &root, &module);
+                        match &canonical_ty {
+                            Type::Vec(elem) => rest_elem_type = Some(*elem.clone()),
+                            _ => {
+                                self.diagnostics.push(
+                                    Diagnostic::error(
+                                        "LST3004",
+                                        format!(
+                                            "rest parameter '{}' must have type (vec T), found {}",
+                                            param_name, canonical_ty
+                                        ),
+                                        Some(parts[2].span),
+                                    )
+                                    .expected("(vec T)")
+                                    .actual(canonical_ty.to_string()),
+                                );
+                            }
+                        }
+                        saw_rest = true;
+                        params.push(CheckedParam {
+                            name: param_name,
+                            var_id: 0,
+                            ty: canonical_ty,
+                            span: param_expr.span,
+                            name_span: parts[1].span,
+                            type_span: parts[2].span,
+                            static_fn: false,
+                        });
+                    }
+                    Err(diagnostic) => self.diagnostics.push(diagnostic),
+                }
+                continue;
+            }
+            if saw_rest {
+                self.diagnostics.push(Diagnostic::error(
+                    "LST2003",
+                    "rest parameter must be the last parameter",
+                    Some(param_expr.span),
+                ));
+                continue;
+            }
+            if parts.len() != 2 && parts.len() != 3 {
                 self.diagnostics.push(
                     Diagnostic::error(
                         "LST2003",
-                        "parameter must contain exactly a name and a type",
+                        "parameter must be (name Type), (name Type default), or (& name (vec T))",
                         Some(param_expr.span),
                     )
-                    .expected("(name Type)"),
+                    .expected("(name Type), (name Type default), or (& name (vec T))"),
                 );
                 continue;
+            }
+            if parts.len() == 2 && saw_optional {
+                self.diagnostics.push(Diagnostic::error(
+                    "LST2003",
+                    "required parameter cannot follow an optional parameter",
+                    Some(param_expr.span),
+                ));
             }
             let Some(param_name) = parts[0].as_symbol().map(str::to_owned) else {
                 self.diagnostics.push(Diagnostic::error(
@@ -3190,21 +3323,28 @@ impl Checker {
             }
             let ref_start = self.type_references.len();
             match parse_type_with_refs(&parts[1], &mut self.type_references) {
-                Ok(ty) => params.push(CheckedParam {
-                    name: param_name,
-                    var_id: 0,
-                    ty: {
-                        self.canonicalize_refs(ref_start, &type_param_names);
-                        let qualified = qualify_type_params(&ty, &type_param_names);
-                        let root = self.root_module.clone();
-                        let module = self.current_module.clone();
-                        canonicalize_type(&qualified, &root, &module)
-                    },
-                    span: param_expr.span,
-                    name_span: parts[0].span,
-                    type_span: parts[1].span,
-                    static_fn: false,
-                }),
+                Ok(ty) => {
+                    let param_index_in_fn = params.len();
+                    if parts.len() == 3 {
+                        saw_optional = true;
+                        defaults.push((param_index_in_fn, parts[2].clone()));
+                    }
+                    params.push(CheckedParam {
+                        name: param_name,
+                        var_id: 0,
+                        ty: {
+                            self.canonicalize_refs(ref_start, &type_param_names);
+                            let qualified = qualify_type_params(&ty, &type_param_names);
+                            let root = self.root_module.clone();
+                            let module = self.current_module.clone();
+                            canonicalize_type(&qualified, &root, &module)
+                        },
+                        span: param_expr.span,
+                        name_span: parts[0].span,
+                        type_span: parts[1].span,
+                        static_fn: false,
+                    });
+                }
                 Err(diagnostic) => self.diagnostics.push(diagnostic),
             }
         }
@@ -3247,20 +3387,68 @@ impl Checker {
                 );
             }
         }
-        Some(FunctionSig {
-            name,
-            name_span: items[1 + base].span,
-            module: self.current_module.clone(),
-            public,
-            lifetimes,
-            type_params,
-            params,
-            return_type,
-            body: items[body_index..].to_vec(),
-            extern_path: None,
-            overload_group: None,
-            span: expression.span,
-        })
+        let fixed_count = params.len() - usize::from(rest_elem_type.is_some());
+        let mut wrappers = Vec::new();
+        if !defaults.is_empty() {
+            let required_count = fixed_count.saturating_sub(defaults.len());
+            for arity in required_count..fixed_count {
+                let default_expr = defaults
+                    .iter()
+                    .find(|(idx, _)| *idx == arity)
+                    .map(|(_, expr)| expr.clone());
+                let Some(default_expr) = default_expr else {
+                    continue;
+                };
+                let wrapper_params: Vec<CheckedParam> = params[..arity].to_vec();
+                let next_name = if arity + 1 == fixed_count {
+                    name.clone()
+                } else {
+                    format!("{}_arity_{}", name, arity + 1)
+                };
+                let mut call_items = Vec::with_capacity(arity + 2);
+                call_items.push(Expr::symbol(next_name, items[1 + base].span));
+                for param in &wrapper_params {
+                    call_items.push(Expr::symbol(param.name.clone(), param.name_span));
+                }
+                call_items.push(default_expr.clone());
+                let call_expr = Expr::new(ExprKind::List(call_items), default_expr.span);
+                wrappers.push(FunctionSig {
+                    name: format!("{}_arity_{}", name, arity),
+                    name_span: items[1 + base].span,
+                    module: self.current_module.clone(),
+                    public,
+                    lifetimes: lifetimes.clone(),
+                    type_params: type_params.clone(),
+                    params: wrapper_params,
+                    rest_elem_type: None,
+                    return_type: return_type.clone(),
+                    body: vec![call_expr],
+                    extern_path: None,
+                    overload_group: Some((name.clone(), arity)),
+                    overload_wrapper: true,
+                    span: default_expr.span,
+                });
+            }
+        }
+        Some((
+            FunctionSig {
+                name,
+                name_span: items[1 + base].span,
+                module: self.current_module.clone(),
+                public,
+                lifetimes,
+                type_params,
+                params,
+                rest_elem_type,
+                return_type,
+                body: items[body_index..].to_vec(),
+                extern_path: None,
+                overload_group: None,
+                overload_wrapper: false,
+                span: expression.span,
+            },
+            wrappers,
+        ))
     }
 
     fn is_multi_arity_clause(expr: &Expr) -> bool {
@@ -3422,10 +3610,12 @@ impl Checker {
                 lifetimes: Vec::new(),
                 type_params: Vec::new(),
                 params,
+                rest_elem_type: None,
                 return_type,
                 body: clause_items[2..].to_vec(),
                 extern_path: None,
                 overload_group: Some((base_name.clone(), arity)),
+                overload_wrapper: false,
                 span: clause_expr.span,
             });
         }
@@ -3574,10 +3764,12 @@ impl Checker {
             lifetimes: Vec::new(),
             type_params: Vec::new(),
             params,
+            rest_elem_type: None,
             return_type,
             body: Vec::new(),
             extern_path: Some(rust_path.clone()),
             overload_group: None,
+            overload_wrapper: false,
             span: expression.span,
         })
     }
@@ -3885,6 +4077,7 @@ impl Checker {
                 },
                 extern_path: signature.extern_path.clone(),
                 overload_group: signature.overload_group.clone(),
+                overload_wrapper: signature.overload_wrapper,
                 span: signature.span,
             });
         }
@@ -3972,6 +4165,7 @@ impl Checker {
             body,
             extern_path: None,
             overload_group: signature.overload_group.clone(),
+            overload_wrapper: signature.overload_wrapper,
             span: signature.span,
         })
     }
@@ -11306,6 +11500,13 @@ impl Checker {
                 _ => None,
             };
             if let Some(arity) = wanted_arity
+                && self
+                    .functions
+                    .get(&canonical)
+                    .is_some_and(|sig| sig.rest_elem_type.is_some() && arity == sig.params.len())
+            {
+                canonical
+            } else if let Some(arity) = wanted_arity
                 && let Some((_, clause_key)) = overloads.iter().find(|(a, _)| *a == arity)
             {
                 clause_key.clone()
@@ -11659,24 +11860,43 @@ impl Checker {
             if let Some((_, clause_key)) = overloads.iter().find(|(arity, _)| *arity == args.len())
             {
                 clause_key.clone()
+            } else if self
+                .functions
+                .get(&canonical)
+                .is_some_and(|sig| sig.rest_elem_type.is_some())
+                && args.len() > overloads.last().map(|(a, _)| *a).unwrap_or(0)
+            {
+                canonical
             } else {
-                let arities = overloads
-                    .iter()
-                    .map(|(a, _)| a.to_string())
-                    .collect::<Vec<_>>()
-                    .join(", ");
+                let min_arity = overloads.first().map(|(a, _)| *a).unwrap_or(0);
+                let has_rest = self
+                    .functions
+                    .get(&canonical)
+                    .is_some_and(|sig| sig.rest_elem_type.is_some());
+                let expected_desc = if has_rest {
+                    format!("at least {}", min_arity)
+                } else {
+                    format!(
+                        "one of [{}]",
+                        overloads
+                            .iter()
+                            .map(|(a, _)| a.to_string())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    )
+                };
                 self.diagnostics.push(
                     Diagnostic::error(
                         "LST3003",
                         format!(
-                            "function '{}' expects one of [{}] arguments but received {}",
+                            "function '{}' expects {} arguments but received {}",
                             name,
-                            arities,
+                            expected_desc,
                             args.len()
                         ),
                         Some(expression.span),
                     )
-                    .expected(arities)
+                    .expected(expected_desc)
                     .actual(args.len().to_string()),
                 );
                 return TypedExpr::error(expression.span);
@@ -11760,7 +11980,26 @@ impl Checker {
             }
             return TypedExpr::error(expression.span);
         };
-        if args.len() != signature.params.len() {
+        let rest_elem_type = signature.rest_elem_type.clone();
+        let fixed_count = signature.params.len() - usize::from(rest_elem_type.is_some());
+        if rest_elem_type.is_some() {
+            if args.len() < fixed_count {
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        "LST3003",
+                        format!(
+                            "function '{}' expects at least {} arguments but received {}",
+                            name,
+                            fixed_count,
+                            args.len()
+                        ),
+                        Some(expression.span),
+                    )
+                    .expected(format!("at least {}", fixed_count))
+                    .actual(args.len().to_string()),
+                );
+            }
+        } else if args.len() != signature.params.len() {
             self.diagnostics.push(
                 Diagnostic::error(
                     "LST3003",
@@ -11779,7 +12018,7 @@ impl Checker {
 
         if signature.type_params.is_empty() {
             let mut typed_args = Vec::new();
-            for (index, argument) in args.iter().enumerate() {
+            for (index, argument) in args.iter().take(fixed_count).enumerate() {
                 if let Some(param) = signature.params.get(index) {
                     let mut typed = self.check_expr(argument, env, Some(&param.ty));
                     unify_or_report(
@@ -11810,6 +12049,41 @@ impl Checker {
                     typed_args.push(typed);
                 }
             }
+            if let Some(elem_ty) = &rest_elem_type {
+                let mut elements = Vec::new();
+                for argument in args.iter().skip(fixed_count) {
+                    let mut typed = self.check_expr(argument, env, Some(elem_ty));
+                    unify_or_report(
+                        &mut self.diagnostics,
+                        &typed.ty,
+                        elem_ty,
+                        argument.span,
+                        "rest argument",
+                    );
+                    force_type(&mut typed, elem_ty);
+                    default_inference(&mut typed);
+                    box_coerce(
+                        &mut typed,
+                        env,
+                        &mut self.stored_fn_params,
+                        self.in_impl_method,
+                        &mut self.diagnostics,
+                    );
+                    elements.push(typed);
+                }
+                let rest_span = args
+                    .get(fixed_count)
+                    .map(|first| first.span.join(args.last().unwrap().span))
+                    .unwrap_or(expression.span);
+                typed_args.push(TypedExpr {
+                    kind: TypedExprKind::Vector {
+                        element_type: elem_ty.clone(),
+                        elements,
+                    },
+                    ty: Type::Vec(Box::new(elem_ty.clone())),
+                    span: rest_span,
+                });
+            }
             return TypedExpr {
                 kind: TypedExprKind::Call {
                     function: canonical.clone(),
@@ -11833,8 +12107,13 @@ impl Checker {
         let mut failed_argument_indices = HashSet::new();
         for (index, typed) in typed_args.iter().enumerate() {
             let before_inference = substitutions.clone();
-            if let Some(param) = signature.params.get(index)
-                && !infer_type_arguments(&param.ty, &typed.ty, &mut substitutions)
+            let param_ty_opt = if index < fixed_count {
+                signature.params.get(index).map(|p| &p.ty)
+            } else {
+                rest_elem_type.as_ref()
+            };
+            if let Some(param_ty) = param_ty_opt
+                && !infer_type_arguments(param_ty, &typed.ty, &mut substitutions)
             {
                 substitutions = before_inference;
                 inference_failed = true;
@@ -11844,11 +12123,11 @@ impl Checker {
                         "LST3033",
                         format!(
                             "cannot use argument of type {} as generic parameter type {}",
-                            typed.ty, param.ty
+                            typed.ty, param_ty
                         ),
                         Some(args[index].span),
                     )
-                    .expected(param.ty.to_string())
+                    .expected(param_ty.to_string())
                     .actual(typed.ty.to_string())
                     .help("all occurrences of a function type parameter must infer the same type"),
                 );
@@ -11923,19 +12202,36 @@ impl Checker {
             if failed_argument_indices.contains(&index) {
                 continue;
             }
-            if let Some(param) = signature.params.get(index) {
+            let param_ty_opt = if index < fixed_count {
+                signature.params.get(index).map(|p| &p.ty)
+            } else {
+                rest_elem_type.as_ref()
+            };
+            if let Some(param_ty) = param_ty_opt {
                 let expected_type =
-                    self.normalize_assoc_type(&substitute_type(&param.ty, &substitutions));
+                    self.normalize_assoc_type(&substitute_type(param_ty, &substitutions));
                 unify_or_report(
                     &mut self.diagnostics,
                     &typed.ty,
                     &expected_type,
                     args[index].span,
-                    "function argument",
+                    if index < fixed_count {
+                        "function argument"
+                    } else {
+                        "rest argument"
+                    },
                 );
                 force_type(typed, &expected_type);
                 default_inference(typed);
-                if let TypedExprKind::Variable(var_name) = &typed.kind
+                if index >= fixed_count {
+                    box_coerce(
+                        typed,
+                        env,
+                        &mut self.stored_fn_params,
+                        self.in_impl_method,
+                        &mut self.diagnostics,
+                    );
+                } else if let TypedExprKind::Variable(var_name) = &typed.kind
                     && let Some(caller_param) =
                         env.lookup(var_name).and_then(|info| info.fn_generic_param)
                     && let Some(caller_key) = &self.current_fn_key
@@ -11949,12 +12245,34 @@ impl Checker {
                 }
             }
         }
+        let final_args = if let Some(elem_ty) = &rest_elem_type {
+            let mut fixed_args: Vec<TypedExpr> = typed_args
+                .drain(..fixed_count.min(typed_args.len()))
+                .collect();
+            let resolved_elem =
+                self.normalize_assoc_type(&substitute_type(elem_ty, &substitutions));
+            let rest_span = args
+                .get(fixed_count)
+                .map(|first| first.span.join(args.last().unwrap().span))
+                .unwrap_or(expression.span);
+            fixed_args.push(TypedExpr {
+                kind: TypedExprKind::Vector {
+                    element_type: resolved_elem.clone(),
+                    elements: typed_args,
+                },
+                ty: Type::Vec(Box::new(resolved_elem)),
+                span: rest_span,
+            });
+            fixed_args
+        } else {
+            typed_args
+        };
 
         TypedExpr {
             kind: TypedExprKind::Call {
                 function: canonical.clone(),
                 name_span,
-                args: typed_args,
+                args: final_args,
                 through_trait: None,
             },
             ty: self.normalize_assoc_type(&substitute_type(&signature.return_type, &substitutions)),

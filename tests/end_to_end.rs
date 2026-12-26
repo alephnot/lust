@@ -10208,3 +10208,195 @@ fn destructuring_bindings_and_multi_arity_defn_work_end_to_end() {
             .success()
     );
 }
+
+#[test]
+fn optional_default_and_rest_params_work_across_modules_generics_and_fn_values() {
+    let temp = tempfile::tempdir().unwrap();
+    let cfg_mod = temp.path().join("cfgmod.lust");
+    write(
+        &cfg_mod,
+        r#"(defn secret-port () i64 8080)
+(defn pub make-url ((host str "localhost") (port i64 (secret-port))) string
+  (fmt "http://{}:{}" host port))
+"#,
+    );
+    let source = temp.path().join("defaults_rest.lust");
+    write(
+        &source,
+        r#"(mod cfgmod)
+
+(defn greet ((name str) (punct str "!") (count i64 1)) string
+  (let ((mut out string (string "")))
+    (for ((_i i64) (range 0 count))
+      (set! out (fmt "{}{}{}" out name punct)))
+    out))
+
+(defn chained ((a i64 10) (b i64 (+ a 5)) (c i64 (+ b 1))) i64
+  (+ (+ a b) c))
+
+(defn sum-all ((& nums (vec i64))) i64
+  (let ((mut total i64 0))
+    (for ((n i64) nums)
+      (set! total (+ total n)))
+    total))
+
+(defn join-opt ((sep str ",") (& parts (vec str))) string
+  (join parts sep))
+
+(defn collect-all (T) ((& items (vec T))) (vec T)
+  items)
+
+(defn apply-all ((x i64) (& fns (vec (fn (i64) i64)))) i64
+  (let ((mut acc i64 x))
+    (for ((f (ref (fn (i64) i64))) (ref fns))
+      (set! acc ((deref f) acc)))
+    acc))
+
+(defn inc ((x i64)) i64 (+ x 1))
+(defn dbl ((x i64)) i64 (* x 2))
+
+(defn tco-default ((n i64) (acc i64 0)) i64
+  (if (<= n 0) acc (tco-default (- n 1) (+ acc n))))
+
+(defn main () unit
+  (assert (= (cfgmod/make-url) "http://localhost:8080"))
+  (assert (= (cfgmod/make-url "example.com") "http://example.com:8080"))
+  (assert (= (cfgmod/make-url "example.com" 443) "http://example.com:443"))
+  (assert (= (greet "hi") "hi!"))
+  (assert (= (greet "hi" "?") "hi?"))
+  (assert (= (greet "hi" "!" 3) "hi!hi!hi!"))
+  (assert (= (chained) 41))
+  (assert (= (chained 20) 71))
+  (assert (= (chained 20 30) 81))
+  (assert (= (chained 20 30 40) 90))
+  (assert (= (sum-all) 0))
+  (assert (= (sum-all 1 2 3 4) 10))
+  (assert (= (join-opt) ""))
+  (assert (= (join-opt "-") ""))
+  (assert (= (join-opt "-" "a" "b" "c") "a-b-c"))
+  (let ((xs (vec i64) (collect-all 10 20 30)))
+    (assert (= (len xs) 3))
+    (assert (= (at xs 1) 20)))
+  (let ((empty (vec i64) (collect-all)))
+    (assert (= (len empty) 0)))
+  (assert (= (apply-all 3 inc dbl inc) 9))
+  (assert (= (tco-default 400000) 80000200000))
+  (let ((g1 (fn (str) string) greet)
+        (g3 (fn (str str i64) string) greet)
+        (j2 (fn (str (vec str)) string) join-opt))
+    (assert (= (g1 "yo") "yo!"))
+    (assert (= (g3 "a" "." 2) "a.a."))
+    (assert (= (j2 ":" (vector str "x" "y")) "x:y")))
+  (println "defaults-rest-ok"))
+"#,
+    );
+    let output = run_lust(&["run", source.to_str().unwrap(), "--json"], temp.path());
+    let json = json_stdout(&output);
+    assert!(
+        output.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(json["exitCode"], 0, "stderr: {}", json["stderr"]);
+    assert_eq!(json["stdout"], "defaults-rest-ok\n");
+    assert!(
+        json["diagnostics"].as_array().unwrap().is_empty(),
+        "unexpected diagnostics: {}",
+        json["diagnostics"]
+    );
+
+    let check_code = |name: &str, src: &str, expected: &str| {
+        let p = temp.path().join(name);
+        write(&p, src);
+        let out = run_lust(&["check", p.to_str().unwrap(), "--json"], temp.path());
+        assert!(!out.status.success(), "expected failure for {}", name);
+        let j = json_stdout(&out);
+        let codes: Vec<&str> = j["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|d| d["code"].as_str())
+            .collect();
+        assert!(
+            codes.contains(&expected),
+            "expected {} for {}, got {:?}: {}",
+            expected,
+            name,
+            codes,
+            j
+        );
+    };
+    check_code(
+        "req_after_opt.lust",
+        "(defn f ((a i64 1) (b i64)) i64 (+ a b))\n(defn main () unit pass)",
+        "LST2003",
+    );
+    check_code(
+        "param_after_rest.lust",
+        "(defn f ((& a (vec i64)) (b i64)) i64 b)\n(defn main () unit pass)",
+        "LST2003",
+    );
+    check_code(
+        "rest_non_vec.lust",
+        "(defn f ((& a i64)) i64 a)\n(defn main () unit pass)",
+        "LST3004",
+    );
+    check_code(
+        "too_few_with_default.lust",
+        "(defn f ((a i64) (b i64 1)) i64 (+ a b))\n(defn main () unit (println (f)))",
+        "LST3003",
+    );
+    check_code(
+        "too_many_with_default.lust",
+        "(defn f ((a i64) (b i64 1)) i64 (+ a b))\n(defn main () unit (println (f 1 2 3)))",
+        "LST3003",
+    );
+    check_code(
+        "bad_default_type.lust",
+        "(defn f ((a i64 \"oops\")) i64 a)\n(defn main () unit pass)",
+        "LST3004",
+    );
+
+    let ren_path = temp.path().join("rename_default.lust");
+    write(
+        &ren_path,
+        "(defn add ((a i64) (b i64 10)) i64 (+ a b))\n(defn main () unit (assert (= (+ (add 1) (add 1 2)) 14)))\n",
+    );
+    let insp = json_stdout(&run_lust(
+        &["inspect", ren_path.to_str().unwrap(), "--json"],
+        temp.path(),
+    ));
+    let add_defs = insp["definitions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|d| d["kind"] == "function" && d["name"] == "add")
+        .count();
+    assert_eq!(add_defs, 1, "{}", insp);
+    let ops_path = temp.path().join("rename_default.json");
+    write(
+        &ops_path,
+        &serde_json::json!({
+            "schemaVersion": 1,
+            "operations": [{"op": "rename", "id": "function/add", "newName": "plus"}]
+        })
+        .to_string(),
+    );
+    let patch_json = json_stdout(&run_lust(
+        &[
+            "patch",
+            ren_path.to_str().unwrap(),
+            "--ops",
+            ops_path.to_str().unwrap(),
+            "--json",
+        ],
+        temp.path(),
+    ));
+    assert_eq!(patch_json["ok"], true, "{}", patch_json);
+    assert!(
+        run_lust(&["run", ren_path.to_str().unwrap()], temp.path())
+            .status
+            .success()
+    );
+}
