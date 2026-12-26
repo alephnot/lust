@@ -939,7 +939,7 @@ Ids are stable within one inspected file revision, but they are not yet content 
 
 ## Patch transactions
 
-`lust patch FILE [--ops PATCH.json|-] [--dry-run] [--require-clean] [--frontend-only] [--json]` applies a versioned JSON patch document atomically. With `--ops` omitted the document is read from stdin; `lust mcp` exposes the same engine as the `patch` tool.
+`lust patch FILE [--ops PATCH.json|-] [--dry-run] [--require-clean] [--frontend-only] [--json]` applies a versioned JSON patch document atomically. With `--ops` omitted the document is read from stdin; `lust mcp` exposes the same engine as the `patch` tool. Graph-aware `rename` covers functions (including `defextern`, multi-arity, default/rest, and `fn-value` sites), `letrec` functions, parameters, locals, match/for bindings, structs, enums, fields (including destructuring patterns), variants, trait methods, trait associated types (declaration, `impl` `(type ...)`, and `(assoc ...)` projections), and lifetime parameters (`struct/.../lifetime/...`, `enum/.../lifetime/...`, `function/.../lifetime/...`; rejects `'static`, `'_'`, and non-lifetime names with `LST8009`).
 
 `lust cache [status|prune|clear] [--dir DIR] [--max-entries N] [--json]` inspects, prunes (oldest-first), or clears `.ok`, `.bin`, and stale `.tmp.*` artifacts in `LUST_CACHE_DIR` / `target/lust/.lust-cache` without touching unrelated files.
 

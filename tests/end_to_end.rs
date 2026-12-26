@@ -10495,3 +10495,251 @@ fn cache_cli_reports_prunes_and_clears_only_cache_artifacts() {
     let env_json = json_stdout(&env_out);
     assert_eq!(env_json["cacheDir"], dir_str);
 }
+
+#[test]
+fn graph_rename_covers_assoc_projections_defextern_and_lifetimes() {
+    let temp = tempfile::tempdir().unwrap();
+
+    // 1) Associated-type projection rename across declaration, impl, Self,
+    // generic bound, disambiguated form, concrete projection, and modules.
+    let trait_mod = temp.path().join("iterlib.lust");
+    write(
+        &trait_mod,
+        r#"(deftrait pub Source
+  (type Item)
+  (next ((self (ref Self))) (assoc Self Item)))
+
+(defstruct pub Counter (value i64))
+
+(impl Source for Counter
+  (type Item i64)
+  (next ((self (ref Counter))) (assoc Self Item)
+    (field self value)))
+"#,
+    );
+    let main_assoc = temp.path().join("assoc_rename.lust");
+    write(
+        &main_assoc,
+        r#"(mod iterlib)
+
+(defn pull ((T iterlib/Source)) ((s (ref T))) (assoc T Item)
+  (let ((out (assoc T iterlib/Source Item) (next s)))
+    out))
+
+(defn main () unit
+  (let ((c iterlib/Counter (make iterlib/Counter (value 42))))
+    (let ((v (assoc iterlib/Counter Item) (pull (ref c))))
+      (assert (= v 42)))))
+"#,
+    );
+    let ops_assoc = temp.path().join("rename_assoc.json");
+    write(
+        &ops_assoc,
+        &serde_json::json!({
+            "schemaVersion": 1,
+            "operations": [{"op": "rename", "id": "trait/iterlib/Source/type/Item", "newName": "Elem"}]
+        })
+        .to_string(),
+    );
+    let assoc_patch = json_stdout(&run_lust(
+        &[
+            "patch",
+            main_assoc.to_str().unwrap(),
+            "--ops",
+            ops_assoc.to_str().unwrap(),
+            "--json",
+        ],
+        temp.path(),
+    ));
+    assert_eq!(assoc_patch["ok"], true, "{assoc_patch}");
+    let updated_trait = std::fs::read_to_string(&trait_mod).unwrap();
+    let updated_main = std::fs::read_to_string(&main_assoc).unwrap();
+    assert!(updated_trait.contains("(type Elem)"), "{updated_trait}");
+    assert!(updated_trait.contains("(type Elem i64)"), "{updated_trait}");
+    assert!(
+        updated_trait.contains("(assoc Self Elem)"),
+        "{updated_trait}"
+    );
+    assert!(updated_main.contains("(assoc T Elem)"), "{updated_main}");
+    assert!(
+        updated_main.contains("(assoc T iterlib/Source Elem)"),
+        "{updated_main}"
+    );
+    assert!(
+        updated_main.contains("(assoc iterlib/Counter Elem)"),
+        "{updated_main}"
+    );
+    assert!(
+        run_lust(&["run", main_assoc.to_str().unwrap()], temp.path())
+            .status
+            .success()
+    );
+
+    // 2) Lifetime parameter rename on struct, enum, and defn (+ invalid names).
+    let lt_file = temp.path().join("lt_rename.lust");
+    write(
+        &lt_file,
+        r#"(defstruct (View 'a)
+  (text (str 'a)))
+
+(defenum (Tok 'a)
+  (Word (str 'a))
+  (Eof))
+
+(defn pick ('a) ((a (str 'a)) (b (str 'a)) (flag bool)) (str 'a)
+  (let ((chosen (str 'a) (if flag a b)))
+    chosen))
+
+(defn main () unit
+  (let ((v (View 'static) (make (View 'static) (text "hi")))
+        (t (Tok 'static) (Word "yo")))
+    (let ((picked str (pick (field v text) "no" true)))
+      (assert (= picked "hi")))
+    (match t
+      ((Word w) (let ((ws str w)) (assert (= ws "yo"))))
+      ((Eof) (assert false)))))
+"#,
+    );
+    let bad_lt_ops = temp.path().join("bad_lt.json");
+    for bad_name in ["'static", "'_", "input"] {
+        write(
+            &bad_lt_ops,
+            &serde_json::json!({
+                "schemaVersion": 1,
+                "operations": [{"op": "rename", "id": "struct/View/lifetime/a", "newName": bad_name}]
+            })
+            .to_string(),
+        );
+        let bad_res = run_lust(
+            &[
+                "patch",
+                lt_file.to_str().unwrap(),
+                "--ops",
+                bad_lt_ops.to_str().unwrap(),
+                "--json",
+            ],
+            temp.path(),
+        );
+        assert!(!bad_res.status.success(), "expected failure for {bad_name}");
+        let j = json_stdout(&bad_res);
+        assert_eq!(j["diagnostics"][0]["code"], "LST8009", "{j}");
+    }
+    let lt_ops = temp.path().join("rename_lt.json");
+    write(
+        &lt_ops,
+        &serde_json::json!({
+            "schemaVersion": 1,
+            "operations": [
+                {"op": "rename", "id": "struct/View/lifetime/a", "newName": "'src"},
+                {"op": "rename", "id": "enum/Tok/lifetime/a", "newName": "'tok"},
+                {"op": "rename", "id": "function/pick/lifetime/a", "newName": "'input"}
+            ]
+        })
+        .to_string(),
+    );
+    let lt_patch = json_stdout(&run_lust(
+        &[
+            "patch",
+            lt_file.to_str().unwrap(),
+            "--ops",
+            lt_ops.to_str().unwrap(),
+            "--json",
+        ],
+        temp.path(),
+    ));
+    assert_eq!(lt_patch["ok"], true, "{lt_patch}");
+    let updated_lt = std::fs::read_to_string(&lt_file).unwrap();
+    assert!(
+        updated_lt.contains("(defstruct (View 'src)"),
+        "{updated_lt}"
+    );
+    assert!(updated_lt.contains("(text (str 'src))"), "{updated_lt}");
+    assert!(updated_lt.contains("(defenum (Tok 'tok)"), "{updated_lt}");
+    assert!(updated_lt.contains("(Word (str 'tok))"), "{updated_lt}");
+    assert!(updated_lt.contains("(defn pick ('input)"), "{updated_lt}");
+    assert!(updated_lt.contains("(chosen (str 'input)"), "{updated_lt}");
+    assert!(
+        run_lust(&["run", lt_file.to_str().unwrap()], temp.path())
+            .status
+            .success()
+    );
+
+    // 3) defextern pub cross-module rename preserves the Rust crate path literal
+    // and supports replace-definition.
+    let ext_dir = temp.path().join("ext_proj");
+    std::fs::create_dir_all(ext_dir.join("src")).unwrap();
+    let rs_src = ext_dir.join("extmath.rs");
+    write(
+        &rs_src,
+        "pub fn add_pair(a: i64, b: i64) -> i64 { a + b }\n",
+    );
+    let rlib = ext_dir.join("libextmath.rlib");
+    let rustc_out = Command::new("rustc")
+        .args([
+            "--crate-type",
+            "lib",
+            "--crate-name",
+            "extmath",
+            "--edition",
+            "2021",
+            "-o",
+            rlib.to_str().unwrap(),
+            rs_src.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        rustc_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&rustc_out.stderr)
+    );
+    write(
+        &ext_dir.join("lust.toml"),
+        "[package]\nname = \"ext_proj\"\nentry = \"src/main.lust\"\n\n[extern]\nextmath = \"libextmath.rlib\"\n",
+    );
+    let ffi_mod = ext_dir.join("src/ffi.lust");
+    write(
+        &ffi_mod,
+        "(defextern pub rust-add \"extmath::add_pair\" ((a i64) (b i64)) i64)\n",
+    );
+    let ext_main = ext_dir.join("src/main.lust");
+    write(
+        &ext_main,
+        "(mod ffi)\n(defn main () unit\n  (let ((f (fn (i64 i64) i64) ffi/rust-add))\n    (assert (= (+ (ffi/rust-add 2 3) (f 4 5)) 14))))\n",
+    );
+    let ext_ops = ext_dir.join("rename_ext.json");
+    write(
+        &ext_ops,
+        &serde_json::json!({
+            "schemaVersion": 1,
+            "operations": [{"op": "rename", "id": "function/ffi/rust-add", "newName": "rust-sum"}]
+        })
+        .to_string(),
+    );
+    let ext_patch = json_stdout(&run_lust(
+        &[
+            "patch",
+            ext_main.to_str().unwrap(),
+            "--ops",
+            ext_ops.to_str().unwrap(),
+            "--json",
+        ],
+        &ext_dir,
+    ));
+    assert_eq!(ext_patch["ok"], true, "{ext_patch}");
+    let updated_ffi = std::fs::read_to_string(&ffi_mod).unwrap();
+    assert!(
+        updated_ffi.contains("(defextern pub rust-sum \"extmath::add_pair\""),
+        "{updated_ffi}"
+    );
+    let updated_ext_main = std::fs::read_to_string(&ext_main).unwrap();
+    assert!(
+        updated_ext_main.contains("ffi/rust-sum"),
+        "{updated_ext_main}"
+    );
+    assert!(
+        run_lust(&["run", ext_main.to_str().unwrap()], &ext_dir)
+            .status
+            .success()
+    );
+}

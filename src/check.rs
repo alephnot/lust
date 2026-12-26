@@ -353,6 +353,8 @@ struct Checker {
     loop_depth: usize,
     type_references: Vec<TypeNameRef>,
     member_references: Vec<MemberReference>,
+    lifetime_defs: Vec<crate::typed::LifetimeDef>,
+    lifetime_references: Vec<crate::typed::LifetimeRef>,
     root_module: String,
     current_module: String,
     current_imports: Vec<String>,
@@ -392,6 +394,8 @@ impl Checker {
             loop_depth: 0,
             type_references: Vec::new(),
             member_references: Vec::new(),
+            lifetime_defs: Vec::new(),
+            lifetime_references: Vec::new(),
             root_module: String::new(),
             current_module: String::new(),
             current_imports: Vec::new(),
@@ -606,6 +610,14 @@ impl Checker {
                     Some("defstruct") => {
                         if let Some(struct_def) = self.parse_struct(expression) {
                             let key = canonical_key(&root, &module.name, &struct_def.name);
+                            if !struct_def.lifetimes.is_empty() {
+                                self.record_item_lifetimes(
+                                    expression,
+                                    &format!("struct/{}", key),
+                                    &module.name,
+                                    &struct_def.lifetimes,
+                                );
+                            }
                             if !value_names.insert(key.clone()) {
                                 self.diagnostics.push(Diagnostic::error(
                                     "LST2006",
@@ -645,6 +657,14 @@ impl Checker {
                                 continue;
                             }
                             let key = canonical_key(&root, &module.name, &enum_def.name);
+                            if !enum_def.lifetimes.is_empty() {
+                                self.record_item_lifetimes(
+                                    expression,
+                                    &format!("enum/{}", key),
+                                    &module.name,
+                                    &enum_def.lifetimes,
+                                );
+                            }
                             if !value_names.insert(key.clone()) {
                                 self.diagnostics.push(Diagnostic::error(
                                     "LST2006",
@@ -717,6 +737,14 @@ impl Checker {
                         {
                             let base_name = function.name.clone();
                             let key = canonical_key(&root, &module.name, &base_name);
+                            if !function.lifetimes.is_empty() {
+                                self.record_item_lifetimes(
+                                    expression,
+                                    &format!("function/{}", key),
+                                    &module.name,
+                                    &function.lifetimes,
+                                );
+                            }
                             if !value_names.insert(key.clone()) {
                                 self.diagnostics.push(Diagnostic::error(
                                     "LST2006",
@@ -922,6 +950,8 @@ impl Checker {
                     .collect(),
                 type_references: std::mem::take(&mut self.type_references),
                 member_references: std::mem::take(&mut self.member_references),
+                lifetime_defs: std::mem::take(&mut self.lifetime_defs),
+                lifetime_references: std::mem::take(&mut self.lifetime_references),
                 structs: checked_structs,
                 enums: checked_enums,
                 functions: checked_functions,
@@ -951,11 +981,99 @@ impl Checker {
     /// Canonicalize freshly recorded type-reference names in place. Names
     /// matching in-scope type parameters are left alone: they are not
     /// references to user-defined types.
+    fn record_item_lifetimes(
+        &mut self,
+        expression: &Expr,
+        owner_id: &str,
+        module: &str,
+        declared: &[String],
+    ) {
+        let Some(items) = expression.as_list() else {
+            return;
+        };
+        let is_defn = items.first().is_some_and(|e| e.is_symbol("defn"));
+        let header_idx = usize::from(is_defn)
+            + 1
+            + usize::from(items.get(1).is_some_and(|e| e.is_symbol("pub")));
+        let Some(header_items) = items.get(header_idx).and_then(Expr::as_list) else {
+            return;
+        };
+        let mut decl_spans: HashMap<String, Span> = HashMap::new();
+        for item in header_items {
+            if let Some(sym) = item.as_symbol()
+                && declared.iter().any(|d| d == sym)
+                && !decl_spans.contains_key(sym)
+            {
+                decl_spans.insert(sym.to_owned(), item.span);
+                self.lifetime_defs.push(crate::typed::LifetimeDef {
+                    name: sym.to_owned(),
+                    owner_id: owner_id.to_owned(),
+                    decl_span: item.span,
+                    module: module.to_owned(),
+                });
+            }
+        }
+        fn walk_lt(
+            expr: &Expr,
+            owner_id: &str,
+            module: &str,
+            decl_spans: &HashMap<String, Span>,
+            out: &mut Vec<crate::typed::LifetimeRef>,
+        ) {
+            match &expr.kind {
+                ExprKind::Symbol(sym) => {
+                    if let Some(&decl_span) = decl_spans.get(sym)
+                        && expr.span != decl_span
+                    {
+                        out.push(crate::typed::LifetimeRef {
+                            name: sym.clone(),
+                            owner_id: owner_id.to_owned(),
+                            span: expr.span,
+                            module: module.to_owned(),
+                        });
+                    }
+                }
+                ExprKind::List(items) => {
+                    for item in items {
+                        walk_lt(item, owner_id, module, decl_spans, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for item in &items[1..] {
+            walk_lt(
+                item,
+                owner_id,
+                module,
+                &decl_spans,
+                &mut self.lifetime_references,
+            );
+        }
+    }
+
     fn canonicalize_refs(&mut self, start: usize, type_params: &[String]) {
         let root = self.root_module.clone();
         let module = self.current_module.clone();
         for reference in &mut self.type_references[start..] {
             reference.module = module.clone();
+            if let Some(proj) = &mut reference.assoc_proj {
+                if let Some(trait_name) = &mut proj.trait_name
+                    && module != root
+                    && !trait_name.contains('/')
+                {
+                    *trait_name = format!("{}/{}", module, trait_name);
+                }
+                if let Some(base_name) = &mut proj.base_name
+                    && base_name != "Self"
+                    && module != root
+                    && !base_name.contains('/')
+                    && !type_params.contains(base_name)
+                {
+                    *base_name = format!("{}/{}", module, base_name);
+                }
+                continue;
+            }
             if module == root
                 || reference.name.contains('/')
                 || type_params.contains(&reference.name)

@@ -74,7 +74,7 @@ Post-1.0 priorities keep Lust's core invariants intact: Rust owns safety and cod
 
 - [ ] LSP server built directly on the frozen `inspect`, `check`, `fmt`, and `patch` engine
 - [ ] Built-in `lust test` runner with property-based helpers and doc-test extraction
-- [ ] Graph-aware `rename` for `(assoc T Item)` projections, `defextern` symbols, and lifetime parameters
+- [x] Graph-aware `rename` for `(assoc T Item)` / `(assoc T Trait Item)` projections, `defextern` symbols, and lifetime parameters (`defstruct`/`defenum`/`defn`)
 - [ ] Debug info / source-map integration mapping DWARF/PDB frames back to `.lust` lines and macro stacks
 - [x] Formatter upgrade preserving special-form layout even with comments between header items
 - [x] `lust cache` management CLI (`status`, `prune`, `clear`, `--dir` and `LUST_CACHE_DIR`, JSON output)

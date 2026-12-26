@@ -4,6 +4,12 @@ use crate::source::Span;
 use std::collections::HashMap;
 use std::fmt;
 
+#[derive(Clone, Debug)]
+pub struct AssocProjHint {
+    pub base_name: Option<String>,
+    pub trait_name: Option<String>,
+}
+
 /// A user-type name occurrence inside surface type syntax, with the exact
 /// span of the name token. Collected during parsing so the inspect graph and
 /// graph-aware rename can rewrite type annotations precisely.
@@ -13,6 +19,9 @@ pub struct TypeNameRef {
     pub span: Span,
     /// Simple name of the module whose source contains this occurrence.
     pub module: String,
+    /// When `Some`, this occurrence is the associated-type projection member
+    /// name inside `(assoc base Item)` or `(assoc base Trait Item)`.
+    pub assoc_proj: Option<AssocProjHint>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -945,6 +954,7 @@ pub fn parse_type_with_refs(expr: &Expr, refs: &mut Vec<TypeNameRef>) -> Result<
                     name: name.clone(),
                     span: expr.span,
                     module: String::new(),
+                    assoc_proj: None,
                 });
                 Ok(Type::Struct(name.clone()))
             }
@@ -1036,6 +1046,11 @@ pub fn parse_type_with_refs(expr: &Expr, refs: &mut Vec<TypeNameRef>) -> Result<
                 return Ok(Type::HashMap(Box::new(key), Box::new(value)));
             }
             if head == "assoc" {
+                let base_name_hint = |ty: &Type| match ty {
+                    Type::Param(p) => Some(p.clone()),
+                    Type::Struct(s) | Type::Generic { name: s, .. } => Some(s.clone()),
+                    _ => None,
+                };
                 if items.len() == 3 {
                     let base = parse_type_with_refs(&items[1], refs)?;
                     let Some(assoc_name) = items[2].as_symbol() else {
@@ -1044,6 +1059,15 @@ pub fn parse_type_with_refs(expr: &Expr, refs: &mut Vec<TypeNameRef>) -> Result<
                     if !is_type_name(assoc_name) {
                         return Err(invalid_type(expr));
                     }
+                    refs.push(TypeNameRef {
+                        name: assoc_name.to_owned(),
+                        span: items[2].span,
+                        module: String::new(),
+                        assoc_proj: Some(AssocProjHint {
+                            base_name: base_name_hint(&base),
+                            trait_name: None,
+                        }),
+                    });
                     return Ok(Type::Assoc {
                         base: Box::new(base),
                         trait_key: None,
@@ -1061,6 +1085,15 @@ pub fn parse_type_with_refs(expr: &Expr, refs: &mut Vec<TypeNameRef>) -> Result<
                     if !is_type_reference_name(trait_name) || !is_type_name(assoc_name) {
                         return Err(invalid_type(expr));
                     }
+                    refs.push(TypeNameRef {
+                        name: assoc_name.to_owned(),
+                        span: items[3].span,
+                        module: String::new(),
+                        assoc_proj: Some(AssocProjHint {
+                            base_name: base_name_hint(&base),
+                            trait_name: Some(trait_name.to_owned()),
+                        }),
+                    });
                     return Ok(Type::Assoc {
                         base: Box::new(base),
                         trait_key: Some(trait_name.to_owned()),
@@ -1074,6 +1107,7 @@ pub fn parse_type_with_refs(expr: &Expr, refs: &mut Vec<TypeNameRef>) -> Result<
                     name: head.to_owned(),
                     span: items[0].span,
                     module: String::new(),
+                    assoc_proj: None,
                 });
                 let mut lifetimes = Vec::new();
                 let mut index = 1;

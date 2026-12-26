@@ -22,6 +22,26 @@ pub struct CheckedProgram {
     pub type_references: Vec<TypeNameRef>,
     /// Every type-directed field/variant name occurrence in expressions.
     pub member_references: Vec<MemberReference>,
+    /// Declared lifetime parameters on structs, enums, and functions.
+    pub lifetime_defs: Vec<LifetimeDef>,
+    /// Every occurrence of a declared lifetime parameter within its owner.
+    pub lifetime_references: Vec<LifetimeRef>,
+}
+
+#[derive(Clone, Debug)]
+pub struct LifetimeDef {
+    pub name: String,
+    pub owner_id: String,
+    pub decl_span: Span,
+    pub module: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct LifetimeRef {
+    pub name: String,
+    pub owner_id: String,
+    pub span: Span,
+    pub module: String,
 }
 
 /// A type-directed reference to a struct field or enum variant in expression

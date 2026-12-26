@@ -405,15 +405,17 @@ pub fn inspect_program(program: &CheckedProgram) -> Inspection {
     // exact token spans; classification against the struct/enum registries
     // happens here, and owners are derived by span containment because type
     // syntax also appears inside type definitions themselves.
-    let top_level: Vec<(String, Span)> = program
+    let top_level: Vec<(String, String, Span)> = program
         .structs
         .iter()
+        .filter(|struct_def| !is_prelude_type(&struct_def.name))
         .map(|struct_def| {
             (
                 format!(
                     "struct/{}",
                     qualified(root, &struct_def.module, &struct_def.name)
                 ),
+                struct_def.module.clone(),
                 struct_def.span,
             )
         })
@@ -425,6 +427,7 @@ pub fn inspect_program(program: &CheckedProgram) -> Inspection {
                 .map(|enum_def| {
                     (
                         format!("enum/{}", qualified(root, &enum_def.module, &enum_def.name)),
+                        enum_def.module.clone(),
                         enum_def.span,
                     )
                 }),
@@ -435,17 +438,37 @@ pub fn inspect_program(program: &CheckedProgram) -> Inspection {
                     "function/{}",
                     qualified(root, &function.module, &function.name)
                 ),
+                function.module.clone(),
                 function.span,
             )
         }))
+        .chain(program.traits.iter().map(|trait_def| {
+            (
+                format!(
+                    "trait/{}",
+                    qualified(root, &trait_def.module, &trait_def.name)
+                ),
+                trait_def.module.clone(),
+                trait_def.span,
+            )
+        }))
+        .chain(program.impls.iter().map(|impl_def| {
+            (
+                format!("impl/{}/for/{}", impl_def.trait_name, impl_def.type_name),
+                impl_def.module.clone(),
+                impl_def.span,
+            )
+        }))
         .collect();
-    let owner_of = |span: Span| {
+    let owner_of = |module: &str, span: Span| {
         top_level
             .iter()
-            .find(|(_, definition_span)| {
-                definition_span.start <= span.start && span.end <= definition_span.end
+            .find(|(_, def_module, definition_span)| {
+                def_module == module
+                    && definition_span.start <= span.start
+                    && span.end <= definition_span.end
             })
-            .map(|(id, _)| id.clone())
+            .map(|(id, _, _)| id.clone())
             .unwrap_or_else(|| "<toplevel>".to_owned())
     };
     let struct_names: std::collections::HashSet<String> = program
@@ -459,7 +482,136 @@ pub fn inspect_program(program: &CheckedProgram) -> Inspection {
         .filter(|enum_def| !is_prelude_type(&enum_def.name))
         .map(|enum_def| qualified(root, &enum_def.module, &enum_def.name))
         .collect();
+    let trait_assoc_names: HashMap<String, Vec<String>> = program
+        .traits
+        .iter()
+        .map(|t| {
+            (
+                qualified(root, &t.module, &t.name),
+                t.assoc_types.iter().map(|a| a.name.clone()).collect(),
+            )
+        })
+        .collect();
+    let resolve_assoc_proj_trait = |assoc_name: &str,
+                                    proj: &crate::types::AssocProjHint,
+                                    owner: &str,
+                                    module: &str,
+                                    span: Span|
+     -> Option<String> {
+        if let Some(trait_name) = &proj.trait_name {
+            if trait_assoc_names
+                .get(trait_name)
+                .is_some_and(|names| names.iter().any(|n| n == assoc_name))
+            {
+                return Some(trait_name.clone());
+            }
+            let simple = trait_name.rsplit('/').next().unwrap_or(trait_name);
+            let matches: Vec<&String> = trait_assoc_names
+                .iter()
+                .filter(|(tk, names)| {
+                    tk.rsplit('/').next() == Some(simple) && names.iter().any(|n| n == assoc_name)
+                })
+                .map(|(tk, _)| tk)
+                .collect();
+            if matches.len() == 1 {
+                return Some(matches[0].clone());
+            }
+            return None;
+        }
+        if proj.base_name.as_deref() == Some("Self") {
+            if let Some(trait_def) = program.traits.iter().find(|t| {
+                t.module == module
+                    && t.span.start <= span.start
+                    && span.end <= t.span.end
+                    && t.assoc_types.iter().any(|a| a.name == assoc_name)
+            }) {
+                return Some(qualified(root, &trait_def.module, &trait_def.name));
+            }
+            if let Some(impl_def) = program.impls.iter().find(|i| {
+                i.module == module && i.span.start <= span.start && span.end <= i.span.end
+            }) && trait_assoc_names
+                .get(&impl_def.trait_name)
+                .is_some_and(|names| names.iter().any(|n| n == assoc_name))
+            {
+                return Some(impl_def.trait_name.clone());
+            }
+            return None;
+        }
+        if let Some(base_name) = &proj.base_name {
+            let simple_base = base_name.rsplit('/').next().unwrap_or(base_name);
+            if let Some(fn_key) = owner.strip_prefix("function/")
+                && let Some(function) = program
+                    .functions
+                    .iter()
+                    .find(|f| qualified(root, &f.module, &f.name) == fn_key)
+                && let Some(tp) = function
+                    .type_params
+                    .iter()
+                    .find(|tp| tp.name == simple_base || tp.name == *base_name)
+            {
+                let cands: Vec<String> = tp
+                    .bounds
+                    .iter()
+                    .filter_map(|bound| {
+                        if trait_assoc_names
+                            .get(&bound.name)
+                            .is_some_and(|names| names.iter().any(|n| n == assoc_name))
+                        {
+                            return Some(bound.name.clone());
+                        }
+                        let b_simple = bound.name.rsplit('/').next().unwrap_or(&bound.name);
+                        trait_assoc_names
+                            .iter()
+                            .find(|(tk, names)| {
+                                tk.rsplit('/').next() == Some(b_simple)
+                                    && names.iter().any(|n| n == assoc_name)
+                            })
+                            .map(|(tk, _)| tk.clone())
+                    })
+                    .collect();
+                if cands.len() == 1 {
+                    return Some(cands[0].clone());
+                }
+            }
+            let cands: Vec<String> = program
+                .impls
+                .iter()
+                .filter(|i| {
+                    (i.type_name == *base_name
+                        || i.type_name.rsplit('/').next() == Some(simple_base))
+                        && i.assoc_types.iter().any(|a| a.name == assoc_name)
+                })
+                .map(|i| i.trait_name.clone())
+                .collect();
+            if cands.len() == 1 {
+                return Some(cands[0].clone());
+            }
+        }
+        None
+    };
     for reference in &program.type_references {
+        let owner = owner_of(&reference.module, reference.span);
+        if let Some(proj) = &reference.assoc_proj {
+            let Some(trait_key) = resolve_assoc_proj_trait(
+                &reference.name,
+                proj,
+                &owner,
+                &reference.module,
+                reference.span,
+            ) else {
+                continue;
+            };
+            inspection.references.push(ReferenceInfo {
+                kind: "assoc-type-projection",
+                name: reference.name.clone(),
+                target: Some(format!("trait/{}/type/{}", trait_key, reference.name)),
+                owner,
+                ty: reference.name.clone(),
+                span: reference.span,
+                file: file_of(&reference.module),
+            });
+            continue;
+        }
         let target = if struct_names.contains(&reference.name) {
             format!("struct/{}", reference.name)
         } else if enum_names.contains(&reference.name) {
@@ -473,10 +625,43 @@ pub fn inspect_program(program: &CheckedProgram) -> Inspection {
             kind: "type",
             name: reference.name.clone(),
             target: Some(target),
-            owner: owner_of(reference.span),
+            owner,
             ty: reference.name.clone(),
             span: reference.span,
             file: file_of(&reference.module),
+        });
+    }
+    for lt_def in &program.lifetime_defs {
+        let id = format!(
+            "{}/lifetime/{}",
+            lt_def.owner_id,
+            lt_def.name.trim_start_matches('\'')
+        );
+        inspection.definitions.push(DefinitionInfo {
+            id,
+            kind: "lifetime",
+            name: lt_def.name.clone(),
+            owner: Some(lt_def.owner_id.clone()),
+            signature: None,
+            span: lt_def.decl_span,
+            name_span: Some(lt_def.decl_span),
+            file: file_of(&lt_def.module),
+        });
+    }
+    for lt_ref in &program.lifetime_references {
+        let target = format!(
+            "{}/lifetime/{}",
+            lt_ref.owner_id,
+            lt_ref.name.trim_start_matches('\'')
+        );
+        inspection.references.push(ReferenceInfo {
+            kind: "lifetime",
+            name: lt_ref.name.clone(),
+            target: Some(target),
+            owner: lt_ref.owner_id.clone(),
+            ty: lt_ref.name.clone(),
+            span: lt_ref.span,
+            file: file_of(&lt_ref.module),
         });
     }
     for reference in &program.member_references {
@@ -497,7 +682,7 @@ pub fn inspect_program(program: &CheckedProgram) -> Inspection {
             kind,
             name: reference.name.clone(),
             target: Some(target),
-            owner: owner_of(reference.span),
+            owner: owner_of(&reference.module, reference.span),
             ty: reference.owner_type.clone(),
             span: reference.span,
             file: file_of(&reference.module),

@@ -266,7 +266,7 @@ pub fn guide_json() -> Value {
         "roadmap": [
             "v2.0 compiler: separate/incremental compilation database, ownership inference hints, effect/capability annotations, generic traits/supertraits/trait objects, bidirectional inference, package registry + lockfile, structured concurrency",
             "v2.0 Scheme nice-to-haves: opt-in numeric tower (BigInt/Rational/Complex), procedural/pattern macros, persistent collections, value-level quasiquote, generators, dynamic-wind guards, lust repl (shipped: letrec, proper tail-call lowering, let*, case, internal define, first-class defn values, destructuring, multi-arity defn, optional/default/rest params)",
-            "v2.0 tooling: LSP server, lust test runner, assoc-type projection rename, DWARF/PDB source mapping (shipped: header-comment special-form formatting, lust cache CLI)"
+            "v2.0 tooling: LSP server, lust test runner, DWARF/PDB source mapping (shipped: header-comment special-form formatting, lust cache CLI, assoc-type projection / defextern / lifetime rename)"
         ]
     })
 }

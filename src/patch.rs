@@ -451,7 +451,7 @@ fn scan_top_level_definitions(source: &SourceFile) -> (Vec<TopLevelDefinition>, 
             continue;
         };
         let kind = match head {
-            "defn" => Some("function"),
+            "defn" | "defextern" => Some("function"),
             "defstruct" => Some("struct"),
             "defenum" => Some("enum"),
             "defmacro" => Some("macro"),
@@ -460,7 +460,12 @@ fn scan_top_level_definitions(source: &SourceFile) -> (Vec<TopLevelDefinition>, 
         let Some(kind) = kind else {
             continue;
         };
-        let Some(name_expr) = items.get(1) else {
+        let name_idx = if items.get(1).is_some_and(|e| e.is_symbol("pub")) {
+            2
+        } else {
+            1
+        };
+        let Some(name_expr) = items.get(name_idx) else {
             continue;
         };
         // Generic type definitions use (Name T ...) in the name position; the
@@ -905,6 +910,7 @@ fn resolve_rename(
             | "enum-variant"
             | "trait-method"
             | "trait-assoc-type"
+            | "lifetime"
     );
     if !renameable {
         diagnostics.push(
@@ -916,7 +922,7 @@ fn resolve_rename(
                     definition.kind
                 ),
             )
-            .help("rename supports functions, letrec functions, parameters, locals, match/for bindings, structs, enums, fields, enum variants, trait methods, and trait associated types"),
+            .help("rename supports functions, letrec functions, parameters, locals, match/for bindings, structs, enums, fields, enum variants, trait methods, trait associated types, and lifetimes"),
         );
         return;
     }
@@ -924,6 +930,7 @@ fn resolve_rename(
         "struct" | "enum" | "enum-variant" | "trait-assoc-type" => {
             crate::types::is_type_name(new_name)
         }
+        "lifetime" => crate::types::is_decl_lifetime_name(new_name),
         _ => is_value_ident(new_name),
     };
     if !valid_name {
@@ -931,6 +938,10 @@ fn resolve_rename(
             "struct" | "enum" | "enum-variant" | "trait-assoc-type" => (
                 "type identifier",
                 "use ASCII UpperCamelCase names such as ParseTree or TokenKind",
+            ),
+            "lifetime" => (
+                "lifetime identifier",
+                "use a lifetime name such as 'src or 'input ('static and '_ cannot be declared)",
             ),
             _ => (
                 "value identifier",
