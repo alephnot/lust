@@ -433,6 +433,25 @@ fn scan_program_tower_usage(program: &CheckedProgram) -> (bool, bool, bool, bool
                     scan_expr(a, big, rat, cx, sx, plist, pmap);
                 }
             }
+            TypedExprKind::Binary { left, right, .. } => {
+                scan_expr(left, big, rat, cx, sx, plist, pmap);
+                scan_expr(right, big, rat, cx, sx, plist, pmap);
+            }
+            TypedExprKind::Assert(inner)
+            | TypedExprKind::Print { expr: inner, .. }
+            | TypedExprKind::Return(Some(inner))
+            | TypedExprKind::Try { operand: inner, .. }
+            | TypedExprKind::Yield(inner)
+            | TypedExprKind::GenNext(inner)
+            | TypedExprKind::Deref(inner)
+            | TypedExprKind::Clone(inner) => {
+                scan_expr(inner, big, rat, cx, sx, plist, pmap);
+            }
+            TypedExprKind::Format { args, .. } => {
+                for a in args {
+                    scan_expr(a, big, rat, cx, sx, plist, pmap);
+                }
+            }
             TypedExprKind::Vector {
                 element_type,
                 elements,

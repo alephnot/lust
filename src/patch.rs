@@ -454,7 +454,7 @@ fn scan_top_level_definitions(source: &SourceFile) -> (Vec<TopLevelDefinition>, 
             "defn" | "defextern" => Some("function"),
             "defstruct" => Some("struct"),
             "defenum" => Some("enum"),
-            "defmacro" | "defsyntax" => Some("macro"),
+            "defmacro" | "defsyntax" | "defproc" => Some("macro"),
             _ => None,
         };
         let Some(kind) = kind else {

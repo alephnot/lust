@@ -135,6 +135,7 @@ impl ReplSession {
                 | "impl"
                 | "defmacro"
                 | "defsyntax"
+                | "defproc"
                 | "defgen"
                 | "mod"
                 | "deftest"

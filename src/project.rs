@@ -127,7 +127,10 @@ fn expand_project(project: &mut Project) {
     for module in &project.modules {
         let mut macros = HashMap::new();
         for expression in &module.expressions {
-            if !matches!(expression.head_symbol(), Some("defmacro" | "defsyntax")) {
+            if !matches!(
+                expression.head_symbol(),
+                Some("defmacro" | "defsyntax" | "defproc")
+            ) {
                 continue;
             }
             if let Some((name, def)) = crate::expand::parse_macro_definition(expression) {

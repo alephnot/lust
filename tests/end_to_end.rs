@@ -12536,3 +12536,99 @@ fn conditions_and_restarts_layer_cleanly_over_result() {
         "LST4006",
     );
 }
+
+#[test]
+fn defproc_procedural_compile_time_macros() {
+    let temp = tempfile::tempdir().unwrap();
+    let mod_path = temp.path().join("procmod.lust");
+    write(
+        &mod_path,
+        r#";; Synthesize a fresh top-level constant getter `get-<name>` at compile time!
+(defproc pub defgetter (name val)
+  (let ((fn-name (sym (concat "get-" (str-of name)))))
+    (quasiquote (defn (unquote fn-name) () i64 (unquote val)))))
+"#,
+    );
+    let main_path = temp.path().join("main.lust");
+    write(
+        &main_path,
+        r#"(mod procmod)
+
+(procmod/defgetter answer 42)
+
+;; Compile-time arithmetic, gensym hygiene, list/reverse/len/if, and unquote-splicing
+(defproc sum-rev (items ...)
+  (if (null? items)
+    (quote 0)
+    (let ((tmp (gensym "acc"))
+          (rev (reverse items)))
+      (quasiquote
+        (let (((unquote tmp) i64 (unquote (car rev))))
+          (+ (unquote tmp) (unquote-splicing (cdr rev))))))))
+
+;; Compile-time validation with explicit error message
+(defproc require-sym (x)
+  (if (sym? x)
+    (quasiquote (quote (unquote x)))
+    (error "require-sym expected a symbol")))
+
+(defn main () unit
+  (assert (= (get-answer) 42))
+  (let ((acc i64 999))
+    (assert (= (sum-rev 10 32) 42))
+    (assert (= acc 999)))
+  (assert (= (sum-rev) 0))
+  (assert (= (sexpr-to-string (require-sym hello)) "hello"))
+  (println "defproc-ok"))
+"#,
+    );
+    let output = run_lust(&["run", main_path.to_str().unwrap(), "--json"], temp.path());
+    let json = json_stdout(&output);
+    assert!(
+        output.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(json["exitCode"], 0, "stderr: {}", json["stderr"]);
+    assert_eq!(json["stdout"], "defproc-ok\n");
+    assert!(
+        json["diagnostics"].as_array().unwrap().is_empty(),
+        "unexpected diagnostics: {}",
+        json["diagnostics"]
+    );
+
+    // Diagnostics: custom (error ...) -> LST4001, arity -> LST4003, shadow -> LST4006
+    let check_code = |name: &str, src: &str, expected: &str| {
+        let p = temp.path().join(name);
+        write(&p, src);
+        let out = run_lust(&["check", p.to_str().unwrap(), "--json"], temp.path());
+        assert!(!out.status.success(), "expected failure for {name}");
+        let j = json_stdout(&out);
+        let codes: Vec<&str> = j["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|d| d["code"].as_str())
+            .collect();
+        assert!(
+            codes.contains(&expected),
+            "expected {expected} for {name}, got {codes:?}: {j}"
+        );
+    };
+    check_code(
+        "dp_err.lust",
+        "(defproc only-sym (x) (if (sym? x) x (error \"must be symbol\"))) (defn main () unit (let ((_v i64 (only-sym 123))) pass))",
+        "LST4001",
+    );
+    check_code(
+        "dp_arity.lust",
+        "(defproc id (x) x) (defn main () unit (let ((_v i64 (id 1 2))) pass))",
+        "LST4003",
+    );
+    check_code(
+        "dp_shadow.lust",
+        "(defproc defproc (x) x) (defn main () unit pass)",
+        "LST4006",
+    );
+}

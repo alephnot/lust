@@ -446,7 +446,7 @@ fn special_shape(items: &[Expr]) -> Option<usize> {
             }
         }
         "defstruct" | "defenum" | "deftest" | "defgen" if items.len() >= 2 => Some(2),
-        "defmacro" | "defsyntax" if items.len() == 4 => Some(3),
+        "defmacro" | "defsyntax" | "defproc" if items.len() == 4 => Some(3),
         "if" if items.len() == 4 => Some(2),
         "match" | "case" | "while" | "for" | "let" | "let*" | "letrec" | "unwind-protect"
             if items.len() >= 3 =>

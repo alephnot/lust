@@ -595,7 +595,7 @@ impl Checker {
             self.current_type_params = Vec::new();
             for expression in module.expressions {
                 match expression.head_symbol() {
-                    Some("mod") | Some("defmacro") | Some("defsyntax") => {}
+                    Some("mod") | Some("defmacro") | Some("defsyntax") | Some("defproc") => {}
                     Some("deftrait") => {
                         if let Some((trait_def, defaults)) = self.parse_trait(expression) {
                             let key = canonical_key(&root, &module.name, &trait_def.name);
