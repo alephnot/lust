@@ -1,0 +1,63 @@
+;; harness.lust — a test harness written in Lust, testing Lust programs.
+;;
+;; usage: harness <lust-binary> <test-file.lust> ...
+;;
+;; For each test file, the harness runs the compiler binary on it and
+;; compares the program stdout against <test-file>.expected, exactly.
+;; A compile failure or a missing expectation is a test failure. The
+;; exit status is nonzero when anything failed, so the harness composes
+;; with shell scripting and CI — including the language's own end-to-end
+;; suite, which is exactly the kind of meta-circular use this example
+;; exists to dogfood.
+;;
+;; Everything here is library-level Lust: process spawning, Result
+;; propagation with try, combinators, and char-indexed text surgery.
+;; run one test program through the compiler, producing the pass/fail
+;; verdict and the detail line for failures
+(defn run-test ((lust str) (path str)) (Result bool string)
+  (do
+    (try (file-exists-or-error path))
+    (let ((expected-path string (fmt "{}.expected" path)))
+      (do
+        (try (file-exists-or-error (ref expected-path)))
+        (let
+          ((expected string (try (read-file expected-path)))
+            (out ProcessOutput (try (run-program lust (vector string (string "run") path)))))
+          (if (!= (field out status) 0)
+            (Err (fmt "compiler exited {} — {}" (field out status) (trim (field out stderr))))
+            (if (= (field out stdout) expected)
+              (Ok true)
+              (Ok false))))))))
+
+;; a missing test or expectation is an ordinary error, not a panic
+(defn file-exists-or-error ((path str)) (Result unit string)
+  (if (file-exists? path)
+    (Ok pass)
+    (Err (fmt "missing file: {}" path))))
+
+(defn report ((path str) (verdict (Result bool string))) bool
+  (match verdict
+    ((Ok true) (do (println (fmt "PASS {}" path)) true))
+    ((Ok false)
+      (do
+        (println (fmt "FAIL {}: output did not match expectations" path))
+        false))
+    ((Err e) (do (println (fmt "FAIL {}: {}" path e)) false))))
+
+(defn main () unit
+  (let ((argv (vec string) (args)))
+    (if (< (len argv) 3)
+      (do
+        (println "usage: harness <lust-binary> <test-file.lust> ...")
+        (exit 1))
+      (let ((lust string (clone (at-ref argv 1))) (mut failures i64 0))
+        (do
+          (for ((i usize) (range 2 (len argv)))
+            (let ((path string (clone (at-ref argv i))))
+              (when (not (report (ref path) (run-test (ref lust) (ref path))))
+                (set! failures (+ failures 1)))))
+          (if (> failures 0)
+            (do
+              (println (fmt "{} test(s) failed" failures))
+              (exit 1))
+            (println (fmt "all tests passed"))))))))

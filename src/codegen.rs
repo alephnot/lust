@@ -251,6 +251,11 @@ fn emit_struct(
     struct_def: &crate::typed::CheckedStruct,
     fn_types: &std::collections::HashSet<String>,
 ) {
+    // Injected prelude types exist whether or not a program uses them;
+    // compiler infrastructure must not surface as dead-code warnings.
+    if struct_def.name == "ProcessOutput" {
+        emitter.writeln("#[allow(dead_code)]");
+    }
     if !fn_types.contains(&struct_def.name) {
         emitter.writeln("#[derive(Debug, Clone, PartialEq)]");
     }
@@ -720,6 +725,21 @@ impl Emitter {
                 self.write("(");
                 self.emit_expr(&args[0]);
                 self.write(").to_lowercase()");
+            }
+            RunProgram => {
+                // std::process::Command::output semantics exactly: a
+                // nonzero exit is still a successful run — the caller reads
+                // the status field — while Err means the spawn itself
+                // failed. The argument vector passes borrowed; Command
+                // copies what it needs into the child either way. Output
+                // streams are lossy-decoded because they are arbitrary
+                // bytes and the alternative is a second error channel
+                // nobody wants on a test harness.
+                self.write("{ let __lust_prog = ");
+                self.emit_string_operand(&args[0]);
+                self.write("; match std::process::Command::new(__lust_prog).args(&");
+                self.emit_expr(&args[1]);
+                self.write(").output() { Ok(__lust_out) => crate::Result::Ok(crate::ProcessOutput { status: __lust_out.status.code().unwrap_or(-1) as i64, stdout: String::from_utf8_lossy(&__lust_out.stdout).to_string(), stderr: String::from_utf8_lossy(&__lust_out.stderr).to_string() }), Err(__lust_err) => crate::Result::Err(format!(\"run-program {}: {}\", __lust_prog, __lust_err)) } }");
             }
             ReadFile | WriteFile => {
                 // Fallible I/O yields the shared lust Result rather than

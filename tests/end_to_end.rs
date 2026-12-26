@@ -4899,3 +4899,124 @@ fn slice_indices_accept_any_integer_type() {
     );
     assert_eq!(json["stdout"], "cdef\nbc\n");
 }
+
+#[test]
+fn run_program_captures_status_and_streams() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("runprog.lust");
+    write(
+        &source,
+        r#"(defn main () unit
+  (match (run-program (string "echo") (vector string (string "hello") (string "world")))
+    ((Ok out)
+      (println (field out status))
+      (print (field out stdout)))
+    ((Err e) (println e)))
+  (match (run-program (string "false") (vector string))
+    ((Ok out) (println (field out status)))
+    ((Err e) (println e))))
+"#,
+    );
+    let output = run_lust(&["run", source.to_str().unwrap(), "--json"], temp.path());
+    let json = json_stdout(&output);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    // echo succeeds with captured stdout; false exits 1 but is still a
+    // successful run — nonzero exit is data, not an error
+    assert_eq!(json["stdout"], "0\nhello world\n1\n");
+}
+
+#[test]
+fn run_program_reports_spawn_failures_as_errors() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("runbad.lust");
+    write(
+        &source,
+        r#"(defn main () unit
+  (match (run-program (string "definitely-not-a-real-program-xyz") (vector string))
+    ((Ok out) (println (field out status)))
+    ((Err e) (println (contains e "definitely-not-a-real-program-xyz")))))
+"#,
+    );
+    let output = run_lust(&["run", source.to_str().unwrap(), "--json"], temp.path());
+    let json = json_stdout(&output);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    // the spawn failure names the program, like read-file errors name the path
+    assert_eq!(json["stdout"], "true\n");
+}
+
+#[test]
+fn process_output_is_a_prelude_type_that_cannot_be_redefined() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("redefine.lust");
+    write(
+        &source,
+        "(defstruct ProcessOutput (x i64))\n(defn main () unit pass)\n",
+    );
+    let output = run_lust(&["check", source.to_str().unwrap(), "--json"], temp.path());
+    let json = json_stdout(&output);
+    let diagnostics = json["diagnostics"].as_array().unwrap();
+    // redefinition collides as a duplicate in the root module — the
+    // deliberate prelude mechanism, same as Result
+    assert!(
+        diagnostics.iter().any(|d| d["code"] == "LST2006"),
+        "redefining ProcessOutput must collide in the root like Result: {}",
+        serde_json::to_string_pretty(&json["diagnostics"]).unwrap()
+    );
+}
+
+#[test]
+fn harness_example_tests_lust_programs_meta_circularly() {
+    let temp = tempfile::tempdir().unwrap();
+    // a passing case
+    let pass = temp.path().join("arith.lust");
+    write(&pass, "(defn main () unit\n  (println (+ 2 3)))\n");
+    write(&temp.path().join("arith.lust.expected"), "5\n");
+    // a failing case
+    let fail = temp.path().join("wrong.lust");
+    write(&fail, "(defn main () unit\n  (println \"actual\"))\n");
+    write(&temp.path().join("wrong.lust.expected"), "expected\n");
+
+    let harness = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/harness.lust");
+    let lust_binary = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/debug/lust");
+    let lust = lust_binary.to_str().unwrap().to_owned();
+    let output = run_lust(
+        &[
+            "run",
+            harness.to_str().unwrap(),
+            "--",
+            &lust,
+            pass.to_str().unwrap(),
+        ],
+        temp.path(),
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("PASS") && stdout.contains("all tests passed"),
+        "passing case must pass through the harness: {stdout} {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let output = run_lust(
+        &[
+            "run",
+            harness.to_str().unwrap(),
+            "--",
+            &lust,
+            fail.to_str().unwrap(),
+        ],
+        temp.path(),
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("FAIL") && stdout.contains("did not match"),
+        "mismatched output must fail with detail: {stdout}"
+    );
+}

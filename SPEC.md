@@ -354,6 +354,21 @@ Binary operators — comparison and arithmetic alike — inspect and never consu
 
 A mutable reference coerces into shared-reference expectations: rustc reborrows `&mut` as `&` automatically and the source stays usable — passing a mutref to a `(ref T)` parameter is free and total. The reverse never holds.
 
+### Process execution
+
+`(run-program program args)` spawns a process with stdout/stderr captured, mirroring `std::process::Command::output` exactly. The result is `(Result ProcessOutput string)` where `ProcessOutput` is the second compiler-injected prelude type:
+
+```
+(defstruct ProcessOutput
+  (status i64)    ;; exit code; -1 when killed by signal
+  (stdout string)
+  (stderr string))
+```
+
+A nonzero exit is a *successful run* — the caller reads `.status` to decide what exit codes mean — while `Err` means the spawn itself failed (program missing, permissions) and names the program, like `read-file` errors name the path. Streams are lossy-decoded UTF-8 because they are arbitrary bytes. The argument vector passes borrowed; the process boundary copies into the child either way. stdin is not yet plumbable — v0 covers the capture pattern, not the pipe pattern.
+
+`examples/harness.lust` dogfoods it meta-circularly: a test harness written in Lust that runs the Lust compiler on Lust programs and compares their output against `.expected` files, exiting nonzero on failure. It exists because the harness-shaped program is what agents write constantly — spawn, capture, compare, report — and because every primitive it needed (run-program itself, str parameters, try propagation, exact-match comparison) already composes without new machinery.
+
 ### Text slicing
 
 `(slice s lo)` and `(slice s lo hi)` extract substrings by **character index** — indices count Unicode scalar values, never bytes, so a slice can never split inside a multi-byte character the way Rust byte indexing can panic on. `(char-len s)` is the coherent length unit for slice indices; `len` on strings stays byte length, matching Rust exactly — the two units are distinct on purpose, and mixing them is visible in the source.

@@ -300,6 +300,12 @@ pub enum BuiltinOp {
     Uppercase,
     /// `(lowercase s)`.
     Lowercase,
+    /// `(run-program program args)` — spawn a process, capturing output:
+    /// `(Result ProcessOutput string)`, where Ok carries exit status and
+    /// both streams regardless of the exit code (a nonzero exit is a
+    /// successful run), and Err is a spawn failure — program missing,
+    /// permissions — mirroring std::process::Command::output exactly.
+    RunProgram,
     /// `(read-file path)` — `(Result string string)`; Ok is the file
     /// contents, Err carries path and OS error text.
     ReadFile,

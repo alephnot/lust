@@ -91,7 +91,7 @@ fn bounds_satisfy(bounds: &[String], capability: &str) -> bool {
 /// Types the compiler injects before user code: one canonical definition
 /// visible bare in every module, so fallible builtins have a shared type to
 /// return and values cross module boundaries without conversion.
-pub const PRELUDE_TYPE_NAMES: &[&str] = &["Result"];
+pub const PRELUDE_TYPE_NAMES: &[&str] = &["Result", "ProcessOutput"];
 
 /// The shared prelude `(Result ok err)` type as instantiated by fallible
 /// builtins. Bare-keyed: one canonical identity in every module.
@@ -331,6 +331,7 @@ impl Checker {
     fn inject_prelude_types(
         &mut self,
         root: &str,
+        struct_order: &mut Vec<String>,
         enum_order: &mut Vec<String>,
         value_names: &mut HashSet<String>,
     ) {
@@ -338,6 +339,11 @@ impl Checker {
 (defenum (Result T E)
   (Ok T)
   (Err E))
+
+(defstruct ProcessOutput
+  (status i64)
+  (stdout string)
+  (stderr string))
 "#;
         let source = crate::source::SourceFile::new("<prelude>", prelude);
         let parsed = crate::parser::parse_source(&source);
@@ -360,6 +366,15 @@ impl Checker {
                 value_names.insert(key.clone());
                 self.enums.insert(key.clone(), enum_def);
                 enum_order.push(key);
+            }
+            if expression.head_symbol() == Some("defstruct")
+                && let Some(struct_def) = self.parse_struct(expression)
+            {
+                let key = struct_def.name.clone();
+                debug_assert_eq!(key, canonical_key(root, root, &key));
+                value_names.insert(key.clone());
+                self.structs.insert(key.clone(), struct_def);
+                struct_order.push(key);
             }
             debug_assert_eq!(
                 before,
@@ -399,7 +414,7 @@ impl Checker {
         let mut function_order = Vec::new();
         let mut value_names = HashSet::new();
 
-        self.inject_prelude_types(&root, &mut enum_order, &mut value_names);
+        self.inject_prelude_types(&root, &mut struct_order, &mut enum_order, &mut value_names);
 
         // Registration pass: signatures of every module are registered before
         // any body is checked, so definition order across modules is free.
@@ -2594,8 +2609,8 @@ impl Checker {
             "println" => self.check_print(expression, args, env, true),
             "lines" | "split" | "split-whitespace" | "join" | "trim" | "replace" | "contains"
             | "slice" | "char-len" | "starts-with" | "ends-with" | "uppercase" | "lowercase"
-            | "read-file" | "write-file" | "file-exists?" | "args" | "exit" | "parse-int"
-            | "int-parses?" | "chars" | "digit?" | "alphabetic?" | "whitespace?" => {
+            | "read-file" | "run-program" | "write-file" | "file-exists?" | "args" | "exit"
+            | "parse-int" | "int-parses?" | "chars" | "digit?" | "alphabetic?" | "whitespace?" => {
                 self.check_builtin(expression, head, args, env)
             }
             "assert" => self.check_assert(expression, args, env),
@@ -5757,6 +5772,7 @@ impl Checker {
             "char-len" => (CharLen, 1),
             "lowercase" => (Lowercase, 1),
             "read-file" => (ReadFile, 1),
+            "run-program" => (RunProgram, 2),
             "write-file" => (WriteFile, 2),
             "file-exists?" => (FileExists, 1),
             "parse-int" => (ParseInt, 1),
@@ -5799,6 +5815,7 @@ impl Checker {
             Exit | Digit | Alphabetic | Whitespace => &[],
             // slice's trailing operands are integer indices, not text
             crate::typed::BuiltinOp::Slice => &[0],
+            crate::typed::BuiltinOp::RunProgram => &[0],
             _ => &(0..arity).collect::<Vec<_>>(),
         };
         for &position in string_positions {
@@ -5826,6 +5843,26 @@ impl Checker {
                         Some(args[0].span),
                     )
                     .actual(checked[0].ty.to_string()),
+                );
+            }
+        }
+        // run-program's argument vector: owned strings, since the process
+        // boundary is an execution handoff rather than a borrow
+        if matches!(op, crate::typed::BuiltinOp::RunProgram) {
+            let args_ty = &checked[1].ty;
+            let base = match args_ty {
+                Type::Ref { inner, .. } => inner.as_ref(),
+                other => other,
+            };
+            let is_string_vec = matches!(base, Type::Vec(inner) if matches!(**inner, Type::String));
+            if !is_string_vec && !matches!(base, Type::Error) {
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        "LST3004",
+                        "run-program expects a (vec string) of arguments",
+                        Some(args[1].span),
+                    )
+                    .actual(args_ty.to_string()),
                 );
             }
         }
@@ -5885,6 +5922,9 @@ impl Checker {
             // than panicking; scripts recover the old ergonomics through
             // unwrap/expect, real programs handle or propagate with try.
             ReadFile => result_type(Type::String, Type::String),
+            crate::typed::BuiltinOp::RunProgram => {
+                result_type(Type::Struct("ProcessOutput".to_owned()), Type::String)
+            }
             Contains | StartsWith | EndsWith | FileExists | IntParses | Digit | Alphabetic
             | Whitespace => Type::Bool,
             ParseInt => result_type(Type::I64, Type::String),
