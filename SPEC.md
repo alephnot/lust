@@ -367,7 +367,7 @@ Consumption is the point, not a limitation: elements *move* into the pairs, neve
 
 ### Process execution
 
-`(run-program program args)` spawns a process with stdout/stderr captured, mirroring `std::process::Command::output` exactly. The result is `(Result ProcessOutput string)` where `ProcessOutput` is the second compiler-injected prelude type:
+`(run-program program args [stdin])` spawns a process with stdout/stderr captured, mirroring `std::process::Command::output` (and piping the optional `stdin` string when provided). The result is `(Result ProcessOutput string)` where `ProcessOutput` is the second compiler-injected prelude type:
 
 ```
 (defstruct ProcessOutput
@@ -376,7 +376,7 @@ Consumption is the point, not a limitation: elements *move* into the pairs, neve
   (stderr string))
 ```
 
-A nonzero exit is a *successful run* — the caller reads `.status` to decide what exit codes mean — while `Err` means the spawn itself failed (program missing, permissions) and names the program, like `read-file` errors name the path. Streams are lossy-decoded UTF-8 because they are arbitrary bytes. The argument vector passes borrowed; the process boundary copies into the child either way. stdin is not yet plumbable — v0 covers the capture pattern, not the pipe pattern.
+A nonzero exit is a *successful run* — the caller reads `.status` to decide what exit codes mean — while `Err` means the spawn itself failed (program missing, permissions) and names the program, like `read-file` errors name the path. Streams are lossy-decoded UTF-8 because they are arbitrary bytes. The argument vector passes borrowed; the process boundary copies into the child either way. An optional 3rd string operand pipes into the child's stdin via `Stdio::piped()` before waiting for output.
 
 `examples/harness.lust` dogfoods it meta-circularly: a test harness written in Lust that runs the Lust compiler on Lust programs and compares their output against `.expected` files, exiting nonzero on failure. It exists because the harness-shaped program is what agents write constantly — spawn, capture, compare, report — and because every primitive it needed (run-program itself, str parameters, try propagation, exact-match comparison) already composes without new machinery.
 
@@ -388,7 +388,7 @@ The result **borrows** the operand as `str` — the first borrowing result in th
 
 ### Substring search: index-of and the prelude Maybe
 
-`(index-of haystack needle)` searches one string inside another and returns `(Maybe usize)` — `(Some index)` at the first occurrence, `(None)` when absent. The index counts **characters**, never bytes, coherent with `slice`: find-then-slice is the motivating composition and the two operations can never disagree about units or split a multi-byte character between them. An empty needle matches at index 0, mirroring Rust's `str::find`.
+`(index-of haystack needle)` searches a string or a vector and returns `(Maybe usize)` — `(Some index)` at the first occurrence, `(None)` when absent. For strings, the index counts **characters**, never bytes, coherent with `slice`: find-then-slice is the motivating composition and the two operations can never disagree about units or split a multi-byte character between them. An empty needle matches at index 0, mirroring Rust's `str::find`. For vectors, it borrows both the vector and the needle and compares elements with `==`.
 
 The not-found representation is the fourth compiler-injected prelude type:
 
