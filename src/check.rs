@@ -6024,7 +6024,9 @@ impl Checker {
             // slice's trailing operands are integer indices, not text
             crate::typed::BuiltinOp::Slice => &[0],
             crate::typed::BuiltinOp::RunProgram => &[0],
-            crate::typed::BuiltinOp::Zip | crate::typed::BuiltinOp::Enumerate => &[],
+            crate::typed::BuiltinOp::Zip
+            | crate::typed::BuiltinOp::Enumerate
+            | crate::typed::BuiltinOp::IndexOf => &[],
             _ => &(0..arity).collect::<Vec<_>>(),
         };
         for &position in string_positions {
@@ -6037,6 +6039,39 @@ impl Checker {
                     )
                     .actual(checked[position].ty.to_string()),
                 );
+            }
+        }
+        if matches!(op, crate::typed::BuiltinOp::IndexOf) {
+            let haystack_base = match &checked[0].ty {
+                Type::Ref { inner, .. } => inner.as_ref(),
+                other => other,
+            };
+            if let Type::Vec(elem) = haystack_base {
+                let elem = (**elem).clone();
+                let needle_base = match &checked[1].ty {
+                    Type::Ref { inner, .. } => inner.as_ref().clone(),
+                    other => other.clone(),
+                };
+                unify_or_report(
+                    &mut self.diagnostics,
+                    &needle_base,
+                    &elem,
+                    args[1].span,
+                    "index-of needle",
+                );
+            } else {
+                for position in 0..2 {
+                    if !stringish(&checked[position].ty) {
+                        self.diagnostics.push(
+                            Diagnostic::error(
+                                "LST3004",
+                                format!("{} requires string operands", form),
+                                Some(args[position].span),
+                            )
+                            .actual(checked[position].ty.to_string()),
+                        );
+                    }
+                }
             }
         }
         if matches!(op, Digit | Alphabetic | Whitespace) {

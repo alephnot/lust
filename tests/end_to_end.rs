@@ -5007,6 +5007,32 @@ fn maybe_combinator_diagnostics_report_shape_mismatches() {
 }
 
 #[test]
+fn index_of_searches_vectors_without_consuming() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("vecidx.lust");
+    write(
+        &source,
+        r#"(defn main () unit
+  (let ((nums (vec i64) (vector i64 10 20 30 20)))
+    (println (index-of nums 20))
+    (println (index-of nums 99))
+    (println (len nums)))
+  (let ((words (vec string) (vector string (string "a") (string "b"))))
+    (println (unwrap-or (index-of words (string "b")) 99))
+    (println (len words))))
+"#,
+    );
+    let output = run_lust(&["run", source.to_str().unwrap(), "--json"], temp.path());
+    let json = json_stdout(&output);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(json["stdout"], "Some(1)\nNone\n4\n1\n2\n");
+}
+
+#[test]
 fn read_dir_lists_sorted_entries_and_reports_errors() {
     let temp = tempfile::tempdir().unwrap();
     let dir = temp.path().join("entries");

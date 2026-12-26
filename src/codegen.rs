@@ -729,18 +729,36 @@ impl Emitter {
                 self.write(").chars().count()");
             }
             IndexOf => {
-                // find-then-slice coherence: the result counts characters,
-                // matching slice's units. The helper converts Rust's byte
-                // index by counting characters up to the hit — owned
-                // result, so no lifetime question arises, but the helper
-                // keeps the operand evaluation single and the generated
-                // code readable.
-                self.index_of_helper_used = true;
-                self.write("__lust_index_of(");
-                self.emit_string_operand(&args[0]);
-                self.write(", ");
-                self.emit_string_operand(&args[1]);
-                self.write(")");
+                let haystack_base = match &args[0].ty {
+                    crate::types::Type::Ref { inner, .. } => inner.as_ref(),
+                    other => other,
+                };
+                if matches!(haystack_base, crate::types::Type::Vec(_)) {
+                    self.write("{ let __lust_needle = ");
+                    if matches!(args[1].ty, crate::types::Type::Ref { .. }) {
+                        self.emit_expr(&args[1]);
+                    } else {
+                        self.write("&(");
+                        self.emit_expr(&args[1]);
+                        self.write(")");
+                    }
+                    self.write("; match (");
+                    self.emit_expr(&args[0]);
+                    self.write(").iter().position(|__lust_item| __lust_item == __lust_needle) { Some(__lust_idx) => crate::Maybe::Some(__lust_idx), None => crate::Maybe::None } }");
+                } else {
+                    // find-then-slice coherence: the result counts characters,
+                    // matching slice's units. The helper converts Rust's byte
+                    // index by counting characters up to the hit — owned
+                    // result, so no lifetime question arises, but the helper
+                    // keeps the operand evaluation single and the generated
+                    // code readable.
+                    self.index_of_helper_used = true;
+                    self.write("__lust_index_of(");
+                    self.emit_string_operand(&args[0]);
+                    self.write(", ");
+                    self.emit_string_operand(&args[1]);
+                    self.write(")");
+                }
             }
             Uppercase => {
                 self.write("(");
