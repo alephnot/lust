@@ -119,6 +119,46 @@ v0 generics are Rust-like parametric generics, not full type inference or trait 
 
 Generic construction, field access, mutable places, vector operations, enum construction, nested patterns, and reference matching all substitute the instantiated field/variant types.
 
+## Result and error handling
+
+The compiler injects one shared generic enum before user code:
+
+```lisp
+(defenum (Result T E)
+  (Ok T)
+  (Err E))
+```
+
+`Result` is visible bare in every module without an import. It has one type identity across the whole program, so a `(Result i64 string)` produced inside a module is exactly the same type outside that module. User code cannot redefine it (`LST2045`). Construction and matching use the ordinary enum forms:
+
+```lisp
+(make (Result i64 string) (Ok 42))
+(match outcome
+  ((Ok n) n)
+  ((Err message) 0))
+```
+
+`(try result-expr)` is builtin error propagation, the analogue of Rust's `?`:
+
+```lisp
+(defn read-count ((path string)) (Result i64 string)
+  (let ((text string (try (read-file path))))
+    (make (Result i64 string) (Ok (try (parse-int (trim text)))))))
+```
+
+When the operand is `(Result ok err)`, `try` evaluates to the `ok` value on success. On failure it returns early from the enclosing function, rebuilding the error at that function's own `Result` instantiation. The enclosing function must return a `Result`, and its error type must be exactly the operand's error type. The Ok types may differ — that is the normal propagation case, as above. There is no implicit error conversion in v0; convert deliberately with `match` when two error types differ.
+
+`try` is compiler machinery rather than a macro for the same reason `?` is not a Rust macro: the correct expansion is type-directed. It is not supported inside closures in v0 because closures cannot return early (`LST3012`). The operand/context diagnostics are `LST3035` through `LST3037`.
+
+Two prelude macros provide the deliberate panic boundary useful in scripts:
+
+- `(unwrap result)` returns the Ok value, or panics with `unwrap called on Err: ...` including the error's Debug representation
+- `(expect result message)` returns the Ok value, or panics with `message: ...` including the error's Debug representation
+
+These are conveniences, not the primary error strategy. Real programs should handle errors with `match` or propagate them with `try`; panic remains the correct boundary for unrecoverable invariant violations, indexing mistakes, empty `pop!`, failed assertions, and script-style `unwrap`/`expect`.
+
+Owned `string` is the idiomatic error type for composable v0 programs because the fallible builtins produce owned error strings and `try` requires exact error-type matches. Other error types are valid; propagation still requires exact matches.
+
 ## User-defined traits
 
 Traits define named interfaces with static dispatch. A trait is a collection of method signatures; an impl provides the behavior for one type:
@@ -198,7 +238,7 @@ Namespacing and visibility:
 - From an importing module, only definitions marked `pub` are visible, and they are referenced with qualified names: `geometry/Point`, `(geometry/distance-from-origin point)`. This applies uniformly to functions, structs, enums, and type positions.
 - Definitions default to private. Cross-module use of a private definition is rejected with `LST6008` at the reference site.
 - Same-named definitions in different modules are distinct and coexist; each module's bare name resolves to its own.
-- Type parameters, builtins, and primitive types are never qualified.
+- Type parameters, builtins, primitive types, and the shared prelude `Result` type are never qualified.
 
 ```lisp
 ;; geometry.lust
@@ -242,6 +282,7 @@ Current module limitations:
 - `(for ((name Type) iterable) body ...)` or `(for ((mut name Type) iterable) body ...)`
 - `(range lo hi)` — a half-open integer range `[lo, hi)`, the numeric iteration value: `(for ((i i64) (range 0 10)) ...)` replaces counter-increment while loops. Both bounds unify to one integer type with inference converging as in arithmetic — `(range 0 (len xs))` counts in usize, so loop variables index vectors with no conversion ceremony. Empty when `lo >= hi` (descending counts are empty too), matching Rust exactly; negative bounds count upward through zero. Ranges are internal-only values in v0: valid as `for` iterables and printable through Debug, but `(range T)` cannot be written in type annotations, so they cannot be stored or passed
 - `(return expr)` / `(return)`
+- `(try result-expr)` — unwrap the Ok value or return the Err early from the enclosing `Result`-returning function; see Result and error handling
 - `break`, `continue`, `pass`
 - `(vector T element ...)`
 - `(len vector-or-string)`
@@ -272,7 +313,7 @@ String operations accept `str`, `string`, or a reference of either, and never co
 
 - `(lines s)` / `(split s sep)` — `(vec string)` of pieces
 - `(split-whitespace s)` — split on Unicode whitespace runs, skipping empty pieces — the tokenization primitive, mirroring `str::split_whitespace`
-- `(parse-int s)` — parse an integer, panicking with the input in the message on failure; `(int-parses? s)` is the validity pre-check for panic-free parsing decisions
+- `(parse-int s)` — parse an integer as `(Result i64 string)`; invalid input is an Err whose message names the input. `(int-parses? s)` remains the validity predicate for branching without inspecting the error
 
 ### Characters
 
@@ -292,10 +333,10 @@ Strings are UTF-8 byte sequences, so character access is always explicit — nev
 
 ### File and process I/O
 
-I/O failures panic with the path and the OS error, mirroring the panic semantics of indexing and `pop!`. A `Result`-returning design awaits a prelude type the language does not yet have; `(file-exists? path)` is the escape hatch for checking before reading.
+I/O failures are values rather than panics. Error payloads are owned strings carrying the operation, path, and OS error. `(file-exists? path)` remains useful as a predicate, but it is not a race-free substitute for handling the Result.
 
-- `(read-file path)` — file contents as an owned string
-- `(write-file path contents)` — write (creating or truncating) the file
+- `(read-file path)` — `(Result string string)`; Ok is the file contents as an owned string
+- `(write-file path contents)` — `(Result unit string)`; writes (creating or truncating) the file on success
 - `(file-exists? path)` — bool
 - `(args)` — command-line arguments as `(vec string)`, program name at index 0, mirroring Rust's `env::args`. `lust run file.lust -- arg ...` forwards trailing arguments to the program
 - `(exit code)` — terminate the process with an integer status
@@ -359,7 +400,7 @@ v0 limits, enforced as frontend `LST2031`/`LST3012` diagnostics or rustc remappi
 
 - defn *parameters* of function type cannot enter storage (`LST2031`): a parameter's concrete type is generic at the callee, so Rust cannot prove it `'static`. Return-position and literal closures store freely because their types are concrete
 - stored closures must satisfy the boxed `'static` object lifetime: captures must move or be owned. rustc reports escapes with a suggestion to write `(fn move ...)`
-- `return` is not supported inside closure bodies; the final expression is the value
+- `return` and `try` are not supported inside closure bodies; the final expression is the value
 - a function-typed local variable shadows a same-named function in callee position; non-function variables do not
 
 ## Iteration
@@ -469,13 +510,13 @@ A defmacro may declare **multiple clauses** discriminated by arity, tried in def
 
 Arity discrimination is what makes recursive variadic macros terminate: the recursion expands one clause at a time until the invocation is empty enough to match the base clause. Macros may recurse through themselves and through each other; expansion depth is capped at 128 levels, mirroring rustc, so recursive expansions deeper than that hit the guard. The base clause above ends in `panic` — typed `Never`, unifying with any branch type — so a non-exhaustive cond fails loudly at runtime rather than joining as unit.
 
-The single-clause form `(defmacro name (params) template)` is exactly the one-clause case of the same machinery. The prelude defines `when`, `unless`, and `cond` using it.
+The single-clause form `(defmacro name (params) template)` is exactly the one-clause case of the same machinery. The prelude defines `when`, `unless`, and `cond` with this machinery, plus the type-independent `unwrap` and `expect` Result macros described above.
 
 Expansion keeps **natural spans**: substituted argument copies point at the actual argument text in the invocation, and template skeleton nodes point at the defmacro body. Every expanded node carries provenance recording which macro produced it and where that macro was invoked. Diagnostics surface this as `expansion` in JSON (`macro` plus `invocation` span) and as an `in expansion of macro 'name' invoked at ...` note in human output. Consequences:
 
 - errors in arguments point at the argument, errors in user templates point at the template — both with the invocation note
 - because substitution duplicates expressions, exact duplicate diagnostics (same severity, code, message, and span) are collapsed, keeping the first expansion context
-- prelude macros (`when`/`unless`) are defined in synthetic source, so their template pieces cannot meaningfully point anywhere; those nodes alone are retargeted to the invocation span. Arguments still keep precise spans
+- prelude macros are defined in synthetic source, so their template pieces cannot meaningfully point anywhere; those nodes alone are retargeted to the invocation span. Arguments still keep precise spans
 - rustc diagnostics remapped through the source map recover expansion context post-hoc by exact span match against the expanded program
 - graph-aware rename works inside macro-using code: references in arguments rewrite the invocation, references in templates rewrite the defmacro
 

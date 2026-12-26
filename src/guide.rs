@@ -59,6 +59,9 @@ pub fn guide_json() -> Value {
                 "(mutref T)": "mutable reference &mut T",
                 "(Name T ...)": "instantiated generic struct or enum type"
             },
+            "preludeTypes": {
+                "Result": "(defenum (Result T E) (Ok T) (Err E)) is injected into every program; visible bare in every module with one shared type identity, and cannot be redefined"
+            },
             "inference": "integer literals default to i64 and float literals to f64 only when no surrounding type constrains them; generic call type arguments are inferred locally from arguments and expected result context",
             "functions": "(fn (T ...) R) is a closure type, valid in every position. defn parameters/returns emit impl Fn (borrow-friendly); storage positions (struct/enum fields, vector elements) and closure parameters/returns are boxed Box<dyn Fn> with automatic coercion. Stored closures must have 'static captures — write (fn move ...). defn parameters of function type cannot enter storage because they are not 'static"
         },
@@ -104,6 +107,7 @@ pub fn guide_json() -> Value {
             "for": "(for ((name Type) iterable) body ...); owned vectors yield T, (ref vec) yields (ref T), and (mutref vec) yields (mutref T); use (mut name Type) for an assignable loop variable",
             "range": "(range lo hi) is the numeric iterable: half-open [lo, hi), empty when lo >= hi, negative bounds count upward; bounds unify to one integer type — (range 0 (len xs)) counts in usize so loop variables index directly. Valid as a for iterable; cannot be named in type annotations in v0",
             "return": "(return expr) or (return)",
+            "try": "(try result-expr) unwraps Ok or returns Err early from the enclosing Result-returning function; the operand and function error types must match exactly, with no conversion in v0; not supported inside closures",
             "vector": "(vector Type element ...)",
             "at": "(at vector index); any integer index type widens to usize mechanically; reading requires copy element types, but at is a valid mutable assignment place for any element type",
             "at-ref": "(at-ref vector index) returns (ref T)",
@@ -130,12 +134,12 @@ pub fn guide_json() -> Value {
             "boolean": ["and", "or", "not"],
             "numeric": ["sqrt"],
             "strings": {
-                "ops": ["(lines s)", "(split s sep)", "(split-whitespace s)", "(join parts sep)", "(trim s)", "(replace s from to)", "(contains s sub)", "(starts-with s prefix)", "(ends-with s suffix)", "(uppercase s)", "(lowercase s)", "(parse-int s)", "(int-parses? s)", "(chars s)", "(digit? c)", "(alphabetic? c)", "(whitespace? c)", "char literals: 'a' with escapes \\n \\t \\r \\0 \\\\ \\'", "(push! string-place c) appends a char, mirroring String::push"],
+                "ops": ["(lines s)", "(split s sep)", "(split-whitespace s)", "(join parts sep)", "(trim s)", "(replace s from to)", "(contains s sub)", "(starts-with s prefix)", "(ends-with s suffix)", "(uppercase s)", "(lowercase s)", "(parse-int s) -> (Result i64 string)", "(int-parses? s)", "(chars s)", "(digit? c)", "(alphabetic? c)", "(whitespace? c)", "char literals: 'a' with escapes \\n \\t \\r \\0 \\\\ \\'", "(push! string-place c) appends a char, mirroring String::push"],
                 "contract": "operands accept str, string, or references of either and are never consumed; results are always owned because the language has no lifetimes to express borrowing"
             },
             "io": {
-                "ops": ["(read-file path) -> string", "(write-file path contents)", "(file-exists? path) -> bool", "(args) -> (vec string), program name at index 0", "(exit integer-code)"],
-                "contract": "I/O failure panics with the path and OS error, mirroring indexing panic semantics; check file-exists? before reading when absence is expected",
+                "ops": ["(read-file path) -> (Result string string)", "(write-file path contents) -> (Result unit string)", "(file-exists? path) -> bool", "(args) -> (vec string), program name at index 0", "(exit integer-code)"],
+                "contract": "I/O failure is an Err value whose owned string carries the operation, path, and OS error; file-exists? is a predicate, not a race-free substitute for handling the Result",
                 "forwarding": "lust run file.lust -- arg ... forwards trailing arguments to the program"
             }
         },
@@ -143,7 +147,7 @@ pub fn guide_json() -> Value {
         "mutrefCoercion": "a mutable reference unifies into shared-reference expectations — passing a mutref where (ref T) is expected is free and the source stays usable; the reverse is refused",
         "macros": {
             "kind": "template macros over homoiconic s-expressions",
-            "prelude": ["when", "unless", "cond (multi-clause: arity-discriminated recursive expansion; non-exhaustive input panics)"],
+            "prelude": ["when", "unless", "cond (multi-clause: arity-discriminated recursive expansion; non-exhaustive input panics)", "unwrap (panic with the Err content)", "expect (panic with context plus the Err content)"],
             "example": "(defmacro whenever (condition body ...) (quasiquote (if (unquote condition) (do (unquote-splicing body)) pass)))",
             "limitations": [
                 "templates are data substitution, not arbitrary compile-time programs",
@@ -207,6 +211,7 @@ pub fn guide_json() -> Value {
             "fibonacci": "(defn fib ((n i64)) i64\n  (if (< n 2)\n    n\n    (+ (fib (- n 1)) (fib (- n 2)))))",
             "enumMatch": "(defenum Maybe\n  (None)\n  (Some i64))\n\n(defn unwrap-or ((value Maybe) (default i64)) i64\n  (match value\n    ((Some x) x)\n    ((None) default)))",
             "generics": "(defenum (Maybe T)\n  (None)\n  (Some T))\n\n(defn unwrap-or (T) ((value (Maybe T)) (default T)) T\n  (match value\n    ((Some x) x)\n    ((None) default)))",
+            "result": "(defn read-count ((path string)) (Result i64 string)\n  (let ((text string (try (read-file path))))\n    (make (Result i64 string) (Ok (try (parse-int (trim text)))))))",
             "traitBounds": "(defn first-or ((T Copy)) ((xs (vec T)) (fallback T)) T\n  (if (> (len xs) 0)\n    (at xs 0)\n    fallback))",
             "closures": "(defn map (T U) ((f (fn (T) U)) (xs (vec T))) (vec U)\n  (let ((mut out (vec U) (vector U)))\n    (for ((x T) xs)\n      (push! out (f x)))\n    out))",
             "closureStorage": "(defstruct Handler\n  (callback (fn (i64) i64)))\n\n(defn main () unit\n  (println ((field (make Handler (callback (fn ((x i64)) (* x 2)))) callback) 21)))"

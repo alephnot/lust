@@ -35,10 +35,9 @@
   (let ((argv (vec string) (args)))
     (when (< (len argv) 2) (panic "usage: wordfreq <path>"))
     (let ((path string (clone (at-ref argv 1))))
-      (if (not (file-exists? path))
-        (panic (fmt "no such file: {}" path))
-        pass)
-      (let ((text string (read-file path)) (mut words (vec string) (vector string)))
+      (let
+        ((text string (expect (read-file path) (fmt "cannot read {}" path)))
+          (mut words (vec string) (vector string)))
         (for ((line string) (lines text))
           (collect-words line (mutref words)))
         (let ((word-count i64 (as (len words) i64)))

@@ -45,6 +45,13 @@ fn qualified(root: &str, module: &str, name: &str) -> String {
     }
 }
 
+/// Compiler-injected prelude types have synthetic spans. They are part of
+/// the type environment, not user-source definitions, so the inspection and
+/// rename graph treats them like primitives rather than rewriteable items.
+fn is_prelude_type(name: &str) -> bool {
+    crate::check::PRELUDE_TYPE_NAMES.contains(&name)
+}
+
 pub fn inspect_program(program: &CheckedProgram) -> Inspection {
     let mut inspection = Inspection {
         definitions: Vec::new(),
@@ -96,6 +103,9 @@ pub fn inspect_program(program: &CheckedProgram) -> Inspection {
         }
     }
     for enum_def in &program.enums {
+        if is_prelude_type(&enum_def.name) {
+            continue;
+        }
         let enum_id = format!("enum/{}", qualified(root, &enum_def.module, &enum_def.name));
         inspection.definitions.push(DefinitionInfo {
             id: enum_id.clone(),
@@ -313,12 +323,18 @@ pub fn inspect_program(program: &CheckedProgram) -> Inspection {
                 struct_def.span,
             )
         })
-        .chain(program.enums.iter().map(|enum_def| {
-            (
-                format!("enum/{}", qualified(root, &enum_def.module, &enum_def.name)),
-                enum_def.span,
-            )
-        }))
+        .chain(
+            program
+                .enums
+                .iter()
+                .filter(|enum_def| !is_prelude_type(&enum_def.name))
+                .map(|enum_def| {
+                    (
+                        format!("enum/{}", qualified(root, &enum_def.module, &enum_def.name)),
+                        enum_def.span,
+                    )
+                }),
+        )
         .chain(program.functions.iter().map(|function| {
             (
                 format!(
@@ -346,6 +362,7 @@ pub fn inspect_program(program: &CheckedProgram) -> Inspection {
     let enum_names: std::collections::HashSet<String> = program
         .enums
         .iter()
+        .filter(|enum_def| !is_prelude_type(&enum_def.name))
         .map(|enum_def| qualified(root, &enum_def.module, &enum_def.name))
         .collect();
     for reference in &program.type_references {
@@ -354,8 +371,8 @@ pub fn inspect_program(program: &CheckedProgram) -> Inspection {
         } else if enum_names.contains(&reference.name) {
             format!("enum/{}", reference.name)
         } else {
-            // A type parameter occurrence, or a name that failed validation;
-            // neither is a renameable graph target.
+            // A type parameter occurrence, compiler prelude type, or a name
+            // that failed validation; none is a renameable graph target.
             continue;
         };
         inspection.references.push(ReferenceInfo {
@@ -369,6 +386,9 @@ pub fn inspect_program(program: &CheckedProgram) -> Inspection {
         });
     }
     for reference in &program.member_references {
+        if is_prelude_type(&reference.owner_type) {
+            continue;
+        }
         let (kind, target) = match reference.kind {
             MemberReferenceKind::Field => (
                 "field",
@@ -566,6 +586,9 @@ fn inspect_expr(
             if let Some(value) = value {
                 inspect_expr(value, owner, file, scopes, inspection);
             }
+        }
+        TypedExprKind::Try(operand) => {
+            inspect_expr(operand, owner, file, scopes, inspection);
         }
         TypedExprKind::Call {
             function,

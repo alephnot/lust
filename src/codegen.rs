@@ -246,6 +246,11 @@ fn emit_enum(
     enum_def: &crate::typed::CheckedEnum,
     fn_types: &std::collections::HashSet<String>,
 ) {
+    // The injected prelude type exists whether or not a program uses it;
+    // compiler infrastructure must not surface as dead-code warnings.
+    if enum_def.name == "Result" {
+        emitter.writeln("#[allow(dead_code)]");
+    }
     if !fn_types.contains(&enum_def.name) {
         emitter.writeln("#[derive(Debug, Clone, PartialEq)]");
     }
@@ -501,9 +506,8 @@ impl Emitter {
     /// Emit a standard-library builtin. String receivers emit as method
     /// calls, which auto-borrow in Rust — operands are never consumed.
     /// Results are always owned; the language has no lifetimes to express
-    /// borrowing results. I/O operations bind the path into a temporary so
-    /// it evaluates once and can appear in the panic message, mirroring
-    /// the panic semantics of indexing and `pop!`.
+    /// borrowing results. I/O and parsing operations bind borrowed operands
+    /// into temporaries so they evaluate once and can appear in error text.
     fn emit_builtin(&mut self, op: crate::typed::BuiltinOp, args: &[TypedExpr]) {
         use crate::typed::BuiltinOp::*;
         match op {
@@ -566,23 +570,27 @@ impl Emitter {
                 self.write(").to_lowercase()");
             }
             ReadFile | WriteFile => {
+                // Fallible I/O yields the shared lust Result rather than
+                // panicking: the std error is stringified into the Err
+                // payload and the caller decides — unwrap for scripts,
+                // try/match for real programs.
+                self.write("{ let __lust_path = ");
+                self.emit_string_operand(&args[0]);
+                self.write("; match ");
+                if op == ReadFile {
+                    self.write("std::fs::read_to_string(__lust_path)");
+                } else {
+                    self.write("std::fs::write(__lust_path, ");
+                    self.emit_string_operand(&args[1]);
+                    self.write(")");
+                }
                 let form = if op == ReadFile {
                     "read-file"
                 } else {
                     "write-file"
                 };
-                self.write("{ let __lust_path = ");
-                self.emit_expr(&args[0]);
-                self.write("; ");
-                if op == ReadFile {
-                    self.write("std::fs::read_to_string(&__lust_path)");
-                } else {
-                    self.write("std::fs::write(&__lust_path, ");
-                    self.emit_string_operand(&args[1]);
-                    self.write(")");
-                }
                 self.write(&format!(
-                    ".unwrap_or_else(|__lust_err| panic!(\"{} '{{}}': {{}}\", __lust_path, __lust_err)) }}",
+                    " {{ Ok(v) => crate::Result::Ok(v), Err(e) => crate::Result::Err(format!(\"{} '{{}}': {{}}\", __lust_path, e)) }} }}",
                     form
                 ));
             }
@@ -600,11 +608,11 @@ impl Emitter {
                 self.write(") as i32)");
             }
             ParseInt => {
-                // Bind once so the input appears in the panic message without
-                // double evaluation, mirroring the I/O panic shapes.
+                // Fallible like the I/O builtins: the Err payload names the
+                // offending input, bound once so it is not re-evaluated.
                 self.write("{ let __lust_input = ");
-                self.emit_expr(&args[0]);
-                self.write("; __lust_input.trim().parse::<i64>().unwrap_or_else(|_| panic!(\"parse-int: invalid integer '{}'\", __lust_input)) }");
+                self.emit_string_operand(&args[0]);
+                self.write("; match __lust_input.trim().parse::<i64>() { Ok(v) => crate::Result::Ok(v), Err(_) => crate::Result::Err(format!(\"parse-int: invalid integer '{}'\", __lust_input)) } }");
             }
             Chars => {
                 self.write("(");
@@ -699,6 +707,17 @@ impl Emitter {
                 self.emit_expr(iterable);
                 self.write(" ");
                 self.emit_expression_block(body);
+            }
+            TypedExprKind::Try(operand) => {
+                // Rust's own inference rebuilds crate::Result::Err at the
+                // enclosing function's instantiation in return position, so
+                // emission needs no type ascription. Qualify every variant:
+                // module bodies do not have the crate-root enum in scope.
+                self.write("match ");
+                self.emit_expr(operand);
+                self.write(
+                    " { crate::Result::Ok(v) => v, crate::Result::Err(e) => return crate::Result::Err(e) }",
+                );
             }
             TypedExprKind::Break => self.write("break"),
             TypedExprKind::Continue => self.write("continue"),

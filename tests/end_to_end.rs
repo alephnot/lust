@@ -38,6 +38,11 @@ fn builds_and_runs_hello() {
     );
     assert_eq!(json["ok"], true);
     assert_eq!(json["stdout"], "hello\n");
+    assert!(
+        json["diagnostics"].as_array().unwrap().is_empty(),
+        "the injected prelude type must not surface dead-code warnings: {}",
+        serde_json::to_string_pretty(&json["diagnostics"]).unwrap()
+    );
 }
 
 #[test]
@@ -56,6 +61,52 @@ fn prelude_macros_expand_and_execute() {
         String::from_utf8_lossy(&output.stderr)
     );
     assert_eq!(json["stdout"], "when\nunless\n");
+}
+
+#[test]
+fn inspect_treats_prelude_result_as_compiler_primitive() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("result-inspect.lust");
+    write(
+        &source,
+        "(defn wrap ((x i64)) (Result i64 string)
+  (make (Result i64 string) (Ok x)))
+
+(defn main () unit
+  (println (wrap 1)))
+",
+    );
+    let output = run_lust(
+        &["inspect", source.to_str().unwrap(), "--json"],
+        temp.path(),
+    );
+    let json = json_stdout(&output);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        !json["definitions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|definition| definition["id"].as_str().unwrap_or("").contains("Result")),
+        "synthetic prelude definitions must not receive user-file spans: {}",
+        serde_json::to_string_pretty(&json["definitions"]).unwrap()
+    );
+    assert!(
+        !json["references"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|reference| reference["target"]
+                .as_str()
+                .unwrap_or("")
+                .contains("Result")),
+        "prelude types are not rewriteable graph targets: {}",
+        serde_json::to_string_pretty(&json["references"]).unwrap()
+    );
 }
 
 #[test]
@@ -859,6 +910,64 @@ fn module_generic_enums_work_across_files() {
         String::from_utf8_lossy(&output.stderr)
     );
     assert_eq!(json["stdout"], "9\n3\n");
+}
+
+#[test]
+fn prelude_result_and_try_work_across_modules() {
+    let temp = tempfile::tempdir().unwrap();
+    let main = write_module_project(
+        temp.path(),
+        r#"(defn pub parse-positive ((text string)) (Result i64 string)
+  (let ((n i64 (try (parse-int text))))
+    (if (> n 0)
+      (make (Result i64 string) (Ok n))
+      (make (Result i64 string) (Err (string "not positive"))))))
+"#,
+        r#"(mod geometry)
+
+(defn main () unit
+  (println (geometry/parse-positive "2"))
+  (println (geometry/parse-positive "x")))
+"#,
+    );
+    let output = run_lust(&["run", main.to_str().unwrap(), "--json"], temp.path());
+    let json = json_stdout(&output);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        json["stdout"],
+        "Ok(2)\nErr(\"parse-int: invalid integer 'x'\")\n"
+    );
+}
+
+#[test]
+fn prelude_result_cannot_be_redefined() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("redefine.lust");
+    write(
+        &source,
+        "(defenum (Result T E)
+  (Ok T)
+  (Err E))
+
+(defn main () unit pass)
+",
+    );
+    let output = run_lust(&["check", source.to_str().unwrap(), "--json"], temp.path());
+    let json = json_stdout(&output);
+    assert_eq!(json["ok"], false);
+    assert!(
+        json["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["code"] == "LST2045"),
+        "expected LST2045: {}",
+        serde_json::to_string_pretty(&json["diagnostics"]).unwrap()
+    );
 }
 
 #[test]
@@ -2513,10 +2622,13 @@ fn file_io_roundtrip_and_predicates() {
     let source = temp.path().join("io.lust");
     let target = temp.path().join("out.txt");
     let program = r#"(defn main () unit
-  (write-file "TARGET" "file contents")
-  (println (read-file "TARGET"))
-  (println (file-exists? "TARGET"))
-  (println (file-exists? "missing-no-such-file.txt")))"#
+  (let ((path string (string "TARGET")))
+    (let ((_ unit (expect (write-file path "file contents") "write failed")))
+      pass)
+    (println (expect (read-file path) "read failed"))
+    (println (= path "TARGET"))
+    (println (file-exists? path))
+    (println (file-exists? "missing-no-such-file.txt"))))"#
         .replace("TARGET", &target.display().to_string());
     write(&source, &program);
     let output = run_lust(&["run", source.to_str().unwrap(), "--json"], temp.path());
@@ -2526,31 +2638,40 @@ fn file_io_roundtrip_and_predicates() {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    assert_eq!(json["stdout"], "file contents\ntrue\nfalse\n");
+    assert_eq!(json["stdout"], "file contents\ntrue\ntrue\nfalse\n");
 }
 
 #[test]
-fn missing_file_panics_with_path_and_os_error() {
+fn missing_file_returns_err_with_path_and_os_error() {
     let temp = tempfile::tempdir().unwrap();
     let source = temp.path().join("missing.lust");
     write(
         &source,
         "(defn main () unit
-  (println (read-file \"definitely-missing.txt\")))
+  (match (read-file \"definitely-missing.txt\")
+    ((Ok text) (println text))
+    ((Err err) (println err))))
 ",
     );
     let output = run_lust(&["run", source.to_str().unwrap(), "--json"], temp.path());
     let json = json_stdout(&output);
-    let stderr = json["stderr"].as_str().unwrap();
     assert!(
-        stderr.contains("read-file 'definitely-missing.txt'"),
-        "panic names the path: {}",
-        stderr
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(json["exitCode"], 0);
+    assert_eq!(json["stderr"], "");
+    let stdout = json["stdout"].as_str().unwrap();
+    assert!(
+        stdout.contains("read-file 'definitely-missing.txt'"),
+        "error names the path: {}",
+        stdout
     );
     assert!(
-        stderr.contains("No such file or directory"),
-        "panic carries the os error: {}",
-        stderr
+        stdout.contains("No such file or directory"),
+        "error carries the os error: {}",
+        stdout
     );
 }
 
@@ -2868,8 +2989,10 @@ fn parse_int_and_validity_predicate() {
     write(
         &source,
         r#"(defn main () unit
-  (println (parse-int "42"))
-  (println (parse-int "-17"))
+  (let ((input string (string "42")))
+    (println (expect (parse-int input) "bad integer"))
+    (println input))
+  (println (expect (parse-int "-17") "bad integer"))
   (println (int-parses? "99"))
   (println (int-parses? "abc"))
   (println (int-parses? "12x")))
@@ -2882,27 +3005,193 @@ fn parse_int_and_validity_predicate() {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    assert_eq!(json["stdout"], "42\n-17\ntrue\nfalse\nfalse\n");
+    assert_eq!(json["stdout"], "42\n42\n-17\ntrue\nfalse\nfalse\n");
 }
 
 #[test]
-fn parse_int_panics_with_the_input() {
+fn parse_int_err_names_the_input() {
     let temp = tempfile::tempdir().unwrap();
     let source = temp.path().join("badparse.lust");
     write(
         &source,
         "(defn main () unit
-  (println (parse-int \"not-a-number\")))
+  (match (parse-int \"not-a-number\")
+    ((Ok n) (println n))
+    ((Err err) (println err))))
 ",
     );
     let output = run_lust(&["run", source.to_str().unwrap(), "--json"], temp.path());
     let json = json_stdout(&output);
-    let stderr = json["stderr"].as_str().unwrap();
     assert!(
-        stderr.contains("parse-int: invalid integer 'not-a-number'"),
-        "panic names the input: {}",
-        stderr
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
     );
+    assert_eq!(json["exitCode"], 0);
+    assert_eq!(json["stderr"], "");
+    assert_eq!(
+        json["stdout"],
+        "parse-int: invalid integer 'not-a-number'\n"
+    );
+}
+
+#[test]
+fn write_file_error_returns_err_with_path_and_os_error() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("writeerr.lust");
+    write(
+        &source,
+        "(defn main () unit
+  (match (write-file \"missing-dir/out.txt\" \"contents\")
+    ((Ok _) (println \"unexpected success\"))
+    ((Err err) (println err))))
+",
+    );
+    let output = run_lust(&["run", source.to_str().unwrap(), "--json"], temp.path());
+    let json = json_stdout(&output);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(json["exitCode"], 0);
+    assert_eq!(json["stderr"], "");
+    let stdout = json["stdout"].as_str().unwrap();
+    assert!(
+        stdout.contains("write-file 'missing-dir/out.txt'"),
+        "error names the path: {}",
+        stdout
+    );
+    assert!(
+        stdout.contains("No such file or directory"),
+        "error carries the os error: {}",
+        stdout
+    );
+}
+
+#[test]
+fn try_propagates_fallible_stdlib_errors() {
+    let temp = tempfile::tempdir().unwrap();
+    write(&temp.path().join("good.txt"), "124\n");
+    write(&temp.path().join("bad.txt"), "abc\n");
+    let source = temp.path().join("propagate.lust");
+    write(
+        &source,
+        r#"(defn read-count ((path string)) (Result i64 string)
+  (let ((text string (try (read-file path))))
+    (let ((n i64 (try (parse-int (trim text)))))
+      (make (Result i64 string) (Ok n)))))
+
+(defn print-outcome ((outcome (Result i64 string))) unit
+  (match outcome
+    ((Ok n) (println (fmt "ok {}" n)))
+    ((Err err) (println (fmt "err {}" err)))))
+
+(defn main () unit
+  (print-outcome (read-count "good.txt"))
+  (print-outcome (read-count "bad.txt"))
+  (print-outcome (read-count "missing.txt")))
+"#,
+    );
+    let output = run_lust(&["run", source.to_str().unwrap(), "--json"], temp.path());
+    let json = json_stdout(&output);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(json["exitCode"], 0);
+    assert_eq!(json["stderr"], "");
+    let stdout = json["stdout"].as_str().unwrap();
+    assert!(
+        stdout.contains("ok 124\n"),
+        "successful propagation reaches Ok: {}",
+        stdout
+    );
+    assert!(
+        stdout.contains("err parse-int: invalid integer 'abc'\n"),
+        "parse errors propagate through the smaller Ok type: {}",
+        stdout
+    );
+    assert!(
+        stdout.contains("err read-file 'missing.txt': No such file or directory"),
+        "io errors propagate with path context: {}",
+        stdout
+    );
+}
+
+#[test]
+fn try_reports_contextual_type_errors() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("tryerrors.lust");
+    write(
+        &source,
+        r#"(defn bad-operand () (Result i64 string)
+  (try 1))
+
+(defn bad-return () i64
+  (try (parse-int "1")))
+
+(defn mismatch () (Result i64 string)
+  (let ((x i64 (try (make (Result i64 i64) (Err 7)))))
+    (make (Result i64 string) (Ok x))))
+
+(defn closure-try () (Result i64 string)
+  (let ((f (fn (i64) i64) (fn ((x i64)) (try (parse-int "1")))))
+    (make (Result i64 string) (Ok 1))))
+"#,
+    );
+    let output = run_lust(&["check", source.to_str().unwrap(), "--json"], temp.path());
+    let json = json_stdout(&output);
+    assert_eq!(json["ok"], false);
+    let diagnostics = json["diagnostics"].as_array().unwrap();
+    for code in ["LST3035", "LST3036", "LST3037", "LST3012"] {
+        assert!(
+            diagnostics.iter().any(|d| d["code"] == code),
+            "missing {} in {}",
+            code,
+            serde_json::to_string_pretty(diagnostics).unwrap()
+        );
+    }
+}
+
+#[test]
+fn unwrap_and_expect_panics_include_error_content() {
+    let temp = tempfile::tempdir().unwrap();
+    for (name, call, expected) in [
+        (
+            "unwrap",
+            "(unwrap (make (Result i64 string) (Err (string \"deep reason\"))))",
+            "unwrap called on Err: \"deep reason\"",
+        ),
+        (
+            "expect",
+            "(expect (make (Result i64 string) (Err (string \"deep reason\"))) \"custom context\")",
+            "custom context: \"deep reason\"",
+        ),
+    ] {
+        let source = temp.path().join(format!("{}.lust", name));
+        write(
+            &source,
+            &format!(
+                "(defn main () unit
+  (println {}))
+",
+                call
+            ),
+        );
+        let output = run_lust(&["run", source.to_str().unwrap(), "--json"], temp.path());
+        let json = json_stdout(&output);
+        assert_eq!(json["exitCode"], 101, "{} must panic", name);
+        let stderr = json["stderr"].as_str().unwrap();
+        assert!(
+            stderr.contains(expected),
+            "{} panic includes the error content; expected {:?} in {}",
+            name,
+            expected,
+            stderr
+        );
+    }
 }
 
 #[test]
@@ -3055,6 +3344,38 @@ fn sx_evaluator_demo_and_file_mode() {
     );
     let json = json_stdout(&output);
     assert_eq!(json["stdout"], "10\n6\ntwo words\n");
+
+    // erroneous programs fail as values reported by main: exit 1, error text
+    // on stdout, and no Rust panic on stderr
+    for (input, expected) in [
+        ("(print \"oops", "unclosed string literal"),
+        ("(+ 1 \"x\")", "arithmetic on a string: x"),
+        ("(/ 8 0)", "division by zero"),
+        ("()", "empty list is not callable"),
+    ] {
+        let fixture = temp.path().join("bad.txt");
+        write(&fixture, input);
+        let output = run_lust(
+            &[
+                "run",
+                example.to_str().unwrap(),
+                "--json",
+                "--",
+                fixture.to_str().unwrap(),
+            ],
+            temp.path(),
+        );
+        let json = json_stdout(&output);
+        assert_eq!(json["exitCode"], 1, "input {} must fail", input);
+        assert_eq!(json["stderr"], "", "input {} must not panic", input);
+        assert!(
+            json["stdout"].as_str().unwrap().contains(expected),
+            "input {} expected {:?} in {:?}",
+            input,
+            expected,
+            json["stdout"]
+        );
+    }
 }
 
 #[test]

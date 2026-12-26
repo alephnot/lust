@@ -292,12 +292,14 @@ pub enum BuiltinOp {
     Uppercase,
     /// `(lowercase s)`.
     Lowercase,
-    /// `(read-file path)` — file contents; panics on failure, mirroring
-    /// indexing panic semantics.
+    /// `(read-file path)` — `(Result string string)`; Ok is the file
+    /// contents, Err carries path and OS error text.
     ReadFile,
-    /// `(write-file path contents)` — panics on failure.
+    /// `(write-file path contents)` — `(Result unit string)` with path and
+    /// OS error text on failure.
     WriteFile,
-    /// `(file-exists? path)` — the escape hatch for checking before reading.
+    /// `(file-exists? path)` — existence predicate; not a race-free
+    /// substitute for handling read/write Results.
     FileExists,
     /// `(args)` — command-line arguments including the program name at
     /// index 0, mirroring Rust's env::args.
@@ -314,12 +316,11 @@ pub enum BuiltinOp {
     Alphabetic,
     /// `(whitespace? c)` — mirroring char::is_whitespace.
     Whitespace,
-    /// `(parse-int s)` — parse an integer, panicking with the input in the
-    /// message on failure, mirroring I/O panic semantics. Parsers that must
-    /// tolerate non-numeric input guard with `int-parses?` first.
+    /// `(parse-int s)` — `(Result i64 string)`; invalid input is an Err
+    /// whose message names the input.
     ParseInt,
-    /// `(int-parses? s)` — whether the string is a valid integer literal;
-    /// the validity pre-check for panic-free parsing decisions.
+    /// `(int-parses? s)` — whether the string is a valid integer literal,
+    /// for branching without inspecting the error value.
     IntParses,
 }
 
@@ -362,6 +363,9 @@ pub enum TypedExprKind {
     Break,
     Continue,
     Return(Option<Box<TypedExpr>>),
+    /// Builtin error propagation: unwraps the Ok value or returns the Err
+    /// rebuilt at the enclosing function's own Result instantiation.
+    Try(Box<TypedExpr>),
     Call {
         function: String,
         name_span: Span,

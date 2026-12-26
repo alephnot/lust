@@ -88,7 +88,22 @@ fn bounds_satisfy(bounds: &[String], capability: &str) -> bool {
     })
 }
 
-/// bare (so single-file programs are unchanged), others qualify.
+/// Types the compiler injects before user code: one canonical definition
+/// visible bare in every module, so fallible builtins have a shared type to
+/// return and values cross module boundaries without conversion.
+pub const PRELUDE_TYPE_NAMES: &[&str] = &["Result"];
+
+/// The shared prelude `(Result ok err)` type as instantiated by fallible
+/// builtins. Bare-keyed: one canonical identity in every module.
+fn result_type(ok: Type, err: Type) -> Type {
+    Type::Generic {
+        name: "Result".to_owned(),
+        args: vec![ok, err],
+    }
+}
+
+/// Bare in the root module (so single-file programs are unchanged),
+/// module-qualified elsewhere.
 fn canonical_key(root: &str, module: &str, name: &str) -> String {
     if module == root {
         name.to_owned()
@@ -107,6 +122,9 @@ fn canonicalize_type(ty: &Type, root: &str, module: &str) -> Type {
         match name.split_once('/') {
             Some((qualifier, simple)) if qualifier == root => simple.to_owned(),
             Some(_) => name.to_owned(),
+            // Prelude types share one canonical bare key across every module;
+            // qualifying them per-module would fragment type identity.
+            None if PRELUDE_TYPE_NAMES.contains(&name) => name.to_owned(),
             None if module == root => name.to_owned(),
             None => format!("{}/{}", module, name),
         }
@@ -304,6 +322,54 @@ impl Checker {
         }
     }
 
+    /// Register the prelude types (currently just `Result`) as canonical
+    /// bare-key definitions before any user code is registered. Parsing real
+    /// source through the ordinary defenum path keeps validation honest;
+    /// user redefinitions then collide naturally as duplicates in the root,
+    /// while modules are rejected explicitly at their registration sites.
+    fn inject_prelude_types(
+        &mut self,
+        root: &str,
+        enum_order: &mut Vec<String>,
+        value_names: &mut HashSet<String>,
+    ) {
+        let prelude = r#"
+(defenum (Result T E)
+  (Ok T)
+  (Err E))
+"#;
+        let source = crate::source::SourceFile::new("<prelude>", prelude);
+        let parsed = crate::parser::parse_source(&source);
+        debug_assert!(
+            parsed.diagnostics.is_empty(),
+            "prelude types must parse: {:?}",
+            parsed.diagnostics
+        );
+        let saved_module = self.current_module.clone();
+        let saved_imports = self.current_imports.clone();
+        self.current_module = root.to_owned();
+        self.current_imports = Vec::new();
+        for expression in &parsed.expressions {
+            let before = self.diagnostics.len();
+            if expression.head_symbol() == Some("defenum")
+                && let Some(enum_def) = self.parse_enum(expression)
+            {
+                let key = enum_def.name.clone();
+                debug_assert_eq!(key, canonical_key(root, root, &key));
+                value_names.insert(key.clone());
+                self.enums.insert(key.clone(), enum_def);
+                enum_order.push(key);
+            }
+            debug_assert_eq!(
+                before,
+                self.diagnostics.len(),
+                "prelude types must be valid"
+            );
+        }
+        self.current_module = saved_module;
+        self.current_imports = saved_imports;
+    }
+
     fn check_program(self, expressions: &[Expr]) -> CheckOutput {
         self.check_modules(&[ModuleInput {
             name: "main".to_owned(),
@@ -331,6 +397,8 @@ impl Checker {
         let mut enum_order = Vec::new();
         let mut function_order = Vec::new();
         let mut value_names = HashSet::new();
+
+        self.inject_prelude_types(&root, &mut enum_order, &mut value_names);
 
         // Registration pass: signatures of every module are registered before
         // any body is checked, so definition order across modules is free.
@@ -409,6 +477,20 @@ impl Checker {
                     }
                     Some("defenum") => {
                         if let Some(enum_def) = self.parse_enum(expression) {
+                            if PRELUDE_TYPE_NAMES.contains(&enum_def.name.as_str()) {
+                                self.diagnostics.push(
+                                    Diagnostic::error(
+                                        "LST2045",
+                                        format!(
+                                            "'{}' is a prelude type and cannot be redefined",
+                                            enum_def.name
+                                        ),
+                                        Some(enum_def.name_span),
+                                    )
+                                    .help("use the shared prelude definition; it is visible in every module without import"),
+                                );
+                                continue;
+                            }
                             let key = canonical_key(&root, &module.name, &enum_def.name);
                             if !value_names.insert(key.clone()) {
                                 self.diagnostics.push(Diagnostic::error(
@@ -2479,6 +2561,7 @@ impl Checker {
             "break" => self.check_loop_control(expression, args, true),
             "continue" => self.check_loop_control(expression, args, false),
             "return" => self.check_return(expression, args, env),
+            "try" => self.check_try(expression, args, env),
             "vector" => self.check_vector(expression, args, env),
             "at" => self.check_index(expression, args, env, false),
             "at-ref" => self.check_index(expression, args, env, true),
@@ -3475,6 +3558,78 @@ impl Checker {
         TypedExpr {
             kind: TypedExprKind::Return(value),
             ty: Type::Never,
+            span: expression.span,
+        }
+    }
+
+    /// Builtin error propagation, the one piece of Result ergonomics that
+    /// cannot be a macro: propagation must rebuild the Err variant at the
+    /// enclosing function's own Result instantiation, and template macros
+    /// have no access to type information. Mirrors what `?` is in Rust —
+    /// compiler machinery, not library syntax.
+    fn check_try(&mut self, expression: &Expr, args: &[Expr], env: &mut Env) -> TypedExpr {
+        if args.len() != 1 {
+            return self.arity_error(expression, "try", 1, args.len());
+        }
+        if self.closure_depth > 0 {
+            self.diagnostics.push(
+                Diagnostic::error(
+                    "LST3012",
+                    "try is not supported inside closures in v0",
+                    Some(expression.span),
+                )
+                .help("closures cannot return early; match the result inside the closure instead"),
+            );
+        }
+        let operand = self.check_expr(&args[0], env, None);
+        let (ok_ty, err_ty) = match &operand.ty {
+            Type::Generic { name, args } if name == "Result" && args.len() == 2 => {
+                (args[0].clone(), args[1].clone())
+            }
+            other => {
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        "LST3035",
+                        "try requires a (Result ok err) operand",
+                        Some(args[0].span),
+                    )
+                    .expected("(Result ok err)")
+                    .actual(other.to_string()),
+                );
+                return TypedExpr::error(expression.span);
+            }
+        };
+        let return_type = self.current_return.clone().unwrap_or(Type::Error);
+        match &return_type {
+            Type::Generic { name, args } if name == "Result" && args.len() == 2 => {
+                if args[1] != err_ty {
+                    self.diagnostics.push(
+                        Diagnostic::error(
+                            "LST3036",
+                            "try error type does not match the function's error type",
+                            Some(expression.span),
+                        )
+                        .expected(args[1].to_string())
+                        .actual(err_ty.to_string())
+                        .help("error type conversion does not exist in v0; map the error explicitly with match"),
+                    );
+                }
+            }
+            other => {
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        "LST3037",
+                        "try requires the enclosing function to return a (Result ok err)",
+                        Some(expression.span),
+                    )
+                    .expected("(Result ok err) return type")
+                    .actual(other.to_string()),
+                );
+            }
+        }
+        TypedExpr {
+            kind: TypedExprKind::Try(Box::new(operand)),
+            ty: ok_ty,
             span: expression.span,
         }
     }
@@ -5114,11 +5269,16 @@ impl Checker {
         let ty = match op {
             Lines | Split | SplitWhitespace => Type::Vec(Box::new(Type::String)),
             Chars => Type::Vec(Box::new(Type::Char)),
-            Join | Trim | Replace | Uppercase | Lowercase | ReadFile => Type::String,
+            Join | Trim | Replace | Uppercase | Lowercase => Type::String,
+            // Fallible operations return the shared prelude Result rather
+            // than panicking; scripts recover the old ergonomics through
+            // unwrap/expect, real programs handle or propagate with try.
+            ReadFile => result_type(Type::String, Type::String),
             Contains | StartsWith | EndsWith | FileExists | IntParses | Digit | Alphabetic
             | Whitespace => Type::Bool,
-            ParseInt => Type::I64,
-            WriteFile | Exit => Type::Unit,
+            ParseInt => result_type(Type::I64, Type::String),
+            WriteFile => result_type(Type::Unit, Type::String),
+            Exit => Type::Unit,
             Args => Type::Vec(Box::new(Type::String)),
         };
         if op == Join {
@@ -6307,7 +6467,12 @@ fn validate_named_type_usage_in(
         let module = match name.split_once('/') {
             Some((module, _)) => module,
             None => {
-                if referring_module.is_empty() || referring_module == root_module {
+                // Prelude types are module-less: one canonical definition
+                // visible bare in every module without any import.
+                if PRELUDE_TYPE_NAMES.contains(&name)
+                    || referring_module.is_empty()
+                    || referring_module == root_module
+                {
                     return;
                 }
                 root_module
@@ -7117,6 +7282,7 @@ fn default_inference(expression: &mut TypedExpr) {
                 default_inference(value);
             }
         }
+        TypedExprKind::Try(inner) => default_inference(inner),
         TypedExprKind::Call { args, .. } => {
             for argument in args {
                 default_inference(argument);

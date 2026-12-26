@@ -4,7 +4,9 @@
 ;; tokens, a recursive parser over a cursor struct, and a typed evaluator.
 ;; String literals require character-level scanning — whitespace splitting
 ;; can never see that "hello world" is one token — which is exactly the
-;; pressure that shaped the char primitives.
+;; pressure that shaped the char primitives. Lexing, parsing, evaluation,
+;; and file input all return the shared Result type; try propagates errors
+;; without panic-driven control flow.
 (defenum Tok
   (Open)
   (Close)
@@ -27,9 +29,17 @@
   (tokens (vec Tok))
   (pos i64))
 
+;; small generic constructors keep the error-handling call sites terse;
+;; inference receives T from the enclosing function's Result type
+(defn ok (T) ((value T)) (Result T string)
+  (make (Result T string) (Ok value)))
+
+(defn err (T) ((message string)) (Result T string)
+  (make (Result T string) (Err message)))
+
 ;; char-accurate lexing: whitespace separates, parens are singleton tokens,
 ;; double quotes enter string mode where everything accumulates literally
-(defn lex ((text (ref string))) (vec Tok)
+(defn lex ((text (ref string))) (Result (vec Tok) string)
   (let
     ((mut tokens (vec Tok) (vector Tok)) (mut current string (string ""))
       (mut in-string bool false) (mut in-atom bool false) (mut escaped bool false))
@@ -64,95 +74,111 @@
           ((whitespace? c)
             (when in-atom (push! tokens (make Tok (Atom current))) (set! current (string ""))
               (set! in-atom false))) (true (do (push! current c) (set! in-atom true))))))
-    (when in-string (panic "unclosed string literal"))
-    (when in-atom (push! tokens (make Tok (Atom current)))) tokens))
+    (if in-string
+      (err (string "unclosed string literal"))
+      (do
+        (when in-atom (push! tokens (make Tok (Atom current))))
+        (ok tokens)))))
 
-;; the current token, or a parse error at end of input
-(defn peek ((p (ref Parser))) (ref Tok)
-  (when (>= (field p pos) (as (len (field p tokens)) i64))
-    (panic "unexpected end of input — unclosed list or string?"))
-  (at-ref (field p tokens) (field p pos)))
+;; the current token as an owned copy, or a parse error at end of input
+(defn peek ((p (ref Parser))) (Result Tok string)
+  (if (>= (field p pos) (as (len (field p tokens)) i64))
+    (err (string "unexpected end of input while parsing"))
+    (ok (clone (at-ref (field p tokens) (field p pos))))))
 
 ;; parse one s-expression starting at the cursor
-(defn parse-sx ((p (mutref Parser))) Sx
-  (let ((is-open bool (match (peek p) ((Open) true) (_ false))))
-    (if is-open
-      (do
-        (set! (field p pos) (+ (field p pos) 1))
-        (parse-list p))
-      (parse-atom p))))
-
-;; parse one atomic token
-(defn parse-atom ((p (mutref Parser))) Sx
-  (let ((tok Tok (clone (peek p))))
-    (set! (field p pos) (+ (field p pos) 1))
+(defn parse-sx ((p (mutref Parser))) (Result Sx string)
+  (let ((tok Tok (try (peek p))))
     (match tok
+      ((Open) (do (set! (field p pos) (+ (field p pos) 1)) (parse-list p)))
+      ((Close) (err (string "unexpected closing paren")))
       ((Atom text)
-        (if (int-parses? text)
-          (make Sx (Num (parse-int text)))
-          (make Sx (Sym text))))
-      ((Str text) (make Sx (Str text)))
-      ((Open) (panic "unreachable: open handled by caller"))
-      ((Close) (panic "unexpected closing paren")))))
+        (do
+          (set! (field p pos) (+ (field p pos) 1))
+          (if (int-parses? text)
+            (ok (make Sx (Num (try (parse-int text)))))
+            (ok (make Sx (Sym text))))))
+      ((Str text)
+        (do
+          (set! (field p pos) (+ (field p pos) 1))
+          (ok (make Sx (Str text))))))))
 
 ;; accumulate list children until the closing paren
-(defn parse-list ((p (mutref Parser))) Sx
+(defn parse-list ((p (mutref Parser))) (Result Sx string)
   (let ((mut children (vec Sx) (vector Sx)))
-    (while (not (match (peek p) ((Close) true) (_ false)))
-      (push! children (parse-sx p)))
+    (while (not (match (try (peek p)) ((Close) true) (_ false)))
+      (push! children (try (parse-sx p))))
     (set! (field p pos) (+ (field p pos) 1))
-    (make Sx (List children))))
+    (ok (make Sx (List children)))))
 
 ;; evaluate: numbers and strings are literal, lists apply the operator
-(defn eval-sx ((e (ref Sx))) Value
+(defn eval-sx ((e (ref Sx))) (Result Value string)
   (match e
-    ((Num n) (make Value (Int (deref n))))
-    ((Str s) (make Value (Text (clone s))))
-    ((Sym s) (panic (fmt "bare symbol in eval: {}" s)))
+    ((Num n) (ok (make Value (Int (deref n)))))
+    ((Str s) (ok (make Value (Text (clone s)))))
+    ((Sym s) (err (fmt "bare symbol in eval: {}" s)))
     ((List children)
-      (match (at-ref children 0)
-        ((Sym op) (eval-apply op children))
-        (_ (panic "list head is not an operator"))))))
+      (if (= (len children) 0)
+        (err (string "empty list is not callable"))
+        (match (at-ref children 0)
+          ((Sym op) (eval-apply op children))
+          (_ (err (string "list head is not an operator"))))))))
 
 ;; arithmetic folds over the argument children
-(defn eval-apply ((op (ref string)) (children (ref (vec Sx)))) Value
-  (if (= op "+")
-    (make Value (Int (fold-values children 0 (fn ((a i64) (b i64)) (+ a b)))))
-    (if (= op "*")
-      (make Value (Int (fold-values children 1 (fn ((a i64) (b i64)) (* a b)))))
-      (if (= op "-")
-        (make Value (Int (eval-left-assoc children (fn ((a i64) (b i64)) (- a b)))))
-        (if (= op "/")
-          (make Value (Int (eval-left-assoc children (fn ((a i64) (b i64)) (/ a b)))))
-          (if (= op "print")
-            (eval-print children)
-            (panic (fmt "unknown operator {}" op))))))))
+(defn eval-apply ((op (ref string)) (children (ref (vec Sx)))) (Result Value string)
+  (cond
+    ((= op "+")
+      (ok (make Value (Int (try (fold-values children 0 (fn ((a i64) (b i64)) (+ a b))))))))
+    ((= op "*")
+      (ok (make Value (Int (try (fold-values children 1 (fn ((a i64) (b i64)) (* a b))))))))
+    ((= op "-")
+      (ok (make Value (Int (try (eval-left-assoc children (fn ((a i64) (b i64)) (- a b))))))))
+    ((= op "/") (ok (make Value (Int (try (eval-division children))))))
+    ((= op "print") (eval-print children)) (true (err (fmt "unknown operator {}" op)))))
 
 ;; arithmetic requires integer values
-(defn expect-int ((v Value)) i64
+(defn expect-int ((v Value)) (Result i64 string)
   (match v
-    ((Int n) n)
-    ((Text s) (panic (fmt "arithmetic on a string: {}" s)))))
+    ((Int n) (ok n))
+    ((Text s) (err (fmt "arithmetic on a string: {}" s)))))
 
-(defn fold-values ((children (ref (vec Sx))) (init i64) (f (fn (i64 i64) i64))) i64
+(defn fold-values ((children (ref (vec Sx))) (init i64) (f (fn (i64 i64) i64)))
+  (Result i64 string)
   (let ((mut acc i64 init))
     (for ((i usize) (range 1 (len children)))
-      (set! acc (f acc (expect-int (eval-sx (at-ref children i))))))
-    acc))
+      (let ((value Value (try (eval-sx (at-ref children i)))))
+        (set! acc (f acc (try (expect-int value))))))
+    (ok acc)))
 
-(defn eval-left-assoc ((children (ref (vec Sx))) (f (fn (i64 i64) i64))) i64
-  (let ((mut acc i64 (expect-int (eval-sx (at-ref children 1)))))
-    (for ((i usize) (range 2 (len children)))
-      (set! acc (f acc (expect-int (eval-sx (at-ref children i))))))
-    acc))
+(defn eval-left-assoc ((children (ref (vec Sx))) (f (fn (i64 i64) i64)))
+  (Result i64 string)
+  (if (< (len children) 2)
+    (err (string "operator requires at least one operand"))
+    (let ((mut acc i64 (try (expect-int (try (eval-sx (at-ref children 1)))))))
+      (for ((i usize) (range 2 (len children)))
+        (let ((value Value (try (eval-sx (at-ref children i)))))
+          (set! acc (f acc (try (expect-int value))))))
+      (ok acc))))
+
+;; division is separate because zero divisors are evaluator errors rather
+;; than panic paths
+(defn eval-division ((children (ref (vec Sx)))) (Result i64 string)
+  (if (< (len children) 2)
+    (err (string "operator requires at least one operand"))
+    (let ((mut acc i64 (try (expect-int (try (eval-sx (at-ref children 1)))))))
+      (for ((i usize) (range 2 (len children)))
+        (let ((divisor i64 (try (expect-int (try (eval-sx (at-ref children i)))))))
+          (when (= divisor 0) (return (err (string "division by zero"))))
+          (set! acc (/ acc divisor))))
+      (ok acc))))
 
 ;; print evaluates each argument, prints it, and returns the last one
-(defn eval-print ((children (ref (vec Sx)))) Value
+(defn eval-print ((children (ref (vec Sx)))) (Result Value string)
   (let ((mut result Value (make Value (Int 0))))
     (for ((i usize) (range 1 (len children)))
-      (set! result (eval-sx (at-ref children i)))
+      (set! result (try (eval-sx (at-ref children i))))
       (print-value (ref result)))
-    result))
+    (ok result)))
 
 (defn print-value ((v (ref Value))) unit
   (match v
@@ -160,11 +186,23 @@
     ((Text s) (println s))))
 
 ;; parse and evaluate every expression in the file as one token stream
-(defn eval-text ((text (ref string))) unit
-  (let ((mut parser Parser (make Parser (tokens (lex text)) (pos 0))))
+(defn eval-text ((text (ref string))) (Result unit string)
+  (let ((mut parser Parser (make Parser (tokens (try (lex text))) (pos 0))))
     (while (< (field parser pos) (as (len (field parser tokens)) i64))
-      (let ((_ Value (eval-sx (ref (parse-sx (mutref parser))))))
-        pass))))
+      (let ((sx Sx (try (parse-sx (mutref parser)))))
+        (let ((_ Value (try (eval-sx (ref sx)))))
+          pass)))
+    (ok pass)))
+
+(defn report-error ((message string)) unit
+  (do
+    (println message)
+    (exit 1)))
+
+(defn eval-or-report ((text (ref string))) unit
+  (match (eval-text text)
+    ((Ok _) pass)
+    ((Err message) (report-error message))))
 
 (defn main () unit
   (let ((argv (vec string) (args)))
@@ -172,6 +210,7 @@
       (let
         ((demo string
             "(print (+ 1 2))\n(print (* 3 4))\n(print \"hello world\")\n(print \"nested:\" (+ 1\n  (* 2 3)))\n(print (- 10 3 2))\n(print (/ 20 5 2))\n(print \"escapes: \\t tabbed\\\"quoted\\\"\")"))
-        (eval-text (ref demo)))
-      (let ((text string (read-file (at-ref argv 1))))
-        (eval-text (ref text))))))
+        (eval-or-report (ref demo)))
+      (match (read-file (at-ref argv 1))
+        ((Ok text) (eval-or-report (ref text)))
+        ((Err message) (report-error message))))))

@@ -100,6 +100,18 @@ impl Expander {
        (cond (unquote-splicing rest)))))
   (()
    (quasiquote (panic "cond: no clause matched"))))
+
+(defmacro unwrap (e)
+  (quasiquote
+    (match (unquote e)
+      ((Ok v) v)
+      ((Err err) (panic (fmt "unwrap called on Err: {:?}" err))))))
+
+(defmacro expect (e message)
+  (quasiquote
+    (match (unquote e)
+      ((Ok v) v)
+      ((Err err) (panic (fmt "{}: {:?}" (unquote message) err))))))
 "#;
         let source = crate::source::SourceFile::new("<prelude>", prelude);
         let parsed = crate::parser::parse_source(&source);
