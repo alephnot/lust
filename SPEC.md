@@ -354,6 +354,12 @@ Binary operators — comparison and arithmetic alike — inspect and never consu
 
 A mutable reference coerces into shared-reference expectations: rustc reborrows `&mut` as `&` automatically and the source stays usable — passing a mutref to a `(ref T)` parameter is free and total. The reverse never holds.
 
+### Text slicing
+
+`(slice s lo)` and `(slice s lo hi)` extract substrings by **character index** — indices count Unicode scalar values, never bytes, so a slice can never split inside a multi-byte character the way Rust byte indexing can panic on. `(char-len s)` is the coherent length unit for slice indices; `len` on strings stays byte length, matching Rust exactly — the two units are distinct on purpose, and mixing them is visible in the source.
+
+The result **borrows** the operand as `str` — the first borrowing result in the stdlib, possible because `str` is now a real type and rustc enforces the lifetime on generated code. Slicing a temporary like `(slice (trim x) 0 3)` compiles because emission routes through a crate-local helper function: the borrowed argument lives for the enclosing statement of the caller, where an inline block binding would end it at the block edge. Out-of-range slicing panics with the range and the character length — a bad slice is a logic bug, and silent clamping would hide it.
+
 ### Result combinators
 
 Six transformation forms compose Results without hand-written mirror matches — the shape constructor inference cannot yet handle on its own, because inference is deliberately local and each match arm only witnesses one type parameter:

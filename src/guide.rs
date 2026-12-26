@@ -136,7 +136,7 @@ pub fn guide_json() -> Value {
             "boolean": ["and", "or", "not"],
             "numeric": ["sqrt"],
             "strings": {
-                "ops": ["(lines s)", "(split s sep)", "(split-whitespace s)", "(join parts sep)", "(trim s)", "(replace s from to)", "(contains s sub)", "(starts-with s prefix)", "(ends-with s suffix)", "(uppercase s)", "(lowercase s)", "(parse-int s) -> (Result i64 string)", "(int-parses? s)", "(chars s)", "(digit? c)", "(alphabetic? c)", "(whitespace? c)", "char literals: 'a' with escapes \\n \\t \\r \\0 \\\\ \\'", "(push! string-place c) appends a char, mirroring String::push"],
+                "ops": ["(lines s)", "(split s sep)", "(split-whitespace s)", "(join parts sep)", "(trim s)", "(replace s from to)", "(contains s sub)", "(starts-with s prefix)", "(ends-with s suffix)", "(uppercase s)", "(lowercase s)", "(slice s lo [hi]) -> str: character-indexed substring, borrows the operand; indices count Unicode scalars so slices never split multi-byte characters; panics with range+length when out of bounds", "(char-len s) -> usize: character count, the coherent unit for slice indices; len stays byte length", "(parse-int s) -> (Result i64 string)", "(int-parses? s)", "(chars s)", "(digit? c)", "(alphabetic? c)", "(whitespace? c)", "char literals: 'a' with escapes \\n \\t \\r \\0 \\\\ \\'", "(push! string-place c) appends a char, mirroring String::push"],
                 "contract": "operands accept str, string, or references of either and are never consumed; results that construct text are owned, while user functions can inspect through str without consuming"
             },
             "io": {
