@@ -2,6 +2,7 @@ pub mod driver;
 pub mod fix;
 pub mod output;
 pub mod patch;
+pub mod repl;
 pub mod test;
 
 use self::driver::{

@@ -69,7 +69,7 @@ Post-1.0 priorities keep Lust's core invariants intact: Rust owns safety and cod
 - [ ] Structured condition/restart conventions layered over `Result`
 - [x] `letrec` local recursive and mutually-recursive helper functions (zero-allocation inner `fn` lowering, binding-id-exact capture forwarding, hygiene, formatting, `inspect`, and graph `rename`)
 - [x] Other ergonomic Lisp forms: `let*`, `case` shorthand over literal `match`, and `define`-style local value/function bindings
-- [ ] Interactive REPL (`lust repl`) evaluating forms incrementally against a warm compilation session
+- [x] Interactive REPL (`lust repl`) evaluating forms incrementally against a warm compilation session (`:load`, `:type`, `:expand`, `:rust`, `:defs`, `:clear`, `--json`)
 
 ### Tooling & Ecosystem
 

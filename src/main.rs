@@ -114,6 +114,15 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+    /// Start an interactive Lust REPL compiling forms against a warm session
+    Repl {
+        /// Optional .lust file to preload before prompting
+        #[arg(long)]
+        load: Option<PathBuf>,
+        /// Emit one schemaVersion=1 JSON object per evaluated form
+        #[arg(long)]
+        json: bool,
+    },
     /// Discover and execute (deftest ...) test suites
     Test {
         /// File or directory to test (defaults to current directory)
@@ -205,6 +214,7 @@ fn main() -> ExitCode {
             frontend_only,
             json,
         ),
+        Commands::Repl { load, json } => cli::repl::repl_command(load.as_deref(), json),
         Commands::Test { path, filter, json } => {
             cli::test::test_command(&path, filter.as_deref(), json)
         }

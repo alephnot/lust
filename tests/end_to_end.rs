@@ -11254,3 +11254,99 @@ fn numeric_tower_bigint_rational_complex_and_diagnostics() {
         "LST4006",
     );
 }
+
+#[test]
+fn lust_repl_evaluates_defs_exprs_multiline_load_commands_and_json() {
+    use std::io::Write;
+    let temp = tempfile::tempdir().unwrap();
+    let preload = temp.path().join("lib.lust");
+    write(
+        &preload,
+        "(defn triple ((x i64)) i64 (* x 3))\n(defn main () unit (println \"skip-me\"))\n",
+    );
+
+    let script = concat!(
+        "(defn fact ((n i64)) i64\n",
+        "  (if (<= n 1) 1 (* n (fact (- n 1)))))\n",
+        "(defn broken () i64 \"oops\")\n",
+        "(fact 5)\n",
+        "(triple 7)\n",
+        "(rat-add (rational 1 3) (rational 1 6))\n",
+        "(complex 3.0 4.0)\n",
+        ":type (+ 1 2)\n",
+        ":defs\n",
+        ":expand (when true (println \"x\"))\n",
+        ":rust (+ 1 2)\n",
+        ":clear\n",
+        ":defs\n",
+        ":quit\n",
+    );
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_lust"))
+        .current_dir(temp.path())
+        .args(["repl", "--load", preload.to_str().unwrap(), "--json"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(script.as_bytes())
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let rows: Vec<serde_json::Value> = stdout
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| serde_json::from_str(line).unwrap_or_else(|e| panic!("{e}: {line}")))
+        .collect();
+    assert_eq!(rows.len(), 13, "{stdout}");
+    for row in &rows {
+        assert_eq!(row["schemaVersion"], 1);
+        assert_eq!(row["command"], "repl");
+    }
+    assert_eq!(rows[0]["kind"], "load");
+    assert_eq!(rows[0]["ok"], true);
+    assert!(
+        rows[0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("skipped main")
+    );
+    assert_eq!(rows[1]["kind"], "definition");
+    assert_eq!(rows[1]["ok"], true);
+    assert_eq!(rows[2]["kind"], "definition");
+    assert_eq!(rows[2]["ok"], false);
+    assert_eq!(rows[3]["ok"], true, "{}", rows[3]);
+    assert_eq!(rows[3]["type"], "i64");
+    assert_eq!(rows[3]["message"], "=> 120 :: i64");
+    assert_eq!(rows[4]["ok"], true, "{}", rows[4]);
+    assert_eq!(rows[4]["message"], "=> 21 :: i64");
+    assert_eq!(rows[5]["ok"], true, "{}", rows[5]);
+    assert_eq!(rows[5]["type"], "rational");
+    assert_eq!(rows[5]["message"], "=> 1/2 :: rational");
+    assert_eq!(rows[6]["ok"], true, "{}", rows[6]);
+    assert_eq!(rows[6]["type"], "complex");
+    assert_eq!(rows[6]["message"], "=> 3+4i :: complex");
+    assert_eq!(rows[7]["kind"], "type");
+    assert_eq!(rows[7]["type"], "i64");
+    assert_eq!(rows[8]["kind"], "defs");
+    let defs_msg = rows[8]["message"].as_str().unwrap();
+    assert!(defs_msg.contains("defn triple"), "{defs_msg}");
+    assert!(defs_msg.contains("defn fact"), "{defs_msg}");
+    assert!(!defs_msg.contains("broken"), "{defs_msg}");
+    assert_eq!(rows[9]["kind"], "expand");
+    assert_eq!(rows[9]["ok"], true, "{}", rows[9]);
+    assert_eq!(rows[10]["kind"], "rust");
+    assert_eq!(rows[10]["ok"], true, "{}", rows[10]);
+    assert_eq!(rows[11]["kind"], "clear");
+    assert_eq!(rows[12]["message"], "(no definitions)");
+}
