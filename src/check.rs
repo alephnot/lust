@@ -91,7 +91,7 @@ fn bounds_satisfy(bounds: &[String], capability: &str) -> bool {
 /// Types the compiler injects before user code: one canonical definition
 /// visible bare in every module, so fallible builtins have a shared type to
 /// return and values cross module boundaries without conversion.
-pub const PRELUDE_TYPE_NAMES: &[&str] = &["Result", "ProcessOutput", "Pair"];
+pub const PRELUDE_TYPE_NAMES: &[&str] = &["Result", "ProcessOutput", "Pair", "Maybe"];
 
 /// The shared prelude `(Result ok err)` type as instantiated by fallible
 /// builtins. Bare-keyed: one canonical identity in every module.
@@ -348,6 +348,10 @@ impl Checker {
 (defstruct (Pair A B)
   (first A)
   (second B))
+
+(defenum (Maybe T)
+  (None)
+  (Some T))
 "#;
         let source = crate::source::SourceFile::new("<prelude>", prelude);
         let parsed = crate::parser::parse_source(&source);
@@ -2612,10 +2616,12 @@ impl Checker {
             "print" => self.check_print(expression, args, env, false),
             "println" => self.check_print(expression, args, env, true),
             "lines" | "split" | "split-whitespace" | "join" | "trim" | "replace" | "contains"
-            | "slice" | "char-len" | "starts-with" | "ends-with" | "uppercase" | "lowercase"
-            | "read-file" | "run-program" | "zip" | "enumerate" | "write-file" | "file-exists?"
-            | "args" | "exit" | "parse-int" | "int-parses?" | "chars" | "digit?"
-            | "alphabetic?" | "whitespace?" => self.check_builtin(expression, head, args, env),
+            | "slice" | "char-len" | "index-of" | "starts-with" | "ends-with" | "uppercase"
+            | "lowercase" | "read-file" | "run-program" | "zip" | "enumerate" | "write-file"
+            | "file-exists?" | "args" | "exit" | "parse-int" | "int-parses?" | "chars"
+            | "digit?" | "alphabetic?" | "whitespace?" => {
+                self.check_builtin(expression, head, args, env)
+            }
             "assert" => self.check_assert(expression, args, env),
             "panic" => self.check_panic(expression, args, env),
             "sqrt" => self.check_sqrt(expression, args, env, expected),
@@ -5773,6 +5779,7 @@ impl Checker {
             "uppercase" => (Uppercase, 1),
             "slice" => (Slice, 2), // variadic: hi optional — validated below
             "char-len" => (CharLen, 1),
+            "index-of" => (IndexOf, 2),
             "lowercase" => (Lowercase, 1),
             "read-file" => (ReadFile, 1),
             "run-program" => (RunProgram, 2),
@@ -5953,6 +5960,10 @@ impl Checker {
             // lifetime needs to appear anywhere in the frontend.
             crate::typed::BuiltinOp::Slice => Type::Str,
             crate::typed::BuiltinOp::CharLen => Type::Usize,
+            crate::typed::BuiltinOp::IndexOf => Type::Generic {
+                name: "Maybe".to_owned(),
+                args: vec![Type::Usize],
+            },
             // Fallible operations return the shared prelude Result rather
             // than panicking; scripts recover the old ergonomics through
             // unwrap/expect, real programs handle or propagate with try.
@@ -8264,8 +8275,8 @@ mod tests {
     #[test]
     fn checks_enum_construction_and_match() {
         let output = check(
-            "(defenum Maybe (None) (Some i64))
-             (defn unwrap-or ((value Maybe) (default i64)) i64
+            "(defenum (Opt T) (None) (Some T))
+             (defn unwrap-or ((value (Opt i64)) (default i64)) i64
                (match value ((Some x) x) ((None) default)))",
         );
         assert!(output.diagnostics.is_empty(), "{:?}", output.diagnostics);
@@ -8349,10 +8360,10 @@ mod tests {
     #[test]
     fn checks_match_through_shared_and_mutable_references() {
         let output = check(
-            "(defenum Maybe (None) (Some i64))
-             (defn read-or ((value (ref Maybe))) i64
+            "(defenum (Opt T) (None) (Some T))
+             (defn read-or ((value (ref (Opt i64)))) i64
                (match value ((Some x) (deref x)) ((None) 0)))
-             (defn increment ((value (mutref Maybe))) unit
+             (defn increment ((value (mutref (Opt i64)))) unit
                (match value ((Some x) (set! (deref x) (+ (deref x) 1))) ((None) pass)))",
         );
         assert!(output.diagnostics.is_empty(), "{:?}", output.diagnostics);
@@ -8361,9 +8372,9 @@ mod tests {
     #[test]
     fn rejects_nested_reference_matching_in_v0() {
         let output = check(
-            "(defenum Maybe (None) (Some i64))
+            "(defenum (Opt T) (None) (Some T))
              (defn main () unit
-               (let ((value Maybe (make Maybe (Some 1))))
+               (let ((value Opt (make (Opt i64) (Some 1))))
                  (match (ref (ref value))
                    ((Some x) (println x))
                    ((None) pass))))",
@@ -8380,8 +8391,8 @@ mod tests {
     #[test]
     fn checks_nested_patterns_with_complementary_coverage() {
         let output = check(
-            "(defenum Maybe (None) (Some i64))
-             (defenum Response (Empty) (Single Maybe) (Pair Maybe Maybe))
+            "(defenum (Opt T) (None) (Some T))
+             (defenum Response (Empty) (Single (Opt i64)) (Pair (Opt i64) (Opt i64)))
              (defn score ((response Response)) i64
                (match response
                  ((Empty) -1)
@@ -8396,8 +8407,8 @@ mod tests {
     #[test]
     fn reports_incomplete_nested_pattern_coverage() {
         let output = check(
-            "(defenum Maybe (None) (Some i64))
-             (defenum Response (Empty) (Single Maybe))
+            "(defenum (Opt T) (None) (Some T))
+             (defenum Response (Empty) (Single (Opt i64)))
              (defn score ((response Response)) i64
                (match response
                  ((Empty) -1)
@@ -8417,8 +8428,8 @@ mod tests {
     #[test]
     fn nested_reference_match_bindings_are_references() {
         let output = check(
-            "(defenum Maybe (None) (Some i64))
-             (defenum Response (Empty) (Single Maybe))
+            "(defenum (Opt T) (None) (Some T))
+             (defenum Response (Empty) (Single (Opt i64)))
              (defn increment ((response (mutref Response))) unit
                (match response
                  ((Single (Some x)) (set! (deref x) (+ (deref x) 1)))
@@ -8431,8 +8442,8 @@ mod tests {
     #[test]
     fn rejects_duplicate_nested_match_binding() {
         let output = check(
-            "(defenum Maybe (None) (Some i64))
-             (defenum Response (Pair Maybe Maybe))
+            "(defenum (Opt T) (None) (Some T))
+             (defenum Response (Pair (Opt i64) (Opt i64)))
              (defn f ((response Response)) i64
                (match response
                  ((Pair (Some x) (Some x)) x)
@@ -8521,10 +8532,10 @@ mod tests {
     fn checks_generic_types_functions_and_nested_patterns() {
         let output = check(
             "(defstruct (Pair2 A B) (first A) (second B))
-             (defenum (Maybe T) (None) (Some T))
-             (defenum (Wrapper T) (Wrapped (Maybe T)) (Missing))
+             (defenum (Opt T) (None) (Some T))
+             (defenum (Wrapper T) (Wrapped (Opt T)) (Missing))
              (defn second-of (A B) ((pair (Pair2 A B))) B (field pair second))
-             (defn unwrap-or (T) ((value (Maybe T)) (default T)) T
+             (defn unwrap-or (T) ((value (Opt T)) (default T)) T
                (match value ((Some x) x) ((None) default)))
              (defn read-wrapped ((wrapper (Wrapper i64)) (default i64)) i64
                (match wrapper
@@ -8533,7 +8544,7 @@ mod tests {
                  ((Missing) default)))
              (defn main () unit
                (println (second-of (make (Pair2 i64 str) (first 1) (second \"x\"))))
-               (println (unwrap-or (make (Maybe i64) (Some 2)) 0)))",
+               (println (unwrap-or (make (Opt i64) (Some 2)) 0)))",
         );
         assert!(output.diagnostics.is_empty(), "{:?}", output.diagnostics);
     }
@@ -8613,7 +8624,7 @@ mod tests {
     fn rejects_unused_type_parameters_on_named_types() {
         let output = check(
             "(defstruct (Box T) (value i64))
-             (defenum (Maybe T) (None) (Some i64))
+             (defenum (Opt T) (None) (Some i64))
              (defn main () unit pass)",
         );
         let count = output
@@ -8661,11 +8672,11 @@ mod tests {
     #[test]
     fn capability_propagates_through_composite_types() {
         let output = check(
-            "(defenum (Maybe T)
+            "(defenum (Opt T)
                (None)
                (Some T))
              (defn copy-vec ((T Clone)) ((xs (vec T))) (vec T) (clone xs))
-             (defn same-maybe ((T PartialEq Clone)) ((a (Maybe T)) (b (Maybe T))) bool
+             (defn same-maybe ((T PartialEq Clone)) ((a (Opt T)) (b (Opt T))) bool
                (= (clone a) b))",
         );
         assert!(output.diagnostics.is_empty(), "{:?}", output.diagnostics);

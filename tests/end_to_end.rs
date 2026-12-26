@@ -233,7 +233,7 @@ fn enums_construct_match_and_run() {
     let source = temp.path().join("enums.lust");
     write(
         &source,
-        "(defenum Maybe\n  (None)\n  (Some i64))\n\n(defn unwrap-or ((value Maybe) (default i64)) i64\n  (match value\n    ((Some x) x)\n    ((None) default)))\n\n(defn main () unit\n  (println (unwrap-or (make Maybe (Some 41)) 0))\n  (println (unwrap-or (make Maybe (None)) 7)))\n",
+        "(defenum (Opt T)\n  (None)\n  (Some T))\n\n(defn unwrap-or ((value (Opt i64)) (default i64)) i64\n  (match value\n    ((Some x) x)\n    ((None) default)))\n\n(defn main () unit\n  (println (unwrap-or (make (Opt i64) (Some 41)) 0))\n  (println (unwrap-or (make (Opt i64) (None)) 7)))\n",
     );
     let output = run_lust(&["run", source.to_str().unwrap(), "--json"], temp.path());
     let json = json_stdout(&output);
@@ -251,7 +251,7 @@ fn non_exhaustive_match_is_a_frontend_diagnostic() {
     let source = temp.path().join("bad-match.lust");
     write(
         &source,
-        "(defenum Maybe\n  (None)\n  (Some i64))\n\n(defn f ((value Maybe)) i64\n  (match value\n    ((Some x) x)))\n\n(defn main () unit pass)\n",
+        "(defenum (Opt T)\n  (None)\n  (Some T))\n\n(defn f ((value (Opt i64))) i64\n  (match value\n    ((Some x) x)))\n\n(defn main () unit pass)\n",
     );
     let output = run_lust(&["check", source.to_str().unwrap(), "--json"], temp.path());
     assert!(!output.status.success());
@@ -361,7 +361,7 @@ fn matches_through_references_without_moving() {
     let source = temp.path().join("refmatch.lust");
     write(
         &source,
-        "(defenum Maybe\n  (None)\n  (Some i64))\n\n(defn read-or ((value (ref Maybe)) (default i64)) i64\n  (match value\n    ((Some x) (deref x))\n    ((None) default)))\n\n(defn increment ((value (mutref Maybe))) unit\n  (match value\n    ((Some x) (set! (deref x) (+ (deref x) 1)))\n    ((None) pass)))\n\n(defn main () unit\n  (let ((mut value Maybe (make Maybe (Some 41))))\n    (println (read-or (ref value) 0))\n    (increment (mutref value))\n    (println (read-or (ref value) 0))))\n",
+        "(defenum (Opt T)\n  (None)\n  (Some T))\n\n(defn read-or ((value (ref (Opt i64))) (default i64)) i64\n  (match value\n    ((Some x) (deref x))\n    ((None) default)))\n\n(defn increment ((value (mutref (Opt i64)))) unit\n  (match value\n    ((Some x) (set! (deref x) (+ (deref x) 1)))\n    ((None) pass)))\n\n(defn main () unit\n  (let ((mut value (Opt i64) (make (Opt i64) (Some 41))))\n    (println (read-or (ref value) 0))\n    (increment (mutref value))\n    (println (read-or (ref value) 0))))\n",
     );
     let output = run_lust(&["run", source.to_str().unwrap(), "--json"], temp.path());
     let json = json_stdout(&output);
@@ -379,7 +379,7 @@ fn nested_patterns_execute_and_mutate_through_references() {
     let source = temp.path().join("patterns.lust");
     write(
         &source,
-        "(defenum Maybe\n  (None)\n  (Some i64))\n\n(defenum Response\n  (Empty)\n  (Single Maybe)\n  (Pair Maybe Maybe))\n\n(defn score ((response Response)) i64\n  (match response\n    ((Empty) -1)\n    ((Single (Some x)) x)\n    ((Single (None)) 0)\n    ((Pair (Some x) (Some y)) (+ x y))\n    ((Pair _ _) 9)))\n\n(defn increment ((response (mutref Response))) unit\n  (match response\n    ((Single (Some x)) (set! (deref x) (+ (deref x) 1)))\n    ((Single (None)) pass)\n    ((Pair _ _) pass)\n    ((Empty) pass)))\n\n(defn main () unit\n  (println (score (make Response (Empty))))\n  (let ((mut response Response (make Response (Single (make Maybe (Some 4))))))\n    (increment (mutref response))\n    (println (score response)))\n  (println (score (make Response (Pair (make Maybe (Some 2)) (make Maybe (Some 3))))))\n  (println (score (make Response (Pair (make Maybe (None)) (make Maybe (Some 3)))))))\n",
+        "(defenum (Opt T)\n  (None)\n  (Some T))\n\n(defenum Response\n  (Empty)\n  (Single (Opt i64))\n  (Pair (Opt i64) (Opt i64)))\n\n(defn score ((response Response)) i64\n  (match response\n    ((Empty) -1)\n    ((Single (Some x)) x)\n    ((Single (None)) 0)\n    ((Pair (Some x) (Some y)) (+ x y))\n    ((Pair _ _) 9)))\n\n(defn increment ((response (mutref Response))) unit\n  (match response\n    ((Single (Some x)) (set! (deref x) (+ (deref x) 1)))\n    ((Single (None)) pass)\n    ((Pair _ _) pass)\n    ((Empty) pass)))\n\n(defn main () unit\n  (println (score (make Response (Empty))))\n  (let ((mut response Response (make Response (Single (make (Opt i64) (Some 4))))))\n    (increment (mutref response))\n    (println (score response)))\n  (println (score (make Response (Pair (make (Opt i64) (Some 2)) (make (Opt i64) (Some 3))))))\n  (println (score (make Response (Pair (make (Opt i64) (None)) (make (Opt i64) (Some 3)))))))\n",
     );
     let output = run_lust(&["run", source.to_str().unwrap(), "--json"], temp.path());
     let json = json_stdout(&output);
@@ -397,7 +397,7 @@ fn incomplete_nested_pattern_coverage_is_a_frontend_diagnostic() {
     let source = temp.path().join("bad-nested-match.lust");
     write(
         &source,
-        "(defenum Maybe\n  (None)\n  (Some i64))\n\n(defenum Response\n  (Empty)\n  (Single Maybe))\n\n(defn score ((response Response)) i64\n  (match response\n    ((Empty) -1)\n    ((Single (Some x)) x)))\n\n(defn main () unit pass)\n",
+        "(defenum (Opt T)\n  (None)\n  (Some T))\n\n(defenum Response\n  (Empty)\n  (Single (Opt i64)))\n\n(defn score ((response Response)) i64\n  (match response\n    ((Empty) -1)\n    ((Single (Some x)) x)))\n\n(defn main () unit pass)\n",
     );
     let output = run_lust(&["check", source.to_str().unwrap(), "--json"], temp.path());
     assert!(!output.status.success());
@@ -423,7 +423,7 @@ fn inspect_reports_nested_match_binding_reference_types() {
     let source = temp.path().join("inspect-nested.lust");
     write(
         &source,
-        "(defenum Maybe\n  (None)\n  (Some i64))\n\n(defenum Response\n  (Empty)\n  (Single Maybe))\n\n(defn f ((response (ref Response))) i64\n  (match response\n    ((Single (Some x)) (deref x))\n    ((Single (None)) 0)\n    ((Empty) -1)))\n\n(defn main () unit pass)\n",
+        "(defenum (Opt T)\n  (None)\n  (Some T))\n\n(defenum Response\n  (Empty)\n  (Single (Opt i64)))\n\n(defn f ((response (ref Response))) i64\n  (match response\n    ((Single (Some x)) (deref x))\n    ((Single (None)) 0)\n    ((Empty) -1)))\n\n(defn main () unit pass)\n",
     );
     let output = run_lust(
         &["inspect", source.to_str().unwrap(), "--json"],
@@ -456,7 +456,7 @@ fn generics_execute_and_infer_numeric_types() {
     let source = temp.path().join("generics.lust");
     write(
         &source,
-        "(defstruct (Pair2 A B)\n  (first A)\n  (second B))\n\n(defenum (Maybe T)\n  (None)\n  (Some T))\n\n(defn make-pair (A B) ((a A) (b B)) (Pair2 A B)\n  (make (Pair2 A B) (first a) (second b)))\n\n(defn second-of (A B) ((pair (Pair2 A B))) B\n  (field pair second))\n\n(defn unwrap-or (T) ((value (Maybe T)) (default T)) T\n  (match value\n    ((Some x) x)\n    ((None) default)))\n\n(defn identity (T) ((x T)) T\n  x)\n\n(defn main () unit\n  (println (second-of (make-pair 1 \"x\")))\n  (println (unwrap-or (make (Maybe i64) (Some 9)) 3))\n  (println (unwrap-or (make (Maybe i64) (None)) 3))\n  (let ((small u8 (identity 4)))\n    (println small)))\n",
+        "(defstruct (Pair2 A B)\n  (first A)\n  (second B))\n\n\n(defn make-pair (A B) ((a A) (b B)) (Pair2 A B)\n  (make (Pair2 A B) (first a) (second b)))\n\n(defn second-of (A B) ((pair (Pair2 A B))) B\n  (field pair second))\n\n(defn unwrap-or (T) ((value (Maybe T)) (default T)) T\n  (match value\n    ((Some x) x)\n    ((None) default)))\n\n(defn identity (T) ((x T)) T\n  x)\n\n(defn main () unit\n  (println (second-of (make-pair 1 \"x\")))\n  (println (unwrap-or (make (Maybe i64) (Some 9)) 3))\n  (println (unwrap-or (make (Maybe i64) (None)) 3))\n  (let ((small u8 (identity 4)))\n    (println small)))\n",
     );
     let output = run_lust(&["run", source.to_str().unwrap(), "--json"], temp.path());
     let json = json_stdout(&output);
@@ -899,8 +899,8 @@ fn module_generic_enums_work_across_files() {
     let temp = tempfile::tempdir().unwrap();
     let main = write_module_project(
         temp.path(),
-        "(defenum pub (Maybe T)\n  (None)\n  (Some T))\n\n(defn pub unwrap-or (T) ((value (Maybe T)) (default T)) T\n  (match value\n    ((Some x) x)\n    ((None) default)))\n",
-        "(mod geometry)\n\n(defn main () unit\n  (println (geometry/unwrap-or (make (geometry/Maybe i64) (Some 9)) 3))\n  (println (geometry/unwrap-or (make (geometry/Maybe i64) (None)) 3)))\n",
+        "(defenum pub (Opt T)\n  (None)\n  (Some T))\n\n(defn pub unwrap-or (T) ((value (Opt T)) (default T)) T\n  (match value\n    ((Some x) x)\n    ((None) default)))\n",
+        "(mod geometry)\n\n(defn main () unit\n  (println (geometry/unwrap-or (make (geometry/Opt i64) (Some 9)) 3))\n  (println (geometry/unwrap-or (make (geometry/Opt i64) (None)) 3)))\n",
     );
     let output = run_lust(&["run", main.to_str().unwrap(), "--json"], temp.path());
     let json = json_stdout(&output);
@@ -1215,7 +1215,7 @@ fn cross_module_macro_templates_can_be_lazy() {
     let temp = tempfile::tempdir().unwrap();
     write(
         &temp.path().join("helper.lust"),
-        "(defenum pub (Maybe T)
+        "(defenum pub (Opt T)
   (None)
   (Some T))
 
@@ -1232,8 +1232,8 @@ fn cross_module_macro_templates_can_be_lazy() {
         "(mod helper)
 
 (defn main () unit
-  (println (helper/unwrap-or-lazy (make (helper/Maybe i64) (Some 9)) (panic \"eager\")))
-  (println (helper/unwrap-or-lazy (make (helper/Maybe i64) (None)) (+ 40 2))))
+  (println (helper/unwrap-or-lazy (make (helper/Opt i64) (Some 9)) (panic \"eager\")))
+  (println (helper/unwrap-or-lazy (make (helper/Opt i64) (None)) (+ 40 2))))
 ",
     );
     let output = run_lust(&["run", main_path.to_str().unwrap(), "--json"], temp.path());
@@ -1860,7 +1860,7 @@ fn bounded_generic_functions_compile_and_run() {
     let source = temp.path().join("bounds.lust");
     write(
         &source,
-        "(defenum (Maybe T)\n  (None)\n  (Some T))\n\n(defn same ((T PartialEq)) ((x T) (y T)) bool\n  (= x y))\n\n(defn copy-twice ((T Clone)) ((x T)) T\n  (clone x))\n\n(defn sorted-pair ((T PartialOrd)) ((a T) (b T)) bool\n  (<= a b))\n\n(defn same-maybe ((T PartialEq Clone)) ((a (Maybe T)) (b (Maybe T))) bool\n  (= (clone a) b))\n\n(defn main () unit\n  (println (same 2 2))\n  (println (copy-twice 41))\n  (println (sorted-pair 1 2))\n  (println (same-maybe (make (Maybe i64) (Some 1)) (make (Maybe i64) (Some 1)))))\n",
+        "\n(defn same ((T PartialEq)) ((x T) (y T)) bool\n  (= x y))\n\n(defn copy-twice ((T Clone)) ((x T)) T\n  (clone x))\n\n(defn sorted-pair ((T PartialOrd)) ((a T) (b T)) bool\n  (<= a b))\n\n(defn same-maybe ((T PartialEq Clone)) ((a (Maybe T)) (b (Maybe T))) bool\n  (= (clone a) b))\n\n(defn main () unit\n  (println (same 2 2))\n  (println (copy-twice 41))\n  (println (sorted-pair 1 2))\n  (println (same-maybe (make (Maybe i64) (Some 1)) (make (Maybe i64) (Some 1)))))\n",
     );
     let output = run_lust(&["run", source.to_str().unwrap(), "--json"], temp.path());
     let json = json_stdout(&output);
@@ -2286,7 +2286,7 @@ fn nested_or_patterns_in_variants_run() {
     let source = temp.path().join("nested.lust");
     write(
         &source,
-        "(defenum Maybe\n  (None)\n  (Some i64)\n  (Other i64))\n\n(defn f ((m Maybe)) i64\n  (match m\n    ((or (Some x) (Other x)) x)\n    ((Some 0) 100)\n    ((None) 0)))\n\n(defn main () unit\n  (println (f (make Maybe (Some 5))))\n  (println (f (make Maybe (Other 7))))\n  (println (f (make Maybe (None)))))\n",
+        "(defenum (Opt T)\n  (None)\n  (Some T)\n  (Other T))\n\n(defn f ((m (Opt i64))) i64\n  (match m\n    ((or (Some x) (Other x)) x)\n    ((Some 0) 100)\n    ((None) 0)))\n\n(defn main () unit\n  (println (f (make (Opt i64) (Some 5))))\n  (println (f (make (Opt i64) (Other 7))))\n  (println (f (make (Opt i64) (None)))))\n",
     );
     let output = run_lust(&["run", source.to_str().unwrap(), "--json"], temp.path());
     let json = json_stdout(&output);
@@ -4733,10 +4733,7 @@ fn user_defined_unwrap_or_shadows_the_builtin_combinator() {
     let source = temp.path().join("shadowcomb.lust");
     write(
         &source,
-        r#"(defenum (Maybe T)
-  (None)
-  (Some T))
-(defn unwrap-or (T) ((value (Maybe T)) (default T)) T
+        r#"(defn unwrap-or (T) ((value (Maybe T)) (default T)) T
   (match value
     ((Some x) x)
     ((None) default)))
@@ -4761,10 +4758,7 @@ fn user_defined_unwrap_or_shadows_the_builtin_combinator() {
     let bad = temp.path().join("shadowbad.lust");
     write(
         &bad,
-        r#"(defenum (Maybe T)
-  (None)
-  (Some T))
-(defn unwrap-or (T) ((value (Maybe T)) (default T)) T
+        r#"(defn unwrap-or (T) ((value (Maybe T)) (default T)) T
   (match value
     ((Some x) x)
     ((None) default)))
@@ -4789,6 +4783,143 @@ fn user_defined_unwrap_or_shadows_the_builtin_combinator() {
         "the shadowed name must keep the user's signature: {}",
         serde_json::to_string_pretty(&json["diagnostics"]).unwrap()
     );
+}
+
+#[test]
+fn index_of_finds_character_indices_and_composes_with_slice() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("indexof.lust");
+    write(
+        &source,
+        r#"(defn main () unit
+  (println (index-of (string "hello world") (string "world")))
+  (println (index-of (string "hello") (string "zz")))
+  (println (index-of (string "héllo wörld") (string "wörld")))
+  (println (index-of (string "aaa") (string "a")))
+  (println (index-of (string "abc") (string "")))
+  (println (index-of (string "ab") (string "abcdef"))))
+"#,
+    );
+    let output = run_lust(&["run", source.to_str().unwrap(), "--json"], temp.path());
+    let json = json_stdout(&output);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    // "héllo wörld" finds wörld at CHARACTER index 6 — the byte index
+    // would be 7 because é is two bytes. First occurrence wins, empty
+    // needle matches at zero (Rust semantics), overlong needle is absent.
+    assert_eq!(
+        json["stdout"],
+        "Some(6)\nNone\nSome(6)\nSome(0)\nSome(0)\nNone\n"
+    );
+}
+
+#[test]
+fn index_of_result_slices_back_into_the_same_string() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("findslice.lust");
+    write(
+        &source,
+        r#"(defn main () unit
+  (let ((text string (string "key=value with éxtra")))
+    (match (index-of (ref text) (string "="))
+      ((Some at) (println (slice (ref text) (+ at 1))))
+      ((None) (println "absent")))))
+"#,
+    );
+    let output = run_lust(&["run", source.to_str().unwrap(), "--json"], temp.path());
+    let json = json_stdout(&output);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    // the motivating composition: find-then-slice agrees on character
+    // units, so the slice starts exactly after the separator even with
+    // multibyte text downstream
+    assert_eq!(json["stdout"], "value with éxtra\n");
+}
+
+#[test]
+fn index_of_never_consumes_its_operands() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("idxown.lust");
+    write(
+        &source,
+        r#"(defn main () unit
+  (let ((hay string (string "hello")))
+    (println (index-of hay (string "ell")))
+    (println hay))
+  (println (index-of (trim (string "  abc  ")) (string "b"))))
+"#,
+    );
+    let output = run_lust(&["run", source.to_str().unwrap(), "--json"], temp.path());
+    let json = json_stdout(&output);
+    assert!(
+        output.status.success(),
+        "owned operands must survive index-of, and temporaries must search: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(json["stdout"], "Some(1)\nhello\nSome(1)\n");
+}
+
+#[test]
+fn index_of_rejects_non_string_operands_at_the_frontend() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("idxbad.lust");
+    write(
+        &source,
+        r#"(defn main () unit
+  (println (index-of 42 (string "x"))))
+"#,
+    );
+    let output = run_lust(&["check", source.to_str().unwrap(), "--json"], temp.path());
+    assert!(!output.status.success());
+    let json = json_stdout(&output);
+    let diagnostics = json["diagnostics"].as_array().unwrap();
+    assert!(
+        diagnostics.iter().any(|d| d["code"] == "LST3004"
+            && d["message"]
+                .as_str()
+                .unwrap_or("")
+                .contains("index-of requires string operands")),
+        "{}",
+        serde_json::to_string_pretty(&json["diagnostics"]).unwrap()
+    );
+}
+
+#[test]
+fn prelude_maybe_composes_with_match_generics_and_combinator_shadowing() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("maybecompose.lust");
+    write(
+        &source,
+        r#"(defn first-hit ((text str) (needle str)) (Maybe usize)
+  (index-of text needle))
+
+(defn render ((hit (Maybe usize))) string
+  (match hit
+    ((Some at) (fmt "at {at}"))
+    ((None) (string "absent"))))
+
+(defn main () unit
+  (println (render (first-hit "a-b-c" "-")))
+  (println (render (first-hit "abc" "z")))
+  ;; the prelude type instantiates in generic storage positions too
+  (let ((hits (vec (Maybe i64)) (vector (Maybe i64) (Some 1) (None))))
+    (println (len hits))))
+"#,
+    );
+    let output = run_lust(&["run", source.to_str().unwrap(), "--json"], temp.path());
+    let json = json_stdout(&output);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(json["stdout"], "at 1\nabsent\n2\n");
 }
 
 #[test]

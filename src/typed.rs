@@ -296,6 +296,10 @@ pub enum BuiltinOp {
     /// `(char-len s)` — character count, the coherent length unit for
     /// slice indices; `len` remains byte length, matching Rust exactly.
     CharLen,
+    /// `(index-of haystack needle)` — character index of the first
+    /// occurrence as (Maybe usize): Some at the hit, None when absent.
+    /// Character units, coherent with slice — find-then-slice composes.
+    IndexOf,
     /// `(uppercase s)`.
     Uppercase,
     /// `(lowercase s)`.

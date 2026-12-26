@@ -5,9 +5,9 @@
 (defn main () unit
   (let ((point geometry/Point (make geometry/Point (x 3.0) (y 4.0))))
     (println (geometry/distance-from-origin point)))
-  (println (geometry/unwrap-or (make (geometry/Maybe i64) (Some 9)) 0))
-  (println (geometry/unwrap-or (make (geometry/Maybe i64) (None)) 0))
+  (println (geometry/unwrap-or (make (Maybe i64) (Some 9)) 0))
+  (println (geometry/unwrap-or (make (Maybe i64) (None)) 0))
   ;; the macro expands in this file but resolves match variants fine; the
   ;; panicking fallback never runs for Some, proving the default is lazy
-  (println (geometry/unwrap-or-lazy (make (geometry/Maybe i64) (Some 9)) (panic "eager")))
-  (println (geometry/unwrap-or-lazy (make (geometry/Maybe i64) (None)) (+ 40 2))))
+  (println (geometry/unwrap-or-lazy (make (Maybe i64) (Some 9)) (panic "eager")))
+  (println (geometry/unwrap-or-lazy (make (Maybe i64) (None)) (+ 40 2))))

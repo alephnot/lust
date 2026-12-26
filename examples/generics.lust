@@ -2,10 +2,6 @@
   (first A)
   (second B))
 
-(defenum (Maybe T)
-  (None)
-  (Some T))
-
 (defn make-pair (A B) ((a A) (b B)) (Pair2 A B)
   (make (Pair2 A B) (first a) (second b)))
 

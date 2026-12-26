@@ -1500,7 +1500,7 @@ mod tests {
 
     #[test]
     fn rename_match_binding() {
-        let source = "(defenum Maybe (None) (Some i64))\n\n(defn main () unit\n  (match (make Maybe (Some 1))\n    ((Some x) (println x))\n    ((None) pass)))\n";
+        let source = "\n(defn main () unit\n  (match (make (Maybe i64) (Some 1))\n    ((Some x) (println x))\n    ((None) pass)))\n";
         let compile = compile_source("test.lust".to_owned(), source.to_owned());
         let inspection = inspect_program(&compile.checked.expect("checked").program);
         let binding = inspection
@@ -1659,11 +1659,11 @@ mod tests {
 
     #[test]
     fn enum_rename_rewrites_annotations_and_construction() {
-        let source = "(defenum (Maybe T) (None) (Some T))\n\n(defn unwrap-or (T) ((value (Maybe T)) (default T)) T\n  (match value\n    ((Some x) x)\n    ((None) default)))\n\n(defn main () unit\n  (println (unwrap-or (make (Maybe i64) (Some 9)) 3)))\n";
+        let source = "(defenum (Opt T) (None) (Some T))\n\n(defn unwrap-or (T) ((value (Opt T)) (default T)) T\n  (match value\n    ((Some x) x)\n    ((None) default)))\n\n(defn main () unit\n  (println (unwrap-or (make (Opt i64) (Some 9)) 3)))\n";
         let outcome = patch(
             source,
             json!({"schemaVersion": 1, "operations": [
-                {"op": "rename", "id": "enum/Maybe", "newName": "Optional"}
+                {"op": "rename", "id": "enum/Opt", "newName": "Optional"}
             ]}),
         );
         assert!(outcome.diagnostics.is_empty(), "{:?}", outcome.diagnostics);
@@ -1684,11 +1684,11 @@ mod tests {
 
     #[test]
     fn variant_rename_rewrites_patterns_and_construction() {
-        let source = "(defenum (Maybe T) (None) (Some T))\n\n(defn unwrap-or (T) ((value (Maybe T)) (default T)) T\n  (match value\n    ((Some x) x)\n    ((None) default)))\n\n(defn main () unit\n  (println (unwrap-or (make (Maybe i64) (Some 9)) 3)))\n";
+        let source = "(defenum (Opt T) (None) (Some T))\n\n(defn unwrap-or (T) ((value (Opt T)) (default T)) T\n  (match value\n    ((Some x) x)\n    ((None) default)))\n\n(defn main () unit\n  (println (unwrap-or (make (Opt i64) (Some 9)) 3)))\n";
         let outcome = patch(
             source,
             json!({"schemaVersion": 1, "operations": [
-                {"op": "rename", "id": "enum/Maybe/variant/Some", "newName": "Just"}
+                {"op": "rename", "id": "enum/Opt/variant/Some", "newName": "Just"}
             ]}),
         );
         assert!(outcome.diagnostics.is_empty(), "{:?}", outcome.diagnostics);
@@ -1765,11 +1765,11 @@ mod tests {
 
     #[test]
     fn type_rename_inside_macro_templates_and_arguments() {
-        let source = "(defmacro make-maybe (value)\n  (quasiquote (make (Maybe i64) (Some (unquote value)))))\n\n(defenum (Maybe T) (None) (Some T))\n\n(defn main () unit\n  (let ((x (Maybe i64) (make-maybe 4)))\n    (println 1)))\n";
+        let source = "(defmacro make-maybe (value)\n  (quasiquote (make (Opt i64) (Some (unquote value)))))\n\n(defenum (Opt T) (None) (Some T))\n\n(defn main () unit\n  (let ((x (Opt i64) (make-maybe 4)))\n    (println 1)))\n";
         let outcome = patch(
             source,
             json!({"schemaVersion": 1, "operations": [
-                {"op": "rename", "id": "enum/Maybe", "newName": "Optional"}
+                {"op": "rename", "id": "enum/Opt", "newName": "Optional"}
             ]}),
         );
         assert!(outcome.diagnostics.is_empty(), "{:?}", outcome.diagnostics);

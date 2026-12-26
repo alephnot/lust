@@ -1,22 +1,22 @@
 ; Matching through references avoids moving enum values.
-(defenum Maybe
+(defenum Opt
   (None)
   (Some i64))
 
-(defn read-or ((value (ref Maybe)) (default i64)) i64
+(defn read-or ((value (ref Opt)) (default i64)) i64
   (match value
     ((Some x) (deref x))
     ((None) default)))
 
-(defn increment ((value (mutref Maybe))) unit
+(defn increment ((value (mutref Opt))) unit
   (match value
     ((Some x) (set! (deref x) (+ (deref x) 1)))
     ((None) pass)))
 
 (defn main () unit
-  (let ((mut value Maybe (make Maybe (Some 41))))
+  (let ((mut value Opt (make Opt (Some 41))))
     (println (read-or (ref value) 0))
     (increment (mutref value))
     (println (read-or (ref value) 0))
-    (let ((none Maybe (make Maybe (None))))
+    (let ((none Opt (make Opt (None))))
       (println (read-or (ref none) 7)))))

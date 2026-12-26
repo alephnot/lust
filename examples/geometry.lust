@@ -13,11 +13,6 @@
   f64
   (sqrt (+ (square (field point x)) (square (field point y)))))
 
-(defenum pub
-  (Maybe T)
-  (None)
-  (Some T))
-
 (defn pub unwrap-or (T)
   ((value (Maybe T)) (default T))
   T

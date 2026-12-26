@@ -54,10 +54,12 @@ Structs and enums may declare type parameters in their type-name form:
   (first A)
   (second B))
 
-(defenum (Maybe T)
+(defenum (Opt T)
   (None)
   (Some T))
 ```
+
+The prelude already provides `(Maybe T)` with exactly this shape — the hand-written version above stands as syntax demonstration; real programs use the prelude type.
 
 Use a concrete type application at annotation/construction boundaries:
 
@@ -318,7 +320,7 @@ Current module limitations:
 
 ### Strings
 
-String operations accept `str`, `string`, or a reference of either, and never consume their operands — emission is method-call style, which auto-borrows in Rust. Results that construct text are always owned; the allocation cost is explicit in the operation contract. The borrowed-slice type now lets user functions inspect strings without consuming them, but the v0 stdlib still does not expose substring-style borrowing results.
+String operations accept `str`, `string`, or a reference of either, and never consume their operands — emission is method-call style, which auto-borrows in Rust. Results that construct text are always owned; the allocation cost is explicit in the operation contract. The borrowed-slice type lets user functions inspect strings without consuming them, and `slice`/`index-of` results follow the borrowing and ownership contracts described below.
 
 - `(lines s)` / `(split s sep)` — `(vec string)` of pieces
 - `(split-whitespace s)` — split on Unicode whitespace runs, skipping empty pieces — the tokenization primitive, mirroring `str::split_whitespace`
@@ -382,6 +384,28 @@ A nonzero exit is a *successful run* — the caller reads `.status` to decide wh
 `(slice s lo)` and `(slice s lo hi)` extract substrings by **character index** — indices count Unicode scalar values, never bytes, so a slice can never split inside a multi-byte character the way Rust byte indexing can panic on. `(char-len s)` is the coherent length unit for slice indices; `len` on strings stays byte length, matching Rust exactly — the two units are distinct on purpose, and mixing them is visible in the source.
 
 The result **borrows** the operand as `str` — the first borrowing result in the stdlib, possible because `str` is now a real type and rustc enforces the lifetime on generated code. Slicing a temporary like `(slice (trim x) 0 3)` compiles because emission routes through a crate-local helper function: the borrowed argument lives for the enclosing statement of the caller, where an inline block binding would end it at the block edge. Out-of-range slicing panics with the range and the character length — a bad slice is a logic bug, and silent clamping would hide it.
+
+### Substring search: index-of and the prelude Maybe
+
+`(index-of haystack needle)` searches one string inside another and returns `(Maybe usize)` — `(Some index)` at the first occurrence, `(None)` when absent. The index counts **characters**, never bytes, coherent with `slice`: find-then-slice is the motivating composition and the two operations can never disagree about units or split a multi-byte character between them. An empty needle matches at index 0, mirroring Rust's `str::find`.
+
+The not-found representation is the fourth compiler-injected prelude type:
+
+```
+(defenum (Maybe T)
+  (None)
+  (Some T))
+```
+
+Maybe joins the prelude because the identical shape was being hand-written across programs — the same argument that put Result there. It composes with everything generics compose with: match decomposes it, annotations instantiate it, vectors store it. Like every prelude type it cannot be redefined (`LST2045`); programs with their own optional-shaped enums keep working under their own names.
+
+```lisp
+(match (index-of (ref text) (string "="))
+  ((Some at) (slice (ref text) (+ at 1)))   ;; the value side of key=value
+  ((None) (ref text)))                       ;; no separator — the whole text
+```
+
+Operands are never consumed, per the string-builtin invariant, and searching a temporary like `(index-of (trim x) "a")` compiles through the same crate-local-helper pattern as slice.
 
 ### Result combinators
 
