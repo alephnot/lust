@@ -2,28 +2,31 @@
   <img src="assets/banner.svg" alt="Lust — A Rust-native, agent-first Lisp" width="100%">
 </p>
 
+<h1 align="center">Lust</h1>
+
 <p align="center">
-  <a href="Cargo.toml"><img alt="Version" src="https://img.shields.io/badge/version-v1.0.0-f97316?style=flat-square"></a>
-  <img alt="Status" src="https://img.shields.io/badge/status-v1.0.0-38bdf8?style=flat-square">
-  <img alt="Backend" src="https://img.shields.io/badge/backend-rustc%20(native)-1e293b?style=flat-square">
-  <img alt="Tests" src="https://img.shields.io/badge/tests-124%20unit%20%2B%20234%20e2e-22c55e?style=flat-square">
+  A <strong>Rust-native, agent-first Lisp</strong> that compiles homoiconic <code>.lust</code> source to readable, native Rust with zero hidden GC and a frozen JSON/MCP/LSP compiler protocol.
 </p>
 
 <p align="center">
-  <b>Homoiconic Lisp syntax</b> &middot; <b>Rust ownership &amp; native codegen</b> &middot; <b>Versioned JSON &amp; MCP compiler protocol</b>
+  <a href="Cargo.toml"><img alt="Version" src="https://img.shields.io/badge/version-v1.0.0-f97316?style=flat-square"></a>
+  <img alt="Roadmap" src="https://img.shields.io/badge/v2.0-Scheme%20%26%20Tooling%20complete-38bdf8?style=flat-square">
+  <img alt="Backend" src="https://img.shields.io/badge/backend-rustc%20(native)-1e293b?style=flat-square">
+  <img alt="Protocol" src="https://img.shields.io/badge/protocol-JSON%20%C2%B7%20MCP%20%C2%B7%20LSP-a855f7?style=flat-square">
+  <img alt="Tests" src="https://img.shields.io/badge/tests-124%20unit%20%2B%20234%20e2e-22c55e?style=flat-square">
 </p>
 
 ---
 
-Lust is an experimental **Rust-native, agent-first Lisp**. Source files use `.lust` and the compiler binary is `lust`.
+Lust is a **Rust-native, agent-first Lisp**. Source files use `.lust` and the compiler binary is `lust`.
 
-It is not a Scheme implementation and it is not merely parentheses around Rust syntax. The core bet is:
+It is not merely parentheses around Rust syntax, and it does not reimplement a garbage collector or borrow checker. The core bet is:
 
 1. a small homoiconic language can be generated, inspected, and repaired reliably by coding agents;
 2. Rust should own the hard parts of systems semantics — type checking, ownership, borrowing, drops, optimization, and native code generation;
-3. the compiler should expose a machine protocol rather than only human terminal text.
+3. the compiler should expose a frozen machine protocol (JSON, MCP, LSP, source maps) rather than only human terminal text.
 
-Status: **`v1.0.0`** — frozen `schemaVersion: 1` JSON envelope, frozen MCP stdio contract (`2025-06-18`), locked diagnostic code registry (`LST0001`, `LST1xxx`–`LST8xxx`), bidirectional Rust interop, reproducible builds, and the multi-file `examples/logtool/` CLI.
+Status: **`v1.0.0`** core contract frozen (`schemaVersion: 1`, MCP stdio `2025-06-18`, locked `LST0001`/`LST1xxx`–`LST8xxx` diagnostic registry, bidirectional Rust interop, reproducible builds, `examples/logtool/`), with **all `v2.0` Scheme nice-to-haves and tooling milestones shipped on `master`** (`letrec`, proper tail calls, `defsyntax`, `defproc`, `defgen`/`yield`, numeric tower, persistent collections, `sexpr`, `Condition`/`Restart`, `dynamic-wind`/`unwind-protect`, `lust lsp`, `lust repl`, `lust test` with property/doc-tests, `lust cache` + offline bundles, and `--source-map` + `lust map-trace`).
 
 ## What works today
 
@@ -37,7 +40,12 @@ The examples in `examples/` compile and run. Implemented language features inclu
 - assignment through mutable variables, fields, vector indices, and mutable references
 - parameterized tuple variants plus exhaustive expression-oriented `match` with nested type-directed patterns and reference matching
 - no implicit numeric conversion; explicit numeric `as` casts
-- template macros with `quasiquote`, `unquote`, and `unquote-splicing`, plus natural-span expansion provenance surfaced in diagnostics; multi-clause macros discriminate by arity, making recursive variadic control flow (base-case termination) expressible in user code. Macros marked `pub` cross module boundaries — invoked as `module/name` from importing files, with circular imports safe because registration completes before expansion
+- template, pattern, and procedural macros: `defmacro` (multi-clause arity discrimination, `quasiquote`/`unquote`/`unquote-splicing`), `defsyntax` (R7RS `syntax-rules`-style pattern macros with `_`, literal symbols/datums, nested structural matching, and `...` ellipsis repetitions), and `defproc` (sandboxed, step-capped pure AST evaluator with `sym`/`concat`/`gensym`/`list`/`cons`/`append`/`reverse`/`car`/`cdr`/`len`/`null?`/`if`/`let`/`quasiquote`/`error` — no compile-time I/O). All three support `pub` cross-module export, hygiene, and natural-span `expansionStack` provenance
+- value-level `quote`, nested `quasiquote`/`unquote`/`unquote-splicing`, and the demand-emitted `sexpr` runtime type (`sexpr-sym`/`int`/`float`/`str`/`bool`/`char`/`list`/`to-string`/`tag`/`items`)
+- opt-in numeric tower (demand-emitted pure-Rust runtimes, zero bloat when unused, no implicit promotion): arbitrary-precision `bigint` (base-$10^9$ limbs), always-reduced exact `rational`, and `Copy` Cartesian `complex` (Smith division, honestly unordered)
+- opt-in persistent immutable collections with `std::rc::Rc` structural sharing (demand-emitted): `(plist T)`, 32-way radix trie `(pvec T)`, 32-way bitmap-indexed HAMT `(pmap K V)`, and `(pset T)`
+- zero-allocation generators: `(defgen pub? name ((param Type) ...) ElemType body ...)` with `(yield expr)` and `(gen-next! g)`, lowered to stack-frame `Iterator` state machines
+- scoped unwind/cleanup guards and structured restarts: `(dynamic-wind before thunk after)` and `(unwind-protect body cleanup ...)` via a zero-allocation stack `Drop` guard, plus prelude `Condition` / `(Restart T E)` (`Retry`, `UseValue`, `Propagate`), `with-restarts`, `or-recover`, and `cond-err`
 - built-in `when`, `unless`, `cond`, `unwrap`, and `expect` prelude macros
 - a shared prelude `Result` type with compiler-builtin `try` propagation — the analogue of Rust's `?` — so recoverable errors move through types instead of panic-driven control flow
 - multi-file modules: `(mod geometry)` imports sibling files, `pub` controls visibility, qualified references like `geometry/distance-from-origin`, circular imports tolerated, per-file diagnostic attribution
@@ -113,7 +121,7 @@ Every major command can emit a versioned JSON envelope:
 ```json
 {
   "schemaVersion": 1,
-  "tool": { "name": "lust", "version": "0.1.0" },
+  "tool": { "name": "lust", "version": "1.0.0" },
   "command": "check",
   "input": "examples/fib.lust",
   "ok": true,
@@ -140,13 +148,18 @@ A key detail: backend suggestions are translated back to Lust rather than copied
 | --- | --- |
 | `lust check FILE [--json] [--frontend-only]` | parse, expand, type-check, and rustc-check |
 | `lust expand FILE [--json]` | print macro-expanded Lust |
-| `lust emit FILE [-o OUT] [--lib] [--json]` | print or write generated Rust (`--lib` exports `pub` items) |
-| `lust build FILE [-o BIN] [--release] [--lib] [--json]` | build native binary or linkable Rust `.rlib` |
+| `lust emit FILE [-o OUT] [--source-map MAP] [--lib] [--json]` | print or write generated Rust (`--lib` exports `pub` items; `--source-map` writes `.rs` -> `.lust` map) |
+| `lust build FILE [-o BIN] [--source-map MAP] [--release] [--lib] [--json]` | build native binary or linkable Rust `.rlib` |
+| `lust map-trace --map MAP.json [--trace FILE] [--json]` | remap Rust panic, DWARF, and PDB stack frames back to `.lust` files and lines |
 | `lust run FILE [--release] [--json]` | build and execute |
-| `lust fmt FILE [--check] [--write] [--json]` | canonical formatting |
+| `lust test [PATH] [--filter SUBSTR] [--seed N] [--no-doc] [--json]` | run `(deftest ...)` suites, fenced ```` ```lust ```` doc-tests, and SplitMix64 property tests |
+| `lust repl [--load FILE] [--json]` | interactive REPL with transactional definitions, `:load`/`:type`/`:expand`/`:rust`/`:defs`/`:clear`, and NDJSON mode |
+| `lust cache [status\|prune\|clear\|export\|import] [BUNDLE] [--dir DIR] [--max-entries N] [--json]` | inspect, prune, clear, or export/import SHA-256-verified `LUSTCACHE1` offline cache bundles |
+| `lust fmt FILE [--check] [--write] [--json]` | canonical formatting (preserving comments in all positions, including special-form headers) |
 | `lust fix FILE [--dry-run] [--fix-id ID] [--apply-reviewed] [--json]` | structured repair and verification |
 | `lust inspect FILE [--json]` | resolved symbol/reference graph |
-| `lust patch FILE [--ops PATCH.json] [--dry-run] [--require-clean] [--json]` | transactional exact edits: spans, definitions, graph-aware rename |
+| `lust patch FILE [--ops PATCH.json] [--dry-run] [--require-clean] [--json]` | transactional exact edits: spans, definitions, graph-aware rename (including `assoc`, `defextern`, lifetimes) |
+| `lust lsp` | zero-dependency Content-Length stdio LSP server (diagnostics, hover, definition, references, symbols, rename, fmt) |
 | `lust mcp` | serve compiler tools over Model Context Protocol stdio |
 | `lust guide [--json]` | embedded versioned language guide |
 
@@ -184,30 +197,30 @@ rustc dominates end-to-end latency as expected; the frontend adds single-digit-m
 ## Disadvantages and design risks
 
 - requires a Rust toolchain and inherits rustc compile times
-- not compatible with Scheme; no Scheme numeric tower, continuations, tail-call guarantee, or standard Scheme runtime
+- not a full R7RS Scheme implementation (no `call/cc` first-class continuations or full Scheme stdlib; numeric tower, persistent collections, `defsyntax`, `defproc`, `defgen`, `dynamic-wind`, and proper tail calls are explicit-cost opt-in features)
 - Rust ownership errors are inherently difficult to map back through macros and generated Rust perfectly
 - explicit annotations are safer for agents but more verbose than inference-first Lisp designs
-- template macros cannot run arbitrary compile-time code
+- `defproc` procedural macros are deliberately sandboxed and step-capped (no compile-time filesystem, network, or process I/O)
 - modules are whole-program compilations with local path dependencies (`lust.toml`); no separate compilation or published-package registry yet
 - user traits are non-generic with concrete-type impls only (no supertraits or trait objects); generic inference is deliberately local
 - reading with `at` requires copyable element types; non-copy reads use `at-ref` plus explicit `clone`
-- the formatter preserves comments in every position, with generic-layout degradation for comments between special-form header items
 
 ## Repository layout
 
 - `src/lexer.rs`, `src/parser.rs` — tokenization and homoiconic AST parsing
-- `src/expand.rs` — hygienic template macro expansion with multi-span provenance stacks
-- `src/check.rs`, `src/types.rs`, `src/typed.rs` — semantic checking, explicit lifetimes, trait associated types, and typed AST
-- `src/codegen.rs` — Rust emission (binary and `--lib`), single-pass helpers, and generated-byte-to-source span mapping
-- `src/backend.rs` — rustc JSON ingestion, diagnostic normalization, streaming SHA-256 atomic cache with pruning, fix translation
+- `src/expand.rs` — hygienic `defmacro`, `defsyntax` (`syntax-rules`), and sandboxed `defproc` procedural macros with multi-span provenance stacks
+- `src/check.rs`, `src/types.rs`, `src/typed.rs` — semantic checking, explicit lifetimes, trait associated types, bidirectional closure return inference, generators, restarts, and typed AST
+- `src/codegen.rs` — Rust emission (binary, `--lib`, and test harness), TCO lowering, zero-alloc generator state machines, demand-emitted tower/`sexpr`/persistent/prop runtimes, and `--source-map` / `map-trace` remapping
+- `src/backend.rs` — rustc JSON ingestion, diagnostic normalization, streaming SHA-256 atomic cache with pruning and `LUSTCACHE1` offline bundles, fix translation
 - `src/diagnostic.rs` — frozen `SCHEMA_VERSION`, `MCP_PROTOCOL_VERSION`, and `DIAGNOSTIC_CODES` registry
-- `src/inspect.rs` — multi-file resolved symbol/reference graph
-- `src/format.rs` — canonical formatter
+- `src/inspect.rs` — multi-file resolved symbol/reference graph (including `test`, `fn-value`, `assoc` projections, and lifetimes)
+- `src/format.rs` — comment-preserving canonical formatter (including special-form header comments)
 - `src/guide.rs` — embedded machine-readable language guide and diagnostic registry
 - `src/project.rs`, `src/manifest.rs` — module-graph loading, `lust.toml` manifests, path dependencies, and `[extern]` Rust crates
 - `src/patch.rs` — transactional patch engine (byte-exact spans, definition operations, graph-aware rename)
+- `src/lsp_server.rs` — zero-dependency Content-Length stdio LSP server
 - `src/mcp_server.rs` — MCP stdio server (`2025-06-18`) exposing all 10 compiler tools
-- `src/main.rs`, `src/cli/` — `lust` CLI dispatch, command handlers, driver orchestration, and envelopes
+- `src/main.rs`, `src/cli/` — `lust` CLI dispatch (`test.rs`, `repl.rs`, `fix.rs`, `patch.rs`, `driver.rs`, `output.rs`)
 - `tests/end_to_end.rs` — end-to-end compiler, interop, MCP, and repair tests
 - `examples/` — runnable language examples, including the multi-file `examples/logtool/` CLI
 - `bench/` — runtime parity and compile-latency benchmark suite (`python3 bench/run.py --check`)
@@ -233,6 +246,6 @@ python3 bench/run.py --check
 
 ## Roadmap
 
-All `v0.2.x`–`v1.0.0` milestones are complete. Planned **`v2.0`** work covers separate/incremental compilation, generic traits and trait objects, ownership inference hints, effect/capability annotations, LSP/REPL/test-runner tooling, and Scheme nice-to-haves (tail-call lowering, opt-in numeric tower, procedural/pattern macros, first-class `defn` values, multi-arity functions, persistent collections, destructuring, generators, and `dynamic-wind`).
+All **`v0.2.x`–`v1.0.0`** milestones, **100% of `v2.0` Scheme Nice-to-Haves**, and **100% of `v2.0` Tooling & Ecosystem** items are implemented on `master`. Remaining **`v2.0` Language & Compiler Architecture** work covers separate/incremental compilation databases, ownership inference hints, effect/capability annotations, generic traits/supertraits/trait objects, broader bidirectional inference, a package registry + `lust.lock`, and native `async`/structured concurrency.
 
-See `ROADMAP.md` for the full plan and `SPEC.md` for the frozen `v1.0.0` language and protocol contract.
+See `ROADMAP.md` for the full checklist and `SPEC.md` for the frozen `v1.0.0` contract plus implemented `v2.0` extensions.

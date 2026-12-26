@@ -1,6 +1,6 @@
 # Lust Roadmap
 
-Grounded path from **`v0.1.0`** to a production-ready **`v1.0.0`**. All planned milestones through **`v1.0.0`** are implemented.
+Grounded path from **`v0.1.0`** to **`v1.0.0`** and **`v2.0`**. All `v0.2.x`–`v1.0.0` milestones, **all Scheme Nice-to-Haves**, and **all Tooling & Ecosystem** items are implemented; only the 7 long-horizon Language & Compiler Architecture items remain open.
 
 ## `v0.2.x` — Compiler & Tooling Foundation
 

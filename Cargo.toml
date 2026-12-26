@@ -2,6 +2,11 @@
 name = "lust"
 version = "1.0.0"
 edition = "2024"
+description = "A Rust-native, agent-first Lisp compiler with explicit ownership, native codegen, and versioned JSON/MCP/LSP tooling"
+repository = "https://github.com/alephnot/lust"
+readme = "README.md"
+keywords = ["lisp", "compiler", "rust", "mcp", "lsp"]
+categories = ["compilers", "command-line-utilities", "development-tools"]
 
 [dependencies]
 clap = { version = "4.6.10", features = ["derive"] }

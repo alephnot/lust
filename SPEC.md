@@ -1,6 +1,6 @@
-# Lust v1.0 specification
+# Lust v1.0 specification (+ shipped v2.0 extensions)
 
-This document describes the implemented `v1.0.0` language and compiler protocol. Anything not listed here should be treated as unimplemented rather than implied by Lisp, Scheme, or Rust familiarity; planned post-1.0 work (including Scheme nice-to-haves) lives in `ROADMAP.md`.
+This document describes the implemented `v1.0.0` frozen language/protocol contract together with the shipped `v2.0` Scheme nice-to-haves and tooling extensions (`defsyntax`, `defproc`, `defgen`/`yield`, `bigint`/`rational`/`complex`, `sexpr`, `plist`/`pvec`/`pmap`/`pset`, `Condition`/`Restart`, `dynamic-wind`/`unwind-protect`, `lust lsp`, `lust repl`, `lust test`, `lust cache`, and `--source-map` + `lust map-trace`). Anything not listed here should be treated as unimplemented; remaining `v2.0` compiler architecture items live in `ROADMAP.md`.
 
 ## Lexical syntax
 
@@ -30,12 +30,16 @@ Primitive types:
 - `never` (the bottom type of diverging expressions — `panic`, `exit`, `break`; annotating a diverging helper's return as `never` lets it compose into any expected type)
 - `reader` (move-only buffered input stream; see streaming I/O)
 - `writer` (move-only buffered output stream; see streaming I/O)
+- `bigint`, `rational`, `complex` (opt-in demand-emitted numeric tower; see below)
+- `sexpr` (opt-in demand-emitted runtime s-expression value for `quote` / value-level `quasiquote`)
 
 Constructors:
 
 - `(vec T)` — owned vector
 - `(hashmap K V)` — owned hash map (`std::collections::HashMap`)
 - `(hashset T)` — owned hash set (`std::collections::HashSet`)
+- `(plist T)` / `(pvec T)` / `(pmap K V)` / `(pset T)` — opt-in demand-emitted persistent immutable collections (`Rc` structural sharing; see below)
+- `(iter T)` — lazy zero-allocation generator/iterator returned by `(defgen ...)`
 - `(rc T)` — shared immutable ownership (`std::rc::Rc`)
 - `(rc-mut T)` — shared interior-mutable ownership (`Rc<RefCell<T>>`)
 - `(arc T)` — thread-safe shared immutable ownership (`std::sync::Arc`); see threads
