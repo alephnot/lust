@@ -132,6 +132,7 @@ fn canonicalize_type(ty: &Type, root: &str, module: &str) -> Type {
     match ty {
         Type::Struct(name) => Type::Struct(canonical_name(name)),
         Type::Vec(inner) => Type::Vec(Box::new(canonicalize_type(inner, root, module))),
+        Type::Rc(inner) => Type::Rc(Box::new(canonicalize_type(inner, root, module))),
         Type::Ref { mutable, inner } => Type::Ref {
             mutable: *mutable,
             inner: Box::new(canonicalize_type(inner, root, module)),
@@ -720,6 +721,15 @@ impl Checker {
                 .get(name)
                 .is_some_and(|bounds| bounds_satisfy(bounds, capability)),
             Type::Vec(inner) => self.capability_satisfied(inner, capability),
+            Type::Rc(inner) => {
+                if capability == "Clone" {
+                    true
+                } else if capability == "Copy" {
+                    false
+                } else {
+                    self.capability_satisfied(inner, capability)
+                }
+            }
             Type::Ref { mutable, inner } => {
                 if !mutable && (capability == "Clone" || capability == "Copy") {
                     true
@@ -2577,6 +2587,7 @@ impl Checker {
             "mutref" => self.check_ref(expression, args, env, true),
             "deref" => self.check_deref(expression, args, env),
             "clone" => self.check_clone(expression, args, env),
+            "rc" => self.check_rc(expression, args, env),
             "as" => self.check_cast(expression, args, env),
             "fmt" => self.check_format(expression, args, env),
             "print" => self.check_print(expression, args, env, false),
@@ -4120,6 +4131,19 @@ impl Checker {
             Type::Ref { mutable, inner } if inner.named_parts().is_some() => {
                 (*inner, Some(mutable))
             }
+            // Shared ownership matches exactly like a shared reference:
+            // nothing can move out of an Rc, so bindings are borrows into
+            // the shared contents — rustc is the lifetime authority on how
+            // long they may live. A reference around the rc is the same
+            // shape once removed: the reference layer is the scrutinee
+            // borrow, and the rc inside still cannot move its contents out.
+            Type::Rc(inner) if inner.named_parts().is_some() => (*inner, Some(false)),
+            Type::Ref { inner, .. } if matches!(&*inner, Type::Rc(rc_inner) if rc_inner.named_parts().is_some()) => {
+                match *inner {
+                    Type::Rc(rc_inner) => (*rc_inner, Some(false)),
+                    _ => unreachable!(),
+                }
+            }
             Type::Ref { .. } => {
                 self.diagnostics.push(
                     Diagnostic::error(
@@ -5224,7 +5248,10 @@ impl Checker {
             ));
             return TypedExpr::error(expression.span);
         };
-        let base_type = peel_references(&base.ty);
+        // References and shared ownership both read through indirection at
+        // field access: Rust autoderefs rc.field exactly like (&s).field,
+        // so the type resolution peels both layers uniformly.
+        let base_type = peel_read_indirections(&base.ty);
         let Some((struct_name, type_args)) = base_type
             .named_parts()
             .map(|(name, args)| (name.to_owned(), args.to_vec()))
@@ -5318,6 +5345,33 @@ impl Checker {
         TypedExpr {
             kind: TypedExprKind::Deref(Box::new(base)),
             ty: *inner,
+            span: expression.span,
+        }
+    }
+
+    /// `(rc value)` — shared-ownership construction. The value moves into
+    /// the allocation and becomes immutable thereafter; sharing happens by
+    /// cloning the rc itself, which emission renders as an ordinary
+    /// `.clone()` — on Rc that is already the refcount bump, so correct
+    /// shallow semantics fall out of Rust rather than needing machinery.
+    fn check_rc(&mut self, expression: &Expr, args: &[Expr], env: &mut Env) -> TypedExpr {
+        if args.len() != 1 {
+            return self.arity_error(expression, "rc", 1, args.len());
+        }
+        let mut base = self.check_expr(&args[0], env, None);
+        default_inference(&mut base);
+        box_coerce(&mut base, env, &mut self.diagnostics);
+        if matches!(base.ty, Type::Never | Type::Error) {
+            self.diagnostics.push(Diagnostic::error(
+                "LST3004",
+                format!("type {} cannot be shared in rc", base.ty),
+                Some(args[0].span),
+            ));
+        }
+        let ty = Type::Rc(Box::new(base.ty.clone()));
+        TypedExpr {
+            kind: TypedExprKind::RcNew(Box::new(base)),
+            ty,
             span: expression.span,
         }
     }
@@ -6576,6 +6630,7 @@ fn default_type_inference(ty: &Type) -> Type {
         Type::InferInt => Type::I64,
         Type::InferFloat => Type::F64,
         Type::Vec(inner) => Type::Vec(Box::new(default_type_inference(inner))),
+        Type::Rc(inner) => Type::Rc(Box::new(default_type_inference(inner))),
         Type::Ref { mutable, inner } => Type::Ref {
             mutable: *mutable,
             inner: Box::new(default_type_inference(inner)),
@@ -6893,6 +6948,17 @@ fn validate_named_type_usage_in(
                 root_module,
             );
         }
+        Type::Rc(inner) => validate_named_type_usage_in(
+            inner,
+            span,
+            structs,
+            enums,
+            local_type_params,
+            diagnostics,
+            referring_module,
+            referring_imports,
+            root_module,
+        ),
         Type::Vec(inner) => validate_named_type_usage_in(
             inner,
             span,
@@ -6940,6 +7006,12 @@ fn infer_type_arguments(
         }
         Type::Vec(parameter_inner) => match actual_type {
             Type::Vec(actual_inner) => {
+                infer_type_arguments(parameter_inner, actual_inner, substitutions)
+            }
+            _ => false,
+        },
+        Type::Rc(parameter_inner) => match actual_type {
+            Type::Rc(actual_inner) => {
                 infer_type_arguments(parameter_inner, actual_inner, substitutions)
             }
             _ => false,
@@ -7400,9 +7472,21 @@ fn peel_references(ty: &Type) -> Type {
     }
 }
 
+/// Peel every read-transparent indirection layer — references and shared
+/// ownership alike. Read paths (field access) treat both uniformly because
+/// Rust autoderef does; ownership-sensitive paths keep using peel_references,
+/// which deliberately stops at rc since an rc is an owned value, not a borrow.
+fn peel_read_indirections(ty: &Type) -> Type {
+    match ty {
+        Type::Ref { inner, .. } => peel_read_indirections(inner),
+        Type::Rc(inner) => peel_read_indirections(inner),
+        other => other.clone(),
+    }
+}
+
 fn contains_reference(ty: &Type) -> bool {
     match ty {
-        Type::Vec(inner) => contains_reference(inner),
+        Type::Vec(inner) | Type::Rc(inner) => contains_reference(inner),
         Type::Ref { .. } => true,
         Type::Generic { args, .. } => args.iter().any(contains_reference),
         _ => false,
@@ -7415,6 +7499,7 @@ fn substitute_self(ty: &Type, concrete: &Type) -> Type {
     match ty {
         Type::Param(name) if name == "Self" => concrete.clone(),
         Type::Vec(inner) => Type::Vec(Box::new(substitute_self(inner, concrete))),
+        Type::Rc(inner) => Type::Rc(Box::new(substitute_self(inner, concrete))),
         Type::Ref { mutable, inner } => Type::Ref {
             mutable: *mutable,
             inner: Box::new(substitute_self(inner, concrete)),
@@ -7621,6 +7706,9 @@ fn default_inference(expression: &mut TypedExpr) {
         }
         TypedExprKind::StringCoerce { expr } | TypedExprKind::StrBorrowCoerce { expr } => {
             default_inference(expr);
+        }
+        TypedExprKind::RcNew(inner) => {
+            default_inference(inner);
         }
         TypedExprKind::Push { vector, value } => {
             default_inference(vector);

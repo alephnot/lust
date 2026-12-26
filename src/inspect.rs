@@ -642,6 +642,7 @@ fn inspect_expr(
         | TypedExprKind::Len(inner)
         | TypedExprKind::Deref(inner)
         | TypedExprKind::Clone(inner)
+        | TypedExprKind::RcNew(inner)
         | TypedExprKind::ToString(inner)
         | TypedExprKind::Assert(inner)
         | TypedExprKind::Panic(inner)

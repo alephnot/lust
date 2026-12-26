@@ -4446,3 +4446,173 @@ fn interp_file_mode_and_runtime_errors() {
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(stdout.trim().ends_with('2'), "{stdout}");
 }
+
+#[test]
+fn rc_constructs_shares_and_prints() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("rcbasic.lust");
+    write(
+        &source,
+        r#"(defn main () unit
+  (let ((x (rc i64) (rc 42)))
+    (let ((y (rc i64) (clone x)))
+      (println x)
+      (println y)
+      (println (= x y)))))
+"#,
+    );
+    let output = run_lust(&["run", source.to_str().unwrap(), "--json"], temp.path());
+    let json = json_stdout(&output);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(json["diagnostics"].as_array().unwrap().is_empty());
+    // clone of an rc is a refcount bump, so both print the same contents
+    // and equality compares contents through the shared pointer
+    assert_eq!(json["stdout"], "42\n42\ntrue\n");
+}
+
+#[test]
+fn rc_enables_recursive_linked_types() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("rcchain.lust");
+    write(
+        &source,
+        r#"(defenum Chain
+  (Empty)
+  (Link i64 (rc Chain)))
+(defn build ((n i64)) (rc Chain)
+  (let ((mut cur (rc Chain) (rc (Empty))))
+    (for ((i usize) (range 0 (as n usize)))
+      (set! cur (rc (Link (as i i64) (clone cur)))))
+    cur))
+(defn sum-chain ((c (rc Chain))) i64
+  (match c
+    ((Empty) 0)
+    ((Link v parent) (+ (deref v) (sum-chain (clone parent))))))
+(defn main () unit
+  (println (sum-chain (build 5))))
+"#,
+    );
+    let output = run_lust(&["run", source.to_str().unwrap(), "--json"], temp.path());
+    let json = json_stdout(&output);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    // direct recursion through rc indirection is finite-sized: the shape
+    // vec-only indirection could never express with sharing
+    assert_eq!(json["stdout"], "10\n");
+}
+
+#[test]
+fn rc_match_and_field_access_read_through() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("rctransparent.lust");
+    write(
+        &source,
+        r#"(defstruct Pair2 (left i64) (right string))
+(defenum PEnv
+  (Empty)
+  (Node string i64 (rc PEnv)))
+(defn lookup ((env (rc PEnv)) (name str)) (Result i64 string)
+  (match env
+    ((Empty) (Err (fmt "unbound: {}" name)))
+    ((Node n v parent)
+      (if (= n name)
+        (Ok (deref v))
+        (lookup (clone parent) name)))))
+(defn main () unit
+  (println (field (rc (make Pair2 (left 1) (right (string "hi")))) left))
+  (println (lookup (rc (Node (string "x") 7 (rc (Empty)))) "x")))
+"#,
+    );
+    let output = run_lust(&["run", source.to_str().unwrap(), "--json"], temp.path());
+    let json = json_stdout(&output);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(json["stdout"], "1\nOk(7)\n");
+}
+
+#[test]
+fn rc_match_through_reference_layer_works() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("rcrefmatch.lust");
+    write(
+        &source,
+        r#"(defenum Chain
+  (Empty)
+  (Link i64 (rc Chain)))
+(defn head-of ((c (ref (rc Chain)))) i64
+  (match c
+    ((Empty) 0)
+    ((Link v _) (deref v))))
+(defn main () unit
+  (let ((c (rc Chain) (rc (Link 9 (rc (Empty))))))
+    (println (head-of (ref c)))))
+"#,
+    );
+    let output = run_lust(&["run", source.to_str().unwrap(), "--json"], temp.path());
+    let json = json_stdout(&output);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(json["stdout"], "9\n");
+}
+
+#[test]
+fn rc_in_generic_positions_composes() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("rcgen.lust");
+    write(
+        &source,
+        r#"(defstruct (Box2 T) (value T))
+(defn make-shared ((x i64)) (rc (Box2 i64))
+  (rc (make (Box2 i64) (value x))))
+(defn unwrap-shared ((b (rc (Box2 i64)))) i64
+  (field b value))
+(defn generic-share (T) ((x T)) (rc T)
+  (rc x))
+(defn main () unit
+  (println (unwrap-shared (make-shared 42)))
+  (println (generic-share (string "hi"))))
+"#,
+    );
+    let output = run_lust(&["run", source.to_str().unwrap(), "--json"], temp.path());
+    let json = json_stdout(&output);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(json["stdout"], "42\nhi\n");
+}
+
+#[test]
+fn rc_of_reference_fields_are_rejected_in_named_types() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("rcneg.lust");
+    write(
+        &source,
+        "(defstruct Bad (holds (rc (ref i64))))\n(defn main () unit pass)\n",
+    );
+    let output = run_lust(&["check", source.to_str().unwrap(), "--json"], temp.path());
+    let json = json_stdout(&output);
+    assert!(
+        json["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|diagnostic| diagnostic["code"] == "LST2017"),
+        "rc-wrapped references must remain invalid struct fields: {}",
+        serde_json::to_string_pretty(&json["diagnostics"]).unwrap()
+    );
+}

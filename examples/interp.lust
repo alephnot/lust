@@ -7,10 +7,11 @@
 ;;   - globals thread through evaluation as a mutable environment, so
 ;;     recursion needs no cyclic data: a closure looks its own name up in
 ;;     the globals at call time rather than capturing itself
-;;   - lexical environments are immutable snapshots: capturing clones the
-;;     local env, applying a closure re-enters the captured copy with the
-;;     parameters bound. No reference counting exists in the language, so
-;;     sharing is impossible and copying is the honest cost
+;;   - lexical environments are persistent shared lists built on rc:
+;;     capturing is one reference-count bump, extending is one allocation
+;;     that shares the parent chain, and nothing is ever deep-copied.
+;;     Immutability is what makes the sharing sound — v0 rc has no
+;;     interior mutability, so cycles cannot even be constructed
 ;;   - builtins are named values rather than stored closures, because
 ;;     stored closures are not Clone and lookup must clone values out
 ;;
@@ -40,8 +41,18 @@
   (Bool bool)
   (Txt string)
   (Builtin string)
-  (Closure (vec string) Sx Env))
+  (Closure (vec string) Sx (rc PEnv)))
 
+;; persistent lexical environments: immutable shared nodes forming a
+;; list. Capture is a refcount bump and extension one allocation that
+;; shares the parent — the shape the vec-snapshot design paid deep
+;; copies to imitate
+(defenum PEnv
+  (Empty)
+  (Node string Value (rc PEnv)))
+
+;; the mutable global environment stays a vector of bindings: define
+;; mutates it in place and it is never captured
 (defstruct Binding
   (name string)
   (value Value))
@@ -129,9 +140,17 @@
 
 ;; ---------------------------------------------------------------------------
 ;; environments
-;; scan bindings from the back so shadowing is natural, cloning the value
-;; out — lookup through a shared reference cannot move, and returning a
-;; reference into a vector that callers keep extending would borrow-conflict
+;; walk the persistent chain: the most recent binding is nearest the
+;; head, so shadowing is the natural traversal order. Cloning the value
+;; out is cheap now — a closure's captured env is one rc bump inside the
+;; clone rather than the deep copy the vec snapshot design required
+(defn chain-lookup ((env (ref (rc PEnv))) (name str)) (Result Value string)
+  (match env
+    ((Empty) (Err (fmt "unbound variable: {}" name)))
+    ((Node n v parent) (if (= n name) (Ok (clone v)) (chain-lookup parent name)))))
+
+;; scan the global bindings from the back so redefinition shadows, cloning
+;; the value out — lookup cannot move through a shared reference
 (defn env-lookup ((env (ref Env)) (name str)) (Result Value string)
   (let ((mut i i64 (as (len (field env bindings)) i64)))
     (while (> i 0)
@@ -145,14 +164,15 @@
   (push! (field env bindings) (make Binding (name name) (value value))))
 
 ;; locals first, then the globals — parameters shadow outer definitions
-(defn lookup ((env (ref Env)) (globals (ref Env)) (name str)) (Result Value string)
-  (match (env-lookup env name)
+(defn lookup ((env (ref (rc PEnv))) (globals (ref Env)) (name str))
+  (Result Value string)
+  (match (chain-lookup env name)
     ((Ok value) (Ok value))
     ((Err _) (env-lookup globals name))))
 
 ;; ---------------------------------------------------------------------------
 ;; evaluation
-(defn eval-sx ((e (ref Sx)) (env (ref Env)) (globals (mutref Env)))
+(defn eval-sx ((e (ref Sx)) (env (ref (rc PEnv))) (globals (mutref Env)))
   (Result Value string)
   (match e
     ((Num n) (Ok (Int (deref n))))
@@ -173,7 +193,8 @@
 
 ;; (define name value-expr) — always extends the globals, even inside a
 ;; function body; the classic interactive top-level. Returns the value.
-(defn eval-define ((children (ref (vec Sx))) (env (ref Env)) (globals (mutref Env)))
+(defn eval-define
+  ((children (ref (vec Sx))) (env (ref (rc PEnv))) (globals (mutref Env)))
   (Result Value string)
   (if (not (= (len children) 3))
     (Err (string "define expects exactly a name and a value expression"))
@@ -187,7 +208,8 @@
 ;; (lambda (param ...) body) — capture the local env as an immutable
 ;; snapshot. The globals are deliberately not captured: recursion and later
 ;; redefinition both resolve through the shared globals at call time
-(defn eval-lambda ((children (ref (vec Sx))) (env (ref Env))) (Result Value string)
+(defn eval-lambda ((children (ref (vec Sx))) (env (ref (rc PEnv))))
+  (Result Value string)
   (if (not (= (len children) 3))
     (Err (string "lambda expects a parameter list and a body"))
     (match (at-ref children 1)
@@ -202,7 +224,7 @@
 
 ;; (if cond-expr then-expr else-expr) — lazy branches, so it cannot be a
 ;; builtin: only the taken branch evaluates
-(defn eval-if ((children (ref (vec Sx))) (env (ref Env)) (globals (mutref Env)))
+(defn eval-if ((children (ref (vec Sx))) (env (ref (rc PEnv))) (globals (mutref Env)))
   (Result Value string)
   (if (not (= (len children) 4))
     (Err (string "if expects a condition and two branches"))
@@ -214,7 +236,7 @@
       (_ (Err (string "if condition must evaluate to a boolean"))))))
 
 ;; function application: evaluate the operator and every operand, then apply
-(defn eval-call ((children (ref (vec Sx))) (env (ref Env)) (globals (mutref Env)))
+(defn eval-call ((children (ref (vec Sx))) (env (ref (rc PEnv))) (globals (mutref Env)))
   (Result Value string)
   (let
     ((f Value (try (eval-sx (at-ref children 0) env globals)))
@@ -223,10 +245,10 @@
       (push! args (try (eval-sx (at-ref children i) env globals))))
     (apply-value f args globals)))
 
-;; applying consumes the operator value: the captured env inside it is a
-;; per-application snapshot, so binding parameters directly into it is both
-;; safe and copy-free — ownership working for the design rather than
-;; against it
+;; applying consumes the operator value and moves its captured chain out.
+;; Binding parameters prepends fresh nodes that share the capture — no
+;; copying anywhere, and repeated applications cannot observe each other
+;; because the capture itself is never extended
 (defn apply-value ((f Value) (args (vec Value)) (globals (mutref Env)))
   (Result Value string)
   (match f
@@ -234,10 +256,11 @@
     ((Closure params body captured)
       (if (not (= (len params) (len args)))
         (Err (fmt "arity mismatch: expected {} arguments, received {}" (len params) (len args)))
-        (let ((mut local-env Env captured))
+        (let ((mut local-env (rc PEnv) captured))
           (do
             (for ((i usize) (range 0 (len args)))
-              (env-define! (mutref local-env) (clone (at-ref params i)) (clone (at-ref args i))))
+              (set! local-env
+                (rc (Node (clone (at-ref params i)) (clone (at-ref args i)) (clone local-env)))))
             (eval-sx (ref body) (ref local-env) globals)))))
     (_ (Err (string "value is not callable")))))
 
@@ -320,8 +343,7 @@
 (defn eval-program ((text str)) (Result unit string)
   (let
     ((mut parser Parser (make Parser (tokens (try (lex text))) (pos 0)))
-      (mut globals Env (make-globals))
-      (empty-env Env (make Env (bindings (vector Binding)))))
+      (mut globals Env (make-globals)) (empty-env (rc PEnv) (rc (Empty))))
     (while (< (field parser pos) (as (len (field parser tokens)) i64))
       (let ((sx Sx (try (parse-sx (mutref parser)))))
         (let ((_ Value (try (eval-sx (ref sx) (ref empty-env) (mutref globals)))))

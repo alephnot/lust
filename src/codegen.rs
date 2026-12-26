@@ -224,6 +224,7 @@ fn type_reaches_fn(ty: &crate::types::Type, fn_types: &std::collections::HashSet
     match ty {
         Type::Fn { .. } => true,
         Type::Vec(inner) => type_reaches_fn(inner, fn_types),
+        Type::Rc(inner) => type_reaches_fn(inner, fn_types),
         Type::Ref { inner, .. } => type_reaches_fn(inner, fn_types),
         Type::Struct(name) => fn_types.contains(name),
         Type::Generic { name, args } => {
@@ -1120,7 +1121,24 @@ impl Emitter {
             }
             TypedExprKind::Match { scrutinee, arms } => {
                 self.write("match ");
-                self.emit_expr(scrutinee);
+                // Rc does not participate in Rust match ergonomics, and a
+                // bare deref would be a value place whose bindings move.
+                // Borrowing the contents instead reproduces exactly the
+                // shared-reference scrutinee shape the checker types
+                // bindings against.
+                match &scrutinee.ty {
+                    Type::Rc(_) => {
+                        self.write("(&*");
+                        self.emit_expr(scrutinee);
+                        self.write(")");
+                    }
+                    Type::Ref { inner, .. } if matches!(&**inner, Type::Rc(_)) => {
+                        self.write("(&**");
+                        self.emit_expr(scrutinee);
+                        self.write(")");
+                    }
+                    _ => self.emit_expr(scrutinee),
+                }
                 self.write(
                     " {
 ",
@@ -1166,6 +1184,11 @@ impl Emitter {
                 self.emit_expr(base);
                 self.write(" as ");
                 self.write(&target.rust_name());
+                self.write(")");
+            }
+            TypedExprKind::RcNew(inner) => {
+                self.write("std::rc::Rc::new(");
+                self.emit_expr(inner);
                 self.write(")");
             }
             TypedExprKind::Clone(base) => {

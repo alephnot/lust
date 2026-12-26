@@ -53,6 +53,7 @@ pub fn guide_json() -> Value {
                 "string": "owned Rust String",
                 "coercion": "str coerces into string positions automatically with a mechanical allocation; references ending at string coerce freely into str, but owned string never coerces or moves implicitly — write (ref owned). References around str also peel mechanically. Function returns of str use conservative implicit lifetime tying; named-type str fields are static-only storage in v0"
             },
+            "rc": "(rc value) moves into shared ownership (std::rc::Rc) — immutable sharing only in v0: contents read-only, cycles unconstructable. clone is the refcount bump. valid directly in named-type fields; recursion through rc is finite-sized (linked structures). field access and match read through it transparently; match bindings are borrows like through a shared reference",
             "constructors": {
                 "(vec T)": "owned Vec<T>",
                 "(ref T)": "shared reference &T",

@@ -354,6 +354,21 @@ Binary operators — comparison and arithmetic alike — inspect and never consu
 
 A mutable reference coerces into shared-reference expectations: rustc reborrows `&mut` as `&` automatically and the source stays usable — passing a mutref to a `(ref T)` parameter is free and total. The reverse never holds.
 
+### Shared ownership: `(rc T)`
+
+`(rc value)` moves a value into shared ownership, mirroring `std::rc::Rc` — the second indirection primitive after `vec`, and the first that *shares*. v0 is immutable sharing, deliberately: contents are read-only, so cycles cannot even be constructed and every shared structure is a DAG or tree. `(clone x)` on an rc is the refcount bump — correct shallow semantics fall out of `.clone()` being exactly that in Rust, so no machinery pretends otherwise. rc types are owned values rather than references: no lifetimes, `'static`, valid directly in named-type fields (though `(rc (ref T))` inside remains rejected with everything else reference-shaped). Single-threaded, as the language has no threads.
+
+Direct recursion through rc is finite-sized — linked lists, trees, and DAGs become expressible with sharing, the shape vector indirection cannot provide:
+
+```lisp
+(defenum Chain
+  (Empty)
+  (Link i64 (rc Chain)))
+```
+
+Reading is transparent where Rust autoderef is: field access and match both read through rc (matching binds exactly as it does through a shared reference — nothing can move out of shared contents), equality compares contents, and Debug printing delegates. Ownership-sensitive paths are deliberately not transparent: an rc is an owned value, so `peel`-style coercions that apply to references do not silently apply to it.
+
+
 `and`/`or` evaluate as Rust boolean operators; do not assume Scheme truthiness. Only `bool` is a condition.
 
 ## Closures

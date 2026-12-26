@@ -52,6 +52,13 @@ pub enum Type {
     /// An owned Rust String.
     String,
     Vec(Box<Type>),
+    /// Shared ownership, mirroring Rust's `Rc<T>`: an owned smart pointer
+    /// (not a reference — no lifetimes, 'static), so it is valid directly
+    /// inside named types. v0 is immutable sharing only: clone is a
+    /// refcount bump, contents are read-only, and cycles are impossible
+    /// because nothing inside can be mutated closed. Single-threaded, as
+    /// the language has no threads.
+    Rc(Box<Type>),
     /// A half-open integer range `[lo, hi)` — the numeric iteration value.
     /// The type is internal-only in v0: range values appear as `for`
     /// iterables but cannot be named in surface type annotations, since
@@ -201,6 +208,10 @@ impl Type {
                 "Vec<{}>",
                 inner.rust_name_at_lifetime_depth(lifetime.clone(), depth)
             ),
+            Type::Rc(inner) => format!(
+                "std::rc::Rc<{}>",
+                inner.rust_name_at_lifetime_depth(lifetime.clone(), depth)
+            ),
             Type::Range(inner) => format!(
                 "std::ops::Range<{}>",
                 inner.rust_name_at_lifetime_depth(lifetime.clone(), depth)
@@ -282,7 +293,7 @@ impl Type {
     pub fn contains_borrow(&self) -> bool {
         match self {
             Type::Str | Type::Ref { .. } => true,
-            Type::Vec(inner) | Type::Range(inner) => inner.contains_borrow(),
+            Type::Vec(inner) | Type::Range(inner) | Type::Rc(inner) => inner.contains_borrow(),
             Type::Generic { args, .. } => args.iter().any(Type::contains_borrow),
             // A closure type's own parameter/return borrows belong to the
             // closure's calling convention, not to the outer value that
@@ -315,6 +326,7 @@ impl Type {
             Type::Str => "str".to_owned(),
             Type::String => "string".to_owned(),
             Type::Vec(inner) => format!("(vec {})", inner.language_name()),
+            Type::Rc(inner) => format!("(rc {})", inner.language_name()),
             Type::Range(inner) => format!("(range {})", inner.language_name()),
             Type::Ref { mutable, inner } => {
                 if *mutable {
@@ -561,13 +573,14 @@ pub fn parse_type_with_refs(expr: &Expr, refs: &mut Vec<TypeNameRef>) -> Result<
                     ret: Box::new(ret),
                 });
             }
-            if matches!(head, "vec" | "ref" | "mutref") {
+            if matches!(head, "vec" | "ref" | "mutref" | "rc") {
                 if items.len() != 2 {
                     return Err(invalid_type(expr));
                 }
                 let inner = parse_type_with_refs(&items[1], refs)?;
                 return match head {
                     "vec" => Ok(Type::Vec(Box::new(inner))),
+                    "rc" => Ok(Type::Rc(Box::new(inner))),
                     "ref" => Ok(Type::Ref {
                         mutable: false,
                         inner: Box::new(inner),
@@ -606,6 +619,7 @@ pub fn qualify_type_params(ty: &Type, type_params: &[String]) -> Type {
             Type::Param(name.clone())
         }
         Type::Vec(inner) => Type::Vec(Box::new(qualify_type_params(inner, type_params))),
+        Type::Rc(inner) => Type::Rc(Box::new(qualify_type_params(inner, type_params))),
         Type::Ref { mutable, inner } => Type::Ref {
             mutable: *mutable,
             inner: Box::new(qualify_type_params(inner, type_params)),
@@ -635,6 +649,7 @@ pub fn substitute_type(ty: &Type, substitutions: &HashMap<String, Type>) -> Type
             .cloned()
             .unwrap_or_else(|| ty.clone()),
         Type::Vec(inner) => Type::Vec(Box::new(substitute_type(inner, substitutions))),
+        Type::Rc(inner) => Type::Rc(Box::new(substitute_type(inner, substitutions))),
         Type::Ref { mutable, inner } => Type::Ref {
             mutable: *mutable,
             inner: Box::new(substitute_type(inner, substitutions)),
@@ -665,6 +680,7 @@ pub fn type_param_names(ty: &Type, output: &mut Vec<String>) {
             }
         }
         Type::Vec(inner) => type_param_names(inner, output),
+        Type::Rc(inner) => type_param_names(inner, output),
         Type::Ref { inner, .. } => type_param_names(inner, output),
         Type::Generic { args, .. } => {
             for argument in args {
