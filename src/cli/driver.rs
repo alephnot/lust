@@ -14,8 +14,8 @@ pub fn attach_backend_diagnostics(result: &mut CompileResult) {
     };
     match tempfile::tempdir() {
         Ok(tempdir) => {
-            let generated = tempdir.path().join("program.rs");
-            if let Err(error) = fs::write(&generated, &rust.code) {
+            let generated = tempdir.path().join(rust.safe_root_file_name("program.rs"));
+            if let Err(error) = rust.write_to_root(&generated) {
                 result
                     .diagnostics
                     .push(io_diagnostic(&generated, "write generated Rust", &error));
@@ -94,7 +94,24 @@ pub fn build_internal(
     let Some(rust) = &result.rust else {
         return (result, binary, generated);
     };
-    if let Err(error) = fs::write(&generated, &rust.code) {
+    let generated = if rust.modules.is_empty() {
+        generated
+    } else {
+        build_dir
+            .join(format!("{}.src", stem))
+            .join(rust.safe_root_file_name("main.rs"))
+    };
+    if let Some(parent) = generated.parent()
+        && let Err(error) = fs::create_dir_all(parent)
+    {
+        result.diagnostics.push(io_diagnostic(
+            parent,
+            "create generated source directory",
+            &error,
+        ));
+        return (result, binary, generated);
+    }
+    if let Err(error) = rust.write_to_root(&generated) {
         result
             .diagnostics
             .push(io_diagnostic(&generated, "write generated Rust", &error));

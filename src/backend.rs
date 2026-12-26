@@ -32,12 +32,19 @@ fn rustc_version() -> &'static str {
     })
 }
 
-fn cache_key(rust_code: &str, is_build: bool, release: bool, library: bool) -> String {
+fn cache_key(rust: &RustOutput, is_build: bool, release: bool, library: bool) -> String {
     let mut hasher = Sha256::new();
     hasher.update(env!("CARGO_PKG_VERSION").as_bytes());
     hasher.update(rustc_version().as_bytes());
     hasher.update([is_build as u8, release as u8, library as u8]);
-    hasher.update(rust_code.as_bytes());
+    hasher.update((rust.code.len() as u64).to_le_bytes());
+    hasher.update(rust.code.as_bytes());
+    for module in &rust.modules {
+        hasher.update((module.file_name.len() as u64).to_le_bytes());
+        hasher.update(module.file_name.as_bytes());
+        hasher.update((module.code.len() as u64).to_le_bytes());
+        hasher.update(module.code.as_bytes());
+    }
     let digest = hasher.finalize();
     digest.iter().map(|b| format!("{b:02x}")).collect()
 }
@@ -50,7 +57,7 @@ pub fn rustc_check_or_build(
     release: bool,
     library: bool,
 ) -> std::io::Result<RustcResult> {
-    let key = cache_key(&rust.code, output_binary.is_some(), release, library);
+    let key = cache_key(rust, output_binary.is_some(), release, library);
     let cache_dir = if output_binary.is_some() {
         out_dir.join(".lust-cache")
     } else {
@@ -205,7 +212,8 @@ fn convert_diagnostic(
         .iter()
         .find(|span| span.is_primary)
         .or_else(|| rustc.spans.first());
-    let source_segment = primary.and_then(|span| rust.map_segment(span.byte_start));
+    let source_segment = primary
+        .and_then(|span| rust.map_segment_in(&span.file_name, generated_path, span.byte_start));
     let source_span = source_segment.map(|segment| segment.source_span);
     let code = match severity {
         Severity::Error => "LST5001",
@@ -229,9 +237,7 @@ fn convert_diagnostic(
         if let Some(primary) = primary {
             diagnostic = diagnostic.help(format!(
                 "diagnostic could not be remapped; generated Rust location is {}:{}:{}",
-                generated_path.display(),
-                primary.line_start,
-                primary.column_start
+                primary.file_name, primary.line_start, primary.column_start
             ));
         } else {
             diagnostic = diagnostic.help("rustc produced no primary span");
@@ -252,7 +258,9 @@ fn convert_diagnostic(
                 // explicit surface form `(clone expr)` using the source-map
                 // segment that contains the insertion point.
                 if replacement == ".clone()" && span.byte_start == span.byte_end {
-                    if let Some(expression_span) = rust.map_byte(span.byte_start) {
+                    if let Some(expression_span) =
+                        rust.map_byte_in(&span.file_name, generated_path, span.byte_start)
+                    {
                         return vec![
                             TextEdit {
                                 start: expression_span.start,
@@ -268,12 +276,17 @@ fn convert_diagnostic(
                     }
                     return Vec::new();
                 }
-                if let Some((start, end)) = rust.map_edit_range(span.byte_start, span.byte_end) {
+                if let Some((start, end)) = rust.map_edit_range_in(
+                    &span.file_name,
+                    generated_path,
+                    span.byte_start,
+                    span.byte_end,
+                ) {
                     vec![TextEdit {
                         start,
                         end,
                         replacement: translate_identifier_replacement(
-                            rust,
+                            rust.source_text_for_file(&span.file_name, generated_path),
                             start,
                             end,
                             replacement,
@@ -325,12 +338,12 @@ fn convert_diagnostic(
 }
 
 fn translate_identifier_replacement(
-    rust: &RustOutput,
+    source_text: &str,
     start: usize,
     end: usize,
     replacement: String,
 ) -> String {
-    let Some(original) = rust.source_text.get(start..end) else {
+    let Some(original) = source_text.get(start..end) else {
         return replacement;
     };
     let rust_original = rust_value_ident(original);
@@ -357,7 +370,6 @@ struct RustcCode {
 
 #[derive(Debug, Deserialize)]
 struct RustcSpan {
-    #[allow(dead_code)]
     file_name: String,
     byte_start: usize,
     byte_end: usize,

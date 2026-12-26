@@ -5467,3 +5467,155 @@ fn zip_of_empty_is_empty() {
     );
     assert_eq!(json["stdout"], "0\n0\n");
 }
+
+#[test]
+fn emit_writes_per_module_rust_files_and_rustc_compiles_them() {
+    let temp = tempfile::tempdir().unwrap();
+    let geometry = temp.path().join("geometry.lust");
+    let main = temp.path().join("main.lust");
+    write(
+        &geometry,
+        r#"(defn pub after-eq ((text str)) str
+  (match (index-of text "=")
+    ((Some at) (slice text (+ at 1)))
+    ((None) text)))
+"#,
+    );
+    write(
+        &main,
+        r#"(mod geometry)
+
+(defn main () unit
+  (println (geometry/after-eq "k=v")))
+"#,
+    );
+
+    let out_dir = temp.path().join("emitted");
+    fs::create_dir_all(&out_dir).unwrap();
+    let out_main = out_dir.join("main.rs");
+    let emit_output = run_lust(
+        &[
+            "emit",
+            main.to_str().unwrap(),
+            "-o",
+            out_main.to_str().unwrap(),
+            "--json",
+        ],
+        temp.path(),
+    );
+    let emit_json = json_stdout(&emit_output);
+    assert!(emit_output.status.success(), "{emit_json}");
+    let root_rs = fs::read_to_string(&out_main).unwrap();
+    let mod_path = out_dir.join("geometry.rs");
+    let mod_rs = fs::read_to_string(&mod_path).unwrap();
+    assert!(
+        root_rs.contains("pub(crate) mod geometry;"),
+        "root should declare external module: {root_rs}"
+    );
+    assert!(
+        !root_rs.contains("pub(crate) mod geometry {"),
+        "root should not inline module body: {root_rs}"
+    );
+    assert!(
+        mod_rs.contains("crate::__lust_index_of(") && mod_rs.contains("crate::__lust_slice("),
+        "module should reference crate-root helpers: {mod_rs}"
+    );
+    assert_eq!(emit_json["modules"].as_array().unwrap().len(), 1);
+    assert_eq!(emit_json["modules"][0]["name"], "geometry");
+
+    let bin = out_dir.join("app");
+    let rustc_out = Command::new("rustc")
+        .args([
+            "--edition=2024",
+            out_main.to_str().unwrap(),
+            "-o",
+            bin.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        rustc_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&rustc_out.stderr)
+    );
+    let run_out = Command::new(&bin).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&run_out.stdout), "v\n");
+
+    let build_output = run_lust(&["build", main.to_str().unwrap(), "--json"], temp.path());
+    let build_json = json_stdout(&build_output);
+    assert!(build_output.status.success(), "{build_json}");
+    let generated_root = build_json["generatedRust"].as_str().unwrap();
+    assert!(
+        generated_root.ends_with("target/lust/main.src/main.rs"),
+        "unexpected generatedRust: {generated_root}"
+    );
+    assert!(
+        temp.path()
+            .join("target/lust/main.src/geometry.rs")
+            .exists(),
+        "sibling module .rs should be written next to main.rs"
+    );
+}
+
+#[test]
+fn backend_diagnostic_remaps_span_in_separate_module_file() {
+    let temp = tempfile::tempdir().unwrap();
+    let helper = temp.path().join("helper.lust");
+    let main = temp.path().join("main.lust");
+    write(
+        &helper,
+        r#"(defn consume ((s string)) unit
+  (println s))
+
+(defn pub ok-fn () unit
+  (let ((name string (string "ok")))
+    (consume name)))
+"#,
+    );
+    write(
+        &main,
+        r#"(mod helper)
+
+(defn main () unit
+  (helper/ok-fn))
+"#,
+    );
+
+    let clean = run_lust(&["check", main.to_str().unwrap(), "--json"], temp.path());
+    let clean_json = json_stdout(&clean);
+    assert_eq!(clean_json["ok"], true, "{clean_json}");
+
+    // Modify only helper.lust to introduce a use-after-move error; cache key
+    // must invalidate and rustc span must remap into helper.lust (not main.lust).
+    let broken_helper = r#"(defn consume ((s string)) unit
+  (println s))
+
+(defn pub ok-fn () unit
+  (let ((name string (string "ok")))
+    (consume name)
+    (consume name)))
+"#;
+    write(&helper, broken_helper);
+
+    let broken = run_lust(&["check", main.to_str().unwrap(), "--json"], temp.path());
+    let broken_json = json_stdout(&broken);
+    assert_eq!(broken_json["ok"], false, "{broken_json}");
+    let diag = broken_json["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["backendCode"] == "E0382")
+        .unwrap_or_else(|| panic!("expected E0382 in {broken_json}"));
+    assert_eq!(
+        diag["file"].as_str().unwrap(),
+        helper.to_str().unwrap(),
+        "diagnostic should point at helper.lust: {diag}"
+    );
+    let start = diag["span"]["startByte"].as_u64().unwrap() as usize;
+    let end = diag["span"]["endByte"].as_u64().unwrap() as usize;
+    assert_eq!(
+        &broken_helper[start..end],
+        "name",
+        "span should slice the moved binding inside helper.lust: {diag}"
+    );
+}

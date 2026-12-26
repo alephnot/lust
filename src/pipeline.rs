@@ -1,6 +1,6 @@
 use crate::ast::{Expr, ExprKind};
 use crate::check::{CheckOutput, check_program};
-use crate::codegen::{RustOutput, emit_rust};
+use crate::codegen::{RustOutput, emit_rust, emit_rust_with_sources};
 use crate::diagnostic::{Diagnostic, Severity};
 use crate::expand::expand_program;
 use crate::parser::parse_source;
@@ -134,7 +134,15 @@ pub fn compile_project_with_overlays(
         let check_output = crate::check::check_modules(&inputs);
         diagnostics.extend(check_output.diagnostics.clone());
         if !has_errors(&diagnostics) {
-            rust = Some(emit_rust(&check_output.program, &root.source.text));
+            let module_sources: std::collections::HashMap<String, String> = files
+                .iter()
+                .map(|(path, source)| (path.clone(), source.text.clone()))
+                .collect();
+            rust = Some(emit_rust_with_sources(
+                &check_output.program,
+                &root.source.text,
+                &module_sources,
+            ));
         }
         checked = Some(check_output);
     }

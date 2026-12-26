@@ -8,7 +8,7 @@ Grounded path from **`v0.1.0`** to a production-ready **`v1.0.0`**.
 - [x] Include `rustc --version` in backend cache key so toolchain upgrades invalidate stale stamps
 - [x] GitHub Actions CI running `./verify` on push/PR and tagged release builds
 - [x] Modularize `src/main.rs` into focused CLI/orchestration modules
-- [ ] Per-module emitted `.rs` files (`mod geometry;`) instead of a single monolithic `main.rs`
+- [x] Per-module emitted `.rs` files (`mod geometry;`) instead of a single monolithic `main.rs`
 - [ ] Subdirectory modules (`(mod foo/bar)`) and a minimal `lust.toml` manifest (dependencies, reproducible builds)
 - [ ] Closure return-type annotations on `(fn ...)` literals
 

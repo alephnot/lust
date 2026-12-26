@@ -77,6 +77,12 @@ pub fn expand_command(file: &Path, json_output: bool) -> ExitCode {
     exit_for(ok)
 }
 
+fn parent_dir(path: &Path) -> &Path {
+    path.parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+}
+
 pub fn emit_command(file: &Path, output: Option<&Path>, json_output: bool) -> ExitCode {
     let mut result = compile_file(file);
     let mut extra = Map::new();
@@ -84,9 +90,24 @@ pub fn emit_command(file: &Path, output: Option<&Path>, json_output: bool) -> Ex
         && let Some(rust) = &result.rust
     {
         if let Some(output) = output {
-            match fs::write(output, &rust.code) {
+            match rust.write_to_root(output) {
                 Ok(()) => {
                     extra.insert("output".to_owned(), json!(output.display().to_string()));
+                    if !rust.modules.is_empty() {
+                        let dir = parent_dir(output);
+                        extra.insert(
+                            "modules".to_owned(),
+                            json!(
+                                rust.modules
+                                    .iter()
+                                    .map(|module| json!({
+                                        "name": module.name,
+                                        "file": dir.join(&module.file_name).display().to_string(),
+                                    }))
+                                    .collect::<Vec<_>>()
+                            ),
+                        );
+                    }
                 }
                 Err(error) => {
                     result
@@ -96,6 +117,21 @@ pub fn emit_command(file: &Path, output: Option<&Path>, json_output: bool) -> Ex
             }
         } else if json_output {
             extra.insert("rust".to_owned(), json!(rust.code));
+            if !rust.modules.is_empty() {
+                extra.insert(
+                    "modules".to_owned(),
+                    json!(
+                        rust.modules
+                            .iter()
+                            .map(|module| json!({
+                                "name": module.name,
+                                "file": module.file_name,
+                                "code": module.code,
+                            }))
+                            .collect::<Vec<_>>()
+                    ),
+                );
+            }
         }
     }
     let ok = !result.has_errors();
@@ -104,8 +140,21 @@ pub fn emit_command(file: &Path, output: Option<&Path>, json_output: bool) -> Ex
         && let Some(rust) = &result.rust
     {
         match output {
-            None => print!("{}", rust.code),
-            Some(output) => println!("wrote {}", output.display()),
+            None => {
+                print!("{}", rust.code);
+                for module in &rust.modules {
+                    print!("\n// --- {} ---\n{}", module.file_name, module.code);
+                }
+            }
+            Some(output) => {
+                println!("wrote {}", output.display());
+                if !rust.modules.is_empty() {
+                    let dir = parent_dir(output);
+                    for module in &rust.modules {
+                        println!("wrote {}", dir.join(&module.file_name).display());
+                    }
+                }
+            }
         }
     }
     finish("emit", file, &result, json_output, extra)

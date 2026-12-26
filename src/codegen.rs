@@ -6,11 +6,23 @@ use crate::typed::{
     TypedPattern,
 };
 use crate::types::{RustLifetimeMode, Type};
+use std::collections::HashMap;
+use std::path::Path;
+
+#[derive(Clone, Debug)]
+pub struct GeneratedModule {
+    pub name: String,
+    pub file_name: String,
+    pub code: String,
+    pub segments: Vec<SourceSegment>,
+    pub source_text: String,
+}
 
 pub struct RustOutput {
     pub code: String,
     pub segments: Vec<SourceSegment>,
     pub source_text: String,
+    pub modules: Vec<GeneratedModule>,
 }
 
 #[derive(Clone, Debug)]
@@ -22,34 +34,38 @@ pub struct SourceSegment {
     pub file: String,
 }
 
+fn map_segment_in_slice(segments: &[SourceSegment], byte: usize) -> Option<&SourceSegment> {
+    segments
+        .iter()
+        .filter(|segment| segment.rust_start <= byte && byte <= segment.rust_end)
+        .min_by_key(|segment| segment.rust_end.saturating_sub(segment.rust_start))
+}
+
+fn map_source_offset_in_slice(segments: &[SourceSegment], byte: usize) -> Option<usize> {
+    let segment = map_segment_in_slice(segments, byte)?;
+    if byte == segment.rust_start {
+        return Some(segment.source_span.start);
+    }
+    if byte == segment.rust_end {
+        return Some(segment.source_span.end);
+    }
+    let rust_width = segment.rust_end.saturating_sub(segment.rust_start).max(1);
+    let source_width = segment.source_span.len();
+    let ratio = (byte - segment.rust_start) as f64 / rust_width as f64;
+    Some(segment.source_span.start + (ratio * source_width as f64).round() as usize)
+}
+
 impl RustOutput {
     pub fn map_byte(&self, byte: usize) -> Option<Span> {
         self.map_segment(byte).map(|segment| segment.source_span)
     }
 
     pub fn map_segment(&self, byte: usize) -> Option<&SourceSegment> {
-        self.segments
-            .iter()
-            .filter(|segment| segment.rust_start <= byte && byte <= segment.rust_end)
-            .min_by_key(|segment| segment.rust_end.saturating_sub(segment.rust_start))
+        map_segment_in_slice(&self.segments, byte)
     }
 
     pub fn map_source_offset(&self, byte: usize) -> Option<usize> {
-        let segment = self
-            .segments
-            .iter()
-            .filter(|segment| segment.rust_start <= byte && byte <= segment.rust_end)
-            .min_by_key(|segment| segment.rust_end.saturating_sub(segment.rust_start))?;
-        if byte == segment.rust_start {
-            return Some(segment.source_span.start);
-        }
-        if byte == segment.rust_end {
-            return Some(segment.source_span.end);
-        }
-        let rust_width = segment.rust_end.saturating_sub(segment.rust_start).max(1);
-        let source_width = segment.source_span.len();
-        let ratio = (byte - segment.rust_start) as f64 / rust_width as f64;
-        Some(segment.source_span.start + (ratio * source_width as f64).round() as usize)
+        map_source_offset_in_slice(&self.segments, byte)
     }
 
     pub fn map_edit_range(&self, start: usize, end: usize) -> Option<(usize, usize)> {
@@ -57,9 +73,97 @@ impl RustOutput {
         let mapped_end = self.map_source_offset(end)?;
         Some((mapped_start.min(mapped_end), mapped_start.max(mapped_end)))
     }
+
+    fn module_for_file(&self, file_name: &str, generated_root: &Path) -> Option<&GeneratedModule> {
+        let span_path = Path::new(file_name);
+        if span_path == generated_root {
+            return None;
+        }
+        if let (Ok(a), Ok(b)) = (span_path.canonicalize(), generated_root.canonicalize())
+            && a == b
+        {
+            return None;
+        }
+        let name = span_path.file_name()?.to_str()?;
+        self.modules.iter().find(|module| module.file_name == name)
+    }
+
+    pub fn map_segment_in(
+        &self,
+        file_name: &str,
+        generated_root: &Path,
+        byte: usize,
+    ) -> Option<&SourceSegment> {
+        let segments = match self.module_for_file(file_name, generated_root) {
+            Some(module) => &module.segments,
+            None => &self.segments,
+        };
+        map_segment_in_slice(segments, byte)
+    }
+
+    pub fn map_byte_in(&self, file_name: &str, generated_root: &Path, byte: usize) -> Option<Span> {
+        self.map_segment_in(file_name, generated_root, byte)
+            .map(|segment| segment.source_span)
+    }
+
+    pub fn map_edit_range_in(
+        &self,
+        file_name: &str,
+        generated_root: &Path,
+        start: usize,
+        end: usize,
+    ) -> Option<(usize, usize)> {
+        let segments = match self.module_for_file(file_name, generated_root) {
+            Some(module) => &module.segments,
+            None => &self.segments,
+        };
+        let mapped_start = map_source_offset_in_slice(segments, start)?;
+        let mapped_end = map_source_offset_in_slice(segments, end)?;
+        Some((mapped_start.min(mapped_end), mapped_start.max(mapped_end)))
+    }
+
+    pub fn source_text_for_file(&self, file_name: &str, generated_root: &Path) -> &str {
+        match self.module_for_file(file_name, generated_root) {
+            Some(module) => &module.source_text,
+            None => &self.source_text,
+        }
+    }
+
+    /// Write the crate root to `root_path` and any non-root module `.rs` files
+    /// beside it in the same directory so `rustc <root_path>` resolves `mod`
+    /// declarations directly.
+    pub fn write_to_root(&self, root_path: &Path) -> std::io::Result<()> {
+        let dir = root_path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        std::fs::write(root_path, &self.code)?;
+        for module in &self.modules {
+            std::fs::write(dir.join(&module.file_name), &module.code)?;
+        }
+        Ok(())
+    }
+
+    /// Choose a root filename that does not collide with any emitted module file
+    /// in the same directory.
+    pub fn safe_root_file_name<'a>(&self, preferred: &'a str) -> &'a str {
+        if self.modules.iter().any(|m| m.file_name == preferred) {
+            "__lust_root.rs"
+        } else {
+            preferred
+        }
+    }
 }
 
 pub fn emit_rust(program: &CheckedProgram, source_text: &str) -> RustOutput {
+    emit_rust_with_sources(program, source_text, &HashMap::new())
+}
+
+pub fn emit_rust_with_sources(
+    program: &CheckedProgram,
+    source_text: &str,
+    module_sources: &HashMap<String, String>,
+) -> RustOutput {
     let mut emitter = Emitter {
         output: String::new(),
         segments: Vec::new(),
@@ -85,12 +189,14 @@ pub fn emit_rust(program: &CheckedProgram, source_text: &str) -> RustOutput {
         .iter()
         .map(|definition| &definition.module)
         .chain(program.enums.iter().map(|definition| &definition.module))
+        .chain(program.traits.iter().map(|definition| &definition.module))
         .chain(
             program
                 .functions
                 .iter()
                 .map(|definition| &definition.module),
         )
+        .chain(program.impls.iter().map(|definition| &definition.module))
     {
         if !module_order.contains(module) {
             module_order.push(module.clone());
@@ -104,6 +210,23 @@ pub fn emit_rust(program: &CheckedProgram, source_text: &str) -> RustOutput {
             .map(|module| module.path.clone())
             .unwrap_or_default()
     };
+
+    // Declare non-root modules at the top of the crate root; each module body
+    // is emitted into its own sibling `.rs` file below.
+    let mut declared_mods = false;
+    for module_name in module_order
+        .iter()
+        .filter(|name| *name != &program.root_module)
+    {
+        emitter.writeln(&format!(
+            "pub(crate) mod {};",
+            rust_value_ident(module_name)
+        ));
+        declared_mods = true;
+    }
+    if declared_mods {
+        emitter.writeln("");
+    }
 
     // Derives must be dropped for any type transitively storing closures:
     // Box<dyn Fn> implements neither Debug, Clone, nor PartialEq, and a
@@ -145,16 +268,21 @@ pub fn emit_rust(program: &CheckedProgram, source_text: &str) -> RustOutput {
         }
     }
 
+    let mut modules = Vec::new();
     for module_name in &module_order {
         let is_root = module_name == &program.root_module;
-        emitter.current_file = module_path(module_name);
-        if !is_root {
-            emitter.writeln(&format!(
-                "pub(crate) mod {} {{",
-                rust_value_ident(module_name)
-            ));
-            emitter.indent += 1;
-        }
+        let path = module_path(module_name);
+        let saved = if !is_root {
+            let saved_output = std::mem::take(&mut emitter.output);
+            let saved_segments = std::mem::take(&mut emitter.segments);
+            emitter.writeln("// Generated by lust. Edit the .lust source, not this file.");
+            emitter.writeln("#![allow(unused_parens)]");
+            emitter.writeln("");
+            Some((saved_output, saved_segments))
+        } else {
+            None
+        };
+        emitter.current_file = path.clone();
         for struct_def in program
             .structs
             .iter()
@@ -190,10 +318,17 @@ pub fn emit_rust(program: &CheckedProgram, source_text: &str) -> RustOutput {
         {
             emit_impl(&mut emitter, impl_def);
         }
-        if !is_root {
-            emitter.indent -= 1;
-            emitter.writeln("}");
-            emitter.writeln("");
+        if let Some((saved_output, saved_segments)) = saved {
+            let mod_code = std::mem::replace(&mut emitter.output, saved_output);
+            let mod_segments = std::mem::replace(&mut emitter.segments, saved_segments);
+            let mod_source = module_sources.get(&path).cloned().unwrap_or_default();
+            modules.push(GeneratedModule {
+                name: module_name.clone(),
+                file_name: format!("{}.rs", rust_value_ident(module_name)),
+                code: mod_code,
+                segments: mod_segments,
+                source_text: mod_source,
+            });
         }
     }
     let helper_types = emitter.box_helpers.clone();
@@ -225,6 +360,7 @@ pub fn emit_rust(program: &CheckedProgram, source_text: &str) -> RustOutput {
         code: emitter.output,
         segments: emitter.segments,
         source_text: source_text.to_owned(),
+        modules,
     }
 }
 
@@ -709,7 +845,7 @@ impl Emitter {
                 // invariant) and the result borrows from it — the first
                 // borrowing builtin result, rustc enforcing lifetimes.
                 self.slice_helper_used = true;
-                self.write("__lust_slice(");
+                self.write("crate::__lust_slice(");
                 self.emit_string_operand(&args[0]);
                 self.write(", ");
                 self.emit_expr(&args[1]);
@@ -753,7 +889,7 @@ impl Emitter {
                     // keeps the operand evaluation single and the generated
                     // code readable.
                     self.index_of_helper_used = true;
-                    self.write("__lust_index_of(");
+                    self.write("crate::__lust_index_of(");
                     self.emit_string_operand(&args[0]);
                     self.write(", ");
                     self.emit_string_operand(&args[1]);
