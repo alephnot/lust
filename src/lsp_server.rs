@@ -512,21 +512,21 @@ fn path_to_uri(path: &Path) -> String {
 
 struct LineIndex<'a> {
     text: &'a str,
-    starts: Vec<usize>,
+    starts: std::borrow::Cow<'a, [usize]>,
 }
 
 impl<'a> LineIndex<'a> {
     fn new(text: &'a str) -> Self {
         Self {
             text,
-            starts: compute_line_starts(text),
+            starts: std::borrow::Cow::Owned(compute_line_starts(text)),
         }
     }
 
-    fn from_cached(text: &'a str, starts: &[usize]) -> Self {
+    fn from_cached(text: &'a str, starts: &'a [usize]) -> Self {
         Self {
             text,
-            starts: starts.to_vec(),
+            starts: std::borrow::Cow::Borrowed(starts),
         }
     }
 
@@ -2335,10 +2335,8 @@ fn handle_execute_command(state: &mut LspState, params: &Value) -> Value {
             let mut out = Vec::new();
             let mut seen = std::collections::HashSet::new();
             for h in &inspection.ownership_hints {
-                if matches!(
-                    h.kind,
-                    "unused-let" | "redundant-clone" | "redundant-lifetime" | "dead-defn"
-                ) && let Some(fid) = &h.fix_id
+                if lust::ownership::is_safe_auto_hint_kind(h.kind)
+                    && let Some(fid) = &h.fix_id
                     && seen.insert((h.function_id.clone(), fid.clone()))
                 {
                     out.push(json!({

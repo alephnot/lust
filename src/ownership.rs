@@ -2153,6 +2153,15 @@ pub fn redundant_lifetime_edits(src: &str, func_span: Span, lt: &str) -> Vec<Tex
     edits
 }
 
+/// Return whether an ownership-hint kind carries safe, behavior-preserving
+/// mechanical edits suitable for batch application (`--all-hints`).
+pub fn is_safe_auto_hint_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "unused-let" | "redundant-clone" | "redundant-lifetime" | "dead-defn"
+    )
+}
+
 pub fn hints_json(hints: &[OwnershipHint]) -> Value {
     json!(
         hints

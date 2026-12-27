@@ -287,10 +287,7 @@ pub fn fix_all_hints_command(file: &Path, dry_run: bool, json_output: bool) -> E
     let mut ops = Vec::new();
     let mut seen_keys = std::collections::HashSet::new();
     for h in &inspection.ownership_hints {
-        if !matches!(
-            h.kind,
-            "unused-let" | "redundant-clone" | "redundant-lifetime" | "dead-defn"
-        ) {
+        if !lust::ownership::is_safe_auto_hint_kind(h.kind) {
             continue;
         }
         let Some(fid) = &h.fix_id else {
