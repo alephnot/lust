@@ -1917,15 +1917,45 @@ impl Checker {
             let mut bounds = Vec::new();
             let mut seen_bounds = HashSet::new();
             for bound_expr in bound_exprs {
-                let Some(bound_name) = bound_expr.as_symbol().map(str::to_owned) else {
+                let mut external = false;
+                let Some(bound_name) = (if let Some(items) = bound_expr.as_list()
+                    && items.len() == 2
+                    && items[0].as_symbol() == Some("rust")
+                {
+                    let ExprKind::String(path) = &items[1].kind else {
+                        self.diagnostics.push(Diagnostic::error(
+                            "LST2027",
+                            "rust trait bound path must be a string literal",
+                            Some(items[1].span),
+                        ));
+                        continue;
+                    };
+                    if !valid_rust_path(path) {
+                        self.diagnostics.push(
+                            Diagnostic::error(
+                                "LST2027",
+                                format!("invalid Rust trait path '{}' in bound", path),
+                                Some(items[1].span),
+                            )
+                            .expected("a '::'-separated Rust trait path such as \"bytemuck::Pod\""),
+                        );
+                        continue;
+                    }
+                    external = true;
+                    Some(path.clone())
+                } else {
+                    bound_expr.as_symbol().map(str::to_owned)
+                }) else {
                     self.diagnostics.push(Diagnostic::error(
                         "LST2027",
-                        "trait bound must be a symbol",
+                        "trait bound must be a symbol or (rust \"crate::Trait\")",
                         Some(bound_expr.span),
                     ));
                     continue;
                 };
-                let bound_shape_ok = if let Some((module, simple)) = bound_name.rsplit_once('/') {
+                let bound_shape_ok = if external {
+                    true
+                } else if let Some((module, simple)) = bound_name.rsplit_once('/') {
                     crate::types::is_module_name(module) && is_type_name(simple)
                 } else {
                     is_type_name(&bound_name)
@@ -1952,6 +1982,7 @@ impl Checker {
                 bounds.push(crate::typed::CheckedBound {
                     name: bound_name,
                     span: bound_expr.span,
+                    external,
                 });
             }
             type_params.push(CheckedTypeParam {
@@ -2291,14 +2322,19 @@ impl Checker {
         }
         match ty {
             Type::Array(inner, _) => self.type_is_copy(inner),
-            Type::Struct(name) => {
-                self.structs
-                    .get(name)
-                    .is_some_and(|s| s.extra_derives.iter().any(|d| d == "Copy" || d == "Pod"))
-                    || self
-                        .enums
+            Type::Struct(_) | Type::Generic { .. } | Type::LifetimeApp { .. } => {
+                let stripped = ty.strip_lifetimes();
+                let Some((name, args)) = stripped.named_parts() else {
+                    return false;
+                };
+                let derives_copy =
+                    self.structs
                         .get(name)
-                        .is_some_and(|e| e.extra_derives.iter().any(|d| d == "Copy" || d == "Pod"))
+                        .is_some_and(|s| s.extra_derives.iter().any(|d| d == "Copy" || d == "Pod"))
+                        || self.enums.get(name).is_some_and(|e| {
+                            e.extra_derives.iter().any(|d| d == "Copy" || d == "Pod")
+                        });
+                derives_copy && args.iter().all(|arg| self.type_is_copy(arg))
             }
             _ => false,
         }
@@ -3329,7 +3365,7 @@ impl Checker {
             let mut dirty = false;
             for (param_index, param) in signature.type_params.iter().enumerate() {
                 for (bound_index, bound) in param.bounds.iter().enumerate() {
-                    if is_known_trait(&bound.name) {
+                    if bound.external || is_known_trait(&bound.name) {
                         continue;
                     }
                     let key = canonical_key(&root, &signature.module, &bound.name);
@@ -6033,6 +6069,23 @@ impl Checker {
                     | "thread-join"
             )
         {
+            let browser_help = match head {
+                "read-file" | "read-dir" | "write-file" | "file-exists?" | "is-dir?"
+                | "is-file?" | "create-dir-all" | "remove-file" => {
+                    "use include-str/include-bytes for static assets, game/fetch-bytes for async browser assets, or (cfg native ...) for filesystem access"
+                }
+                "open-reader" | "open-writer" | "open-appender" | "stdin-reader" | "read-line!"
+                | "read-rest!" | "write-string!" | "write-line!" | "flush!" => {
+                    "browser streams are asynchronous APIs; use game/fetch-bytes or (cfg native ...) for stream I/O"
+                }
+                "env-var" | "args" => {
+                    "browser configuration must be explicit: pass values through generated code, fetch a config asset, or use (cfg native ...)"
+                }
+                "run-program" | "exit" | "sleep-ms" | "thread-spawn" | "thread-join" => {
+                    "browser code is event-driven; use async/await, spawn-local, or (cfg native ...) for process/thread control"
+                }
+                _ => "use (cfg native ...) or browser adapters for host I/O",
+            };
             self.diagnostics.push(
                 Diagnostic::error(
                     "LST6028",
@@ -6042,7 +6095,7 @@ impl Checker {
                     ),
                     Some(items[0].span),
                 )
-                .help("use (cfg native ...) or browser adapters for host I/O"),
+                .help(browser_help),
             );
             return TypedExpr::error(expression.span);
         }
@@ -6197,9 +6250,9 @@ impl Checker {
             }
             "yield" => self.check_yield(expression, args, env),
             "gen-next!" => self.check_gen_next(expression, args, env),
-            "await" => self.check_await(expression, args, env),
+            "await" => self.check_await(expression, args, env, expected),
             "spawn-local" => self.check_spawn_local(expression, args, env),
-            "block-on" => self.check_block_on(expression, args, env),
+            "block-on" => self.check_block_on(expression, args, env, expected),
             "wgsl" => self.check_wgsl_literal(expression, args),
             "with-restarts" => self.check_with_restarts(expression, args, env, expected),
             "or-recover" => self.check_or_recover(expression, args, env, expected),
@@ -7393,7 +7446,13 @@ impl Checker {
     /// `(await future)` — only valid directly inside an `async fn` body
     /// (`defasync` or an `(async ...)` extern), never inside a synchronous
     /// closure or letrec binding.
-    fn check_await(&mut self, expression: &Expr, args: &[Expr], env: &mut Env) -> TypedExpr {
+    fn check_await(
+        &mut self,
+        expression: &Expr,
+        args: &[Expr],
+        env: &mut Env,
+        expected: Option<&Type>,
+    ) -> TypedExpr {
         if args.len() != 1 {
             return self.arity_error(expression, "await", 1, args.len());
         }
@@ -7408,7 +7467,8 @@ impl Checker {
             );
             return TypedExpr::error(expression.span);
         }
-        let mut future = self.check_expr(&args[0], env, None);
+        let future_expected = expected.map(|ty| Type::Future(Box::new(ty.clone())));
+        let mut future = self.check_expr(&args[0], env, future_expected.as_ref());
         default_inference(&mut future);
         let inner = match future.ty.strip_lifetimes() {
             Type::Future(inner) => *inner,
@@ -7492,7 +7552,13 @@ impl Checker {
 
     /// `(block-on future)` — parks the current thread until a `(future T)`
     /// completes; native targets only.
-    fn check_block_on(&mut self, expression: &Expr, args: &[Expr], env: &mut Env) -> TypedExpr {
+    fn check_block_on(
+        &mut self,
+        expression: &Expr,
+        args: &[Expr],
+        env: &mut Env,
+        expected: Option<&Type>,
+    ) -> TypedExpr {
         if args.len() != 1 {
             return self.arity_error(expression, "block-on", 1, args.len());
         }
@@ -7507,7 +7573,8 @@ impl Checker {
             );
             return TypedExpr::error(expression.span);
         }
-        let mut future = self.check_expr(&args[0], env, None);
+        let future_expected = expected.map(|ty| Type::Future(Box::new(ty.clone())));
+        let mut future = self.check_expr(&args[0], env, future_expected.as_ref());
         default_inference(&mut future);
         let inner = match future.ty.strip_lifetimes() {
             Type::Future(inner) => *inner,
@@ -9612,6 +9679,7 @@ impl Checker {
                         .map(|name| crate::typed::CheckedBound {
                             name,
                             span: binding.span,
+                            external: false,
                         })
                         .collect(),
                 })
@@ -11185,9 +11253,10 @@ impl Checker {
         }
         // A Copy bound makes implicit element copies valid, the same as a
         // concrete copy type; otherwise copying stays explicit.
-        let copy_capable =
-            contains_type_param(&element_type) && self.capability_satisfied(&element_type, "Copy");
-        if !by_ref && !element_type.is_copy() && !copy_capable {
+        let copy_capable = self.type_is_copy(&element_type)
+            || (contains_type_param(&element_type)
+                && self.capability_satisfied(&element_type, "Copy"));
+        if !by_ref && !copy_capable {
             let diagnostic = Diagnostic::error(
                 "LST3019",
                 format!(
@@ -12008,9 +12077,10 @@ impl Checker {
         self.gate_hash_key(&key_type, args[0].span);
         let key = self.check_lookup_key(&args[1], env, &key_type, &format!("{} key", form));
         if mode == MapGetMode::Copy {
-            let copy_capable =
-                contains_type_param(&value_type) && self.capability_satisfied(&value_type, "Copy");
-            if !value_type.is_copy() && !copy_capable {
+            let copy_capable = self.type_is_copy(&value_type)
+                || (contains_type_param(&value_type)
+                    && self.capability_satisfied(&value_type, "Copy"));
+            if !copy_capable {
                 let diagnostic = Diagnostic::error(
                     "LST3019",
                     format!(
@@ -15855,6 +15925,9 @@ impl Checker {
                 continue;
             }
             for bound in &type_param.bounds {
+                if bound.external {
+                    continue;
+                }
                 if !self.capability_satisfied(instantiated, &bound.name) {
                     self.diagnostics.push(
                         Diagnostic::error(
@@ -16411,6 +16484,9 @@ impl Checker {
                 continue;
             }
             for bound in &type_param.bounds {
+                if bound.external {
+                    continue;
+                }
                 if !self.capability_satisfied(instantiated, &bound.name) {
                     self.diagnostics.push(
                         Diagnostic::error(
@@ -17304,6 +17380,24 @@ fn infer_type_arguments(
         },
         Type::Array(parameter_inner, param_len) => match actual_type {
             Type::Array(actual_inner, actual_len) if param_len == actual_len => {
+                infer_type_arguments(parameter_inner, actual_inner, substitutions)
+            }
+            _ => false,
+        },
+        Type::Range(parameter_inner) => match actual_type {
+            Type::Range(actual_inner) => {
+                infer_type_arguments(parameter_inner, actual_inner, substitutions)
+            }
+            _ => false,
+        },
+        Type::Iter(parameter_inner) => match actual_type {
+            Type::Iter(actual_inner) => {
+                infer_type_arguments(parameter_inner, actual_inner, substitutions)
+            }
+            _ => false,
+        },
+        Type::Future(parameter_inner) => match actual_type {
+            Type::Future(actual_inner) => {
                 infer_type_arguments(parameter_inner, actual_inner, substitutions)
             }
             _ => false,

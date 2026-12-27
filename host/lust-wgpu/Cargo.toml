@@ -1,0 +1,17 @@
+[package]
+name = "lust-wgpu-host"
+version = "0.1.0"
+edition = "2024"
+description = "Handle-based wgpu host runtime for Lust browser and headless programs"
+license-file = "LICENSE"
+
+[dependencies]
+bytemuck = { version = "1", features = ["derive"] }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+wgpu = { version = "26.0.0", default-features = false, features = ["std", "wgsl", "vulkan", "gles", "metal", "dx12", "noop"] }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wgpu = { version = "26.0.0", default-features = false, features = ["std", "wgsl", "webgpu", "webgl"] }
+wasm-bindgen = "=0.2.105"
+web-sys = { version = "0.3.82", features = ["Document", "Element", "HtmlCanvasElement", "Window"] }

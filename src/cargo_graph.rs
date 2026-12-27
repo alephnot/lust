@@ -93,6 +93,14 @@ fn render_cargo_toml_inner(
     // An isolated workspace keeps the generated project out of any parent
     // workspace the build directory happens to sit inside.
     out.push_str("[workspace]\n\n");
+    if cdylib {
+        // Browser wasm cdylibs favor small/fast artifacts over a few seconds
+        // of link time: fat LTO and one codegen unit let LLVM discard unused
+        // generic/plugin code across crate boundaries, and stripping symbols
+        // keeps payloads lean. Dependency compilation remains cached in the
+        // shared CARGO_TARGET_DIR, so the cost is not paid per example.
+        out.push_str("[profile.release]\nlto = \"fat\"\ncodegen-units = 1\nstrip = true\n\n");
+    }
     if library || cdylib {
         let mut kinds = Vec::new();
         if cdylib {
@@ -150,24 +158,7 @@ fn write_if_changed(path: &Path, bytes: &[u8]) -> Result<(), Diagnostic> {
     if fs::read(path).ok().as_deref() == Some(bytes) {
         return Ok(());
     }
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent).map_err(|e| io_diag(parent, "create directory", &e))?;
-    }
-    let tmp = path.with_file_name(format!(
-        ".{}.tmp.{}",
-        path.file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "file".to_owned()),
-        std::process::id()
-    ));
-    fs::write(&tmp, bytes).map_err(|e| io_diag(&tmp, "write", &e))?;
-    if let Err(error) = fs::rename(&tmp, path) {
-        let _ = fs::remove_file(&tmp);
-        return Err(io_diag(path, "rename", &error));
-    }
-    Ok(())
+    crate::fsutil::write_file_atomic(path, bytes).map_err(|e| io_diag(path, "write", &e))
 }
 
 /// True when every generated source file already matches `rust` output, so a
@@ -425,7 +416,7 @@ pub fn run(req: CargoRequest<'_>) -> Result<CargoOutcome, Diagnostic> {
             fs::create_dir_all(parent)
                 .map_err(|e| io_diag(parent, "create output directory", &e))?;
         }
-        fs::copy(&artifact_path, destination).map_err(|e| {
+        crate::fsutil::copy_file_atomic(&artifact_path, destination).map_err(|e| {
             io_diag(
                 &artifact_path,
                 &format!("copy artifact to '{}'", destination.display()),

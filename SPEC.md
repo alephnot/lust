@@ -1,6 +1,6 @@
-# Lust v1.0 specification (+ shipped v2.0 & v3.0 foundation extensions)
+# Lust v1.0 specification (+ shipped v2.0 & v3.0 extensions)
 
-This document describes the implemented `v1.0.0` frozen language/protocol contract together with shipped `v2.0` Scheme/tooling extensions and `v3.0` foundation features (`--target`, `cfg`/`cfg-if`, `include-str`/`include-bytes`, `(repr C|transparent)`, `(derive Copy|Pod|Zeroable|Default)`, `(array T N)`, `size-of`/`align-of`/`to-le-bytes`, `f32`/`f64` math builtins, `(pub use mod/item [alias])`, `lust new`, Cargo `[crates]`/`lust.lock`, `lust build --web`, `lust serve`, `std/math.lust`, and `std/ecs.lust`). Anything not listed here should be treated as unimplemented; remaining `v2.0`/`v3.0` items live in `ROADMAP.md`.
+This document describes the implemented `v1.0.0` frozen language/protocol contract together with shipped `v2.0` Scheme/tooling extensions and the complete `v3.0` browser WebGPU platform: versioned packages and `lust.lock`, Cargo `[crates]`, target conditional compilation, WASM/browser bundles, typed Rust/JS FFI and futures, GPU layout/data types, naga-checked WGSL, `std/wgpu.lust`, and `std/game.lust`. Anything not listed here should be treated as unimplemented; remaining deeper compiler-architecture items live in `ROADMAP.md`.
 
 ## Lexical syntax
 
@@ -308,7 +308,7 @@ Current module limitations:
 - Macros cross module boundaries when marked `pub`: after `(mod helper)`, invocations of `(helper/macro-name ...)` expand using helper's definition. Visibility mirrors functions exactly — private macros expand only within their defining file. Registration is project-wide and completes before any expansion, so circular imports cannot make macro visibility order-dependent. Two honesty notes: macro names themselves never contain `/` (the slash is the qualifier), and templates are copied to the use site — references to module-local functions or other macros travel correctly only when written self-qualified (`helper/helper-fn` inside helper's own templates), since the template resolves in the importing file's context.
 - `expand` shows the expansion of the entry file only.
 
-## Projects: `lust.toml` and path dependencies
+## Projects: `lust.toml`, Lust packages, and Cargo crates
 
 Single files need no manifest — every command accepts a `.lust` path directly. Larger programs optionally declare a `lust.toml` at the project root, and commands then accept the project directory or the manifest path itself in place of a source file:
 
@@ -321,16 +321,38 @@ entry = "src/main.lust"
 [build]
 edition = "2024"
 release = false
+target = "wasm32-unknown-unknown" # optional default target
 
 [dependencies]
-util = { path = "../util" }
+util = { path = "../util", version = "~1.2" }
+geo = { registry = "../registry", version = "^1" }
+gitdep = { git = "../gitdep", tag = "v1.0.0" }
+netdep = { git = "https://example.com/netdep.git", rev = "0123abcd" }
+legacy = "../legacy-util" # string shorthand for an unversioned path dep
+
+[crates]
+bytemuck = { version = "1", default-features = false, features = ["derive"] }
+my-rust-helper = { path = "../my-rust-helper" }
+
+[web]
+scripts = ["src/host.js"]
+assets = ["assets/tone.wav"]
 ```
 
 - `[package]` — `name` (the output binary is `target/lust/<name>`), `version`, and `entry`, the program's root source file. Without an `entry` key the resolution order is `src/main.lust`, `main.lust`, `src/lib.lust`, `lib.lust`.
-- `[build]` — `edition` (default `"2024"`, the Rust edition of the generated crate), `release` (optimized build), and `rustc_version`, a substring pin checked against the active toolchain so version-sensitive programs fail loudly (`LST6021`) rather than miscompiling.
-- `[dependencies]` — local Lust packages by path. `(mod util)` inside the dependent resolves the dependency's own manifest entry as a module, and its subdirectory modules are reachable as `(mod util/internal)`. Dependency modules share the whole-program single-crate compilation — there is no separate compilation boundary, so the dependency graph is source composition, not linking.
+- `[build]` — `edition` (default `"2024"`, the Rust edition of the generated crate), `release` (optimized build), optional `target` default triple, and `rustc_version`, a substring pin checked against the active toolchain so version-sensitive programs fail loudly (`LST6021`) rather than miscompiling.
+- `[dependencies]` — Lust package aliases. `path` entries name a package directory (or, unversioned, a standalone `.lust` file); `registry` entries resolve `<registry>/<name>/<semver-version>/` in a local directory registry and require a semver `version` requirement; `git` entries accept a local path or `https://` URL plus optional `rev` or `tag` (default `HEAD`). Optional semver requirements are checked for versioned path/git packages. `(mod util)` inside the dependent resolves the dependency's own manifest entry as a module, and its subdirectory modules are reachable as `(mod util/internal)`. Dependency modules share the whole-program single-crate compilation — there is no separate compilation boundary, so the dependency graph is source composition, not linking.
+- `[crates]` — Rust Cargo dependencies using Cargo-like version/path/git sources plus optional `features` and `default-features` (default true). Lust generates a temporary Cargo project, merges crates required by transitive Lust packages into one canonical graph, unions features for identical sources, ORs `default-features` across edges like Cargo feature unification, rejects conflicting sources and unsupported keys, and invokes `cargo check`/`cargo build` directly (no manual `.rlib` paths). Path crates are normalized against the manifest that declared them. Generated browser wasm cdylib release profiles use fat LTO, one codegen unit, and symbol stripping; this trades link time for substantially smaller/faster wasm payloads while sharing dependency compilation through one Cargo target cache. Native release builds keep Cargo's standard profile unless a future project-level profile surface customizes it.
+- `[web]` — package-relative `.js`/`.mjs` scripts and arbitrary asset files copied into browser bundles under the same relative paths. Absolute paths, parent traversal, duplicates (including script/asset cross-collisions and generated bundle filenames), and special characters are rejected.
+- `[extern]` — the legacy single prebuilt `.rlib` mechanism, still supported for native interop but not inside versioned dependencies; `[crates]` is the v3 path.
 
-The parser is deliberately minimal (no external TOML dependency): sections, string/integer/boolean keys, and inline tables — enough for the shape above, and nothing more.
+### `lust.lock` and reproducibility
+
+A successful build publishes deterministic pretty JSON `lust.lock` atomically. Unversioned path-only graphs intentionally stay unlocked. Versioned path entries record normalized source + version; registry and git entries additionally record content SHA-256, and git entries record the exact commit. When a graph uses `[crates]`, the exact generated `Cargo.lock` text is embedded in the lock's `cargo` field and used to seed later generated Cargo projects.
+
+Resolution honors an existing compatible lock (including pinned `HEAD` git commits). Missing versions, changed requirements, removed packages, tampered registry/git content, invalid commits, cycles, duplicate aliases, and divergent resolutions are hard `LST6025` errors rather than silent fallback. `lust build --locked` requires the committed lock to match the resolved graph exactly and, for `[crates]`, to contain a Cargo lock; it never rewrites the lock. Lock publication is atomic temp-file rename and unchanged content is not rewritten.
+
+The TOML surface is parsed with the real `toml` crate for inline tables/arrays plus a deliberately small top-level projection — unknown or malformed dependency keys are rejected rather than ignored.
 
 ## Expression forms
 
@@ -937,7 +959,7 @@ Code families:
 
 The JSON envelope `schemaVersion` (`1`), MCP protocol version (`2025-06-18`), required envelope fields (`schemaVersion`, `tool`, `command`, `ok`, `diagnostics`), and the diagnostic code registry (`DIAGNOSTIC_CODES` in `src/diagnostic.rs`, also served at `diagnosticRegistry` in `lust guide --json`) are **frozen** as of `v1.0.0`. Additive optional fields remain compatible within `schemaVersion: 1`; breaking changes require incrementing `SCHEMA_VERSION`. A unit test scans `src/` so every emitted `LSTxxxx` code is guaranteed to be registered.
 
-The `lust` package version in `Cargo.toml` follows SemVer 2.0.0 (`MAJOR.MINOR.PATCH`) independently of `SCHEMA_VERSION` and `MCP_PROTOCOL_VERSION`: breaking language/CLI/code changes require a major bump, backwards-compatible additions a minor bump, and fixes/docs a patch bump. `scripts/generate_banner.py` derives `assets/banner.svg`'s version pill from `Cargo.toml` and `ROADMAP.md` (currently `v2.0-dev` while `v2.0` milestones are in flight), validated by `./verify`.
+The `lust` package version in `Cargo.toml` follows SemVer 2.0.0 (`MAJOR.MINOR.PATCH`) independently of `SCHEMA_VERSION` and `MCP_PROTOCOL_VERSION`: breaking language/CLI/code changes require a major bump, backwards-compatible additions a minor bump, and fixes/docs a patch bump. `scripts/generate_banner.py` derives `assets/banner.svg`'s version pill from `Cargo.toml` and `ROADMAP.md` (currently `v3.0` after completion of the v3 milestone), validated by `./verify`.
 
 ## Repair semantics
 
@@ -1056,6 +1078,69 @@ Pass `--lib` to `lust build` or `lust emit`:
 
 - `lust build mathlib.lust --lib` compiles a linkable `.rlib` (`target/lust/libmathlib.rlib`) with no `main` required, exporting `pub` Lust functions, structs, struct fields, enums, traits, and submodules as `pub` Rust items.
 - `lust emit mathlib.lust --lib -o src/lib.rs` emits a standalone Rust crate root suitable for dropping directly into a Cargo package.
+
+## Browser, WASM, WebGPU, and game platform
+
+### Targets, conditional compilation, and embedded assets
+
+`--target <triple>` is first-class across `lust check`, `emit`, `build`, and `test`; `[build].target` supplies a manifest default and CLI flags win. Browser artifacts use `wasm32-unknown-unknown`; target availability is detected through rustc/rustup and reported as `LST6022` with the exact `rustup target add` remedy. Cache keys include the target, edition, release mode, crate mode, crate graph, embedded assets, and extern inputs.
+
+`(cfg pred form ...)` and `(cfg-if (pred form ...) ... (else form ...))` evaluate before module loading and inside expressions. Predicates include `wasm`, `native`, `target-arch`, `target-os`, `target-family`, `not`, `all`, and `any`. Inactive `(mod ...)` declarations do not load their files, so platform-specific dependencies and invalid embedded assets disappear completely on other targets.
+
+`(include-str "path")` yields `str` and `(include-bytes "path")` yields `(vec u8)` at compile time. Paths are package/source-relative, reject parent traversal, and their canonical contents are hashed into the build cache key. `.wgsl` assets receive shader validation (below). `(repr C)` and `(repr transparent)` control Rust layout; `(derive Copy Pod Zeroable Default)` propagates validated extra derives. `(array T N)` lowers to `[T; N]` and supports literals, `array-repeat`, `array-len`, `array-get`, `array-set!`, `array-to-vec`, and `for` iteration. `size-of`, `align-of`, and safe `to-le-bytes` expose exact layout costs.
+
+### Browser build and serve pipeline
+
+`lust build --web [-o DIR]` implies `wasm32-unknown-unknown`, validates the wasm magic/version, and emits a self-contained bundle:
+
+- `index.html` with `#lust-canvas`, `#lust-status`, and `[web].scripts` module tags
+- ABI-aware `loader.js` (raw `lust_start` ABI or wasm-bindgen glue)
+- `.wasm` (plus wasm-bindgen JS glue when needed)
+- `<stem>.lustmap.json` generated by the same source-map engine as `lust map-trace`
+- `[web].scripts` and `[web].assets` copied under their package-relative paths
+
+The bindgen pipeline runs in-process through `wasm-bindgen-cli-support` pinned to the matching `wasm-bindgen` crate version. `wasm-opt -Oz` is used when installed; its temporary output is atomically renamed only after success. Browser println/eprintln lower to console host imports and clocks lower to `performance.now()`; blocking filesystem/environment/process/thread/sleep builtins are rejected with `LST6028` and action-oriented help before backend compilation.
+
+`lust new --webgpu` scaffolds a self-contained runnable triangle package by copying the current `std/wgpu.lust`, `std/game.lust`, and `host/lust-wgpu`/`host/lust-game` sources embedded in the compiler. It runs natively as a deterministic headless checksum oracle and in the browser as a resizing WebGPU canvas; the browser smoke verifies both the template shape and live boot.
+
+`lust serve [DIR] [--port N]` is a zero-dependency loopback dev server with `application/wasm`, COOP/COEP/`nosniff` headers, percent-decoded canonical path-traversal rejection, bounded request-line reads and socket timeouts, `HEAD` support, and `/__lust_reload` Server-Sent Events. Reload scanning is recursive, symlink-cycle-safe, depth-capped, and covered by the browser smoke oracle.
+
+Browser panic hooks use the bundle map to translate Rust panic locations into `.lust` coordinates and macro expansion stacks (`[lust panic] file.lust:line:col (macros: a > b)`), preserving that precise status instead of overwriting it with the trailing wasm `unreachable` trap.
+
+### Expanded foreign function interface and futures
+
+`defopaque` declares a foreign Rust type alias as a non-constructible opaque handle usable in extern signatures and local trait impls. `defextern` target specifiers are:
+
+- `"crate::path"` — associated/free Rust function
+- `(method "name")` — method call on the first receiver
+- `(callback "crate::path")` — closure/callback entry point; function parameters are required to be `'static`-safe
+- `(async "crate::path")` — a Rust future exposed as `(future T)`
+- `(js "name")` — JavaScript global import on the wasm-bindgen browser ABI
+- `(c "name")` — trusted C import restricted to concrete C-shaped scalar signatures
+
+Extern functions can be generic and can declare external Rust trait bounds (`(rust "std::marker::Copy")`, `(rust "bytemuck::Pod")`). `defexport js` emits a wasm-bindgen export; `defexport c` emits an `extern "C"` symbol. The checker validates ABI/target combinations and signature shapes up front, while rustc remains the final authority.
+
+`defasync` functions return `(future T)`. `(await future)` works inside async functions; `(block-on future)` uses a safe no-dependency waker on native targets; `(spawn-local future)` schedules browser futures through `wasm-bindgen-futures::spawn_local`. Expected-type propagation flows through async generic returns, so annotations such as `(vec i64)` can direct `block-on`/`await` inference without temporaries. Browser callbacks are persistent `'static` closures registered once rather than leaked per animation frame.
+
+### WGSL shader workflow
+
+`(wgsl "...")` is a checked inline shader literal yielding `str`. Embedded files ending in `.wgsl` are validated when included. Both paths run naga parsing and semantic validation with strict capabilities and report `LST6027`: asset errors are attributed to the `.wgsl` file/span; literal errors are attributed to the literal call site with the naga detail preserved. Shader contents participate in cache invalidation, and inactive `cfg` branches are not validated.
+
+`std/wgsl.lust` is an optional macro-library slice built from `defproc`/`defsyntax`. Its fragment builders assemble common `@fragment` shaders but still emit compile-time `(wgsl "...")` literals, so malformed generated WGSL fails the build. A full homoiconic WGSL translator is deliberately not part of v3: with the current macro expansion order it would either construct shader text at runtime (losing naga validation and precise spans) or require a richer compiler-native recursive compile-time evaluator. External `.wgsl` files are therefore the primary production shader path.
+
+### `std/wgpu.lust` and `host/lust-wgpu`
+
+`std/wgpu.lust` exposes explicit nonzero handle types for devices, shaders, buffers, pipelines, compute pipelines, textures, samplers, bind groups, frames, and compute passes. Handles are small `u32` wrappers with explicit teardown (`destroy-buffer`/`destroy-texture`/`destroy-sampler`/`destroy-shader`/`destroy-pipeline`/`destroy-compute-pipeline`/`destroy-bind-group`); destruction invalidates every copy of that host id deterministically and direct later use fails through `last-error`; buffer/texture teardown calls wgpu `destroy` rather than merely dropping host references. Construction failures panic with the host error while command failures return booleans for explicit policy. `Frame` and `ComputePass` are move-only tokens consumed by their end operations.
+
+`host/lust-wgpu` implements the backend with `wgpu`: browser canvas/surface or headless/offscreen devices, WebGPU plus GL fallback configuration, explicit vertex/index/uniform/storage buffer creation/upload/readback and deterministic `destroy-*` resource teardown, RGBA8 texture upload, sampler creation, render/compute pipeline creation, bind groups, indexed/instanced drawing, resize, and deterministic offscreen checksum readback. Typed buffer operations require `bytemuck::Pod`; GPU copies and readbacks are explicit and bounds-checked. Queue uploads additionally validate WebGPU's 4-byte-aligned offset/size contract up front rather than hiding read-modify-write copies or surfacing backend validation failures. Native headless initialization prefers high-performance adapters but retries fallback adapters for portable CI oracles. The browser smoke exercises both render and compute paths live under headless Chromium; with SwiftShader backing both ANGLE and Dawn/Vulkan it also validates that the visible game canvas reaches the compositor rather than regressing to the known blank-white headless-Linux failure mode.
+
+### `std/game.lust` and `host/lust-game`
+
+`std/game.lust` provides the browser game platform layer: persistent `requestAnimationFrame` loop registration, fixed-timestep accumulator helpers, edge-aware keyboard input, mouse/pointer/multi-touch state, gamepad polling, canvas size/origin/CSS/DPR tracking (batched into one DOM layout read per `canvas-size` call), status/title control, Web Audio beep/decode/play/stop handles plus explicit decoded-buffer teardown (`destroy-audio`) and autoplay-policy resume on real input gestures, async byte `fetch`, and input-frame edge clearing. Host failures are explicit through `last-error` or wrapper panics — no hidden global game object or GC.
+
+Profiler hooks are machine-first: `performance-mark` and `performance-measure` call the browser Performance API, `frame-stats-json` reports frame count, callback CPU milliseconds (last/average/worst), presentation intervals, and exact wasm linear-memory footprint/delta/peak, and `memory-stats-json` reports current linear-memory bytes/pages. Memory numbers measure allocation pressure and footprint growth; they are not fabricated live-allocation counts because Rust allocators may retain pages.
+
+`examples/webgpu_game/` dogfoods the platform as a playable game with fixed-timestep simulation, keyboard/pointer/gamepad merging, procedural sprite texture/sampler, instanced custom WGSL rendering, decoded looping audio, bundled assets, resize/DPR handling, pause/restart input, and deterministic native/browser checksum oracles. `examples/webgpu_compute/` dogfoods storage-buffer compute dispatch and typed readback. Both are built in release mode with `lust build --web --locked` in the browser smoke.
 
 ## Hardened execution, paths, and reproducibility
 

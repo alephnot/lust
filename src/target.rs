@@ -175,7 +175,10 @@ fn is_target_libdir_present(triple: &str) -> bool {
                     .unwrap_or(false)
         })
         .unwrap_or(false);
-    if let Ok(mut map) = cache.lock() {
+    // Cache successful probes forever, but never cache a miss: a long-lived
+    // LSP/MCP session should notice immediately after the user runs
+    // `rustup target add` instead of requiring a server restart.
+    if present && let Ok(mut map) = cache.lock() {
         map.insert(triple.to_owned(), present);
     }
     present

@@ -19,12 +19,14 @@ options:
   --expect TEXT         required substring in #lust-status (default: none)
   --eval EXPR           evaluate EXPR after readiness (repeatable)
   --expect-console TXT  require a console entry containing TXT (repeatable)
+  --tap-key CODE        dispatch keyDown/keyUp for CODE after readiness (repeatable)
   --require-webgpu      require navigator.gpu plus a non-null adapter
   --preload FILE        evaluate FILE before any page script (repeatable)
   --screenshot FILE     write a PNG screenshot after evaluations
   --browser PATH        Chromium/Chrome executable (default: chromium)
   --browser-flag FLAG   extra Chromium flag (repeatable)
   --allow-console-error do not fail on console.error/exception entries
+  --expect-panic       require a panic: status instead of treating it as failure
 `);
 }
 
@@ -35,12 +37,14 @@ function parseArgs(argv) {
     expect: null,
     evals: [],
     expectConsole: [],
+    tapKeys: [],
     requireWebgpu: false,
     preloads: [],
     screenshot: null,
     browser: process.env.LUST_CHROME || process.env.CHROME || "chromium",
     browserFlags: [],
     allowConsoleError: false,
+    expectPanic: false,
     url: null,
   };
   for (let i = 0; i < argv.length; i += 1) {
@@ -58,12 +62,14 @@ function parseArgs(argv) {
     else if (arg === "--expect") opts.expect = take();
     else if (arg === "--eval") opts.evals.push(take());
     else if (arg === "--expect-console") opts.expectConsole.push(take());
+    else if (arg === "--tap-key") opts.tapKeys.push(take());
     else if (arg === "--require-webgpu") opts.requireWebgpu = true;
     else if (arg === "--preload") opts.preloads.push(take());
     else if (arg === "--screenshot") opts.screenshot = take();
     else if (arg === "--browser") opts.browser = take();
     else if (arg === "--browser-flag") opts.browserFlags.push(take());
     else if (arg === "--allow-console-error") opts.allowConsoleError = true;
+    else if (arg === "--expect-panic") opts.expectPanic = true;
     else if (arg.startsWith("--")) throw new Error(`unknown option ${arg}`);
     else if (opts.url) throw new Error(`unexpected extra URL ${arg}`);
     else opts.url = arg;
@@ -121,6 +127,13 @@ class Cdp {
   }
 }
 
+function keyNameForCode(code) {
+  if (/^Key[A-Z]$/.test(code)) return code.slice(3).toLowerCase();
+  if (/^Digit[0-9]$/.test(code)) return code.slice(5);
+  if (code === "Space") return " ";
+  return code;
+}
+
 function chromeArgs(profile, extra) {
   return [
     "--headless=new",
@@ -139,6 +152,12 @@ function chromeArgs(profile, extra) {
     "--enable-unsafe-webgpu",
     "--enable-unsafe-swiftshader",
     "--use-angle=swiftshader",
+    // SwiftShader must back both ANGLE/WebGL and Dawn/Vulkan in headless CI.
+    // Without these two additive flags Linux Chromium can render offscreen
+    // successfully while the WebGPU canvas instance is dropped before it ever
+    // reaches the compositor (producing a blank white screenshot).
+    "--use-vulkan=swiftshader",
+    "--enable-features=Vulkan",
     "--ignore-gpu-blocklist",
     "--disable-gpu-sandbox",
     ...extra,
@@ -255,6 +274,14 @@ async function main() {
       await new Promise((resolve) => setTimeout(resolve, 100));
     }
     if (opts.settle > 0) await new Promise((resolve) => setTimeout(resolve, opts.settle));
+    for (const code of opts.tapKeys) {
+      const key = keyNameForCode(code);
+      for (const type of ["keyDown", "keyUp"]) {
+        await cdp.send("Input.dispatchKeyEvent", { type, code, key }, sessionId);
+      }
+      // Give the next rAF tick a chance to observe the edge-triggered input.
+      await new Promise((resolve) => setTimeout(resolve, 150));
+    }
     const finalState = await evaluate(cdp, sessionId, stateExpression);
     if (finalState.ok) state = finalState.value;
 
@@ -282,7 +309,8 @@ async function main() {
     const consoleErrors = events.console.filter((entry) => entry.type === "error");
     const logErrors = events.log.filter((entry) => entry.level === "error");
     const status = state?.status || null;
-    const statusFailed = typeof status === "string" && /^(error|panic):/.test(status);
+    const statusFailed = typeof status === "string"
+      && (opts.expectPanic ? !status.startsWith("panic:") : /^(error|panic):/.test(status));
     const missingConsole = opts.expectConsole.filter((needle) =>
       !events.console.some((entry) => entry.text.includes(needle)),
     );

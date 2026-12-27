@@ -10,10 +10,10 @@
 
 <p align="center">
   <a href="Cargo.toml"><img alt="Version" src="https://img.shields.io/badge/version-v1.0.0-f97316?style=flat-square"></a>
-  <img alt="Roadmap" src="https://img.shields.io/badge/v2.0-Scheme%20%26%20Tooling%20complete-38bdf8?style=flat-square">
+  <img alt="Roadmap" src="https://img.shields.io/badge/v3.0-WebGPU%20browser%20games-38bdf8?style=flat-square">
   <img alt="Backend" src="https://img.shields.io/badge/backend-rustc%20(native)-1e293b?style=flat-square">
   <img alt="Protocol" src="https://img.shields.io/badge/protocol-JSON%20%C2%B7%20MCP%20%C2%B7%20LSP-a855f7?style=flat-square">
-  <img alt="Tests" src="https://img.shields.io/badge/tests-124%20unit%20%2B%20235%20e2e-22c55e?style=flat-square">
+  <img alt="Tests" src="https://img.shields.io/badge/tests-124%20unit%20%2B%20253%20e2e-22c55e?style=flat-square">
 </p>
 
 ---
@@ -26,7 +26,7 @@ It is not merely parentheses around Rust syntax, and it does not reimplement a g
 2. Rust should own the hard parts of systems semantics — type checking, ownership, borrowing, drops, optimization, and native code generation;
 3. the compiler should expose a frozen machine protocol (JSON, MCP, LSP, source maps) rather than only human terminal text.
 
-Status: **`v1.0.0`** core contract frozen (`Cargo.toml` `1.0.0`, `schemaVersion: 1`, MCP stdio `2025-06-18`, locked `LST0001`/`LST1xxx`–`LST8xxx` diagnostic registry, bidirectional Rust interop, reproducible builds, `examples/logtool/`), with **all `v2.0` Scheme nice-to-haves and tooling milestones shipped on `master`** (`letrec`, proper tail calls, `defsyntax`, `defproc`, `defgen`/`yield`, numeric tower, persistent collections, `sexpr`, `Condition`/`Restart`, `dynamic-wind`/`unwind-protect`, `lust lsp`, `lust repl`, `lust test` with property/doc-tests, `lust cache` + offline bundles, and `--source-map` + `lust map-trace`). The banner (`assets/banner.svg`) reflects active `ROADMAP.md` status (`v3.0-dev`) via `scripts/generate_banner.py`.
+Status: **`v1.0.0`** core contract frozen (`schemaVersion: 1`, MCP stdio `2025-06-18`, locked `LST0001`/`LST1xxx`–`LST8xxx` diagnostic registry, reproducible builds), with **all `v2.0` Scheme/tooling milestones and the complete `v3.0` browser WebGPU platform shipped on `master`**. v3 adds versioned Lust packages + `lust.lock`, Cargo `[crates]`, `wasm32-unknown-unknown`, `lust build --web`/`lust serve`, typed async Rust/JS FFI, GPU layout types, naga-checked WGSL, `std/wgpu.lust`, `std/game.lust`, headless-Chromium browser oracles, and the playable `examples/webgpu_game/` + `examples/webgpu_compute/` demos. The banner (`assets/banner.svg`) is generated from `Cargo.toml` + `ROADMAP.md` by `scripts/generate_banner.py`.
 
 ## What works today
 
@@ -73,6 +73,16 @@ The examples in `examples/` compile and run. Implemented language features inclu
 - trait associated types: `(type Item)` in `deftrait`, `(type Item Type)` in `impl`, and `(assoc T Item)` / `(assoc T Trait Item)` projections with eager normalization at concrete types
 - bidirectional Rust interop: call external Rust `.rlib` crates via `[extern]` in `lust.toml` + `(defextern ...)` (SHA-256 cache-tracked), and export Lust libraries via `lust build --lib` / `lust emit --lib` with `pub` Rust visibility
 - real-world multi-file dogfood CLI: `examples/logtool/` combines `lust.toml`, modules, explicit lifetimes, trait associated types and default methods, streaming I/O, hash maps, `sort-by!`, threads + `arc-mut`, `Result`/`Maybe` + `try`, and hygienic macros
+- self-contained WebGPU scaffolding: `lust new --webgpu` embeds and copies `std/wgpu.lust`, `std/game.lust`, and the two host crates, producing a package whose native headless checksum and browser triangle both run without a Lust source checkout
+- versioned library packages: `[dependencies]` supports path, local-directory registry, and git sources with semver requirements, transitive dependency/crate merging, pinned commits and content hashes, atomic deterministic `lust.lock`, `--locked` verification, and cycle/tamper diagnostics
+- Cargo-backed Rust crates: `[crates]` generates a Cargo build graph automatically (including crates required by Lust libraries), merges features and `default-features` across the package graph, seeds exact `Cargo.lock` contents into `lust.lock`, shares one dependency build cache, and uses fat-LTO/single-codegen-unit release profiles for small optimized browser wasm artifacts
+- first-class browser/WASM pipeline: `--target wasm32-unknown-unknown` across `check`/`emit`/`build`/`test`, `cfg`/`cfg-if` target conditional compilation, `lust build --web` self-contained browser bundles (`index.html`, ABI-aware `loader.js`, `.wasm`, `.lustmap.json`, scripts/assets), and `lust serve` with correct MIME/COOP/COEP/path hardening plus recursive live-reload SSE
+- typed browser interop: `defopaque` foreign handles, `defextern` methods/associated functions/generics/external Rust trait bounds, `(callback ...)`, `(async ...)`, `(js ...)`, trusted `(c ...)` imports, `defexport js|c`, `defasync`/`await`/`block-on`/`spawn-local`, and local trait impls for opaque types
+- GPU data layout: `(repr C)`/`(repr transparent)`, validated `(derive Copy Pod Zeroable Default)`, fixed-size `(array T N)` lowering to `[T; N]`, `size-of`/`align-of`/`to-le-bytes`, `include-str`/`include-bytes`, and `f32`/`f64` math plus `std/math.lust` vector/matrix/quaternion types
+- browser-safe host behavior: `println`/`eprintln` lower to console imports and clocks to `performance.now()` on WASM, while filesystem/environment/process/thread/sleep builtins are rejected up front with actionable `LST6028` diagnostics instead of dead stubs
+- checked shader workflow: inline `(wgsl "...")` literals and embedded `.wgsl` assets are parsed and semantically validated by `naga` as `LST6027` diagnostics with shader spans; `std/wgsl.lust` is an optional macro-library fragment builder that still produces compile-time-checked literals
+- WebGPU and game libraries: `std/wgpu.lust` exposes explicit handle-based device/pipeline/buffer/texture/sampler/bind-group/render/compute/readback APIs with explicit deterministic resource teardown through `host/lust-wgpu`; `std/game.lust` exposes persistent rAF game loops, fixed timestep, keyboard/mouse/pointer/touch/gamepad input, DPR/resize state, Web Audio with explicit decoded-buffer teardown and input-gesture autoplay resume, async `fetch`, and frame/memory telemetry through `host/lust-game`
+- live browser verification: `scripts/browser_smoke_test.sh` drives headless Chromium/Chrome over CDP — raw and wasm-bindgen boot, JS import/export FFI, WebGPU adapter, sprite-game render/input/asset/audio checksums plus canvas-compositor screenshot validation, compute readback, panic source/macro mapping, and live reload — in `./verify` and CI
 - canonical formatting
 - native binaries through `rustc`
 
@@ -146,12 +156,14 @@ A key detail: backend suggestions are translated back to Lust rather than copied
 
 | Command | Purpose |
 | --- | --- |
-| `lust check FILE [--json] [--frontend-only]` | parse, expand, type-check, and rustc-check |
+| `lust check FILE [--target TRIPLE] [--json] [--frontend-only]` | parse, expand, type-check, and rustc/cargo-check for host or wasm targets |
 | `lust expand FILE [--json]` | print macro-expanded Lust |
-| `lust emit FILE [-o OUT] [--source-map MAP] [--lib] [--json]` | print or write generated Rust (`--lib` exports `pub` items; `--source-map` writes `.rs` -> `.lust` map) |
-| `lust build FILE [-o BIN] [--source-map MAP] [--release] [--lib] [--json]` | build native binary or linkable Rust `.rlib` |
+| `lust emit FILE [-o OUT] [--target TRIPLE] [--source-map MAP] [--lib] [--json]` | print or write generated Rust (`--lib` exports `pub` items; `--source-map` writes `.rs` -> `.lust` map) |
+| `lust build FILE [-o BIN] [--target TRIPLE] [--web] [--locked] [--source-map MAP] [--release] [--lib] [--json]` | build native/wasm binaries, `.rlib`s, Cargo crate graphs, or self-contained browser bundles |
 | `lust map-trace --map MAP.json [--trace FILE] [--json]` | remap Rust panic, DWARF, and PDB stack frames back to `.lust` files and lines |
 | `lust run FILE [--release] [--json]` | build and execute |
+| `lust serve [DIR] [--port N]` | local COOP/COEP dev server with `application/wasm`, traversal hardening, and recursive live-reload SSE |
+| `lust new DIR [--lib\|--webgpu]` | scaffold a binary, library, or self-contained runnable WebGPU triangle package |
 | `lust test [PATH] [--filter SUBSTR] [--seed N] [--no-doc] [--json]` | run `(deftest ...)` suites, fenced ```` ```lust ```` doc-tests, and SplitMix64 property tests |
 | `lust repl [--load FILE] [--json]` | interactive REPL with transactional definitions, `:load`/`:type`/`:expand`/`:rust`/`:defs`/`:clear`, and NDJSON mode |
 | `lust cache [status\|prune\|clear\|export\|import] [BUNDLE] [--dir DIR] [--max-entries N] [--json]` | inspect, prune, clear, or export/import SHA-256-verified `LUSTCACHE1` offline cache bundles |
@@ -201,7 +213,7 @@ rustc dominates end-to-end latency as expected; the frontend adds single-digit-m
 - Rust ownership errors are inherently difficult to map back through macros and generated Rust perfectly
 - explicit annotations are safer for agents but more verbose than inference-first Lisp designs
 - `defproc` procedural macros are deliberately sandboxed and step-capped (no compile-time filesystem, network, or process I/O)
-- modules are whole-program compilations with local path dependencies (`lust.toml`); no separate compilation or published-package registry yet
+- modules are whole-program compilations even across packages; there is no central published-package index or separate/binary package compilation yet (semver/git/path registry resolution and reproducible locks do ship)
 - user traits are non-generic with concrete-type impls only (no supertraits or trait objects); generic inference is deliberately local
 - reading with `at` requires copyable element types; non-copy reads use `at-ref` plus explicit `clone`
 
@@ -216,18 +228,20 @@ rustc dominates end-to-end latency as expected; the frontend adds single-digit-m
 - `src/inspect.rs` — multi-file resolved symbol/reference graph (including `test`, `fn-value`, `assoc` projections, and lifetimes)
 - `src/format.rs` — comment-preserving canonical formatter (including special-form header comments)
 - `src/guide.rs` — embedded machine-readable language guide and diagnostic registry
-- `src/project.rs`, `src/manifest.rs` — module-graph loading, `lust.toml` manifests, path dependencies, and `[extern]` Rust crates
+- `src/project.rs`, `src/manifest.rs`, `src/packages.rs` — module-graph loading, `lust.toml` manifests, versioned path/registry/git dependencies, transitive crate merging, and authoritative `lust.lock` resolution
 - `src/patch.rs` — transactional patch engine (byte-exact spans, definition operations, graph-aware rename)
 - `src/lsp_server.rs` — zero-dependency Content-Length stdio LSP server
 - `src/mcp_server.rs` — MCP stdio server (`2025-06-18`) exposing all 10 compiler tools
-- `src/target.rs`, `src/cargo_graph.rs`, `src/web.rs` — target triples & `cfg`/`cfg-if` conditional compilation, Cargo `[crates]` graph & `lust.lock` generation, and `lust build --web` browser bundle emission
+- `src/target.rs`, `src/cargo_graph.rs`, `src/web.rs`, `src/shader.rs` — target triples & `cfg`/`cfg-if`, Cargo `[crates]` graph generation, ABI-aware browser bundles, panic source remapping, and naga WGSL validation
 - `src/main.rs`, `src/cli/` — `lust` CLI dispatch (`new.rs`, `serve.rs`, `test.rs`, `repl.rs`, `fix.rs`, `patch.rs`, `driver.rs`, `output.rs`)
-- `std/` — pure-Lust `std/math.lust` (`Vec2`/`Vec3`/`Vec4`/`Mat4`/`Quat`) and `std/ecs.lust` (generational-handle ECS)
+- `std/` — pure-Lust `std/math.lust`, `std/ecs.lust`, `std/wgsl.lust`, `std/wgpu.lust`, and `std/game.lust`
+- `host/` — `lust-wgpu` and `lust-game` Rust host crates implementing explicit GPU/browser capabilities behind typed Lust FFI
 - `tests/end_to_end.rs` — end-to-end compiler, interop, MCP, and repair tests
-- `examples/` — runnable language examples, including `examples/logtool/` and `examples/webgpu_game/`
+- `examples/` — runnable language examples, including `examples/logtool/`, `examples/webgpu_game/`, and `examples/webgpu_compute/`
 - `bench/` — runtime parity and compile-latency benchmark suite (`python3 bench/run.py --check`)
 - `scripts/generate_banner.py` — auto-generates and XML-validates `assets/banner.svg` from `Cargo.toml` and `ROADMAP.md` (`--check` runs in `./verify`)
-- `verify` — full local verification gate (banner, fmt, clippy, tests, examples, bench kernels, `examples/logtool`)
+- `scripts/browser_smoke.mjs`, `scripts/browser_smoke_test.sh` — zero-npm headless Chromium/Chrome CDP oracle for raw/bindgen WASM boot, WebGPU game/compute, panic mapping, FFI, and live reload
+- `verify` — full local verification gate (banner, fmt, clippy, tests, browser smoke, examples, bench kernels, `examples/logtool`, WebGPU examples)
 
 ## Verification
 
@@ -247,6 +261,8 @@ Full local validation and benchmark regression check:
 python3 bench/run.py --check
 ```
 
+`./verify` includes the browser smoke when `node`, a Chromium/Chrome executable, and the `wasm32-unknown-unknown` Rust target are installed; GitHub Actions installs the wasm target and uses the runner's Chrome. The smoke uses software WebGPU/WebGL flags and a throwaway browser profile, so it requires no GPU or display server.
+
 ## Versioning (SemVer)
 
 Lust follows [Semantic Versioning 2.0.0](https://semver.org/) for `Cargo.toml` (`MAJOR.MINOR.PATCH`):
@@ -259,14 +275,16 @@ Protocol and roadmap versions are tracked separately:
 
 - **JSON envelope & source maps** use `schemaVersion` (`1`), which permits additive optional fields; breaking changes increment `SCHEMA_VERSION` in `src/diagnostic.rs`.
 - **MCP server** tracks `MCP_PROTOCOL_VERSION` (`2025-06-18`).
-- **Pre-release banner** (`assets/banner.svg`) is auto-generated from `Cargo.toml` and `ROADMAP.md` by `scripts/generate_banner.py` (showing `v3.0-dev` while `v3.0` roadmap milestones are in progress, and checked by `./verify`).
+- **Pre-release banner** (`assets/banner.svg`) is auto-generated from `Cargo.toml` and `ROADMAP.md` by `scripts/generate_banner.py` (currently showing `v3.0` now that the v3 roadmap milestone is complete, and checked by `./verify`).
 
 ## Roadmap
 
-All **`v0.2.x`–`v1.0.0`** milestones, **100% of `v2.0` Scheme Nice-to-Haves**, and **100% of `v2.0` Tooling & Ecosystem** items are implemented on `master`. Remaining **`v2.0` Language & Compiler Architecture** work covers separate/incremental compilation databases, ownership inference hints, effect/capability annotations, generic traits/supertraits/trait objects, broader bidirectional inference, a package registry + `lust.lock`, and native `async`/structured concurrency. **`v3.0`** targets **browser WebGPU games** in `.lust` via Cargo-backed `[crates]` libraries, `wasm32-unknown-unknown` + `lust build --web` / `lust serve`, `#[repr(C)]` / `(array T N)` / opaque-handle FFI, `f32` math + `naga`-validated WGSL shaders, and a reference `examples/webgpu_game/` demo.
+All **`v0.2.x`–`v1.0.0`** milestones, **100% of `v2.0` Scheme Nice-to-Haves**, **100% of `v2.0` Tooling & Ecosystem**, and **100% of `v3.0` Browser WebGPU Games / Library System / WASM Platform** items are implemented and browser-verified on `master`. Remaining work is the deeper **`v2.0` Language & Compiler Architecture** track: separate/incremental compilation databases, ownership inference hints, effect/capability annotations, generic traits/supertraits/trait objects, broader bidirectional inference, a central published-package index with binary artifacts, and structured concurrency.
 
 See `ROADMAP.md` for the full checklist and `SPEC.md` for the frozen `v1.0.0` contract plus implemented `v2.0` extensions.
 
 ## License
 
 Lust is licensed under the [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE). This is a custom source-available license, not OSI-approved open source: MIT-style permissions apply except to the Excluded Parties defined in the license.
+
+The self-contained WebGPU scaffold copies the license alongside the embedded `std/` and `host/` runtime sources so redistributed template code carries the required notice.

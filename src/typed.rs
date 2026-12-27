@@ -112,6 +112,10 @@ pub struct CheckedTypeParam {
 pub struct CheckedBound {
     pub name: String,
     pub span: Span,
+    /// True for `(rust "crate::path::Trait")`: an exact Rust trait path used
+    /// by FFI. External bounds are emitted but not interpreted as Lust
+    /// capabilities; rustc remains the authority at monomorphization.
+    pub external: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

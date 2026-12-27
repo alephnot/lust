@@ -582,6 +582,18 @@ pub fn build_command(
                     .collect::<Vec<_>>()
             })
             .unwrap_or_default();
+        let web_assets = result
+            .manifest
+            .as_ref()
+            .map(|manifest| {
+                manifest
+                    .web
+                    .assets
+                    .iter()
+                    .map(|rel| (manifest.root_dir.join(rel), rel.clone()))
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
         match lust::web::emit_web_bundle(
             &bundle_dir,
             stem,
@@ -591,6 +603,7 @@ pub fn build_command(
             &result.source.path,
             &mod_sources,
             &web_scripts,
+            &web_assets,
         ) {
             Ok(report) => {
                 extra.insert(
@@ -604,6 +617,7 @@ pub fn build_command(
                         "wasmBindgen": report.wasm_bindgen_used,
                         "wasmOpt": report.wasm_opt_used,
                         "scripts": report.scripts.iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
+                        "assets": report.assets.iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
                     }),
                 );
             }
@@ -636,7 +650,12 @@ pub fn build_command(
         "generatedRust".to_owned(),
         json!(generated.display().to_string()),
     );
-    extra.insert("release".to_owned(), json!(release));
+    let effective_release = release
+        || result
+            .manifest
+            .as_ref()
+            .is_some_and(|manifest| manifest.build.release);
+    extra.insert("release".to_owned(), json!(effective_release));
     extra.insert("library".to_owned(), json!(library));
     extra.insert("web".to_owned(), json!(web));
     finish("build", file, &result, json_output, extra)

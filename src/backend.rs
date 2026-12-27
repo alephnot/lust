@@ -284,27 +284,6 @@ fn prune_cache(cache_dir: &Path, max_entries: usize) {
     }
 }
 
-fn write_file_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let unique = format!(
-        ".tmp.{}.{}.{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0),
-        path.file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or("cache")
-    );
-    let tmp = path.with_file_name(unique);
-    std::fs::write(&tmp, bytes)?;
-    if let Err(err) = std::fs::rename(&tmp, path) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(err);
-    }
-    Ok(())
-}
-
 fn resolve_crate_name(output_binary: Option<&Path>, library: bool) -> String {
     output_binary
         .and_then(|p| p.file_stem())
@@ -530,8 +509,10 @@ pub fn rustc_check_or_build_with_target(
     if result.success && std::fs::create_dir_all(&cache_dir).is_ok() {
         if let Some(output_binary) = output_binary {
             if let Some(digest) = file_sha256(output_binary) {
-                let _ =
-                    write_file_atomic(&cache_dir.join(format!("{}.bin", key)), digest.as_bytes());
+                let _ = crate::fsutil::write_file_atomic(
+                    &cache_dir.join(format!("{}.bin", key)),
+                    digest.as_bytes(),
+                );
             }
         } else {
             let cached = CachedCheckResult {
@@ -539,7 +520,8 @@ pub fn rustc_check_or_build_with_target(
                 diagnostics: result.diagnostics.clone(),
             };
             if let Ok(json) = serde_json::to_vec(&cached) {
-                let _ = write_file_atomic(&cache_dir.join(format!("{}.ok", key)), &json);
+                let _ =
+                    crate::fsutil::write_file_atomic(&cache_dir.join(format!("{}.ok", key)), &json);
             }
         }
         prune_cache(&cache_dir, MAX_CACHE_ENTRIES);

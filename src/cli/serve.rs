@@ -4,7 +4,7 @@
 //! reload SSE stream (`/__lust_reload`) plus a cheap probe endpoint.
 
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
@@ -20,14 +20,47 @@ fn content_type_for(path: &Path) -> &'static str {
         "svg" => "image/svg+xml",
         "png" => "image/png",
         "jpg" | "jpeg" => "image/jpeg",
+        "webp" => "image/webp",
+        "wav" => "audio/wav",
+        "mp3" => "audio/mpeg",
+        "ogg" => "audio/ogg",
+        "mp4" => "video/mp4",
+        "woff" => "font/woff",
+        "woff2" => "font/woff2",
         "wgsl" | "txt" => "text/plain; charset=utf-8",
         _ => "application/octet-stream",
     }
 }
 
+fn percent_decode_path(raw: &str) -> Option<String> {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] != b'%' {
+            out.push(bytes[index]);
+            index += 1;
+            continue;
+        }
+        if index + 2 >= bytes.len() {
+            return None;
+        }
+        let hex = std::str::from_utf8(&bytes[index + 1..index + 3]).ok()?;
+        let value = u8::from_str_radix(hex, 16).ok()?;
+        out.push(value);
+        index += 3;
+    }
+    let decoded = String::from_utf8(out).ok()?;
+    if decoded.chars().any(char::is_control) {
+        return None;
+    }
+    Some(decoded)
+}
+
 pub fn resolve_safe_path(root: &Path, req_path: &str) -> Option<PathBuf> {
     let clean = req_path.split('?').next().unwrap_or(req_path);
-    let trimmed = clean.trim_start_matches('/');
+    let decoded = percent_decode_path(clean)?;
+    let trimmed = decoded.trim_start_matches('/');
     let rel = if trimmed.is_empty() {
         Path::new("index.html")
     } else {
@@ -49,24 +82,37 @@ pub fn resolve_safe_path(root: &Path, req_path: &str) -> Option<PathBuf> {
 }
 
 fn dir_latest_mtime(root: &Path) -> SystemTime {
-    let mut latest = SystemTime::UNIX_EPOCH;
-    let Ok(entries) = fs::read_dir(root) else {
-        return latest;
-    };
-    for entry in entries.flatten() {
-        if let Ok(meta) = entry.metadata()
-            && let Ok(m) = meta.modified()
-            && m > latest
-        {
-            latest = m;
+    fn visit(dir: &Path, depth: usize, latest: &mut SystemTime) {
+        // Dev bundles are small, but cap depth anyway so a hostile or broken
+        // tree cannot turn the polling thread into unbounded recursion.
+        if depth > 64 {
+            return;
+        }
+        let Ok(entries) = fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            if let Ok(meta) = entry.metadata()
+                && let Ok(modified) = meta.modified()
+                && modified > *latest
+            {
+                *latest = modified;
+            }
+            // DirEntry::file_type does not follow symlinks, so recursive
+            // scanning cannot loop through a symlinked directory cycle.
+            if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                visit(&entry.path(), depth + 1, latest);
+            }
         }
     }
+    let mut latest = SystemTime::UNIX_EPOCH;
+    visit(root, 0, &mut latest);
     latest
 }
 
 fn send_response(stream: &mut TcpStream, status: &str, mime: &str, body: &[u8]) {
     let header = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nCross-Origin-Opener-Policy: same-origin\r\nCross-Origin-Embedder-Policy: require-corp\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {status}\r\nContent-Type: {mime}\r\nX-Content-Type-Options: nosniff\r\nContent-Length: {}\r\nCross-Origin-Opener-Policy: same-origin\r\nCross-Origin-Embedder-Policy: require-corp\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
         body.len()
     );
     let _ = stream.write_all(header.as_bytes());
@@ -74,13 +120,37 @@ fn send_response(stream: &mut TcpStream, status: &str, mime: &str, body: &[u8]) 
     let _ = stream.flush();
 }
 
+fn read_request_line(reader: &mut BufReader<TcpStream>) -> Option<String> {
+    // A dev server must not let an idle or one-line-without-newline client
+    // pin a thread or grow memory without bound. 8 KiB is far beyond any
+    // static asset path this server can legitimately serve.
+    let mut line = Vec::with_capacity(256);
+    let mut byte = [0u8; 1];
+    while line.len() < 8192 {
+        match reader.read(&mut byte) {
+            Ok(0) | Err(_) => return None,
+            Ok(_) if byte[0] == b'\n' => break,
+            Ok(_) if byte[0] != b'\r' => line.push(byte[0]),
+            Ok(_) => {}
+        }
+    }
+    if line.len() >= 8192 {
+        return None;
+    }
+    String::from_utf8(line).ok()
+}
+
 fn handle_client(mut stream: TcpStream, root: PathBuf) {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
     let Ok(clone) = stream.try_clone() else {
         return;
     };
     let mut reader = BufReader::new(clone);
-    let mut request_line = String::new();
-    if reader.read_line(&mut request_line).is_err() || request_line.is_empty() {
+    let Some(request_line) = read_request_line(&mut reader) else {
+        return;
+    };
+    if request_line.is_empty() {
         return;
     }
     let mut parts = request_line.split_whitespace();
@@ -100,7 +170,7 @@ fn handle_client(mut stream: TcpStream, root: PathBuf) {
         return;
     }
     if raw_path.starts_with("/__lust_reload") {
-        let header = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\nCross-Origin-Opener-Policy: same-origin\r\nCross-Origin-Embedder-Policy: require-corp\r\n\r\n: connected\n\n";
+        let header = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nX-Content-Type-Options: nosniff\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\nCross-Origin-Opener-Policy: same-origin\r\nCross-Origin-Embedder-Policy: require-corp\r\n\r\n: connected\n\n";
         if stream.write_all(header.as_bytes()).is_err() {
             return;
         }
@@ -138,7 +208,7 @@ fn handle_client(mut stream: TcpStream, root: PathBuf) {
                 ""
             };
             let header = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: {}\r\nContent-Length: {}\r\n{}Cross-Origin-Opener-Policy: same-origin\r\nCross-Origin-Embedder-Policy: require-corp\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+                "HTTP/1.1 200 OK\r\nContent-Type: {}\r\nX-Content-Type-Options: nosniff\r\nContent-Length: {}\r\n{}Cross-Origin-Opener-Policy: same-origin\r\nCross-Origin-Embedder-Policy: require-corp\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
                 content_type_for(&file_path),
                 bytes.len(),
                 serve_hint

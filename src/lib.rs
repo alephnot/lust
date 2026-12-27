@@ -9,6 +9,7 @@ pub mod codegen;
 pub mod diagnostic;
 pub mod expand;
 pub mod format;
+pub mod fsutil;
 pub mod guide;
 pub mod ident;
 pub mod inspect;

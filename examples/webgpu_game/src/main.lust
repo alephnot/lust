@@ -1,76 +1,635 @@
 (mod math)
-(mod ecs)
+(mod wgpu)
+(mod game)
 
-(pub use math/Vec2)
-(pub use math/Vec3)
-(pub use math/Mat4)
-(pub use math/mat4-identity)
-(pub use math/mat4-perspective)
-(pub use ecs/Entity)
-(pub use ecs/World)
+;; Geometry uploaded to the GPU. Instance is exactly 36 tightly packed bytes;
+;; the static assertions in run-native-check keep the CPU layout, vertex
+;; stride, and WGSL inputs in lockstep.
+(defstruct Corner (repr C) (derive Copy Pod Zeroable)
+  (pos (array f32 2)))
 
-(defstruct pub Vertex (repr C) (derive Copy)
-  (pos (array f32 2))
-  (color (array f32 3)))
+(defstruct Instance (repr C) (derive Copy Pod Zeroable)
+  (center (array f32 2))
+  (size (array f32 2))
+  (color (array f32 4))
+  (rotation f32))
 
-(defstruct pub Uniforms (repr C) (derive Copy)
-  (mvp (array f32 16))
-  (time f32)
-  (pad (array f32 3)))
+(defstruct Uniforms (repr C) (derive Copy Pod Zeroable)
+  (data (array f32 4)))
 
-(defn platform-label () str
-  (cfg-if
-    (wasm "browser-webgpu")
-    (else "native-headless")))
+(defstruct Obstacle (derive Copy)
+  (active bool)
+  (x f32)
+  (y f32)
+  (vx f32)
+  (vy f32)
+  (size f32)
+  (rotation f32)
+  (spin f32)
+  (kind i64))
 
-(defn shader-wgsl () str
-  (include-str "shader.wgsl"))
+(defstruct GameState
+  (player-x f32)
+  (player-y f32)
+  (obstacles (vec Obstacle))
+  (instances (vec Instance))
+  (uniforms (vec Uniforms))
+  (instance-count u32)
+  (spawn-timer f32)
+  (elapsed f32)
+  (score i64)
+  (best i64)
+  (mode i64)
+  (rng i64)
+  (dash-time f32)
+  (dash-cooldown f32)
+  (last-time f64)
+  (fixed game/FixedStep)
+  (width u32)
+  (height u32)
+  (origin-x f64)
+  (origin-y f64)
+  (css-width f64)
+  (css-height f64)
+  (dpr f64)
+  (aspect f32)
+  (status-score i64)
+  (reported-stats bool))
 
-(defn quad-vertices () (array Vertex 3)
-  (array Vertex
-    (make Vertex (pos (array f32 0.0 0.6)) (color (array f32 1.0 0.3 0.3)))
-    (make Vertex (pos (array f32 -0.6 -0.6)) (color (array f32 0.3 1.0 0.4)))
-    (make Vertex (pos (array f32 0.6 -0.6)) (color (array f32 0.3 0.5 1.0)))))
+(defstruct RenderResources (derive Copy)
+  (device wgpu/Device)
+  (pipeline wgpu/Pipeline)
+  (corner-buffer wgpu/Buffer)
+  (index-buffer wgpu/Buffer)
+  (instance-buffer wgpu/Buffer)
+  (uniform-buffer wgpu/Buffer)
+  (sprite-texture wgpu/Texture)
+  (sprite-sampler wgpu/Sampler)
+  (bind-group wgpu/BindGroup))
 
-(defn step-sim ((w (mutref ecs/World)) (pos math/Vec2) (vel math/Vec2) (dt f32)) math/Vec2
-  (let ((_alive usize (ecs/alive-count (ref (deref w)))))
-    (math/vec2-add pos (math/vec2-scale vel dt))))
+
+(defn max-obstacles () usize 64)
+(defn max-instances () usize 96)
+(defn player-size () f32 0.09)
+(defn mode-playing () i64 0)
+(defn mode-paused () i64 1)
+(defn mode-gameover () i64 2)
+
+(defn inactive-obstacle () Obstacle
+  (make Obstacle
+    (active false)
+    (x 0.0)
+    (y 0.0)
+    (vx 0.0)
+    (vy 0.0)
+    (size 0.0)
+    (rotation 0.0)
+    (spin 0.0)
+    (kind 0)))
+
+(defn empty-instance () Instance
+  (make Instance
+    (center (array f32 0.0 0.0))
+    (size (array f32 0.0 0.0))
+    (color (array f32 0.0 0.0 0.0 0.0))
+    (rotation 0.0)))
+
+(defn initial-uniforms () Uniforms
+  (make Uniforms (data (array f32 1.6 0.0 0.0 0.0))))
+
+(defn new-game-state () GameState
+  (let ((mut obstacles (vec Obstacle) (vector Obstacle))
+        (mut instances (vec Instance) (vector Instance))
+        (mut uniforms (vec Uniforms) (vector Uniforms)))
+    (while (< (len obstacles) (max-obstacles))
+      (push! obstacles (inactive-obstacle)))
+    (while (< (len instances) (max-instances))
+      (push! instances (empty-instance)))
+    (push! uniforms (initial-uniforms))
+    (make GameState
+      (player-x 0.0)
+      (player-y -0.72)
+      (obstacles obstacles)
+      (instances instances)
+      (uniforms uniforms)
+      (instance-count 0)
+      (spawn-timer 0.55)
+      (elapsed 0.0)
+      (score 0)
+      (best 0)
+      (mode (mode-playing))
+      (rng 424242)
+      (dash-time 0.0)
+      (dash-cooldown 0.0)
+      (last-time 0.0)
+      (fixed (game/fixed-step 60.0 4))
+      (width 0)
+      (height 0)
+      (origin-x 0.0)
+      (origin-y 0.0)
+      (css-width 1.0)
+      (css-height 1.0)
+      (dpr 1.0)
+      (aspect 1.6)
+      (status-score -1)
+      (reported-stats false))))
+
+(defn bool-to-f32 ((value bool)) f32
+  (if value 1.0 0.0))
+
+(defn rand01 ((state (mutref GameState))) f32
+  (let ((seed i64 (field (deref state) rng)))
+    (let ((next i64 (% (+ (* seed seed) (* seed 37) 17) 1000003)))
+      (set! (field (deref state) rng) next)
+      (/ (as next f32) 1000003.0))))
+
+(cfg wasm
+  (defn reset-run ((state (mutref GameState))) unit
+  (set! (field (deref state) player-x) 0.0)
+  (set! (field (deref state) player-y) -0.72)
+  (set! (field (deref state) spawn-timer) 0.55)
+  (set! (field (deref state) elapsed) 0.0)
+  (set! (field (deref state) score) 0)
+  (set! (field (deref state) mode) (mode-playing))
+  (set! (field (deref state) dash-time) 0.0)
+  (set! (field (deref state) dash-cooldown) 0.0)
+  (set! (field (deref state) status-score) -1)
+  (let ((mut i usize 0))
+    (while (< i (len (field (deref state) obstacles)))
+      (set! (at (field (deref state) obstacles) i) (inactive-obstacle))
+      (set! i (+ i 1))))))
+
+(defn spawn-obstacle ((state (mutref GameState))) unit
+  (let ((aspect f32 (field (deref state) aspect))
+        (r-x f32 (rand01 state))
+        (r-drift f32 (rand01 state))
+        (r-size f32 (rand01 state))
+        (r-spin f32 (rand01 state))
+        (r-kind f32 (rand01 state)))
+    (let ((gem bool (< r-kind 0.18))
+          (x f32 (* (- (* r-x 2.0) 1.0) (max (as 0.35 f32) (- aspect 0.18))))
+          (drift f32 (- (* r-drift 0.34) 0.17))
+          (size f32 (if (< r-kind 0.18) 0.058 (+ 0.07 (* r-size 0.075))))
+          (spin f32 (- (* r-spin 4.2) 2.1))
+          (speed f32 (+ 0.48 (* (field (deref state) elapsed) 0.018)))
+          (mut i usize 0))
+      (while (< i (len (field (deref state) obstacles)))
+        (let ((mut obstacle Obstacle (at (field (deref state) obstacles) i)))
+          (if (not (field obstacle active))
+            (do
+              (set! (field obstacle active) true)
+              (set! (field obstacle x) x)
+              (set! (field obstacle y) 1.18)
+              (set! (field obstacle vx) drift)
+              (set! (field obstacle vy) (- 0.0 speed))
+              (set! (field obstacle size) size)
+              (set! (field obstacle rotation) (* r-spin 3.1415927))
+              (set! (field obstacle spin) spin)
+              (set! (field obstacle kind) (if gem 1 0))
+              (set! (at (field (deref state) obstacles) i) obstacle)
+              (break))
+            pass))
+        (set! i (+ i 1))))))
+
+(defn collides ((px f32) (py f32) (ps f32) (ox f32) (oy f32) (os f32)) bool
+  (let ((dx f32 (- px ox))
+        (dy f32 (- py oy))
+        (radius f32 (* (+ ps os) 0.43)))
+    (< (+ (* dx dx) (* dy dy)) (* radius radius))))
+
+(defn update-status ((state (mutref GameState)) (force bool)) unit
+  (let ((score i64 (field (deref state) score))
+        (best i64 (field (deref state) best))
+        (mode i64 (field (deref state) mode)))
+    (when (or force (>= (- score (field (deref state) status-score)) 30))
+      (let ((label str (if (= mode (mode-playing)) "dodge! arrows/WASD move, space dashes"
+                           (if (= mode (mode-paused)) "paused — P resumes, R restarts"
+                               "game over — R restarts")))
+            (text string (fmt "{}  score {}  best {}" label score best)))
+        (let ((_status-ok bool (game/set-status (ref text))))
+          (set! (field (deref state) status-score) score))))))
+
+;; Merge keyboard, gamepad left-stick, and the first active pointer into one
+;; unnormalized movement vector. Pointer client coordinates are converted with
+;; the live canvas CSS rectangle and DPR-independent layout fields, so canvas
+;; position and monitor scale do not skew touch controls.
+(defn input-vector ((state (mutref GameState))) math/Vec2
+  (let ((key-x f32 (- (bool-to-f32 (or (game/key-down? (game/key-right)) (game/key-down? (game/key-d))))
+                      (bool-to-f32 (or (game/key-down? (game/key-left)) (game/key-down? (game/key-a))))))
+        (key-y f32 (- (bool-to-f32 (or (game/key-down? (game/key-up)) (game/key-down? (game/key-w))))
+                      (bool-to-f32 (or (game/key-down? (game/key-down)) (game/key-down? (game/key-s))))))
+        (pad-x f32 (as (game/gamepad-axis 0 0) f32))
+        (pad-y f32 (as (game/gamepad-axis 0 1) f32))
+        (mut pointer-x f32 0.0)
+        (mut pointer-y f32 0.0)
+        (mut found bool false)
+        (mut index u32 0))
+    (while (< index (game/pointer-count))
+      (when (and (not found) (game/pointer-down? index))
+        (let ((local-x f64 (- (game/pointer-x index) (field (deref state) origin-x)))
+              (local-y f64 (- (game/pointer-y index) (field (deref state) origin-y)))
+              (css-width f64 (field (deref state) css-width))
+              (css-height f64 (field (deref state) css-height))
+              (aspect f32 (field (deref state) aspect)))
+          (let ((target-x f32 (* (as (- (* (/ local-x css-width) 2.0) 1.0) f32) aspect))
+                (target-y f32 (as (- 1.0 (* (/ local-y css-height) 2.0)) f32)))
+            (let ((dx f32 (- target-x (field (deref state) player-x)))
+                  (dy f32 (- target-y (field (deref state) player-y))))
+              (let ((distance-squared f32 (+ (* dx dx) (* dy dy))))
+                (when (> distance-squared 0.0004)
+                  (let ((distance f32 (sqrt distance-squared)))
+                    (set! pointer-x (/ dx distance))
+                    (set! pointer-y (/ dy distance))
+                    (set! found true))))))))
+      (set! index (+ index 1)))
+    (math/vec2
+      (+ key-x pad-x pointer-x)
+      (- key-y pad-y (- 0.0 pointer-y)))))
+
+(defn step-game ((state (mutref GameState)) (dt f32)) unit
+  (when (= (field (deref state) mode) (mode-playing))
+    (let ((raw math/Vec2 (input-vector state))
+          (aspect f32 (field (deref state) aspect)))
+        (let ((len f32 (math/vec2-len raw))
+              (dash-active bool (> (field (deref state) dash-time) 0.0)))
+          (let ((dir math/Vec2 (if (> len 0.0) (math/vec2-scale raw (/ 1.0 len)) (math/vec2 0.0 0.0)))
+                (speed f32 (if dash-active 2.75 1.22))
+                (half-width f32 (max (as 0.2 f32) (- aspect 0.055))))
+            (set! (field (deref state) player-x)
+              (max (- 0.0 half-width)
+                   (min half-width
+                        (+ (field (deref state) player-x) (* (field dir x) speed dt)))))
+            (set! (field (deref state) player-y)
+              (max -0.9 (min 0.9 (+ (field (deref state) player-y) (* (field dir y) speed dt))))))))
+
+    (set! (field (deref state) dash-time)
+      (max 0.0 (- (field (deref state) dash-time) dt)))
+    (set! (field (deref state) dash-cooldown)
+      (max 0.0 (- (field (deref state) dash-cooldown) dt)))
+    (when (and (game/key-pressed? (game/key-space))
+               (<= (field (deref state) dash-cooldown) 0.0))
+      (set! (field (deref state) dash-time) 0.16)
+      (set! (field (deref state) dash-cooldown) 0.85)
+      (let ((_dash-sound bool (game/beep 740.0 45 0.055))) pass))
+
+    (set! (field (deref state) elapsed) (+ (field (deref state) elapsed) dt))
+    (set! (field (deref state) score) (+ (field (deref state) score) 1))
+    (set! (field (deref state) spawn-timer) (- (field (deref state) spawn-timer) dt))
+    (when (<= (field (deref state) spawn-timer) 0.0)
+      (spawn-obstacle state)
+      (set! (field (deref state) spawn-timer)
+        (max (as 0.2 f32) (- 0.72 (* (field (deref state) elapsed) 0.012)))))
+
+    (let ((px f32 (field (deref state) player-x))
+          (py f32 (field (deref state) player-y))
+          (ps f32 (player-size))
+          (mut i usize 0))
+      (while (< i (len (field (deref state) obstacles)))
+        (let ((mut obstacle Obstacle (at (field (deref state) obstacles) i)))
+          (when (field obstacle active)
+            (set! (field obstacle x) (+ (field obstacle x) (* (field obstacle vx) dt)))
+            (set! (field obstacle y) (+ (field obstacle y) (* (field obstacle vy) dt)))
+            (set! (field obstacle rotation) (+ (field obstacle rotation) (* (field obstacle spin) dt)))
+            (when (< (field obstacle y) -1.25)
+              (set! (field obstacle active) false))
+            (when (and (field obstacle active)
+                       (= (field (deref state) mode) (mode-playing))
+                       (collides px py ps (field obstacle x) (field obstacle y) (field obstacle size)))
+              (if (= (field obstacle kind) 1)
+                (do
+                  (set! (field obstacle active) false)
+                  (set! (field (deref state) score) (+ (field (deref state) score) 150))
+                  (let ((_gem-sound bool (game/beep 980.0 70 0.07))) pass))
+                (do
+                  (set! (field (deref state) mode) (mode-gameover))
+                  (set! (field (deref state) best)
+                    (max (field (deref state) best) (field (deref state) score)))
+                  (update-status state true)
+                  (let ((_crash-sound bool (game/beep 130.0 240 0.09))) pass))))
+            (set! (at (field (deref state) obstacles) i) obstacle))
+          (set! i (+ i 1)))))))
+
+(defn emit-instance ((state (mutref GameState)) (x f32) (y f32) (w f32) (h f32)
+                     (r f32) (g f32) (b f32) (a f32) (rotation f32)) bool
+  (let ((count u32 (field (deref state) instance-count))
+        (capacity usize (len (field (deref state) instances))))
+    (if (< (as count usize) capacity)
+      (do
+        (set! (at (field (deref state) instances) (as count usize))
+          (make Instance
+            (center (array f32 x y))
+            (size (array f32 w h))
+            (color (array f32 r g b a))
+            (rotation rotation)))
+        (set! (field (deref state) instance-count) (+ count 1))
+        true)
+      false)))
+
+(defn hash01 ((i i64)) f32
+  (let ((v i64 (% (+ (* i 57) 23) 101)))
+    (/ (as v f32) 101.0)))
+
+(defn fract01 ((x f32)) f32
+  (- x (floor x)))
+
+(defn render-stars ((state (mutref GameState))) unit
+  (let ((elapsed f32 (field (deref state) elapsed))
+        (aspect f32 (field (deref state) aspect))
+        (mut i i64 0))
+    (while (< i 24)
+      (let ((a f32 (hash01 i))
+            (b f32 (hash01 (+ i 31)))
+            (c f32 (hash01 (+ i 67))))
+        (let ((speed f32 (+ 0.025 (* c 0.055)))
+              (phase f32 (fract01 (+ a (* elapsed speed))))
+              (x f32 (* (- (* b 2.0) 1.0) (max (as 0.35 f32) (- aspect 0.08))))
+              (y f32 (- 1.12 (* phase 2.28)))
+              (size f32 (+ 0.008 (* c 0.017)))
+              (shade f32 (+ 0.28 (* b 0.35))))
+          (let ((_ok bool (emit-instance state x y size size
+                            (* shade 0.55) (* shade 0.75) shade 0.42 0.0)))
+            pass)))
+      (set! i (+ i 1)))))
+
+(defn render-obstacles ((state (mutref GameState))) unit
+  (let ((mut i usize 0))
+    (while (< i (len (field (deref state) obstacles)))
+      (let ((obstacle Obstacle (at (field (deref state) obstacles) i)))
+        (when (field obstacle active)
+          (if (= (field obstacle kind) 1)
+            (let ((_ok bool (emit-instance state
+                              (field obstacle x) (field obstacle y)
+                              (field obstacle size) (field obstacle size)
+                              1.0 0.74 0.18 0.95
+                              (+ 0.7853982 (field obstacle rotation)))))
+              pass)
+            (let ((_ok bool (emit-instance state
+                              (field obstacle x) (field obstacle y)
+                              (field obstacle size) (field obstacle size)
+                              0.95 0.18 0.22 0.9
+                              (field obstacle rotation))))
+              pass))))
+      (set! i (+ i 1)))))
+
+(defn render-player-and-ui ((state (mutref GameState))) unit
+  (let ((aspect f32 (field (deref state) aspect))
+        (cooldown f32 (field (deref state) dash-cooldown))
+        (dash-time f32 (field (deref state) dash-time))
+        (mode i64 (field (deref state) mode)))
+    ;; Dash cooldown bar in the upper-left corner.
+    (let ((fraction f32 (clamp (- 1.0 (/ cooldown 0.85)) 0.0 1.0))
+          (bar-width f32 0.28)
+          (bar-height f32 0.026)
+          (left f32 (+ (- 0.0 aspect) 0.12))
+          (y f32 0.91))
+      (let ((_bg bool (emit-instance state (+ left (/ bar-width 2.0)) y bar-width bar-height
+                        0.08 0.12 0.18 0.75 0.0)))
+        (let ((fill-width f32 (max (as 0.002 f32) (* bar-width fraction))))
+          (let ((_fill bool (emit-instance state (+ left (/ fill-width 2.0)) y fill-width bar-height
+                              0.2 0.85 1.0 0.85 0.0)))
+            pass))))
+    ;; The player is a small cyan diamond. It brightens while dashing and
+    ;; desaturates after game over rather than disappearing.
+    (let ((brightness f32 (if (> dash-time 0.0) 1.0 (if (= mode (mode-gameover)) 0.32 0.76)))
+          (alpha f32 (if (= mode (mode-gameover)) 0.58 0.96)))
+      (let ((_player bool (emit-instance state
+                            (field (deref state) player-x)
+                            (field (deref state) player-y)
+                            (player-size) (player-size)
+                            (* 0.2 brightness) (* 0.82 brightness) brightness alpha
+                            0.7853982)))
+        pass))))
+
+(defn render-game ((state (mutref GameState)) (resources RenderResources) (offscreen bool)) unit
+  (set! (field (deref state) instance-count) 0)
+  (render-stars state)
+  (render-obstacles state)
+  (render-player-and-ui state)
+
+  ;; Upload the full fixed-capacity instance vector. At 96 instances this is
+  ;; 3456 bytes per frame — small, bounded, explicit, and allocation-free.
+  (set! (at (field (deref state) uniforms) 0)
+    (make Uniforms
+      (data (array f32 (field (deref state) aspect) (field (deref state) elapsed) 0.0 0.0))))
+  (assert (wgpu/write-buffer (field resources device) (field resources uniform-buffer) 0
+            (ref (field (deref state) uniforms))))
+  (assert (wgpu/write-buffer (field resources device) (field resources instance-buffer) 0
+            (ref (field (deref state) instances))))
+
+  (let ((mut frame wgpu/Frame
+          (if offscreen
+            (wgpu/begin-offscreen-frame (field resources device) 0.012 0.018 0.034 1.0)
+            (wgpu/begin-frame (field resources device) 0.012 0.018 0.034 1.0))))
+    (assert (wgpu/set-pipeline (mutref frame) (field resources pipeline)))
+    (assert (wgpu/set-bind-group (mutref frame) 0 (field resources bind-group)))
+    (assert (wgpu/set-vertex-buffer (mutref frame) 0 (field resources corner-buffer)))
+    (assert (wgpu/set-vertex-buffer (mutref frame) 1 (field resources instance-buffer)))
+    (assert (wgpu/set-index-buffer (mutref frame) (field resources index-buffer) (wgpu/index-format-uint16)))
+    (assert (wgpu/draw-indexed (mutref frame) 0 6 0 0 (field (deref state) instance-count)))
+    (assert (wgpu/end-frame frame))))
+
+;; Build a tiny 32x32 diamond sprite-mask texture at startup. The loop is
+;; intentionally explicit: 4096 bytes are allocated once, uploaded, and then
+;; the CPU vector is dropped; steady-state rendering never reconstructs it.
+(defn create-sprite-texture ((device wgpu/Device)) wgpu/Texture
+  (let ((mut pixels (vec u8) (vector u8))
+        (mut y i64 0))
+    (while (< y 32)
+      (let ((mut x i64 0))
+        (while (< x 32)
+          (let ((dx i64 (abs (- x 15)))
+                (dy i64 (abs (- y 15))))
+            (let ((distance i64 (+ dx dy))
+                  (shade i64 (if (= (% (+ x y) 2) 0) 238 255)))
+              (let ((alpha i64 (clamp (- 250 (* distance 16)) 0 255)))
+                (push! pixels (as shade u8))
+                (push! pixels (as shade u8))
+                (push! pixels (as shade u8))
+                (push! pixels (as alpha u8)))))
+          (set! x (+ x 1))))
+      (set! y (+ y 1)))
+    (assert (= (len pixels) 4096))
+    (wgpu/create-texture-rgba8 device 32 32 (ref pixels))))
+
+(defn create-resources ((device wgpu/Device)) RenderResources
+  (assert (= (size-of Corner) 8))
+  (assert (= (size-of Instance) 36))
+  (assert (= (size-of Uniforms) 16))
+  (let ((shader wgpu/Shader (wgpu/create-shader device (include-str "shader.wgsl")))
+        (corners (vec Corner)
+          (vector Corner
+            (make Corner (pos (array f32 -0.5 -0.5)))
+            (make Corner (pos (array f32 0.5 -0.5)))
+            (make Corner (pos (array f32 0.5 0.5)))
+            (make Corner (pos (array f32 -0.5 0.5)))))
+        (indices (vec u16) (vector u16 0 1 2 0 2 3))
+        (uniform-init (vec Uniforms) (vector Uniforms (initial-uniforms))))
+    (let ((corner-buffer wgpu/Buffer (wgpu/create-buffer-init device (wgpu/buffer-kind-vertex) (ref corners)))
+          (index-buffer wgpu/Buffer (wgpu/create-buffer-init device (wgpu/buffer-kind-index) (ref indices)))
+          (uniform-buffer wgpu/Buffer (wgpu/create-buffer-init device (wgpu/buffer-kind-uniform) (ref uniform-init)))
+          (instance-buffer wgpu/Buffer (wgpu/create-buffer device (wgpu/buffer-kind-vertex)
+                             (as (* (max-instances) (size-of Instance)) u64)))
+          (sprite-texture wgpu/Texture (create-sprite-texture device))
+          (sprite-sampler wgpu/Sampler (wgpu/create-sampler device true)))
+      (let ((corner-spec (vec u32)
+              (wgpu/vertex-buffer-spec 8 (wgpu/step-vertex)
+                (vector u32 0 0 (wgpu/vertex-format-float32x2))))
+            (instance-spec (vec u32)
+              (wgpu/vertex-buffer-spec 36 (wgpu/step-instance)
+                (vector u32
+                  1 0 (wgpu/vertex-format-float32x2)
+                  2 8 (wgpu/vertex-format-float32x2)
+                  3 16 (wgpu/vertex-format-float32x4)
+                  4 32 (wgpu/vertex-format-float32)))))
+        (let ((mut specs (vec (vec u32)) (vector (vec u32))))
+          (push! specs corner-spec)
+          (push! specs instance-spec)
+          (let ((layout (vec u32) (wgpu/encode-pipeline-layout specs)))
+            (let ((pipeline wgpu/Pipeline
+                    (wgpu/create-pipeline device shader "vs_main" "fs_main" (ref layout)
+                      (wgpu/topology-triangle-list) true))
+                  (entries (vec u32)
+                    (vector u32
+                      (wgpu/bind-kind-buffer) 0 (field uniform-buffer id)
+                      (wgpu/bind-kind-texture) 1 (field sprite-texture id)
+                      (wgpu/bind-kind-sampler) 2 (field sprite-sampler id))))
+              (let ((bind-group wgpu/BindGroup
+                      (wgpu/create-bind-group device pipeline 0 (ref entries))))
+                (make RenderResources
+                  (device device)
+                  (pipeline pipeline)
+                  (corner-buffer corner-buffer)
+                  (index-buffer index-buffer)
+                  (instance-buffer instance-buffer)
+                  (uniform-buffer uniform-buffer)
+                  (sprite-texture sprite-texture)
+                  (sprite-sampler sprite-sampler)
+                  (bind-group bind-group))))))))))
+
+(cfg wasm
+  (defn resize-if-needed ((state (mutref GameState)) (device wgpu/Device)) unit
+  (let ((size game/CanvasSize (game/canvas-size (game/default-canvas-id))))
+    (set! (field (deref state) origin-x) (field size origin-x))
+    (set! (field (deref state) origin-y) (field size origin-y))
+    (set! (field (deref state) css-width) (max 1.0 (field size css-width)))
+    (set! (field (deref state) css-height) (max 1.0 (field size css-height)))
+    (set! (field (deref state) dpr) (field size dpr))
+    (when (and (> (field size width) 0) (> (field size height) 0)
+               (or (not (= (field size width) (field (deref state) width)))
+                   (not (= (field size height) (field (deref state) height)))))
+      (when (not (= (field (deref state) width) 0))
+        (assert (wgpu/resize device (field size width) (field size height))))
+      (set! (field (deref state) width) (field size width))
+      (set! (field (deref state) height) (field size height))
+      (set! (field (deref state) aspect)
+        (/ (as (field size width) f32) (as (field size height) f32))))))
+
+(defn tick-game ((state (mutref GameState)) (time f64) (resources RenderResources)) unit
+  (resize-if-needed state (field resources device))
+  (let ((last f64 (field (deref state) last-time)))
+    (let ((raw-dt f64 (if (= last 0.0) 0.0 (/ (- time last) 1000.0)))
+          (dt f64 (if (= last 0.0) 0.0 (max 0.0 (min 0.08 raw-dt)))))
+      (set! (field (deref state) last-time) time)
+
+      (when (game/key-pressed? (game/key-p))
+        (let ((mode i64 (field (deref state) mode)))
+          (if (= mode (mode-playing))
+            (set! (field (deref state) mode) (mode-paused))
+            (when (= mode (mode-paused))
+              (set! (field (deref state) mode) (mode-playing))))
+          (update-status state true)))
+      (when (game/key-pressed? (game/key-r))
+        (reset-run state)
+        (update-status state true))
+
+      (when (= (field (deref state) mode) (mode-playing))
+        (let ((steps i64 (game/fixed-steps-needed (mutref (field (deref state) fixed)) dt))
+              (mut i i64 0))
+          (while (< i steps)
+            (step-game state (/ 1.0 60.0))
+            (set! i (+ i 1)))))
+      (render-game state resources false)
+      (when (and (not (field (deref state) reported-stats))
+                 (> (field (deref state) elapsed) 0.25))
+        (println (fmt "webgpu-game frame-stats {}" (game/frame-stats-json)))
+        (set! (field (deref state) reported-stats) true))
+      (update-status state false)
+      (game/end-input-frame)))))
+
+(cfg wasm
+  ;; Exercise the real async asset path at startup: fetch a bundled static
+  ;; file, decode it through WebAudio, and keep a quiet looping music voice.
+  ;; The byte copy and AudioBuffer/voice handles are explicit in the types.
+  (defasync start-music () unit
+    (let ((music-bytes (vec u8) (await (game/fetch-bytes "./assets/tone.wav"))))
+      (let ((music game/AudioBuffer (await (game/decode-audio music-bytes))))
+        (let ((_voice game/AudioVoice (game/play-audio music 0.035 true)))
+          ;; The playing voice owns its browser-internal reference. Releasing
+          ;; the reusable decode handle immediately exercises deterministic
+          ;; teardown and avoids keeping a redundant host-table reference for
+          ;; the lifetime of the game.
+          (assert (game/destroy-audio music)))))))
+
+(cfg wasm
+  (defasync boot-browser () unit
+  (assert (game/performance-mark "lust-boot-start"))
+  (assert (game/install-input))
+  (await (start-music))
+  (let ((_title-ok bool (game/set-title "Lust Starfall")))
+    (let ((device wgpu/Device (await (wgpu/init-canvas (game/default-canvas-id) 0 0))))
+      (let ((resources RenderResources (create-resources device))
+            (state (rc-mut GameState) (rc-mut (new-game-state))))
+        (let ((initial-cell (rc-mut GameState) (clone state)))
+          (with-mut initial-cell
+            (fn ((s (mutref GameState)))
+              (resize-if-needed s device)
+              (update-status s true)
+              ;; Render one frame into the exact-format offscreen oracle before
+              ;; entering rAF. This is a startup-only cost, and it lets CI prove
+              ;; real GPU pixels even where headless canvas compositing is blank.
+              (render-game s resources true))))
+        (let ((size game/CanvasSize (game/canvas-size (game/default-canvas-id)))
+              (window-size u32 40))
+          (let ((half-width u32 (/ (field size width) 2))
+                (player-center-y u32 (/ (* (field size height) 86) 100)))
+            (let ((player-x u32 (if (> half-width (/ window-size 2)) (- half-width (/ window-size 2)) 0))
+                  (player-y u32 (if (> player-center-y (/ window-size 2)) (- player-center-y (/ window-size 2)) 0))
+                  (corner u64 (await (wgpu/readback-checksum-window-async device 0 0 window-size window-size))))
+              (let ((player u64 (await (wgpu/readback-checksum-window-async device player-x player-y window-size window-size))))
+                (assert (not (= corner player)))
+                (println (fmt "webgpu-game browser checksums corner {} player {}" corner player))))))
+        (assert (game/performance-mark "lust-boot-end"))
+        (assert (game/performance-measure "lust-boot" "lust-boot-start" "lust-boot-end"))
+        (println (fmt "webgpu-game memory-stats {}" (game/memory-stats-json)))
+        (game/run-loop
+          (fn move ((time f64))
+            (let ((cell (rc-mut GameState) (clone state)))
+              (with-mut cell
+                (fn ((s (mutref GameState)))
+                  (tick-game s time resources)))))))))))
+
+(cfg native
+  (defn run-native-check () unit
+    (let ((device wgpu/Device (wgpu/init-headless 320 200)))
+      (let ((resources RenderResources (create-resources device))
+            (mut state GameState (new-game-state)))
+        ;; Native input stubs are false, so this dogfoods simulation, dynamic
+        ;; buffer uploads, pipeline encoding, indexed instancing, WGSL
+        ;; compilation, and pixel readback in one deterministic headless pass.
+        (let ((mut i i64 0))
+          (while (< i 180)
+            (step-game (mutref state) (/ 1.0 60.0))
+            (set! i (+ i 1))))
+        (render-game (mutref state) resources false)
+        (let ((checksum u64 (wgpu/readback-checksum device))
+              (corner u64 (wgpu/readback-checksum-window device 0 0 24 24))
+              (player u64 (wgpu/readback-checksum-window device 148 160 24 24)))
+          (assert (not (= checksum 0)))
+          (assert (not (= corner player)))
+          (println (fmt "webgpu-game native checksum {} corner {} player {} instances {} score {}"
+                     checksum corner player (field state instance-count) (field state score))))))))
 
 (defn main () unit
-  (let ((mut world ecs/World (ecs/world-new))
-        (player ecs/Entity (ecs/spawn! (mutref world)))
-        (mut pos math/Vec2 (math/vec2 0.0 0.0))
-        (vel math/Vec2 (math/vec2 1.5 2.0))
-        (v2n math/Vec2 (math/vec2-norm (math/vec2-sub vel pos)))
-        (v3a math/Vec3 (math/vec3 1.0 0.0 0.0))
-        (v3b math/Vec3 (math/vec3 0.0 1.0 0.0))
-        (v3c math/Vec3 (math/vec3-norm (math/vec3-cross (math/vec3-add v3a (math/vec3-sub v3b v3b)) v3b)))
-        (_v4 math/Vec4 (math/vec4 0.25 0.72 0.98 1.0))
-        (_q0 math/Quat (math/quat-identity))
-        (q1 math/Quat (math/quat-from-axis-angle v3c (to-radians 90.0)))
-        (ident math/Mat4 (math/mat4-identity))
-        (proj math/Mat4 (math/mat4-perspective (to-radians 60.0) 1.777778 0.1 100.0))
-        (trans math/Mat4 (math/mat4-translation (math/vec3 0.0 0.0 -4.0)))
-        (mvp math/Mat4 (math/mat4-mul (math/mat4-mul ident proj) trans))
-        (verts (array Vertex 3) (quad-vertices))
-        (wgsl str (shader-wgsl))
-        (uniform-bytes usize (size-of Uniforms))
-        (t-bytes (vec u8) (to-le-bytes 1.0)))
-    (set! pos (step-sim (mutref world) pos vel 0.016))
-    (assert (> (math/vec2-len v2n) 0.99))
-    (assert (> (field v3c z) 0.99))
-    (assert (> (field q1 w) 0.7))
-    (assert (ecs/is-alive (ref world) player))
-    (assert (= uniform-bytes 80))
-    (assert (= (len t-bytes) 8))
-    (assert (= (array-len verts) 3))
-    (assert (> (len wgsl) 0))
-    (assert (ecs/despawn! (mutref world) player))
-    (assert (not (ecs/is-alive (ref world) player)))
-    (let ((_u Uniforms (make Uniforms (mvp (field mvp cols)) (time 0.016) (pad (array-repeat f32 0.0 3)))))
-      (println (fmt "platform={} verts={} vertex_bytes={} pos_x={} shader_bytes={}"
-        (platform-label)
-        (array-len verts)
-        (* (array-len verts) (size-of Vertex))
-        (field pos x)
-        (len wgsl))))))
+  (cfg-if
+    (wasm (spawn-local (boot-browser)))
+    (else (run-native-check))))

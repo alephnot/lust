@@ -1,2 +1,3 @@
-/target
+target/
+host/*/Cargo.lock
 AGENTS.md

@@ -1,0 +1,40 @@
+[package]
+name = "lust-game-host"
+version = "0.1.0"
+edition = "2024"
+description = "Browser input, animation-frame, DOM status, and audio host runtime for Lust games"
+license-file = "LICENSE"
+
+[dependencies]
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+js-sys = "0.3.82"
+wasm-bindgen = "=0.2.105"
+wasm-bindgen-futures = "=0.4.55"
+web-sys = { version = "0.3.82", features = [
+  "AudioBuffer",
+  "AudioBufferSourceNode",
+  "AudioContext",
+  "AudioDestinationNode",
+  "AudioNode",
+  "AudioParam",
+  "AudioScheduledSourceNode",
+  "BaseAudioContext",
+  "Document",
+  "DomRect",
+  "Element",
+  "Event",
+  "EventTarget",
+  "GainNode",
+  "Gamepad",
+  "GamepadButton",
+  "HtmlCanvasElement",
+  "KeyboardEvent",
+  "MouseEvent",
+  "Navigator",
+  "Performance",
+  "PointerEvent",
+  "Response",
+  "OscillatorNode",
+  "Window"
+] }

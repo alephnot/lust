@@ -375,6 +375,7 @@ impl Resolver {
                     None,
                 ));
             }
+            existing.default_features |= dep.default_features;
             for feature in dep.features {
                 if !existing.features.contains(&feature) {
                     existing.features.push(feature);

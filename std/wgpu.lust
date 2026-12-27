@@ -1,0 +1,283 @@
+;; Safe, explicit WebGPU host API.
+;;
+;; Values are small nonzero handles into `lust-wgpu-host`. GPU object handles
+;; are Copy because copying a handle does not copy the object. Frame and
+;; ComputePass are non-Copy tokens consumed by `end-frame`/`end-compute`;
+;; explicit clones or stale copies are rejected deterministically by the host.
+;;
+;; All fallible host calls return zero/false plus a thread-local error string.
+;; The public wrappers turn construction failures into panics and command
+;; failures into booleans so simple programs stay terse while tools can still
+;; inspect `last-error`.
+
+(defstruct pub Device (derive Copy) (id u32))
+(defstruct pub Shader (derive Copy) (id u32))
+(defstruct pub Buffer (derive Copy) (id u32))
+(defstruct pub Pipeline (derive Copy) (id u32))
+(defstruct pub ComputePipeline (derive Copy) (id u32))
+(defstruct pub Texture (derive Copy) (id u32))
+(defstruct pub Sampler (derive Copy) (id u32))
+(defstruct pub BindGroup (derive Copy) (id u32))
+(defstruct pub Frame (id u32))
+(defstruct pub ComputePass (id u32))
+
+(defextern raw-last-error "lust_wgpu_host::last_error" () string)
+(defextern raw-init-headless (async "lust_wgpu_host::init_headless") ((width u32) (height u32) (fallback bool)) u32)
+(defextern raw-init-canvas (async "lust_wgpu_host::init_canvas") ((canvas-id str) (width u32) (height u32)) u32)
+(defextern raw-resize-device "lust_wgpu_host::resize_device" ((device u32) (width u32) (height u32)) bool)
+(defextern raw-create-shader "lust_wgpu_host::create_shader" ((device u32) (source str)) u32)
+(defextern raw-create-buffer "lust_wgpu_host::create_buffer" ((device u32) (kind u32) (size u64)) u32)
+(defextern raw-create-buffer-init ((T (rust "bytemuck::Pod"))) "lust_wgpu_host::create_buffer_init" ((device u32) (kind u32) (data (ref (vec T)))) u32)
+(defextern raw-write-buffer ((T (rust "bytemuck::Pod"))) "lust_wgpu_host::write_buffer" ((device u32) (buffer u32) (offset u64) (data (ref (vec T)))) bool)
+(defextern raw-create-texture-rgba8 "lust_wgpu_host::create_texture_rgba8" ((device u32) (width u32) (height u32) (data (ref (vec u8)))) u32)
+(defextern raw-create-sampler "lust_wgpu_host::create_sampler" ((device u32) (linear bool)) u32)
+(defextern raw-create-pipeline "lust_wgpu_host::create_pipeline" ((device u32) (shader u32) (vs-entry str) (fs-entry str) (layout (ref (vec u32))) (topology u32) (alpha-blend bool)) u32)
+(defextern raw-create-bind-group "lust_wgpu_host::create_bind_group" ((device u32) (pipeline u32) (layout-index u32) (entries (ref (vec u32)))) u32)
+(defextern raw-create-compute-pipeline "lust_wgpu_host::create_compute_pipeline" ((device u32) (shader u32) (entry-point str)) u32)
+(defextern raw-create-compute-bind-group "lust_wgpu_host::create_compute_bind_group" ((device u32) (pipeline u32) (layout-index u32) (entries (ref (vec u32)))) u32)
+(defextern raw-destroy-buffer "lust_wgpu_host::destroy_buffer" ((handle u32)) bool)
+(defextern raw-destroy-texture "lust_wgpu_host::destroy_texture" ((handle u32)) bool)
+(defextern raw-destroy-sampler "lust_wgpu_host::destroy_sampler" ((handle u32)) bool)
+(defextern raw-destroy-shader "lust_wgpu_host::destroy_shader" ((handle u32)) bool)
+(defextern raw-destroy-pipeline "lust_wgpu_host::destroy_pipeline" ((handle u32)) bool)
+(defextern raw-destroy-compute-pipeline "lust_wgpu_host::destroy_compute_pipeline" ((handle u32)) bool)
+(defextern raw-destroy-bind-group "lust_wgpu_host::destroy_bind_group" ((handle u32)) bool)
+(defextern raw-compute-begin "lust_wgpu_host::compute_begin" ((device u32)) u32)
+(defextern raw-compute-set-pipeline "lust_wgpu_host::compute_set_pipeline" ((pass u32) (pipeline u32)) bool)
+(defextern raw-compute-set-bind-group "lust_wgpu_host::compute_set_bind_group" ((pass u32) (index u32) (group u32)) bool)
+(defextern raw-compute-dispatch "lust_wgpu_host::compute_dispatch" ((pass u32) (x u32) (y u32) (z u32)) bool)
+(defextern raw-compute-end "lust_wgpu_host::compute_end" ((pass u32)) bool)
+(defextern raw-read-buffer ((T (rust "bytemuck::Pod"))) (async "lust_wgpu_host::read_buffer") ((device u32) (buffer u32) (offset u64) (count u32)) (vec T))
+(defextern raw-frame-begin "lust_wgpu_host::frame_begin" ((device u32) (r f32) (g f32) (b f32) (a f32)) u32)
+(defextern raw-frame-begin-offscreen "lust_wgpu_host::frame_begin_offscreen" ((device u32) (r f32) (g f32) (b f32) (a f32)) u32)
+(defextern raw-frame-set-pipeline "lust_wgpu_host::frame_set_pipeline" ((frame u32) (pipeline u32)) bool)
+(defextern raw-frame-set-vertex-buffer "lust_wgpu_host::frame_set_vertex_buffer" ((frame u32) (slot u32) (buffer u32)) bool)
+(defextern raw-frame-set-index-buffer "lust_wgpu_host::frame_set_index_buffer" ((frame u32) (buffer u32) (format u32)) bool)
+(defextern raw-frame-set-bind-group "lust_wgpu_host::frame_set_bind_group" ((frame u32) (index u32) (group u32)) bool)
+(defextern raw-frame-draw "lust_wgpu_host::frame_draw" ((frame u32) (vertex-start u32) (vertex-end u32) (instance-start u32) (instance-end u32)) bool)
+(defextern raw-frame-draw-indexed "lust_wgpu_host::frame_draw_indexed" ((frame u32) (index-start u32) (index-end u32) (base-vertex i32) (instance-start u32) (instance-end u32)) bool)
+(defextern raw-frame-end "lust_wgpu_host::frame_end" ((frame u32)) bool)
+(defextern raw-readback-checksum "lust_wgpu_host::readback_checksum" ((device u32)) u64)
+(defextern raw-readback-checksum-async (async "lust_wgpu_host::readback_checksum_async") ((device u32)) u64)
+(defextern raw-readback-checksum-window "lust_wgpu_host::readback_checksum_window" ((device u32) (x u32) (y u32) (width u32) (height u32)) u64)
+(defextern raw-readback-checksum-window-async (async "lust_wgpu_host::readback_checksum_window_async") ((device u32) (x u32) (y u32) (width u32) (height u32)) u64)
+
+(defn pub last-error () string
+  (raw-last-error))
+
+(defn pub buffer-kind-vertex () u32 1)
+(defn pub buffer-kind-index () u32 2)
+(defn pub buffer-kind-uniform () u32 3)
+(defn pub buffer-kind-storage () u32 4)
+
+(defn pub topology-triangle-list () u32 0)
+(defn pub topology-triangle-strip () u32 1)
+(defn pub topology-line-list () u32 2)
+(defn pub topology-line-strip () u32 3)
+(defn pub topology-point-list () u32 4)
+
+(defn pub vertex-format-float32 () u32 1)
+(defn pub vertex-format-float32x2 () u32 2)
+(defn pub vertex-format-float32x3 () u32 3)
+(defn pub vertex-format-float32x4 () u32 4)
+(defn pub vertex-format-uint32 () u32 5)
+(defn pub vertex-format-uint32x2 () u32 6)
+(defn pub vertex-format-uint32x3 () u32 7)
+(defn pub vertex-format-uint32x4 () u32 8)
+(defn pub vertex-format-sint32 () u32 9)
+(defn pub vertex-format-sint32x2 () u32 10)
+(defn pub vertex-format-sint32x3 () u32 11)
+(defn pub vertex-format-sint32x4 () u32 12)
+(defn pub vertex-format-unorm8x2 () u32 13)
+(defn pub vertex-format-unorm8x4 () u32 14)
+(defn pub vertex-format-snorm8x2 () u32 15)
+(defn pub vertex-format-snorm8x4 () u32 16)
+
+(defn pub index-format-uint16 () u32 0)
+(defn pub index-format-uint32 () u32 1)
+
+(defn pub bind-kind-buffer () u32 0)
+(defn pub bind-kind-texture () u32 1)
+(defn pub bind-kind-sampler () u32 2)
+
+(defn pub step-vertex () u32 0)
+(defn pub step-instance () u32 1)
+
+(defn handle-or-panic ((id u32) (what str)) u32
+  (if (= id 0) (panic (fmt "{} failed: {}" what (raw-last-error))) id))
+
+(cfg native
+  ;; Prefer a high-performance adapter but automatically retry a software /
+  ;; fallback adapter when none exists, keeping native checksum oracles
+  ;; portable across GPU workstations and headless CI machines. Callers that
+  ;; need an explicit adapter policy can use `init-headless-async`.
+  (defn pub init-headless ((width u32) (height u32)) Device
+    (let ((id u32 (block-on (raw-init-headless width height false))))
+      (make Device (id (handle-or-panic id "init-headless"))))))
+
+;; `fallback = true` strictly requires a software/fallback adapter. `false`
+;; prefers high performance but retains the same automatic fallback recovery
+;; as `init-headless`, so false is a preference rather than a strict GPU-only
+;; requirement.
+(defasync pub init-headless-async ((width u32) (height u32) (fallback bool)) Device
+  (let ((id u32 (await (raw-init-headless width height fallback))))
+    (make Device (id (handle-or-panic id "init-headless-async")))))
+
+(defasync pub init-canvas ((canvas-id str) (width u32) (height u32)) Device
+  (let ((id u32 (await (raw-init-canvas canvas-id width height))))
+    (make Device (id (handle-or-panic id "init-canvas")))))
+
+(defn pub resize ((device Device) (width u32) (height u32)) bool
+  (raw-resize-device (field device id) width height))
+
+(defn pub create-shader ((device Device) (source str)) Shader
+  (let ((id u32 (raw-create-shader (field device id) source)))
+    (make Shader (id (handle-or-panic id "create-shader")))))
+
+(defn pub create-buffer ((device Device) (kind u32) (size u64)) Buffer
+  (let ((id u32 (raw-create-buffer (field device id) kind size)))
+    (make Buffer (id (handle-or-panic id "create-buffer")))))
+
+(defn pub create-buffer-init ((T (rust "bytemuck::Pod"))) ((device Device) (kind u32) (data (ref (vec T)))) Buffer
+  ;; Full-buffer initialization accepts arbitrary Pod byte lengths. When the
+  ;; length is not a multiple of WebGPU's 4-byte queue-write alignment, the
+  ;; host zero-pads only the allocation tail; partial `write-buffer` calls
+  ;; remain strict because padding there could clobber neighboring data.
+  (let ((id u32 (raw-create-buffer-init (field device id) kind data)))
+    (make Buffer (id (handle-or-panic id "create-buffer-init")))))
+
+(defn pub write-buffer ((T (rust "bytemuck::Pod"))) ((device Device) (buffer Buffer) (offset u64) (data (ref (vec T)))) bool
+  ;; WebGPU queue writes require 4-byte-aligned offsets and byte sizes. The
+  ;; host validates that contract up front instead of hiding a read-modify-write
+  ;; copy that could clobber packed neighboring data.
+  (raw-write-buffer (field device id) (field buffer id) offset data))
+
+(defn pub create-texture-rgba8 ((device Device) (width u32) (height u32) (data (ref (vec u8)))) Texture
+  (let ((id u32 (raw-create-texture-rgba8 (field device id) width height data)))
+    (make Texture (id (handle-or-panic id "create-texture-rgba8")))))
+
+(defn pub create-sampler ((device Device) (linear bool)) Sampler
+  (let ((id u32 (raw-create-sampler (field device id) linear)))
+    (make Sampler (id (handle-or-panic id "create-sampler")))))
+
+;; A pipeline layout is flat u32 data:
+;;   [buffer-count, stride, step-mode, attr-count,
+;;    (shader-location, byte-offset, vertex-format)..., ...]
+;; Use `encode-pipeline-layout` with one inner vector per buffer.
+(defn pub encode-pipeline-layout ((buffers (vec (vec u32)))) (vec u32)
+  (let ((mut out (vec u32) (vector u32 (as (len buffers) u32))))
+    (for ((spec (vec u32)) buffers)
+      (for ((x u32) spec)
+        (push! out x)))
+    out))
+
+(defn pub vertex-buffer-spec ((stride u32) (step-mode u32) (attrs (vec u32))) (vec u32)
+  (let ((mut out (vec u32) (vector u32 stride step-mode (as (/ (len attrs) 3) u32))))
+    (for ((x u32) attrs)
+      (push! out x))
+    out))
+
+(defn pub create-pipeline ((device Device) (shader Shader) (vs-entry str) (fs-entry str) (layout (ref (vec u32))) (topology u32) (alpha-blend bool)) Pipeline
+  (let ((id u32 (raw-create-pipeline (field device id) (field shader id) vs-entry fs-entry layout topology alpha-blend)))
+    (make Pipeline (id (handle-or-panic id "create-pipeline")))))
+
+;; Bind entries are flat [kind, binding, handle] triples.
+(defn pub create-bind-group ((device Device) (pipeline Pipeline) (layout-index u32) (entries (ref (vec u32)))) BindGroup
+  (let ((id u32 (raw-create-bind-group (field device id) (field pipeline id) layout-index entries)))
+    (make BindGroup (id (handle-or-panic id "create-bind-group")))))
+
+(defn pub create-compute-pipeline ((device Device) (shader Shader) (entry-point str)) ComputePipeline
+  (let ((id u32 (raw-create-compute-pipeline (field device id) (field shader id) entry-point)))
+    (make ComputePipeline (id (handle-or-panic id "create-compute-pipeline")))))
+
+(defn pub create-compute-bind-group ((device Device) (pipeline ComputePipeline) (layout-index u32) (entries (ref (vec u32)))) BindGroup
+  (let ((id u32 (raw-create-compute-bind-group (field device id) (field pipeline id) layout-index entries)))
+    (make BindGroup (id (handle-or-panic id "create-compute-bind-group")))))
+
+;; Explicit GPU-memory lifetime control. Handles stay Copy (they are ids, not
+;; ownership tokens), so destroying one invalidates every copy of that host id
+;; deterministically; direct later use fails through last-error. Buffer/texture
+;; teardown also calls wgpu destroy rather than merely dropping the table entry;
+;; CPU-side pipeline/sampler/bind-group handles are released from the host table.
+(defn pub destroy-buffer ((buffer Buffer)) bool
+  (raw-destroy-buffer (field buffer id)))
+
+(defn pub destroy-texture ((texture Texture)) bool
+  (raw-destroy-texture (field texture id)))
+
+(defn pub destroy-sampler ((sampler Sampler)) bool
+  (raw-destroy-sampler (field sampler id)))
+
+(defn pub destroy-shader ((shader Shader)) bool
+  (raw-destroy-shader (field shader id)))
+
+(defn pub destroy-pipeline ((pipeline Pipeline)) bool
+  (raw-destroy-pipeline (field pipeline id)))
+
+(defn pub destroy-compute-pipeline ((pipeline ComputePipeline)) bool
+  (raw-destroy-compute-pipeline (field pipeline id)))
+
+(defn pub destroy-bind-group ((group BindGroup)) bool
+  (raw-destroy-bind-group (field group id)))
+
+(defn pub begin-compute ((device Device)) ComputePass
+  (let ((id u32 (raw-compute-begin (field device id))))
+    (make ComputePass (id (handle-or-panic id "begin-compute")))))
+
+(defn pub set-compute-pipeline ((compute-pass (mutref ComputePass)) (pipeline ComputePipeline)) bool
+  (raw-compute-set-pipeline (field (deref compute-pass) id) (field pipeline id)))
+
+(defn pub set-compute-bind-group ((compute-pass (mutref ComputePass)) (index u32) (group BindGroup)) bool
+  (raw-compute-set-bind-group (field (deref compute-pass) id) index (field group id)))
+
+(defn pub dispatch-compute ((compute-pass (mutref ComputePass)) (x u32) (y u32) (z u32)) bool
+  (raw-compute-dispatch (field (deref compute-pass) id) x y z))
+
+(defn pub end-compute ((compute-pass ComputePass)) bool
+  (raw-compute-end (field compute-pass id)))
+
+(defasync pub read-buffer ((T (rust "bytemuck::Pod"))) ((device Device) (buffer Buffer) (offset u64) (count u32)) (vec T)
+  (await (raw-read-buffer (field device id) (field buffer id) offset count)))
+
+(defn pub begin-frame ((device Device) (r f32) (g f32) (b f32) (a f32)) Frame
+  (let ((id u32 (raw-frame-begin (field device id) r g b a)))
+    (make Frame (id (handle-or-panic id "begin-frame")))))
+
+(defn pub begin-offscreen-frame ((device Device) (r f32) (g f32) (b f32) (a f32)) Frame
+  (let ((id u32 (raw-frame-begin-offscreen (field device id) r g b a)))
+    (make Frame (id (handle-or-panic id "begin-offscreen-frame")))))
+
+(defn pub set-pipeline ((frame (mutref Frame)) (pipeline Pipeline)) bool
+  (raw-frame-set-pipeline (field (deref frame) id) (field pipeline id)))
+
+(defn pub set-vertex-buffer ((frame (mutref Frame)) (slot u32) (buffer Buffer)) bool
+  (raw-frame-set-vertex-buffer (field (deref frame) id) slot (field buffer id)))
+
+(defn pub set-index-buffer ((frame (mutref Frame)) (buffer Buffer) (format u32)) bool
+  (raw-frame-set-index-buffer (field (deref frame) id) (field buffer id) format))
+
+(defn pub set-bind-group ((frame (mutref Frame)) (index u32) (group BindGroup)) bool
+  (raw-frame-set-bind-group (field (deref frame) id) index (field group id)))
+
+(defn pub draw ((frame (mutref Frame)) (vertex-start u32) (vertex-end u32) (instance-start u32) (instance-end u32)) bool
+  (raw-frame-draw (field (deref frame) id) vertex-start vertex-end instance-start instance-end))
+
+(defn pub draw-indexed ((frame (mutref Frame)) (index-start u32) (index-end u32) (base-vertex i32) (instance-start u32) (instance-end u32)) bool
+  (raw-frame-draw-indexed (field (deref frame) id) index-start index-end base-vertex instance-start instance-end))
+
+(defn pub end-frame ((frame Frame)) bool
+  (raw-frame-end (field frame id)))
+
+(cfg native
+  (defn pub readback-checksum ((device Device)) u64
+    (raw-readback-checksum (field device id))))
+
+(cfg native
+  (defn pub readback-checksum-window ((device Device) (x u32) (y u32) (width u32) (height u32)) u64
+    (raw-readback-checksum-window (field device id) x y width height)))
+
+(defasync pub readback-checksum-async ((device Device)) u64
+  (await (raw-readback-checksum-async (field device id))))
+
+(defasync pub readback-checksum-window-async ((device Device) (x u32) (y u32) (width u32) (height u32)) u64
+  (await (raw-readback-checksum-window-async (field device id) x y width height)))

@@ -9,9 +9,10 @@
 //!   `alias = { git = "../repo", rev|tag = "...", version = "1" }`
 //! - `[extern]`: `alias = { rlib = "../target/release/libfoo.rlib" }` (Rust crates)
 //! - `[crates]`: Rust crates resolved through Cargo — `name = "1"` or an
-//!   inline table with `version`/`path`/`git`/`tag`/`rev`/`features`
-//! - `[web]`: browser bundle extras — `scripts = ["src/host.js"]`, copied
-//!   into `lust build --web` output and loaded before `loader.js`
+//!   inline table with `version`/`path`/`git`/`tag`/`rev`/`features`/`default-features`
+//! - `[web]`: browser bundle extras — `scripts = ["src/host.js"]` loaded
+//!   before `loader.js`, and `assets = ["assets/audio.wav"]` copied verbatim
+//!   into `lust build --web` output for async fetch/decoding
 //!
 //! Dependency *entries* are parsed here; versioned graph resolution,
 //! registries, git checkouts, and `lust.lock` live in `crate::packages`.
@@ -82,6 +83,9 @@ pub struct CrateDep {
     pub tag: Option<String>,
     pub rev: Option<String>,
     pub features: Vec<String>,
+    /// Whether this dependency edge enables Cargo default features. Merged
+    /// graphs OR this flag across edges, matching Cargo feature unification.
+    pub default_features: bool,
 }
 
 /// Escape a string for embedding in a TOML basic string (used for generated
@@ -135,6 +139,9 @@ impl CrateDep {
         if let Some(r) = &self.rev {
             parts.push(format!("rev = {}", toml_string(r)));
         }
+        if !self.default_features {
+            parts.push("default-features = false".to_owned());
+        }
         if !self.features.is_empty() {
             let feats = self
                 .features
@@ -159,6 +166,9 @@ pub struct WebConfig {
     /// JavaScript modules copied into a `--web` bundle and loaded before
     /// the generated loader. Paths are relative to the package root.
     pub scripts: Vec<PathBuf>,
+    /// Static assets copied under the same package-relative paths in a
+    /// `--web` bundle, making them fetchable by browser game code.
+    pub assets: Vec<PathBuf>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -569,8 +579,12 @@ pub fn load_manifest(path: &Path) -> (Option<Manifest>, Vec<Diagnostic>) {
                 }
             }
             "web" => match key {
-                "scripts" => match parse_web_scripts(value) {
+                "scripts" => match parse_web_paths(value, "scripts", true) {
                     Ok(scripts) => manifest.web.scripts = scripts,
+                    Err(msg) => push_error(&mut diagnostics, msg, line_span),
+                },
+                "assets" => match parse_web_paths(value, "assets", false) {
+                    Ok(assets) => manifest.web.assets = assets,
                     Err(msg) => push_error(&mut diagnostics, msg, line_span),
                 },
                 other => push_error(
@@ -748,40 +762,43 @@ struct LustDepTable {
     tag: Option<String>,
 }
 
-/// Parse `[web].scripts` as a TOML string array. Bundle script paths are
-/// deliberately conservative: package-relative, no parent traversal, stable
-/// ASCII characters, and a `.js`/`.mjs` extension. They are copied under the
-/// same relative path in the web bundle so module-relative imports keep working.
-fn parse_web_scripts(raw: &str) -> Result<Vec<PathBuf>, String> {
-    let document = format!("scripts = {}", raw);
+/// Parse a `[web]` string-array path list. Bundle paths are deliberately
+/// conservative: package-relative, no parent traversal, stable ASCII
+/// characters, and no duplicates. Scripts additionally require `.js`/`.mjs`.
+/// Entries are copied under the same relative path in the web bundle so
+/// module-relative imports and fetch URLs keep working.
+fn parse_web_paths(raw: &str, key: &str, scripts_only: bool) -> Result<Vec<PathBuf>, String> {
+    let document = format!("items = {}", raw);
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
     struct Wrapper {
-        scripts: Vec<String>,
+        items: Vec<String>,
     }
     let wrapper = toml::from_str::<Wrapper>(&document)
-        .map_err(|error| format!("invalid [web].scripts array: {}", error))?;
+        .map_err(|error| format!("invalid [web].{} array: {}", key, error))?;
     let mut seen = std::collections::HashSet::new();
     let mut out = Vec::new();
-    for script in wrapper.scripts {
-        let path = PathBuf::from(&script);
-        let valid_shape = !script.is_empty()
+    for item in wrapper.items {
+        let path = PathBuf::from(&item);
+        let valid_shape = !item.is_empty()
             && !path.is_absolute()
             && path
                 .components()
                 .all(|component| matches!(component, std::path::Component::Normal(_)))
-            && script
+            && item
                 .chars()
                 .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.' | '/'))
-            && (script.ends_with(".js") || script.ends_with(".mjs"));
+            && (!scripts_only || item.ends_with(".js") || item.ends_with(".mjs"));
         if !valid_shape {
-            return Err(format!(
-                "invalid [web] script '{}' (use a package-relative .js/.mjs path without '..' or special characters)",
-                script
-            ));
+            let requirement = if scripts_only {
+                "use a package-relative .js/.mjs path without '..' or special characters"
+            } else {
+                "use a package-relative asset path without '..' or special characters"
+            };
+            return Err(format!("invalid [web] entry '{}' ({})", item, requirement));
         }
-        if !seen.insert(script.clone()) {
-            return Err(format!("duplicate [web] script '{}'", script));
+        if !seen.insert(item.clone()) {
+            return Err(format!("duplicate [web] entry '{}'", item));
         }
         out.push(path);
     }
@@ -888,6 +905,7 @@ fn parse_crate_dep(name: &str, raw: &str) -> Result<CrateDep, String> {
             tag: None,
             rev: None,
             features: Vec::new(),
+            default_features: true,
         });
     }
     #[derive(Deserialize)]
@@ -899,6 +917,8 @@ fn parse_crate_dep(name: &str, raw: &str) -> Result<CrateDep, String> {
         tag: Option<String>,
         rev: Option<String>,
         features: Option<Vec<String>>,
+        #[serde(rename = "default-features")]
+        default_features: Option<bool>,
     }
     let table = parse_inline_table::<CrateDepTable>(raw)
         .map_err(|error| format!("invalid [crates] entry for '{}': {}", name, error))?;
@@ -945,6 +965,7 @@ fn parse_crate_dep(name: &str, raw: &str) -> Result<CrateDep, String> {
         tag: table.tag,
         rev: table.rev,
         features: table.features.unwrap_or_default(),
+        default_features: table.default_features.unwrap_or(true),
     })
 }
 

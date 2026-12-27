@@ -1,0 +1,261 @@
+;; Browser game conveniences layered on `lust-game-host`.
+;;
+;; Input state is edge-aware: `key-down?` is level state, `key-pressed?` is
+;; true only for frames after a fresh keydown, and `end-input-frame` clears
+;; edges. `run-loop` installs one persistent requestAnimationFrame callback;
+;; it does not allocate or forget a JS closure per frame.
+
+(defstruct pub CanvasSize (derive Copy)
+  (width u32)
+  (height u32)
+  (origin-x f64)
+  (origin-y f64)
+  (css-width f64)
+  (css-height f64)
+  (dpr f64))
+
+(defstruct pub FixedStep
+  (accumulator f64)
+  (step f64)
+  (max-steps i64))
+
+(defstruct pub AudioBuffer (derive Copy) (id u32))
+(defstruct pub AudioVoice (derive Copy) (id u32))
+
+(defextern raw-last-error "lust_game_host::last_error" () string)
+(defextern raw-input-install "lust_game_host::input_install" () bool)
+(defextern raw-key-down "lust_game_host::key_down" ((code str)) bool)
+(defextern raw-key-pressed "lust_game_host::key_pressed" ((code str)) bool)
+(defextern raw-mouse-x "lust_game_host::mouse_x" () f64)
+(defextern raw-mouse-y "lust_game_host::mouse_y" () f64)
+(defextern raw-mouse-down "lust_game_host::mouse_down" ((button u32)) bool)
+(defextern raw-input-end-frame "lust_game_host::input_end_frame" () unit)
+(defextern raw-raf-start (callback "lust_game_host::raf_start") ((tick (fn (f64) unit))) bool)
+(defextern raw-canvas-width "lust_game_host::canvas_width" ((canvas-id str)) u32)
+(defextern raw-canvas-height "lust_game_host::canvas_height" ((canvas-id str)) u32)
+(defextern raw-canvas-origin-x "lust_game_host::canvas_origin_x" ((canvas-id str)) f64)
+(defextern raw-canvas-origin-y "lust_game_host::canvas_origin_y" ((canvas-id str)) f64)
+(defextern raw-canvas-css-width "lust_game_host::canvas_css_width" ((canvas-id str)) f64)
+(defextern raw-canvas-css-height "lust_game_host::canvas_css_height" ((canvas-id str)) f64)
+(defextern raw-set-status "lust_game_host::set_status" ((text str)) bool)
+(defextern raw-set-title "lust_game_host::set_title" ((text str)) bool)
+(defextern raw-audio-beep "lust_game_host::audio_beep" ((frequency f32) (duration-ms u32) (volume f32)) bool)
+(defextern raw-pointer-count "lust_game_host::pointer_count" () u32)
+(defextern raw-pointer-x "lust_game_host::pointer_x" ((index u32)) f64)
+(defextern raw-pointer-y "lust_game_host::pointer_y" ((index u32)) f64)
+(defextern raw-pointer-down "lust_game_host::pointer_down" ((index u32)) bool)
+(defextern raw-pointer-pressure "lust_game_host::pointer_pressure" ((index u32)) f32)
+(defextern raw-pointer-is-touch "lust_game_host::pointer_is_touch" ((index u32)) bool)
+(defextern raw-pointer-is-primary "lust_game_host::pointer_is_primary" ((index u32)) bool)
+(defextern raw-fetch-bytes (async "lust_game_host::fetch_bytes") ((url string)) (vec u8))
+(defextern raw-audio-decode (async "lust_game_host::audio_decode") ((data (vec u8))) u32)
+(defextern raw-audio-play "lust_game_host::audio_play" ((buffer u32) (volume f32) (looping bool)) u32)
+(defextern raw-audio-destroy-buffer "lust_game_host::audio_destroy_buffer" ((buffer u32)) bool)
+(defextern raw-audio-stop "lust_game_host::audio_stop" ((voice u32)) bool)
+(defextern raw-gamepad-count "lust_game_host::gamepad_count" () u32)
+(defextern raw-gamepad-connected "lust_game_host::gamepad_connected" ((index u32)) bool)
+(defextern raw-gamepad-axis "lust_game_host::gamepad_axis" ((index u32) (axis u32)) f64)
+(defextern raw-gamepad-button "lust_game_host::gamepad_button" ((index u32) (button u32)) bool)
+(defextern raw-canvas-metrics-fill "lust_game_host::canvas_metrics_fill" ((canvas-id str) (out (mutref (array f64 7)))) bool)
+(defextern raw-device-pixel-ratio "lust_game_host::device_pixel_ratio" () f64)
+(defextern raw-performance-mark "lust_game_host::performance_mark" ((name str)) bool)
+(defextern raw-performance-measure "lust_game_host::performance_measure" ((name str) (start-mark str) (end-mark str)) bool)
+(defextern raw-frame-stats-json "lust_game_host::frame_stats_json" () string)
+(defextern raw-memory-stats-json "lust_game_host::memory_stats_json" () string)
+(defextern raw-frame-stats-reset "lust_game_host::frame_stats_reset" () unit)
+
+(defn pub last-error () string
+  (raw-last-error))
+
+(defn pub install-input () bool
+  (raw-input-install))
+
+(defn pub key-down? ((code str)) bool
+  (raw-key-down code))
+
+(defn pub key-pressed? ((code str)) bool
+  (raw-key-pressed code))
+
+(defn pub mouse-x () f64
+  (raw-mouse-x))
+
+(defn pub mouse-y () f64
+  (raw-mouse-y))
+
+(defn pub mouse-down? ((button u32)) bool
+  (raw-mouse-down button))
+
+;; Pointer events cover mouse, pen, and multi-touch. Indexes enumerate the
+;; currently active pointers in arrival order; count/positions can change when
+;; pointers are released, so games should scan count every frame.
+(defn pub pointer-count () u32
+  (raw-pointer-count))
+
+(defn pub pointer-x ((index u32)) f64
+  (raw-pointer-x index))
+
+(defn pub pointer-y ((index u32)) f64
+  (raw-pointer-y index))
+
+(defn pub pointer-down? ((index u32)) bool
+  (raw-pointer-down index))
+
+(defn pub pointer-pressure ((index u32)) f32
+  (raw-pointer-pressure index))
+
+(defn pub pointer-touch? ((index u32)) bool
+  (raw-pointer-is-touch index))
+
+(defn pub pointer-primary? ((index u32)) bool
+  (raw-pointer-is-primary index))
+
+(defn pub end-input-frame () unit
+  (raw-input-end-frame))
+
+(defn pub run-loop ((tick (fn (f64) unit))) unit
+  (when (not (raw-raf-start tick))
+    (panic (fmt "run-loop failed: {}" (raw-last-error)))))
+
+(defn pub default-canvas-id () str "lust-canvas")
+
+(defn pub canvas-size ((canvas-id str)) CanvasSize
+  ;; Batch the browser layout read: one host call performs one
+  ;; getBoundingClientRect instead of seven independent reads per frame.
+  ;; The fixed array is stack storage, so this optimization adds no heap traffic.
+  (let ((mut metrics (array f64 7) (array-repeat f64 0.0 7)))
+    (let ((_ok bool (raw-canvas-metrics-fill canvas-id (mutref metrics))))
+      (make CanvasSize
+        (width (as (array-get metrics 0) u32))
+        (height (as (array-get metrics 1) u32))
+        (origin-x (array-get metrics 2))
+        (origin-y (array-get metrics 3))
+        (css-width (array-get metrics 4))
+        (css-height (array-get metrics 5))
+        (dpr (array-get metrics 6))))))
+
+(defn pub set-status ((text str)) bool
+  (raw-set-status text))
+
+(defn pub set-title ((text str)) bool
+  (raw-set-title text))
+
+(defn pub beep ((frequency f32) (duration-ms u32) (volume f32)) bool
+  (raw-audio-beep frequency duration-ms volume))
+
+;; Fetch bytes for texture, mesh, audio, level, or user asset decoding. The
+;; copy across the wasm ABI is explicit in the type; failures panic with the
+;; browser/host reason instead of masquerading as an empty successful asset.
+(defasync pub fetch-bytes ((url string)) (vec u8)
+  (let ((bytes (vec u8) (await (raw-fetch-bytes url))))
+    (let ((error string (raw-last-error)))
+      (if (not (= (len error) 0))
+        (panic (fmt "fetch-bytes failed: {}" error))
+        bytes))))
+
+(defasync pub decode-audio ((data (vec u8))) AudioBuffer
+  (let ((id u32 (await (raw-audio-decode data))))
+    (if (= id 0)
+      (panic (fmt "decode-audio failed: {}" (raw-last-error)))
+      (make AudioBuffer (id id)))))
+
+;; Returns a voice handle so looping music and overlapping effects can be
+;; controlled independently. One-shot voices are pruned by the host after end.
+(defn pub play-audio ((buffer AudioBuffer) (volume f32) (looping bool)) AudioVoice
+  (let ((id u32 (raw-audio-play (field buffer id) volume looping)))
+    (if (= id 0)
+      (panic (fmt "play-audio failed: {}" (raw-last-error)))
+      (make AudioVoice (id id)))))
+
+;; Release the decoded buffer handle when a level/music asset is unloaded.
+;; Already-playing voices keep browser-internal references; future play calls
+;; with the destroyed handle fail deterministically.
+(defn pub destroy-audio ((buffer AudioBuffer)) bool
+  (raw-audio-destroy-buffer (field buffer id)))
+
+(defn pub stop-audio ((voice AudioVoice)) bool
+  (raw-audio-stop (field voice id)))
+
+(defn pub gamepad-count () u32
+  (raw-gamepad-count))
+
+(defn pub gamepad-connected? ((index u32)) bool
+  (raw-gamepad-connected index))
+
+(defn pub gamepad-axis ((index u32) (axis u32)) f64
+  (raw-gamepad-axis index axis))
+
+(defn pub gamepad-button? ((index u32) (button u32)) bool
+  (raw-gamepad-button index button))
+
+;; Canvas drawing-buffer size already multiplies CSS size by this ratio in
+;; canvas-size; exposing it makes resize and input scaling decisions explicit.
+(defn pub device-pixel-ratio () f64
+  (raw-device-pixel-ratio))
+
+(defn pub performance-mark ((name str)) bool
+  (raw-performance-mark name))
+
+(defn pub performance-measure ((name str) (start-mark str) (end-mark str)) bool
+  (raw-performance-measure name start-mark end-mark))
+
+;; Structured JSON telemetry collected by the persistent rAF callback. CPU
+;; milliseconds measure the Rust callback itself; interval milliseconds measure
+;; presentation cadence. wasmMemory* fields are exact linear-memory footprint
+;; and growth samples (not a fake live-allocation count): Rust's allocator may
+;; retain pages, so use deltas/peaks as allocation-pressure signals.
+(defn pub frame-stats-json () string
+  (raw-frame-stats-json))
+
+;; Current wasm linear-memory footprint as structured JSON. Pair this with
+;; performance-mark/performance-measure around asset loading or generation to
+;; profile allocation pressure without paying any always-on instrumentation.
+(defn pub memory-stats-json () string
+  (raw-memory-stats-json))
+
+(defn pub frame-stats-reset () unit
+  (raw-frame-stats-reset))
+
+;; Keyboard-event `code` names used by modern browsers. Returning str is
+;; free: these literals are static and no allocation occurs.
+(defn pub key-left () str "ArrowLeft")
+(defn pub key-right () str "ArrowRight")
+(defn pub key-up () str "ArrowUp")
+(defn pub key-down () str "ArrowDown")
+(defn pub key-space () str "Space")
+(defn pub key-enter () str "Enter")
+(defn pub key-escape () str "Escape")
+(defn pub key-a () str "KeyA")
+(defn pub key-d () str "KeyD")
+(defn pub key-w () str "KeyW")
+(defn pub key-s () str "KeyS")
+(defn pub key-r () str "KeyR")
+(defn pub key-p () str "KeyP")
+
+(defn pub fixed-step ((hz f64) (max-steps i64)) FixedStep
+  ;; Reject zero/negative/NaN rates and nonpositive step caps up front; the
+  ;; accumulator contract is deterministic simulation, not a silently frozen
+  ;; or immediately saturated loop.
+  (assert (> hz 0.0))
+  (assert (> (/ 1.0 hz) 0.0))
+  (assert (>= max-steps 1))
+  (make FixedStep
+    (accumulator 0.0)
+    (step (/ 1.0 hz))
+    (max-steps max-steps)))
+
+;; Accumulate elapsed seconds and return how many fixed simulation steps
+;; should run this frame. The accumulator keeps the remainder, avoiding the
+;; spiral of death through max-steps while preserving deterministic step size.
+(defn pub fixed-steps-needed ((state (mutref FixedStep)) (elapsed-seconds f64)) i64
+  (set! (field (deref state) accumulator)
+    (+ (field (deref state) accumulator) elapsed-seconds))
+  (let ((mut count i64 0))
+    (while (and (< count (field (deref state) max-steps))
+                (>= (field (deref state) accumulator) (field (deref state) step)))
+      (set! (field (deref state) accumulator)
+        (- (field (deref state) accumulator) (field (deref state) step)))
+      (set! count (+ count 1)))
+    (when (= count (field (deref state) max-steps))
+      (set! (field (deref state) accumulator)
+        (min (field (deref state) accumulator) (field (deref state) step))))
+    count))

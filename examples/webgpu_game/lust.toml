@@ -5,7 +5,19 @@ entry = "src/main.lust"
 
 [build]
 edition = "2024"
+release = true
 
 [dependencies]
 math = { path = "../../std/math.lust" }
-ecs = { path = "../../std/ecs.lust" }
+wgpu = { path = "../../std/wgpu.lust" }
+game = { path = "../../std/game.lust" }
+
+[crates]
+lust-wgpu-host = { path = "../../host/lust-wgpu" }
+lust-game-host = { path = "../../host/lust-game" }
+bytemuck = { version = "1", features = ["derive"] }
+wasm-bindgen = "=0.2.105"
+wasm-bindgen-futures = "=0.4.55"
+
+[web]
+assets = ["assets/tone.wav"]

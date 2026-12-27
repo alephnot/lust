@@ -13011,6 +13011,33 @@ fn v3_target_cfg_assets_layout_math_reexports_new_and_web_pipeline() {
     ));
     assert_eq!(new_j["ok"], true, "{new_j}");
     assert_eq!(new_j["template"], "webgpu");
+    assert!(new_web.join("std/wgpu.lust").is_file());
+    assert!(new_web.join("std/game.lust").is_file());
+    assert!(new_web.join("std/LICENSE").is_file());
+    assert!(new_web.join("host/lust-wgpu/LICENSE").is_file());
+    assert!(new_web.join("host/lust-wgpu/src/lib.rs").is_file());
+    assert!(new_web.join("host/lust-game/LICENSE").is_file());
+    assert!(new_web.join("host/lust-game/src/lib.rs").is_file());
+    // The browser-only branch is cfg-gated away in the native run below, so
+    // frontend-check the wasm target explicitly (without paying for another
+    // full Cargo codegen pass in this unit test).
+    let new_wasm = run_lust(
+        &[
+            "check",
+            new_web.to_str().unwrap(),
+            "--target",
+            "wasm32-unknown-unknown",
+            "--frontend-only",
+            "--json",
+        ],
+        temp.path(),
+    );
+    assert_eq!(
+        json_stdout(&new_wasm)["ok"],
+        true,
+        "{}",
+        json_stdout(&new_wasm)
+    );
     let new_run = run_lust(&["run", new_web.to_str().unwrap()], temp.path());
     assert!(
         new_run.status.success(),
@@ -13019,7 +13046,7 @@ fn v3_target_cfg_assets_layout_math_reexports_new_and_web_pipeline() {
         String::from_utf8_lossy(&new_run.stderr)
     );
     assert!(
-        String::from_utf8_lossy(&new_run.stdout).contains("vertices=3 bytes=60"),
+        String::from_utf8_lossy(&new_run.stdout).contains("vertices=3 vertex_bytes=60"),
         "{}",
         String::from_utf8_lossy(&new_run.stdout)
     );
@@ -13030,7 +13057,7 @@ fn v3_target_cfg_assets_layout_math_reexports_new_and_web_pipeline() {
     let cargo_toml_lust = cargo_dir.join("lust.toml");
     write(
         &cargo_toml_lust,
-        "[package]\nname = \"demo_gpu\"\nversion = \"0.2.0\"\n\n[crates]\nwgpu = \"24\"\nbytemuck = { version = \"1\", features = [\"derive\"] }\n",
+        "[package]\nname = \"demo_gpu\"\nversion = \"0.2.0\"\n\n[crates]\nwgpu = { version = \"24\", default-features = false }\nbytemuck = { version = \"1\", features = [\"derive\"] }\n",
     );
     let (manifest, m_diags) = lust::manifest::load_manifest(&cargo_toml_lust);
     assert!(m_diags.is_empty(), "{m_diags:?}");
@@ -13038,6 +13065,8 @@ fn v3_target_cfg_assets_layout_math_reexports_new_and_web_pipeline() {
     assert_eq!(manifest.crates.len(), 2);
     let rendered = lust::cargo_graph::render_cargo_toml(&manifest, false, true);
     assert!(rendered.contains("[workspace]"), "{rendered}");
+    assert!(rendered.contains("lto = \"fat\""), "{rendered}");
+    assert!(rendered.contains("codegen-units = 1"), "{rendered}");
     assert!(rendered.contains("autobins = false"), "{rendered}");
     assert!(rendered.contains("crate-type = [\"cdylib\"]"), "{rendered}");
     assert!(
@@ -13045,7 +13074,7 @@ fn v3_target_cfg_assets_layout_math_reexports_new_and_web_pipeline() {
         "{rendered}"
     );
     assert!(
-        rendered.contains("wgpu = { version = \"24\" }"),
+        rendered.contains("wgpu = { version = \"24\", default-features = false }"),
         "{rendered}"
     );
 
@@ -13069,6 +13098,7 @@ fn v3_target_cfg_assets_layout_math_reexports_new_and_web_pipeline() {
         "main.lust",
         &std::collections::HashMap::new(),
         &[],
+        &[],
     );
     assert_eq!(missing.expect_err("missing wasm must fail").code, "LST6029");
     assert!(!web_dir.exists() || fs::read_dir(&web_dir).unwrap().next().is_none());
@@ -13084,6 +13114,7 @@ fn v3_target_cfg_assets_layout_math_reexports_new_and_web_pipeline() {
         "main.rs",
         "main.lust",
         &std::collections::HashMap::new(),
+        &[],
         &[],
     );
     assert_eq!(bad.expect_err("bad magic must fail").code, "LST6029");
@@ -13101,6 +13132,7 @@ fn v3_target_cfg_assets_layout_math_reexports_new_and_web_pipeline() {
         "main.rs",
         "main.lust",
         &std::collections::HashMap::new(),
+        &[],
         &[],
     )
     .unwrap();
@@ -13123,18 +13155,19 @@ fn v3_target_cfg_assets_layout_math_reexports_new_and_web_pipeline() {
 }
 
 #[test]
-fn v3_web_scripts_copy_into_bundle_and_manifest_validation() {
+fn v3_web_scripts_assets_copy_into_bundle_and_manifest_validation() {
     let temp = tempfile::tempdir().unwrap();
     let dir = temp.path();
     let manifest_path = dir.join("lust.toml");
     write(
         &manifest_path,
-        "[package]\nname = \"scripted\"\n\n[web]\nscripts = [\"src/host.js\", \"assets/nested.mjs\"]\n",
+        "[package]\nname = \"scripted\"\n\n[web]\nscripts = [\"src/host.js\", \"assets/nested.mjs\"]\nassets = [\"assets/tone.wav\", \"assets/level.bin\"]\n",
     );
     let (manifest, diagnostics) = lust::manifest::load_manifest(&manifest_path);
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
     let manifest = manifest.unwrap();
     assert_eq!(manifest.web.scripts.len(), 2);
+    assert_eq!(manifest.web.assets.len(), 2);
     assert_eq!(
         manifest.web.scripts[0],
         std::path::PathBuf::from("src/host.js")
@@ -13145,6 +13178,9 @@ fn v3_web_scripts_copy_into_bundle_and_manifest_validation() {
         "scripts = [\"src/host.js\", \"src/host.js\"]",
         "scripts = [\"src/host.txt\"]",
         "scripts = [\"/absolute.js\"]",
+        "assets = [\"../escape.wav\"]",
+        "assets = [\"assets/a.bin\", \"assets/a.bin\"]",
+        "assets = [\"/absolute.wav\"]",
     ]
     .iter()
     .enumerate()
@@ -13169,6 +13205,10 @@ fn v3_web_scripts_copy_into_bundle_and_manifest_validation() {
     let nested_src = dir.join("assets/nested.mjs");
     fs::create_dir_all(nested_src.parent().unwrap()).unwrap();
     write(&nested_src, "export const nested = true;\n");
+    let tone_src = dir.join("assets/tone.wav");
+    let level_src = dir.join("assets/level.bin");
+    fs::write(&tone_src, b"RIFFfakeWAVE").unwrap();
+    fs::write(&level_src, [1_u8, 2, 3]).unwrap();
 
     let dummy_src = lust::source::SourceFile::new("main.lust", "(defn main () unit pass)");
     let parsed = lust::parser::parse_source(&dummy_src);
@@ -13181,6 +13221,10 @@ fn v3_web_scripts_copy_into_bundle_and_manifest_validation() {
         (host_src, std::path::PathBuf::from("src/host.js")),
         (nested_src, std::path::PathBuf::from("assets/nested.mjs")),
     ];
+    let assets = vec![
+        (tone_src, std::path::PathBuf::from("assets/tone.wav")),
+        (level_src, std::path::PathBuf::from("assets/level.bin")),
+    ];
     let report = lust::web::emit_web_bundle(
         &web_dir,
         "scripted",
@@ -13190,11 +13234,18 @@ fn v3_web_scripts_copy_into_bundle_and_manifest_validation() {
         "main.lust",
         &std::collections::HashMap::new(),
         &scripts,
+        &assets,
     )
     .unwrap();
     assert_eq!(report.scripts.len(), 2);
+    assert_eq!(report.assets.len(), 2);
     assert!(web_dir.join("src/host.js").is_file());
     assert!(web_dir.join("assets/nested.mjs").is_file());
+    assert!(web_dir.join("assets/tone.wav").is_file());
+    assert_eq!(
+        fs::read(web_dir.join("assets/level.bin")).unwrap(),
+        [1_u8, 2, 3]
+    );
     let index = fs::read_to_string(&report.index_html).unwrap();
     let host_pos = index.find("./src/host.js").unwrap();
     let nested_pos = index.find("./assets/nested.mjs").unwrap();
@@ -13214,9 +13265,56 @@ fn v3_web_scripts_copy_into_bundle_and_manifest_validation() {
             dir.join("missing.js"),
             std::path::PathBuf::from("missing.js"),
         )],
+        &[],
     );
     assert_eq!(
         missing.expect_err("missing script must fail").code,
+        "LST6029"
+    );
+
+    // Destination collisions are rejected before copying: user files must
+    // never overwrite each other or the generated loader/wasm artifacts.
+    let collision = lust::web::emit_web_bundle(
+        &dir.join("collision-bundle"),
+        "scripted",
+        &good_wasm,
+        &emitted,
+        "main.rs",
+        "main.lust",
+        &std::collections::HashMap::new(),
+        &[(
+            dir.join("src/host.js"),
+            std::path::PathBuf::from("assets/same.js"),
+        )],
+        &[(
+            dir.join("assets/tone.wav"),
+            std::path::PathBuf::from("assets/same.js"),
+        )],
+    );
+    assert_eq!(
+        collision
+            .expect_err("cross-kind destination collision must fail")
+            .code,
+        "LST6029"
+    );
+    let reserved = lust::web::emit_web_bundle(
+        &dir.join("reserved-bundle"),
+        "scripted",
+        &good_wasm,
+        &emitted,
+        "main.rs",
+        "main.lust",
+        &std::collections::HashMap::new(),
+        &[],
+        &[(
+            dir.join("assets/tone.wav"),
+            std::path::PathBuf::from("loader.js"),
+        )],
+    );
+    assert_eq!(
+        reserved
+            .expect_err("generated-file collision must fail")
+            .code,
         "LST6029"
     );
 }
@@ -13817,7 +13915,7 @@ fn v3_packages_transitive_crates_path_merge() {
     fs::create_dir_all(mid.join("src")).unwrap();
     write(
         &mid.join("lust.toml"),
-        "[package]\nname = \"mid\"\nversion = \"1.0.0\"\nentry = \"src/lib.lust\"\n\n[crates]\ntrans-math = { path = \"../trans-math\" }\n",
+        "[package]\nname = \"mid\"\nversion = \"1.0.0\"\nentry = \"src/lib.lust\"\n\n[crates]\ntrans-math = { path = \"../trans-math\", default-features = false }\n",
     );
     write(
         &mid.join("src/lib.lust"),
@@ -13835,6 +13933,36 @@ fn v3_packages_transitive_crates_path_merge() {
         &app.join("main.lust"),
         "(mod mid)\n(defn main () unit\n  (println (mid/helper 14)))\n",
     );
+
+    // Feature unification is edge-based like Cargo: the transitive false edge
+    // stays false until any edge asks for defaults, at which point the merged
+    // canonical dependency enables them.
+    let (mut resolved, manifest_diags) = lust::manifest::load_manifest(&app.join("lust.toml"));
+    assert!(manifest_diags.is_empty(), "{manifest_diags:?}");
+    let manifest = resolved.as_mut().expect("root manifest parses");
+    let resolve_diags = lust::packages::resolve(manifest);
+    assert!(resolve_diags.is_empty(), "{resolve_diags:?}");
+    let trans_math = manifest
+        .crates
+        .iter()
+        .find(|dep| dep.name == "trans-math")
+        .expect("transitive crate merged");
+    assert!(!trans_math.default_features);
+    write(
+        &app.join("lust.toml"),
+        "[package]\nname = \"trans-app\"\nentry = \"main.lust\"\n\n[dependencies]\nmid = { path = \"../mid\" }\n\n[crates]\ntrans-math = { path = \"../trans-math\" }\n",
+    );
+    let (mut resolved, manifest_diags) = lust::manifest::load_manifest(&app.join("lust.toml"));
+    assert!(manifest_diags.is_empty(), "{manifest_diags:?}");
+    let manifest = resolved.as_mut().expect("root manifest parses");
+    let resolve_diags = lust::packages::resolve(manifest);
+    assert!(resolve_diags.is_empty(), "{resolve_diags:?}");
+    let trans_math = manifest
+        .crates
+        .iter()
+        .find(|dep| dep.name == "trans-math")
+        .expect("transitive crate merged");
+    assert!(trans_math.default_features);
 
     let check = run_lust(&["check", app.to_str().unwrap(), "--json"], temp.path());
     let check_json = json_stdout(&check);
@@ -14055,7 +14183,7 @@ fn v3_browser_gating_emit_and_web_rejections() {
     let web_ok = dir.join("web_ok.lust");
     write(
         &web_ok,
-        "(defn main () unit\n  (println \"hi\")\n  (println (unix-time-ms))\n  (println (mono-time-ms)))\n",
+        "(defn main () unit\n  (println \"hi\")\n  (eprintln \"err\")\n  (println (unix-time-ms))\n  (println (mono-time-ms)))\n",
     );
     let j = json_stdout(&run_lust(
         &[
@@ -14108,6 +14236,72 @@ fn v3_browser_gating_emit_and_web_rejections() {
             .any(|d| d["code"] == "LST6028"),
         "{j}"
     );
+    assert!(
+        j["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["help"]
+                .as_str()
+                .is_some_and(|h| h.contains("fetch-bytes"))),
+        "filesystem rejection should point at the browser asset adapter: {j}"
+    );
+
+    // The audit is exhaustive rather than one-example-deep: every blocking
+    // filesystem/stream/process/thread/environment builtin is gated before
+    // ordinary typechecking on browser targets.
+    let blocked_cases = [
+        ("env-var", "(env-var \"X\")"),
+        ("args", "(args)"),
+        ("exit", "(exit 0)"),
+        ("read-file", "(read-file \"x\")"),
+        ("read-dir", "(read-dir \"x\")"),
+        ("write-file", "(write-file \"x\" \"y\")"),
+        ("file-exists?", "(file-exists? \"x\")"),
+        ("is-dir?", "(is-dir? \"x\")"),
+        ("is-file?", "(is-file? \"x\")"),
+        ("create-dir-all", "(create-dir-all \"x\")"),
+        ("remove-file", "(remove-file \"x\")"),
+        ("open-reader", "(open-reader \"x\")"),
+        ("open-writer", "(open-writer \"x\")"),
+        ("open-appender", "(open-appender \"x\")"),
+        ("stdin-reader", "(stdin-reader)"),
+        ("read-line!", "(read-line! 0)"),
+        ("read-rest!", "(read-rest! 0)"),
+        ("write-string!", "(write-string! 0 \"x\")"),
+        ("write-line!", "(write-line! 0 \"x\")"),
+        ("flush!", "(flush! 0)"),
+        ("run-program", "(run-program \"x\" (vector string))"),
+        ("sleep-ms", "(sleep-ms 1)"),
+        ("thread-spawn", "(thread-spawn (fn move () pass))"),
+        ("thread-join", "(thread-join 0)"),
+    ];
+    for (index, (name, call)) in blocked_cases.iter().enumerate() {
+        let file = dir.join(format!("blocked_{index}.lust"));
+        write(
+            &file,
+            &format!("(defn main () unit\n  (let ((_v i64 0))\n    {call}\n    pass))\n"),
+        );
+        let j = json_stdout(&run_lust(
+            &[
+                "check",
+                file.to_str().unwrap(),
+                "--target",
+                "wasm32-unknown-unknown",
+                "--frontend-only",
+                "--json",
+            ],
+            dir,
+        ));
+        assert!(
+            j["diagnostics"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|d| d["code"] == "LST6028" && d["message"].as_str().unwrap().contains(name)),
+            "{name} should be browser-gated: {j}"
+        );
+    }
 
     // --web requires a non-library wasm32-unknown-unknown build up front.
     let lib_j = json_stdout(&run_lust(
@@ -14212,16 +14406,23 @@ fn v3_interop_opaque_externs_c_export_and_async_block_on() {
 (defextern as-secs (method "as_secs") ((d Duration)) u64)
 (defextern plus (c "abs") ((x i32)) i32)
 (defextern id (T) "std::convert::identity" ((x T)) T)
+(defextern copy-id ((T (rust "std::marker::Copy"))) "std::convert::identity" ((x T)) T)
 (defexport c twice ((x i32)) i32 (+ x x))
+
+(deftrait Seconds (seconds ((value (ref Self))) u64))
+(impl Seconds for Duration
+  (seconds ((value (ref Duration))) u64 (as-secs (deref value))))
 
 (defasync pub add-one ((x i64)) i64 (+ x 1))
 (defasync pub work () unit (println (await (add-one 41))))
 
 (defn main () unit
   (let ((d Duration (duration-from-secs 2)))
-    (println (as-secs d)))
+    (println (as-secs d))
+    (println (seconds (ref d))))
   (println (plus -5))
   (println (id 99))
+  (println (copy-id 7))
   (println (block-on (add-one 1)))
   (block-on (work))
   (assert (= (twice 21) 42)))
@@ -14234,7 +14435,10 @@ fn v3_interop_opaque_externs_c_export_and_async_block_on() {
         String::from_utf8_lossy(&run.stdout),
         String::from_utf8_lossy(&run.stderr)
     );
-    assert_eq!(String::from_utf8_lossy(&run.stdout), "2\n5\n99\n2\n42\n");
+    assert_eq!(
+        String::from_utf8_lossy(&run.stdout),
+        "2\n2\n5\n99\n7\n2\n42\n"
+    );
 
     // Emitted shapes: C export is a real extern "C" symbol; async fn keeps
     // its future signature; block-on uses the safe Wake helper.
@@ -14493,5 +14697,61 @@ fn v3_interop_async_contexts_and_spawn_local_gating() {
             .iter()
             .any(|d| d["severity"] == "error"),
         "{j}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// v3 GPU compute and async inference regression oracles
+// ---------------------------------------------------------------------------
+
+#[test]
+fn v3_async_generic_return_inference_flows_through_await_and_block_on() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let source = dir.join("async_inference.lust");
+    write(
+        &source,
+        r#"(defasync pub return-only (T) ((_x i64)) T
+  (panic "unreachable"))
+
+(defasync pub wrapper ((x i64)) (vec i64)
+  (await (return-only x)))
+
+(defn main () unit
+  (let ((_nested (vec i64) (block-on (wrapper 1))))
+    (let ((_direct (vec i64) (block-on (return-only 2))))
+      pass)))
+"#,
+    );
+    let output = run_lust(&["check", source.to_str().unwrap(), "--json"], dir);
+    let j = json_stdout(&output);
+    assert!(
+        output.status.success()
+            && j["ok"] == true
+            && j["diagnostics"].as_array().unwrap().is_empty(),
+        "await/block-on should propagate expected types through (future T): {j}\nstderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn v3_wgpu_compute_example_typechecks_zero_diagnostics() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let output = run_lust(
+        &[
+            "check",
+            "examples/webgpu_compute",
+            "--frontend-only",
+            "--json",
+        ],
+        root,
+    );
+    let j = json_stdout(&output);
+    assert!(
+        output.status.success()
+            && j["ok"] == true
+            && j["diagnostics"].as_array().unwrap().is_empty(),
+        "compute example frontend must stay clean: {j}\nstderr: {}",
+        String::from_utf8_lossy(&output.stderr)
     );
 }

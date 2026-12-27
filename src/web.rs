@@ -24,6 +24,8 @@ pub struct WebBundleReport {
     pub wasm_opt_used: bool,
     /// Bundle destinations of `[web].scripts`, in manifest order.
     pub scripts: Vec<PathBuf>,
+    /// Bundle destinations of `[web].assets`, in manifest order.
+    pub assets: Vec<PathBuf>,
 }
 
 fn tool_exists(name: &str) -> bool {
@@ -59,8 +61,8 @@ pub fn render_index_html(title: &str, scripts: &[PathBuf]) -> String {
   <link rel="icon" href="data:," />
   <title>{title}</title>
   <style>
-    html, body {{ margin: 0; height: 100%; background: #0f1117; color: #e6edf3; font-family: system-ui, sans-serif; }}
-    canvas {{ display: block; width: 100vw; height: 100vh; }}
+    html, body {{ margin: 0; height: 100%; overflow: hidden; background: #0f1117; color: #e6edf3; font-family: system-ui, sans-serif; }}
+    canvas {{ display: block; width: 100vw; height: 100vh; touch-action: none; user-select: none; }}
     #lust-status {{ position: fixed; top: 8px; left: 8px; font: 12px/1.4 ui-monospace, monospace; opacity: 0.75; pointer-events: none; }}
   </style>
 </head>
@@ -74,10 +76,10 @@ pub fn render_index_html(title: &str, scripts: &[PathBuf]) -> String {
     )
 }
 
-/// Shape allowed inside a bundle for a `[web].scripts` entry. The manifest
-/// parser rejects invalid entries earlier; direct `emit_web_bundle` callers
-/// get the same invariant here.
-fn valid_bundle_script_rel(path: &Path) -> bool {
+/// Shape allowed inside a bundle for a `[web]` entry. The manifest parser
+/// rejects invalid entries earlier; direct `emit_web_bundle` callers get the
+/// same invariant here.
+fn valid_bundle_rel(path: &Path, script: bool) -> bool {
     let text = path.to_string_lossy();
     !text.is_empty()
         && !path.is_absolute()
@@ -87,7 +89,109 @@ fn valid_bundle_script_rel(path: &Path) -> bool {
         && text
             .chars()
             .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.' | '/'))
-        && (text.ends_with(".js") || text.ends_with(".mjs"))
+        && (!script || text.ends_with(".js") || text.ends_with(".mjs"))
+}
+
+fn valid_bundle_script_rel(path: &Path) -> bool {
+    valid_bundle_rel(path, true)
+}
+
+fn valid_bundle_asset_rel(path: &Path) -> bool {
+    valid_bundle_rel(path, false)
+}
+
+/// Canonical comparison key for a validated bundle-relative path. Components
+/// are already guaranteed to be Normal; lowercase comparison conservatively
+/// rejects collisions on case-insensitive deployment filesystems as well.
+fn bundle_rel_key(path: &Path) -> String {
+    path.components()
+        .filter_map(|component| match component {
+            std::path::Component::Normal(part) => Some(part.to_string_lossy()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("/")
+        .to_ascii_lowercase()
+}
+
+/// User scripts/assets must never overwrite each other or the generated
+/// loader, HTML shell, source map, wasm, or wasm-bindgen glue. Copying is
+/// otherwise order-dependent and can silently corrupt the artifact the loader
+/// actually fetches.
+fn validate_bundle_destinations(
+    stem: &str,
+    web_scripts: &[(PathBuf, PathBuf)],
+    web_assets: &[(PathBuf, PathBuf)],
+) -> Result<(), Diagnostic> {
+    let reserved = [
+        "index.html".to_owned(),
+        "loader.js".to_owned(),
+        format!("{stem}.lustmap.json"),
+        format!("{stem}.wasm"),
+        format!("{stem}_bg.wasm"),
+        format!("{stem}.js"),
+    ];
+    let mut seen = std::collections::HashMap::new();
+    for (kind, entries) in [("script", web_scripts), ("asset", web_assets)] {
+        for (_, rel) in entries {
+            let key = bundle_rel_key(rel);
+            if reserved.iter().any(|candidate| candidate == &key) {
+                return Err(Diagnostic::error(
+                    "LST6029",
+                    format!(
+                        "web {} '{}' collides with a generated bundle file",
+                        kind,
+                        rel.display()
+                    ),
+                    None,
+                )
+                .help("choose a package-relative path under src/ or assets/"));
+            }
+            if let Some(previous) = seen.insert(key.clone(), kind) {
+                return Err(Diagnostic::error(
+                    "LST6029",
+                    format!(
+                        "web {} '{}' collides with another web {} bundle destination",
+                        kind,
+                        rel.display(),
+                        previous
+                    ),
+                    None,
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn copy_web_entries(
+    entries: &[(PathBuf, PathBuf)],
+    bundle_dir: &Path,
+    kind: &str,
+) -> Result<Vec<PathBuf>, Diagnostic> {
+    let mut copied = Vec::new();
+    for (source, rel) in entries {
+        let dest = bundle_dir.join(rel);
+        if let Some(parent) = dest.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|e| io_error(&format!("failed to create web {kind} directory"), &e))?;
+        }
+        crate::fsutil::copy_file_atomic(source, &dest).map_err(|e| {
+            Diagnostic::error(
+                "LST6029",
+                format!(
+                    "failed to copy web {} '{}' to '{}': {}",
+                    kind,
+                    source.display(),
+                    dest.display(),
+                    e
+                ),
+                None,
+            )
+        })?;
+        copied.push(dest);
+    }
+    Ok(copied)
 }
 
 /// Substitute the per-bundle constants and splice in the ABI boot snippet.
@@ -121,7 +225,9 @@ fn run_wasm_opt(wasm_file: &Path) -> bool {
         .arg(wasm_file)
         .status();
     if status.is_ok_and(|s| s.success()) && tmp.is_file() {
-        let _ = fs::remove_file(wasm_file);
+        // rename(2) replaces the destination atomically on Unix-like hosts;
+        // if the platform refuses replacement, the original artifact remains
+        // intact and only the temporary output is removed.
         if fs::rename(&tmp, wasm_file).is_ok() {
             return true;
         }
@@ -142,6 +248,7 @@ pub fn emit_web_bundle(
     root_lust_file: &str,
     module_sources: &std::collections::HashMap<String, String>,
     web_scripts: &[(PathBuf, PathBuf)],
+    web_assets: &[(PathBuf, PathBuf)],
 ) -> Result<WebBundleReport, Diagnostic> {
     // Reject a missing or malformed artifact before writing anything: the
     // browser would only fail later with an opaque instantiation error.
@@ -179,6 +286,19 @@ pub fn emit_web_bundle(
             ));
         }
     }
+    for (_, rel) in web_assets {
+        if !valid_bundle_asset_rel(rel) {
+            return Err(Diagnostic::error(
+                "LST6029",
+                format!(
+                    "web asset '{}' is not a safe package-relative path",
+                    rel.display()
+                ),
+                None,
+            ));
+        }
+    }
+    validate_bundle_destinations(stem, web_scripts, web_assets)?;
     fs::create_dir_all(bundle_dir).map_err(|e| io_error("failed to create web bundle dir", &e))?;
 
     let abi = rust.browser_abi;
@@ -187,7 +307,7 @@ pub fn emit_web_bundle(
     // bindgen pipeline emits `{stem}_bg.wasm` beside `{stem}.js`.
     let (wasm_file, glue_url, wasm_url) = if abi == BrowserAbi::Bindgen {
         let raw_wasm = bundle_dir.join(format!("{stem}.wasm"));
-        fs::write(&raw_wasm, &wasm_bytes)
+        crate::fsutil::write_file_atomic(&raw_wasm, &wasm_bytes)
             .map_err(|e| io_error("failed to stage wasm for wasm-bindgen", &e))?;
         let mut bindgen = wasm_bindgen_cli_support::Bindgen::new();
         bindgen
@@ -220,7 +340,8 @@ pub fn emit_web_bundle(
         )
     } else {
         let dest = bundle_dir.join(format!("{stem}.wasm"));
-        fs::write(&dest, &wasm_bytes).map_err(|e| io_error("failed to write wasm bundle", &e))?;
+        crate::fsutil::write_file_atomic(&dest, &wasm_bytes)
+            .map_err(|e| io_error("failed to write wasm bundle", &e))?;
         (dest, String::new(), format!("./{stem}.wasm"))
     };
 
@@ -228,43 +349,30 @@ pub fn emit_web_bundle(
 
     let source_map = bundle_dir.join(format!("{stem}.lustmap.json"));
     let map_val = rust.source_map_json(root_rs_name, root_lust_file, module_sources);
-    let map_json = serde_json::to_string_pretty(&map_val).expect("source map serializes");
-    fs::write(&source_map, map_json).map_err(|e| io_error("failed to write web source map", &e))?;
+    // Browser bundles are machine artifacts: compact JSON meaningfully reduces
+    // startup download cost for large games without changing the schema.
+    let map_json = serde_json::to_string(&map_val).expect("source map serializes");
+    crate::fsutil::write_file_atomic(&source_map, map_json.as_bytes())
+        .map_err(|e| io_error("failed to write web source map", &e))?;
 
-    let mut copied_scripts = Vec::new();
-    for (source, rel) in web_scripts {
-        let dest = bundle_dir.join(rel);
-        if let Some(parent) = dest.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|e| io_error("failed to create web script directory", &e))?;
-        }
-        fs::copy(source, &dest).map_err(|e| {
-            Diagnostic::error(
-                "LST6029",
-                format!(
-                    "failed to copy web script '{}' to '{}': {}",
-                    source.display(),
-                    dest.display(),
-                    e
-                ),
-                None,
-            )
-        })?;
-        copied_scripts.push(dest);
-    }
+    let copied_scripts = copy_web_entries(web_scripts, bundle_dir, "script")?;
+    let copied_assets = copy_web_entries(web_assets, bundle_dir, "asset")?;
 
     let index_html = bundle_dir.join("index.html");
     let script_rels = web_scripts
         .iter()
         .map(|(_, rel)| rel.clone())
         .collect::<Vec<_>>();
-    fs::write(&index_html, render_index_html(stem, &script_rels))
-        .map_err(|e| io_error("failed to write index.html", &e))?;
+    crate::fsutil::write_file_atomic(
+        &index_html,
+        render_index_html(stem, &script_rels).as_bytes(),
+    )
+    .map_err(|e| io_error("failed to write index.html", &e))?;
 
     let loader_js = bundle_dir.join("loader.js");
-    fs::write(
+    crate::fsutil::write_file_atomic(
         &loader_js,
-        render_loader_js(stem, &wasm_url, &glue_url, abi),
+        render_loader_js(stem, &wasm_url, &glue_url, abi).as_bytes(),
     )
     .map_err(|e| io_error("failed to write loader.js", &e))?;
 
@@ -277,5 +385,6 @@ pub fn emit_web_bundle(
         wasm_bindgen_used,
         wasm_opt_used,
         scripts: copied_scripts,
+        assets: copied_assets,
     })
 }

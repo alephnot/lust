@@ -1,0 +1,1819 @@
+//! Handle-based `wgpu` runtime callable from Lust's typed extern FFI.
+//!
+//! All objects live in a thread-local table and are referenced by nonzero
+//! `u32` handles. Functions return `0`/`false` on error and store a precise
+//! message retrievable through [`last_error`]. The API deliberately exposes
+//! explicit uploads and draw state: no hidden GPU copies, no hidden garbage
+//! collection, and no implicit game logic.
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+
+#[cfg(target_arch = "wasm32")]
+use wasm_bindgen::JsCast;
+
+const KIND_VERTEX: u32 = 1;
+const KIND_INDEX: u32 = 2;
+const KIND_UNIFORM: u32 = 3;
+const KIND_STORAGE: u32 = 4;
+
+struct DeviceState {
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    surface: Option<wgpu::Surface<'static>>,
+    canvas_id: Option<String>,
+    surface_config: Option<wgpu::SurfaceConfiguration>,
+    target_texture: Option<wgpu::Texture>,
+    target_view: Option<wgpu::TextureView>,
+    format: wgpu::TextureFormat,
+    width: u32,
+    height: u32,
+}
+
+struct TextureState {
+    texture: wgpu::Texture,
+    view: wgpu::TextureView,
+}
+
+struct FrameState {
+    device_id: u32,
+    encoder: Option<wgpu::CommandEncoder>,
+    pass: Option<wgpu::RenderPass<'static>>,
+    surface_texture: Option<wgpu::SurfaceTexture>,
+    _view: wgpu::TextureView,
+}
+
+struct ComputeState {
+    device_id: u32,
+    encoder: Option<wgpu::CommandEncoder>,
+    pass: Option<wgpu::ComputePass<'static>>,
+}
+
+#[derive(Default)]
+struct Tables {
+    next: u32,
+    devices: HashMap<u32, DeviceState>,
+    shaders: HashMap<u32, wgpu::ShaderModule>,
+    buffers: HashMap<u32, wgpu::Buffer>,
+    pipelines: HashMap<u32, wgpu::RenderPipeline>,
+    compute_pipelines: HashMap<u32, wgpu::ComputePipeline>,
+    textures: HashMap<u32, TextureState>,
+    samplers: HashMap<u32, wgpu::Sampler>,
+    bind_groups: HashMap<u32, wgpu::BindGroup>,
+    frames: HashMap<u32, FrameState>,
+    compute_passes: HashMap<u32, ComputeState>,
+    error: String,
+}
+
+thread_local! {
+    static TABLES: RefCell<Tables> = RefCell::new(Tables::default());
+}
+
+fn with_tables<R>(f: impl FnOnce(&mut Tables) -> R) -> R {
+    TABLES.with(|tables| f(&mut tables.borrow_mut()))
+}
+
+fn set_error(message: impl Into<String>) {
+    with_tables(|tables| tables.error = message.into());
+}
+
+fn clear_error() {
+    set_error("");
+}
+
+fn next_handle(tables: &mut Tables) -> u32 {
+    let handle = tables.next.max(1);
+    tables.next = handle.saturating_add(1);
+    handle
+}
+
+/// Most recent host error, or the empty string when the last operation
+/// succeeded. This is intentionally thread-local like the object tables.
+pub fn last_error() -> String {
+    with_tables(|tables| tables.error.clone())
+}
+
+fn destroy_resource(handle: u32, what: &str, remove: impl FnOnce(&mut Tables) -> bool) -> bool {
+    if handle == 0 {
+        set_error(format!("{what} handle 0 is invalid"));
+        return false;
+    }
+    // Keep error handling outside the table borrow: set_error itself uses the
+    // same thread-local RefCell, so nested access would be a reentrant borrow.
+    if with_tables(|tables| remove(tables)) {
+        clear_error();
+        true
+    } else {
+        set_error(format!("invalid {what} handle {handle}"));
+        false
+    }
+}
+
+/// Explicitly release a GPU buffer handle. Copying a Lust handle never copies
+/// the GPU object, so destruction is linear in host-table ownership rather
+/// than a hidden garbage collection decision.
+pub fn destroy_buffer(handle: u32) -> bool {
+    let removed = with_tables(|tables| tables.buffers.remove(&handle));
+    if let Some(buffer) = removed {
+        // Unlike dropping the host table entry alone, Buffer::destroy marks
+        // the underlying allocation dead even if bind groups or in-flight
+        // passes still retain wgpu's internal reference. Later use is a
+        // deterministic validation failure rather than a hidden lifetime
+        // extension.
+        buffer.destroy();
+        clear_error();
+        true
+    } else {
+        set_error(format!("unknown buffer handle {handle}"));
+        false
+    }
+}
+
+pub fn destroy_texture(handle: u32) -> bool {
+    let removed = with_tables(|tables| tables.textures.remove(&handle));
+    if let Some(state) = removed {
+        state.texture.destroy();
+        clear_error();
+        true
+    } else {
+        set_error(format!("unknown texture handle {handle}"));
+        false
+    }
+}
+
+pub fn destroy_sampler(handle: u32) -> bool {
+    destroy_resource(handle, "sampler", |tables| {
+        tables.samplers.remove(&handle).is_some()
+    })
+}
+
+pub fn destroy_shader(handle: u32) -> bool {
+    destroy_resource(handle, "shader", |tables| {
+        tables.shaders.remove(&handle).is_some()
+    })
+}
+
+pub fn destroy_pipeline(handle: u32) -> bool {
+    destroy_resource(handle, "pipeline", |tables| {
+        tables.pipelines.remove(&handle).is_some()
+    })
+}
+
+pub fn destroy_compute_pipeline(handle: u32) -> bool {
+    destroy_resource(handle, "compute pipeline", |tables| {
+        tables.compute_pipelines.remove(&handle).is_some()
+    })
+}
+
+pub fn destroy_bind_group(handle: u32) -> bool {
+    destroy_resource(handle, "bind group", |tables| {
+        tables.bind_groups.remove(&handle).is_some()
+    })
+}
+
+fn device_parts(id: u32) -> Option<(wgpu::Device, wgpu::Queue, wgpu::TextureFormat)> {
+    with_tables(|tables| {
+        tables
+            .devices
+            .get(&id)
+            .map(|state| (state.device.clone(), state.queue.clone(), state.format))
+    })
+}
+
+fn instance_backends() -> wgpu::Backends {
+    #[cfg(target_arch = "wasm32")]
+    {
+        wgpu::Backends::BROWSER_WEBGPU | wgpu::Backends::GL
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        wgpu::Backends::all()
+    }
+}
+
+async fn create_instance() -> wgpu::Instance {
+    let descriptor = wgpu::InstanceDescriptor {
+        backends: instance_backends(),
+        ..Default::default()
+    };
+    #[cfg(target_arch = "wasm32")]
+    {
+        wgpu::util::new_instance_with_webgpu_detection(&descriptor).await
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        wgpu::Instance::new(&descriptor)
+    }
+}
+
+async fn request_device(
+    instance: &wgpu::Instance,
+    compatible_surface: Option<&wgpu::Surface<'_>>,
+    force_fallback: bool,
+) -> Result<(wgpu::Adapter, wgpu::Device, wgpu::Queue), String> {
+    let adapter = instance
+        .request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: if force_fallback {
+                wgpu::PowerPreference::LowPower
+            } else {
+                wgpu::PowerPreference::HighPerformance
+            },
+            force_fallback_adapter: force_fallback,
+            compatible_surface,
+        })
+        .await
+        .map_err(|error| format!("request_adapter failed: {error}"))?;
+    let (device, queue) = adapter
+        .request_device(&wgpu::DeviceDescriptor::default())
+        .await
+        .map_err(|error| format!("request_device failed: {error}"))?;
+    Ok((adapter, device, queue))
+}
+
+fn insert_device(state: DeviceState) -> u32 {
+    clear_error();
+    with_tables(|tables| {
+        let handle = next_handle(tables);
+        tables.devices.insert(handle, state);
+        handle
+    })
+}
+
+fn create_headless_target(
+    device: &wgpu::Device,
+    width: u32,
+    height: u32,
+    format: wgpu::TextureFormat,
+) -> (wgpu::Texture, wgpu::TextureView) {
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("lust-headless-target"),
+        size: wgpu::Extent3d {
+            width: width.max(1),
+            height: height.max(1),
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+    (texture, view)
+}
+
+/// Initialize an offscreen/headless device. On native targets this renders
+/// into an RGBA8 texture that [`readback_checksum`] can inspect. On wasm it
+/// creates a device without a surface, useful for compute/offscreen tests.
+pub async fn init_headless(width: u32, height: u32, force_fallback: bool) -> u32 {
+    if width == 0 || height == 0 {
+        set_error("init_headless requires nonzero width and height");
+        return 0;
+    }
+    let instance = create_instance().await;
+    // Headless native initialization is an oracle/testing path, so prefer the
+    // requested adapter class but recover automatically when a machine has no
+    // high-performance adapter at all. Explicit `force_fallback = true`
+    // remains strict: callers that ask for software get an honest failure on
+    // machines without a software adapter rather than silently benchmarking
+    // or validating on a GPU instead.
+    let requested = request_device(&instance, None, force_fallback).await;
+    let fallback_retry = match (requested, force_fallback) {
+        (Err(first), false) => match request_device(&instance, None, true).await {
+            Err(second) => Err(format!(
+                "high-performance adapter failed: {first}; fallback adapter failed: {second}"
+            )),
+            ok => ok,
+        },
+        (result, _) => result,
+    };
+    let (_adapter, device, queue) = match fallback_retry {
+        Ok(parts) => parts,
+        Err(error) => {
+            set_error(error);
+            return 0;
+        }
+    };
+    let (texture, view) =
+        create_headless_target(&device, width, height, wgpu::TextureFormat::Rgba8UnormSrgb);
+    insert_device(DeviceState {
+        device,
+        queue,
+        surface: None,
+        canvas_id: None,
+        surface_config: None,
+        target_texture: Some(texture),
+        target_view: Some(view),
+        format: wgpu::TextureFormat::Rgba8UnormSrgb,
+        width,
+        height,
+    })
+}
+
+#[cfg(target_arch = "wasm32")]
+fn canvas_element(canvas_id: &str) -> Result<web_sys::HtmlCanvasElement, String> {
+    let window = web_sys::window().ok_or_else(|| "browser window is unavailable".to_owned())?;
+    let document = window
+        .document()
+        .ok_or_else(|| "browser document is unavailable".to_owned())?;
+    let element = document
+        .get_element_by_id(canvas_id)
+        .ok_or_else(|| format!("canvas '#{canvas_id}' does not exist"))?;
+    element
+        .dyn_into::<web_sys::HtmlCanvasElement>()
+        .map_err(|_| format!("element '#{canvas_id}' is not a canvas"))
+}
+
+#[cfg(target_arch = "wasm32")]
+fn canvas_size(canvas: &web_sys::HtmlCanvasElement, width: u32, height: u32) -> (u32, u32) {
+    if width > 0 && height > 0 {
+        return (width, height);
+    }
+    let Some(window) = web_sys::window() else {
+        return (width.max(1), height.max(1));
+    };
+    let dpr = window.device_pixel_ratio().max(1.0);
+    let w = if width > 0 {
+        width
+    } else {
+        ((canvas.client_width().max(1) as f64) * dpr)
+            .round()
+            .max(1.0) as u32
+    };
+    let h = if height > 0 {
+        height
+    } else {
+        ((canvas.client_height().max(1) as f64) * dpr)
+            .round()
+            .max(1.0) as u32
+    };
+    (w, h)
+}
+
+#[cfg(target_arch = "wasm32")]
+fn set_canvas_backing_size(canvas_id: Option<&str>, width: u32, height: u32) {
+    if let Some(canvas_id) = canvas_id
+        && let Ok(canvas) = canvas_element(canvas_id)
+    {
+        canvas.set_width(width);
+        canvas.set_height(height);
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn set_canvas_backing_size(_canvas_id: Option<&str>, _width: u32, _height: u32) {}
+
+/// Initialize a device and configured surface for the named canvas. Width or
+/// height zero means "use CSS size multiplied by devicePixelRatio".
+pub async fn init_canvas(canvas_id: &str, width: u32, height: u32) -> u32 {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = (canvas_id, width, height);
+        set_error("init_canvas is only available on wasm32 browser targets; use init_headless");
+        0
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let canvas = match canvas_element(canvas_id) {
+            Ok(canvas) => canvas,
+            Err(error) => {
+                set_error(error);
+                return 0;
+            }
+        };
+        let (width, height) = canvas_size(&canvas, width, height);
+        canvas.set_width(width);
+        canvas.set_height(height);
+        let instance = create_instance().await;
+        let surface = match instance.create_surface(wgpu::SurfaceTarget::Canvas(canvas)) {
+            Ok(surface) => surface,
+            Err(error) => {
+                set_error(format!("create_surface failed: {error}"));
+                return 0;
+            }
+        };
+        let (adapter, device, queue) = match request_device(&instance, Some(&surface), false).await
+        {
+            Ok(parts) => parts,
+            Err(error) => {
+                set_error(error);
+                return 0;
+            }
+        };
+        let capabilities = surface.get_capabilities(&adapter);
+        let format = capabilities
+            .formats
+            .iter()
+            .copied()
+            .find(wgpu::TextureFormat::is_srgb)
+            .or_else(|| capabilities.formats.first().copied())
+            .unwrap_or(wgpu::TextureFormat::Rgba8UnormSrgb);
+        let config = wgpu::SurfaceConfiguration {
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            format,
+            width,
+            height,
+            present_mode: wgpu::PresentMode::Fifo,
+            desired_maximum_frame_latency: 2,
+            alpha_mode: capabilities
+                .alpha_modes
+                .first()
+                .copied()
+                .unwrap_or(wgpu::CompositeAlphaMode::Auto),
+            view_formats: Vec::new(),
+        };
+        surface.configure(&device, &config);
+        // Keep an offscreen target in the exact surface format. Games render
+        // normally to the surface, while tests can replay the same pipeline
+        // into this target and checksum it even in headless browsers whose
+        // compositor does not expose WebGPU canvas pixels.
+        let (target_texture, target_view) = create_headless_target(&device, width, height, format);
+        insert_device(DeviceState {
+            device,
+            queue,
+            surface: Some(surface),
+            canvas_id: Some(canvas_id.to_owned()),
+            surface_config: Some(config),
+            target_texture: Some(target_texture),
+            target_view: Some(target_view),
+            format,
+            width,
+            height,
+        })
+    }
+}
+
+/// Resize a surface or headless render target. Zero-sized resize requests are
+/// ignored as errors because minimized browsers report transient zero sizes.
+pub fn resize_device(device_id: u32, width: u32, height: u32) -> bool {
+    if width == 0 || height == 0 {
+        set_error("resize_device requires nonzero width and height");
+        return false;
+    }
+    clear_error();
+    with_tables(|tables| {
+        let Some(state) = tables.devices.get_mut(&device_id) else {
+            tables.error = format!("invalid device handle {device_id}");
+            return false;
+        };
+        if state.width == width && state.height == height {
+            return true;
+        }
+        state.width = width;
+        state.height = height;
+        set_canvas_backing_size(state.canvas_id.as_deref(), width, height);
+        if let (Some(surface), Some(config)) = (&state.surface, &mut state.surface_config) {
+            config.width = width;
+            config.height = height;
+            surface.configure(&state.device, config);
+        }
+        // Canvas devices also own an offscreen oracle target. Recreate it on
+        // every resize so readback dimensions and format track the surface
+        // exactly instead of silently capturing a stale startup-sized image.
+        let (texture, view) = create_headless_target(&state.device, width, height, state.format);
+        state.target_texture = Some(texture);
+        state.target_view = Some(view);
+        true
+    })
+}
+
+/// Compile WGSL into a shader module. Lust validates WGSL through naga before
+/// emission; wgpu remains the backend authority here.
+pub fn create_shader(device_id: u32, source: &str) -> u32 {
+    let Some((device, _, _)) = device_parts(device_id) else {
+        set_error(format!("invalid device handle {device_id}"));
+        return 0;
+    };
+    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("lust-shader"),
+        source: wgpu::ShaderSource::Wgsl(source.to_owned().into()),
+    });
+    clear_error();
+    with_tables(|tables| {
+        let handle = next_handle(tables);
+        tables.shaders.insert(handle, shader);
+        handle
+    })
+}
+
+fn align_up_u64(value: u64, alignment: u64) -> Option<u64> {
+    debug_assert!(alignment > 0);
+    let remainder = value % alignment;
+    if remainder == 0 {
+        Some(value)
+    } else {
+        value.checked_add(alignment - remainder)
+    }
+}
+
+fn buffer_usage(kind: u32) -> Option<wgpu::BufferUsages> {
+    let base = match kind {
+        KIND_VERTEX => wgpu::BufferUsages::VERTEX,
+        KIND_INDEX => wgpu::BufferUsages::INDEX,
+        KIND_UNIFORM => wgpu::BufferUsages::UNIFORM,
+        KIND_STORAGE => wgpu::BufferUsages::STORAGE,
+        _ => return None,
+    };
+    Some(base | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC)
+}
+
+/// Allocate a zero-initialized GPU buffer. `kind`: 1 vertex, 2 index,
+/// 3 uniform, 4 storage; all kinds include COPY_DST/COPY_SRC for explicit writes and readback copies.
+pub fn create_buffer(device_id: u32, kind: u32, size: u64) -> u32 {
+    let Some(usage) = buffer_usage(kind) else {
+        set_error(format!("unknown buffer kind {kind}"));
+        return 0;
+    };
+    let Some((device, _, _)) = device_parts(device_id) else {
+        set_error(format!("invalid device handle {device_id}"));
+        return 0;
+    };
+    if size == 0 {
+        set_error("create_buffer requires nonzero byte size");
+        return 0;
+    }
+    let Some(allocation_size) = align_up_u64(size, wgpu::COPY_BUFFER_ALIGNMENT) else {
+        set_error("create_buffer byte size overflows u64 alignment");
+        return 0;
+    };
+    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("lust-buffer"),
+        size: allocation_size,
+        usage,
+        mapped_at_creation: false,
+    });
+    clear_error();
+    with_tables(|tables| {
+        let handle = next_handle(tables);
+        tables.buffers.insert(handle, buffer);
+        handle
+    })
+}
+
+/// Allocate and upload a typed buffer in one explicit copy. `T: Pod` makes
+/// the byte representation part of the calling type's contract.
+pub fn create_buffer_init<T: bytemuck::Pod>(device_id: u32, kind: u32, data: &[T]) -> u32 {
+    let bytes: &[u8] = bytemuck::cast_slice(data);
+    let handle = create_buffer(device_id, kind, bytes.len() as u64);
+    if handle == 0 {
+        return 0;
+    }
+    // Queue writes are 4-byte aligned, but full-buffer initialization can
+    // safely zero-pad into the allocation tail: unlike a partial write, the
+    // padding cannot clobber neighboring user data. Keep `write_buffer`
+    // strict while making the one-shot initializer total over Pod slices.
+    let initialized = if (bytes.len() as u64).is_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT) {
+        write_buffer(device_id, handle, 0, data)
+    } else {
+        let padding = (wgpu::COPY_BUFFER_ALIGNMENT
+            - bytes.len() as u64 % wgpu::COPY_BUFFER_ALIGNMENT) as usize;
+        if let Some(padded_len) = bytes.len().checked_add(padding) {
+            let mut padded = Vec::with_capacity(padded_len);
+            padded.extend_from_slice(bytes);
+            padded.resize(padded_len, 0);
+            write_buffer(device_id, handle, 0, padded.as_slice())
+        } else {
+            set_error("create_buffer_init byte size overflows host usize alignment");
+            false
+        }
+    };
+    if initialized {
+        handle
+    } else {
+        let write_error = last_error();
+        let _ = destroy_buffer(handle);
+        set_error(write_error);
+        0
+    }
+}
+
+/// Upload typed data into an existing buffer. The copy is explicit and bounds
+/// checked before touching the queue.
+pub fn write_buffer<T: bytemuck::Pod>(
+    device_id: u32,
+    buffer_id: u32,
+    offset: u64,
+    data: &[T],
+) -> bool {
+    let Some((_, queue, _)) = device_parts(device_id) else {
+        set_error(format!("invalid device handle {device_id}"));
+        return false;
+    };
+    let Some((buffer, capacity)) = with_tables(|tables| {
+        tables
+            .buffers
+            .get(&buffer_id)
+            .map(|buffer| (buffer.clone(), buffer.size()))
+    }) else {
+        set_error(format!("invalid buffer handle {buffer_id}"));
+        return false;
+    };
+    let bytes: &[u8] = bytemuck::cast_slice(data);
+    if !offset.is_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT) {
+        set_error(format!(
+            "write_buffer offset {offset} is not {}-byte aligned",
+            wgpu::COPY_BUFFER_ALIGNMENT
+        ));
+        return false;
+    }
+    if !(bytes.len() as u64).is_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT) {
+        set_error(format!(
+            "write_buffer byte size {} is not {}-byte aligned; pad typed data explicitly or write an aligned range",
+            bytes.len(),
+            wgpu::COPY_BUFFER_ALIGNMENT
+        ));
+        return false;
+    }
+    let end = offset.saturating_add(bytes.len() as u64);
+    if end > capacity {
+        set_error(format!(
+            "write_buffer overruns buffer {buffer_id}: end {end} exceeds capacity {capacity}"
+        ));
+        return false;
+    }
+    if !bytes.is_empty() {
+        queue.write_buffer(&buffer, offset, bytes);
+    }
+    clear_error();
+    true
+}
+
+/// Create an RGBA8 texture and upload tightly packed pixels.
+pub fn create_texture_rgba8(device_id: u32, width: u32, height: u32, data: &[u8]) -> u32 {
+    let Some((device, queue, _)) = device_parts(device_id) else {
+        set_error(format!("invalid device handle {device_id}"));
+        return 0;
+    };
+    let expected = u64::from(width) * u64::from(height) * 4;
+    if width == 0 || height == 0 || data.len() as u64 != expected {
+        set_error(format!(
+            "create_texture_rgba8 expects width*height*4 bytes ({expected}), found {}",
+            data.len()
+        ));
+        return 0;
+    }
+    let size = wgpu::Extent3d {
+        width,
+        height,
+        depth_or_array_layers: 1,
+    };
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("lust-texture"),
+        size,
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8UnormSrgb,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture: &texture,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        data,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(width * 4),
+            rows_per_image: Some(height),
+        },
+        size,
+    );
+    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+    clear_error();
+    with_tables(|tables| {
+        let handle = next_handle(tables);
+        tables
+            .textures
+            .insert(handle, TextureState { texture, view });
+        handle
+    })
+}
+
+/// Create a sampler. `linear` selects linear vs nearest filtering and repeat
+/// addressing in every direction, sufficient for sprite/pixel-art use.
+pub fn create_sampler(device_id: u32, linear: bool) -> u32 {
+    let Some((device, _, _)) = device_parts(device_id) else {
+        set_error(format!("invalid device handle {device_id}"));
+        return 0;
+    };
+    let filter = if linear {
+        wgpu::FilterMode::Linear
+    } else {
+        wgpu::FilterMode::Nearest
+    };
+    let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+        label: Some("lust-sampler"),
+        address_mode_u: wgpu::AddressMode::Repeat,
+        address_mode_v: wgpu::AddressMode::Repeat,
+        address_mode_w: wgpu::AddressMode::Repeat,
+        mag_filter: filter,
+        min_filter: filter,
+        mipmap_filter: filter,
+        ..Default::default()
+    });
+    clear_error();
+    with_tables(|tables| {
+        let handle = next_handle(tables);
+        tables.samplers.insert(handle, sampler);
+        handle
+    })
+}
+
+fn vertex_format(value: u32) -> Option<wgpu::VertexFormat> {
+    use wgpu::VertexFormat::*;
+    Some(match value {
+        1 => Float32,
+        2 => Float32x2,
+        3 => Float32x3,
+        4 => Float32x4,
+        5 => Uint32,
+        6 => Uint32x2,
+        7 => Uint32x3,
+        8 => Uint32x4,
+        9 => Sint32,
+        10 => Sint32x2,
+        11 => Sint32x3,
+        12 => Sint32x4,
+        13 => Unorm8x2,
+        14 => Unorm8x4,
+        15 => Snorm8x2,
+        16 => Snorm8x4,
+        _ => return None,
+    })
+}
+
+/// Create a render pipeline with automatic bind-group layout. `layout` is a
+/// flat u32 encoding: buffer count, then per buffer
+/// `[stride, step_mode, attribute_count, (location, offset, format)...]`.
+/// Formats are small stable integers (1..16), not wgpu bitflags. `topology`:
+/// 0 triangle-list, 1 triangle-strip, 2 line-list, 3 line-strip, 4 point-list.
+pub fn create_pipeline(
+    device_id: u32,
+    shader_id: u32,
+    vs_entry: &str,
+    fs_entry: &str,
+    layout: &[u32],
+    topology: u32,
+    alpha_blend: bool,
+) -> u32 {
+    let Some((device, _, format)) = device_parts(device_id) else {
+        set_error(format!("invalid device handle {device_id}"));
+        return 0;
+    };
+    let Some(shader) = with_tables(|tables| tables.shaders.get(&shader_id).cloned()) else {
+        set_error(format!("invalid shader handle {shader_id}"));
+        return 0;
+    };
+    struct VertexBufferSpec {
+        stride: u64,
+        step_mode: wgpu::VertexStepMode,
+        attributes: Vec<wgpu::VertexAttribute>,
+    }
+
+    let parse_layout = || -> Result<Vec<VertexBufferSpec>, String> {
+        if layout.is_empty() {
+            return Ok(Vec::new());
+        }
+        let count = layout[0] as usize;
+        let mut index = 1usize;
+        // Do not preallocate from untrusted u32 counts: a malformed layout
+        // must never turn validation itself into a huge allocation request.
+        let mut buffers = Vec::new();
+        for buffer_index in 0..count {
+            if index + 3 > layout.len() {
+                return Err(format!("pipeline layout ends inside buffer {buffer_index}"));
+            }
+            let stride = u64::from(layout[index]);
+            let step_mode = match layout[index + 1] {
+                0 => wgpu::VertexStepMode::Vertex,
+                1 => wgpu::VertexStepMode::Instance,
+                other => return Err(format!("unknown vertex step mode {other}")),
+            };
+            let attr_count = layout[index + 2] as usize;
+            index += 3;
+            let Some(attr_words) = attr_count.checked_mul(3) else {
+                return Err(format!(
+                    "pipeline layout attribute count overflows usize for buffer {buffer_index}"
+                ));
+            };
+            let Some(attr_end) = index.checked_add(attr_words) else {
+                return Err(format!(
+                    "pipeline layout attribute range overflows usize for buffer {buffer_index}"
+                ));
+            };
+            if attr_end > layout.len() {
+                return Err(format!(
+                    "pipeline layout ends inside attributes for buffer {buffer_index}"
+                ));
+            }
+            let mut attributes = Vec::new();
+            for _ in 0..attr_count {
+                let shader_location = layout[index];
+                let offset = u64::from(layout[index + 1]);
+                let format = vertex_format(layout[index + 2])
+                    .ok_or_else(|| format!("unknown vertex format {}", layout[index + 2]))?;
+                attributes.push(wgpu::VertexAttribute {
+                    format,
+                    offset,
+                    shader_location,
+                });
+                index += 3;
+            }
+            buffers.push(VertexBufferSpec {
+                stride,
+                step_mode,
+                attributes,
+            });
+        }
+        if index != layout.len() {
+            return Err(format!(
+                "pipeline layout has {} trailing u32 values",
+                layout.len() - index
+            ));
+        }
+        Ok(buffers)
+    };
+    let buffer_specs = match parse_layout() {
+        Ok(buffers) => buffers,
+        Err(error) => {
+            set_error(error);
+            return 0;
+        }
+    };
+    let layouts = buffer_specs
+        .iter()
+        .map(|spec| wgpu::VertexBufferLayout {
+            array_stride: spec.stride,
+            step_mode: spec.step_mode,
+            attributes: spec.attributes.as_slice(),
+        })
+        .collect::<Vec<_>>();
+    let primitive_topology = match topology {
+        0 => wgpu::PrimitiveTopology::TriangleList,
+        1 => wgpu::PrimitiveTopology::TriangleStrip,
+        2 => wgpu::PrimitiveTopology::LineList,
+        3 => wgpu::PrimitiveTopology::LineStrip,
+        4 => wgpu::PrimitiveTopology::PointList,
+        other => {
+            set_error(format!("unknown primitive topology {other}"));
+            return 0;
+        }
+    };
+    let strip_index_format = match primitive_topology {
+        wgpu::PrimitiveTopology::LineStrip | wgpu::PrimitiveTopology::TriangleStrip => {
+            Some(wgpu::IndexFormat::Uint32)
+        }
+        _ => None,
+    };
+    let color_target = Some(wgpu::ColorTargetState {
+        format,
+        blend: alpha_blend.then_some(wgpu::BlendState::ALPHA_BLENDING),
+        write_mask: wgpu::ColorWrites::ALL,
+    });
+    let targets = [color_target];
+    let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("lust-render-pipeline"),
+        layout: None,
+        vertex: wgpu::VertexState {
+            module: &shader,
+            entry_point: Some(vs_entry),
+            compilation_options: Default::default(),
+            buffers: &layouts,
+        },
+        primitive: wgpu::PrimitiveState {
+            topology: primitive_topology,
+            strip_index_format,
+            front_face: wgpu::FrontFace::Ccw,
+            cull_mode: None,
+            unclipped_depth: false,
+            polygon_mode: wgpu::PolygonMode::Fill,
+            conservative: false,
+        },
+        depth_stencil: None,
+        multisample: wgpu::MultisampleState::default(),
+        fragment: Some(wgpu::FragmentState {
+            module: &shader,
+            entry_point: Some(fs_entry),
+            compilation_options: Default::default(),
+            targets: &targets,
+        }),
+        multiview: None,
+        cache: None,
+    });
+    clear_error();
+    with_tables(|tables| {
+        let handle = next_handle(tables);
+        tables.pipelines.insert(handle, pipeline);
+        handle
+    })
+}
+
+/// Create a compute pipeline with an automatic bind-group layout.
+pub fn create_compute_pipeline(device_id: u32, shader_id: u32, entry_point: &str) -> u32 {
+    let Some((device, _, _)) = device_parts(device_id) else {
+        set_error(format!("invalid device handle {device_id}"));
+        return 0;
+    };
+    let Some(shader) = with_tables(|tables| tables.shaders.get(&shader_id).cloned()) else {
+        set_error(format!("invalid shader handle {shader_id}"));
+        return 0;
+    };
+    if entry_point.is_empty() {
+        set_error("compute pipeline entry point must be nonempty");
+        return 0;
+    }
+    let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: Some("lust-compute-pipeline"),
+        layout: None,
+        module: &shader,
+        entry_point: Some(entry_point),
+        compilation_options: Default::default(),
+        cache: None,
+    });
+    clear_error();
+    with_tables(|tables| {
+        let handle = next_handle(tables);
+        tables.compute_pipelines.insert(handle, pipeline);
+        handle
+    })
+}
+
+/// Create a bind group for a pipeline's automatic layout. Entries are flat
+/// triples `[kind, binding, handle]`: kind 0 buffer, 1 texture view, 2 sampler.
+pub fn create_bind_group(
+    device_id: u32,
+    pipeline_id: u32,
+    layout_index: u32,
+    entries: &[u32],
+) -> u32 {
+    let Some(pipeline) = with_tables(|tables| tables.pipelines.get(&pipeline_id).cloned()) else {
+        set_error(format!("invalid render pipeline handle {pipeline_id}"));
+        return 0;
+    };
+    create_bind_group_with_layout(
+        device_id,
+        pipeline.get_bind_group_layout(layout_index),
+        entries,
+    )
+}
+
+/// Create a bind group for a compute pipeline's automatic layout.
+pub fn create_compute_bind_group(
+    device_id: u32,
+    pipeline_id: u32,
+    layout_index: u32,
+    entries: &[u32],
+) -> u32 {
+    let Some(pipeline) = with_tables(|tables| tables.compute_pipelines.get(&pipeline_id).cloned())
+    else {
+        set_error(format!("invalid compute pipeline handle {pipeline_id}"));
+        return 0;
+    };
+    create_bind_group_with_layout(
+        device_id,
+        pipeline.get_bind_group_layout(layout_index),
+        entries,
+    )
+}
+
+fn create_bind_group_with_layout(
+    device_id: u32,
+    layout: wgpu::BindGroupLayout,
+    entries: &[u32],
+) -> u32 {
+    let Some((device, _, _)) = device_parts(device_id) else {
+        set_error(format!("invalid device handle {device_id}"));
+        return 0;
+    };
+    if entries.len() % 3 != 0 {
+        set_error("bind group entries must be flat [kind, binding, handle] triples");
+        return 0;
+    }
+    let mut buffers = Vec::new();
+    let mut textures = Vec::new();
+    let mut samplers = Vec::new();
+    let mut resource_specs = Vec::with_capacity(entries.len() / 3);
+    for triple in entries.as_chunks::<3>().0 {
+        let [kind, binding, handle] = *triple;
+        match kind {
+            0 => {
+                let Some(buffer) = with_tables(|tables| tables.buffers.get(&handle).cloned())
+                else {
+                    set_error(format!("invalid buffer handle {handle} in bind group"));
+                    return 0;
+                };
+                buffers.push(buffer);
+                resource_specs.push((kind, binding, buffers.len() - 1));
+            }
+            1 => {
+                let Some(texture) = with_tables(|tables| {
+                    tables
+                        .textures
+                        .get(&handle)
+                        .map(|texture| texture.view.clone())
+                }) else {
+                    set_error(format!("invalid texture handle {handle} in bind group"));
+                    return 0;
+                };
+                textures.push(texture);
+                resource_specs.push((kind, binding, textures.len() - 1));
+            }
+            2 => {
+                let Some(sampler) = with_tables(|tables| tables.samplers.get(&handle).cloned())
+                else {
+                    set_error(format!("invalid sampler handle {handle} in bind group"));
+                    return 0;
+                };
+                samplers.push(sampler);
+                resource_specs.push((kind, binding, samplers.len() - 1));
+            }
+            other => {
+                set_error(format!("unknown bind group entry kind {other}"));
+                return 0;
+            }
+        }
+    }
+    let mut bind_entries = Vec::with_capacity(resource_specs.len());
+    for (kind, binding, index) in resource_specs {
+        let resource = match kind {
+            0 => buffers[index].as_entire_binding(),
+            1 => wgpu::BindingResource::TextureView(&textures[index]),
+            2 => wgpu::BindingResource::Sampler(&samplers[index]),
+            _ => unreachable!("validated above"),
+        };
+        bind_entries.push(wgpu::BindGroupEntry { binding, resource });
+    }
+    let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("lust-bind-group"),
+        layout: &layout,
+        entries: &bind_entries,
+    });
+    clear_error();
+    with_tables(|tables| {
+        let handle = next_handle(tables);
+        tables.bind_groups.insert(handle, group);
+        handle
+    })
+}
+
+fn frame_begin_impl(device_id: u32, offscreen: bool, r: f32, g: f32, b: f32, a: f32) -> u32 {
+    let frame_parts = with_tables(|tables| {
+        let Some(state) = tables.devices.get(&device_id) else {
+            tables.error = format!("invalid device handle {device_id}");
+            return None;
+        };
+        if !offscreen && let Some(surface) = &state.surface {
+            let texture = match surface.get_current_texture() {
+                Ok(texture) => texture,
+                Err(_) => {
+                    if let Some(config) = &state.surface_config {
+                        surface.configure(&state.device, config);
+                    }
+                    match surface.get_current_texture() {
+                        Ok(texture) => texture,
+                        Err(error) => {
+                            tables.error = format!("surface acquire failed: {error}");
+                            return None;
+                        }
+                    }
+                }
+            };
+            let view = texture
+                .texture
+                .create_view(&wgpu::TextureViewDescriptor::default());
+            Some((state.device.clone(), Some(texture), view))
+        } else {
+            state
+                .target_view
+                .clone()
+                .map(|view| (state.device.clone(), None, view))
+        }
+    });
+    let Some((device, surface_texture, view)) = frame_parts else {
+        if last_error().is_empty() {
+            set_error(format!("invalid device handle {device_id}"));
+        }
+        return 0;
+    };
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("lust-frame-encoder"),
+    });
+    let pass = encoder
+        .begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("lust-render-pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &view,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color {
+                        r: r as f64,
+                        g: g as f64,
+                        b: b as f64,
+                        a: a as f64,
+                    }),
+                    store: wgpu::StoreOp::Store,
+                },
+                depth_slice: None,
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+        })
+        .forget_lifetime();
+    clear_error();
+    with_tables(|tables| {
+        let handle = next_handle(tables);
+        tables.frames.insert(
+            handle,
+            FrameState {
+                device_id,
+                encoder: Some(encoder),
+                pass: Some(pass),
+                surface_texture,
+                _view: view,
+            },
+        );
+        handle
+    })
+}
+
+/// Begin a frame rendering to the canvas/surface when present (or the
+/// offscreen target for a headless device).
+pub fn frame_begin(device_id: u32, r: f32, g: f32, b: f32, a: f32) -> u32 {
+    frame_begin_impl(device_id, false, r, g, b, a)
+}
+
+/// Begin a frame rendering to the device's offscreen readback target. Canvas
+/// devices allocate this target in the exact surface format, making it a
+/// faithful rendering oracle for automated browser tests.
+pub fn frame_begin_offscreen(device_id: u32, r: f32, g: f32, b: f32, a: f32) -> u32 {
+    frame_begin_impl(device_id, true, r, g, b, a)
+}
+
+fn with_frame_pass<R>(
+    frame_id: u32,
+    f: impl FnOnce(&mut wgpu::RenderPass<'static>) -> R,
+) -> Option<R> {
+    with_tables(|tables| {
+        tables
+            .frames
+            .get_mut(&frame_id)
+            .and_then(|frame| frame.pass.as_mut().map(f))
+    })
+}
+
+pub fn frame_set_pipeline(frame_id: u32, pipeline_id: u32) -> bool {
+    let Some(pipeline) = with_tables(|tables| tables.pipelines.get(&pipeline_id).cloned()) else {
+        set_error(format!("invalid pipeline handle {pipeline_id}"));
+        return false;
+    };
+    if with_frame_pass(frame_id, |pass| pass.set_pipeline(&pipeline)).is_none() {
+        set_error(format!("invalid or closed frame handle {frame_id}"));
+        return false;
+    }
+    clear_error();
+    true
+}
+
+pub fn frame_set_vertex_buffer(frame_id: u32, slot: u32, buffer_id: u32) -> bool {
+    let Some(buffer) = with_tables(|tables| tables.buffers.get(&buffer_id).cloned()) else {
+        set_error(format!("invalid buffer handle {buffer_id}"));
+        return false;
+    };
+    if with_frame_pass(frame_id, |pass| {
+        pass.set_vertex_buffer(slot, buffer.slice(..))
+    })
+    .is_none()
+    {
+        set_error(format!("invalid or closed frame handle {frame_id}"));
+        return false;
+    }
+    clear_error();
+    true
+}
+
+pub fn frame_set_index_buffer(frame_id: u32, buffer_id: u32, format: u32) -> bool {
+    let Some(buffer) = with_tables(|tables| tables.buffers.get(&buffer_id).cloned()) else {
+        set_error(format!("invalid buffer handle {buffer_id}"));
+        return false;
+    };
+    let format = match format {
+        0 => wgpu::IndexFormat::Uint16,
+        1 => wgpu::IndexFormat::Uint32,
+        other => {
+            set_error(format!("unknown index format {other}"));
+            return false;
+        }
+    };
+    if with_frame_pass(frame_id, |pass| {
+        pass.set_index_buffer(buffer.slice(..), format)
+    })
+    .is_none()
+    {
+        set_error(format!("invalid or closed frame handle {frame_id}"));
+        return false;
+    }
+    clear_error();
+    true
+}
+
+pub fn frame_set_bind_group(frame_id: u32, index: u32, group_id: u32) -> bool {
+    let Some(group) = with_tables(|tables| tables.bind_groups.get(&group_id).cloned()) else {
+        set_error(format!("invalid bind group handle {group_id}"));
+        return false;
+    };
+    if with_frame_pass(frame_id, |pass| pass.set_bind_group(index, &group, &[])).is_none() {
+        set_error(format!("invalid or closed frame handle {frame_id}"));
+        return false;
+    }
+    clear_error();
+    true
+}
+
+pub fn frame_draw(
+    frame_id: u32,
+    vertex_start: u32,
+    vertex_end: u32,
+    instance_start: u32,
+    instance_end: u32,
+) -> bool {
+    if vertex_end < vertex_start || instance_end < instance_start {
+        set_error("draw ranges must have end >= start");
+        return false;
+    }
+    if with_frame_pass(frame_id, |pass| {
+        pass.draw(vertex_start..vertex_end, instance_start..instance_end)
+    })
+    .is_none()
+    {
+        set_error(format!("invalid or closed frame handle {frame_id}"));
+        return false;
+    }
+    clear_error();
+    true
+}
+
+pub fn frame_draw_indexed(
+    frame_id: u32,
+    index_start: u32,
+    index_end: u32,
+    base_vertex: i32,
+    instance_start: u32,
+    instance_end: u32,
+) -> bool {
+    if index_end < index_start || instance_end < instance_start {
+        set_error("indexed draw ranges must have end >= start");
+        return false;
+    }
+    if with_frame_pass(frame_id, |pass| {
+        pass.draw_indexed(
+            index_start..index_end,
+            base_vertex,
+            instance_start..instance_end,
+        )
+    })
+    .is_none()
+    {
+        set_error(format!("invalid or closed frame handle {frame_id}"));
+        return false;
+    }
+    clear_error();
+    true
+}
+
+/// Finish the frame, submit its command buffer, and present when the device
+/// owns a canvas surface. The frame handle is consumed either way.
+pub fn frame_end(frame_id: u32) -> bool {
+    let Some(frame) = with_tables(|tables| tables.frames.remove(&frame_id)) else {
+        set_error(format!("invalid or closed frame handle {frame_id}"));
+        return false;
+    };
+    let device = with_tables(|tables| {
+        tables
+            .devices
+            .get(&frame.device_id)
+            .map(|state| state.device.clone())
+    });
+    let queue = with_tables(|tables| {
+        tables
+            .devices
+            .get(&frame.device_id)
+            .map(|state| state.queue.clone())
+    });
+    let (Some(device), Some(queue)) = (device, queue) else {
+        set_error(format!("invalid device handle {}", frame.device_id));
+        return false;
+    };
+    drop(frame.pass);
+    let Some(encoder) = frame.encoder else {
+        set_error("frame encoder was already consumed");
+        return false;
+    };
+    queue.submit([encoder.finish()]);
+    if let Some(texture) = frame.surface_texture {
+        texture.present();
+    } else {
+        // Headless targets still benefit from a device poll in native tests;
+        // on wasm this is a no-op by design.
+        let _ = device.poll(wgpu::PollType::Poll);
+    }
+    clear_error();
+    true
+}
+
+/// Begin a compute pass. Like `Frame`, the returned handle is move-only at
+/// the Lust layer and consumed by `compute_end`.
+pub fn compute_begin(device_id: u32) -> u32 {
+    let Some((device, _, _)) = device_parts(device_id) else {
+        set_error(format!("invalid device handle {device_id}"));
+        return 0;
+    };
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("lust-compute-encoder"),
+    });
+    let pass = encoder
+        .begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("lust-compute-pass"),
+            timestamp_writes: None,
+        })
+        .forget_lifetime();
+    clear_error();
+    with_tables(|tables| {
+        let handle = next_handle(tables);
+        tables.compute_passes.insert(
+            handle,
+            ComputeState {
+                device_id,
+                encoder: Some(encoder),
+                pass: Some(pass),
+            },
+        );
+        handle
+    })
+}
+
+fn with_compute_pass<R>(
+    pass_id: u32,
+    f: impl FnOnce(&mut wgpu::ComputePass<'static>) -> R,
+) -> Option<R> {
+    with_tables(|tables| {
+        tables
+            .compute_passes
+            .get_mut(&pass_id)
+            .and_then(|compute| compute.pass.as_mut().map(f))
+    })
+}
+
+pub fn compute_set_pipeline(pass_id: u32, pipeline_id: u32) -> bool {
+    let Some(pipeline) = with_tables(|tables| tables.compute_pipelines.get(&pipeline_id).cloned())
+    else {
+        set_error(format!("invalid compute pipeline handle {pipeline_id}"));
+        return false;
+    };
+    if with_compute_pass(pass_id, |pass| pass.set_pipeline(&pipeline)).is_none() {
+        set_error(format!("invalid or closed compute pass handle {pass_id}"));
+        return false;
+    }
+    clear_error();
+    true
+}
+
+pub fn compute_set_bind_group(pass_id: u32, index: u32, group_id: u32) -> bool {
+    let Some(group) = with_tables(|tables| tables.bind_groups.get(&group_id).cloned()) else {
+        set_error(format!("invalid bind group handle {group_id}"));
+        return false;
+    };
+    if with_compute_pass(pass_id, |pass| pass.set_bind_group(index, &group, &[])).is_none() {
+        set_error(format!("invalid or closed compute pass handle {pass_id}"));
+        return false;
+    }
+    clear_error();
+    true
+}
+
+pub fn compute_dispatch(pass_id: u32, x: u32, y: u32, z: u32) -> bool {
+    if x == 0 || y == 0 || z == 0 {
+        set_error("compute dispatch dimensions must be nonzero");
+        return false;
+    }
+    if with_compute_pass(pass_id, |pass| pass.dispatch_workgroups(x, y, z)).is_none() {
+        set_error(format!("invalid or closed compute pass handle {pass_id}"));
+        return false;
+    }
+    clear_error();
+    true
+}
+
+/// Finish and submit a compute pass. The handle is consumed either way, so
+/// a failed submission cannot be accidentally repeated or interleaved.
+pub fn compute_end(pass_id: u32) -> bool {
+    let Some(compute) = with_tables(|tables| tables.compute_passes.remove(&pass_id)) else {
+        set_error(format!("invalid or closed compute pass handle {pass_id}"));
+        return false;
+    };
+    let device_queue = with_tables(|tables| {
+        tables
+            .devices
+            .get(&compute.device_id)
+            .map(|state| (state.device.clone(), state.queue.clone()))
+    });
+    let Some((device, queue)) = device_queue else {
+        set_error(format!("invalid device handle {}", compute.device_id));
+        return false;
+    };
+    drop(compute.pass);
+    let Some(encoder) = compute.encoder else {
+        set_error("compute encoder was already consumed");
+        return false;
+    };
+    queue.submit([encoder.finish()]);
+    let _ = device.poll(wgpu::PollType::Poll);
+    clear_error();
+    true
+}
+
+struct ReadbackCopy {
+    device: wgpu::Device,
+    buffer: wgpu::Buffer,
+    width: u32,
+    height: u32,
+    padded_bytes_per_row: u32,
+}
+
+fn encode_readback_copy(device_id: u32) -> Result<ReadbackCopy, String> {
+    let Some((device, queue, texture, width, height)) = with_tables(|tables| {
+        tables.devices.get(&device_id).and_then(|state| {
+            state.target_texture.clone().map(|texture| {
+                (
+                    state.device.clone(),
+                    state.queue.clone(),
+                    texture,
+                    state.width,
+                    state.height,
+                )
+            })
+        })
+    }) else {
+        return Err(format!(
+            "device {device_id} has no headless readback target"
+        ));
+    };
+    let bytes_per_row64 = u64::from(width) * 4;
+    let Some(padded64) = align_up_u64(
+        bytes_per_row64,
+        u64::from(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT),
+    ) else {
+        return Err("readback row size overflows u64".to_owned());
+    };
+    if padded64 > u64::from(u32::MAX) {
+        return Err(format!("readback row size {padded64} exceeds u32::MAX"));
+    }
+    let padded = padded64 as u32;
+    let Some(read_size) = padded64.checked_mul(u64::from(height)) else {
+        return Err("readback byte size overflows u64".to_owned());
+    };
+    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("lust-readback"),
+        size: read_size.max(4),
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("lust-readback-encoder"),
+    });
+    encoder.copy_texture_to_buffer(
+        wgpu::TexelCopyTextureInfo {
+            texture: &texture,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        wgpu::TexelCopyBufferInfo {
+            buffer: &buffer,
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(padded),
+                rows_per_image: Some(height),
+            },
+        },
+        wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+    );
+    queue.submit([encoder.finish()]);
+    Ok(ReadbackCopy {
+        device,
+        buffer,
+        width,
+        height,
+        padded_bytes_per_row: padded,
+    })
+}
+
+fn checksum_mapped_copy_window(
+    copy: &ReadbackCopy,
+    view: &[u8],
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+) -> Result<u64, String> {
+    if width == 0 || height == 0 {
+        return Err("readback checksum windows require nonzero width and height".to_owned());
+    }
+    if x >= copy.width || y >= copy.height || width > copy.width - x || height > copy.height - y {
+        return Err(format!(
+            "readback window {x},{y} {width}x{height} exceeds target {}x{}",
+            copy.width, copy.height
+        ));
+    }
+    let bytes_per_row = copy.width as usize * 4;
+    let padded = copy.padded_bytes_per_row as usize;
+    let mut hash = 0xcbf29ce484222325u64;
+    for row in y..(y + height) {
+        let start = row as usize * padded + x as usize * 4;
+        let end = start + width as usize * 4;
+        debug_assert!(end <= row as usize * padded + bytes_per_row);
+        for byte in &view[start..end] {
+            hash ^= u64::from(*byte);
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+    }
+    Ok(hash)
+}
+
+#[derive(Default)]
+struct MapCallbackState {
+    result: Option<Result<(), String>>,
+    waker: Option<std::task::Waker>,
+}
+
+fn lock_map_callback_state(
+    state: &std::sync::Mutex<MapCallbackState>,
+) -> std::sync::MutexGuard<'_, MapCallbackState> {
+    // The callback/poll critical sections never panic, so poisoning is not
+    // actionable state corruption. Recover the guard rather than turning a
+    // GPU readback into a second panic if a future edit does panic there.
+    state
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+async fn wait_for_buffer_map(buffer: &wgpu::Buffer, device: &wgpu::Device) -> Result<(), String> {
+    let state = std::sync::Arc::new(std::sync::Mutex::new(MapCallbackState::default()));
+    let callback_state = state.clone();
+    buffer.map_async(wgpu::MapMode::Read, .., move |result| {
+        let mapped = result.map_err(|error| format!("readback map failed: {error}"));
+        let waker = {
+            let mut guard = lock_map_callback_state(&callback_state);
+            guard.result = Some(mapped);
+            guard.waker.take()
+        };
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+    });
+    std::future::poll_fn(|cx| {
+        {
+            let mut guard = lock_map_callback_state(&state);
+            if let Some(result) = guard.result.take() {
+                return std::task::Poll::Ready(result);
+            }
+            guard.waker = Some(cx.waker().clone());
+        }
+        // Native wgpu makes progress through explicit polls. The WebGPU
+        // backend makes this a no-op and invokes the callback from the
+        // browser event loop instead.
+        let _ = device.poll(wgpu::PollType::Poll);
+        std::task::Poll::Pending
+    })
+    .await
+}
+
+/// Copy a typed range out of a GPU buffer through an explicitly allocated
+/// MAP_READ staging buffer. `offset` must be 4-byte aligned, matching WebGPU's
+/// buffer-copy rule; the host pads its allocations so the final partial word
+/// of a typed range remains readable without overrunning the source.
+pub async fn read_buffer<T: bytemuck::Pod>(
+    device_id: u32,
+    buffer_id: u32,
+    offset: u64,
+    count: u32,
+) -> Vec<T> {
+    let element_size = std::mem::size_of::<T>() as u64;
+    if element_size == 0 || count == 0 {
+        set_error("read_buffer requires a nonzero-sized Pod type and nonzero count");
+        return Vec::new();
+    }
+    if !offset.is_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT) {
+        set_error(format!(
+            "read_buffer offset {offset} is not {}-byte aligned",
+            wgpu::COPY_BUFFER_ALIGNMENT
+        ));
+        return Vec::new();
+    }
+    let Some(byte_size) = element_size.checked_mul(u64::from(count)) else {
+        set_error("read_buffer byte size overflows u64");
+        return Vec::new();
+    };
+    let Some(copy_size) = align_up_u64(byte_size, wgpu::COPY_BUFFER_ALIGNMENT) else {
+        set_error("read_buffer aligned byte size overflows u64");
+        return Vec::new();
+    };
+    let parts = with_tables(|tables| {
+        let Some(state) = tables.devices.get(&device_id) else {
+            tables.error = format!("invalid device handle {device_id}");
+            return None;
+        };
+        let Some(buffer) = tables.buffers.get(&buffer_id) else {
+            tables.error = format!("invalid buffer handle {buffer_id}");
+            return None;
+        };
+        Some((
+            state.device.clone(),
+            state.queue.clone(),
+            buffer.clone(),
+            buffer.size(),
+        ))
+    });
+    let Some((device, queue, source, capacity)) = parts else {
+        return Vec::new();
+    };
+    let end = offset.saturating_add(copy_size);
+    if end > capacity {
+        set_error(format!(
+            "read_buffer overruns buffer {buffer_id}: copy end {end} exceeds capacity {capacity}"
+        ));
+        return Vec::new();
+    }
+    let staging = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("lust-buffer-readback"),
+        size: copy_size,
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("lust-buffer-readback-encoder"),
+    });
+    encoder.copy_buffer_to_buffer(&source, offset, &staging, 0, copy_size);
+    queue.submit([encoder.finish()]);
+    if let Err(error) = wait_for_buffer_map(&staging, &device).await {
+        set_error(error);
+        return Vec::new();
+    }
+    let values = {
+        let view = staging.get_mapped_range(..);
+        let bytes = &view[..byte_size as usize];
+        let mut values = Vec::with_capacity(count as usize);
+        for index in 0..count as usize {
+            let start = index * element_size as usize;
+            let end = start + element_size as usize;
+            values.push(bytemuck::pod_read_unaligned(&bytes[start..end]));
+        }
+        values
+    };
+    staging.unmap();
+    clear_error();
+    values
+}
+
+async fn readback_window_async_impl(
+    device_id: u32,
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+) -> u64 {
+    let copy = match encode_readback_copy(device_id) {
+        Ok(copy) => copy,
+        Err(error) => {
+            set_error(error);
+            return 0;
+        }
+    };
+    if let Err(error) = wait_for_buffer_map(&copy.buffer, &copy.device).await {
+        set_error(error);
+        return 0;
+    }
+    let hash = {
+        let view = copy.buffer.get_mapped_range(..);
+        checksum_mapped_copy_window(&copy, &view, x, y, width, height)
+    };
+    copy.buffer.unmap();
+    match hash {
+        Ok(hash) => {
+            clear_error();
+            hash
+        }
+        Err(error) => {
+            set_error(error);
+            0
+        }
+    }
+}
+
+fn device_dimensions(device_id: u32) -> Option<(u32, u32)> {
+    with_tables(|tables| {
+        tables
+            .devices
+            .get(&device_id)
+            .map(|state| (state.width, state.height))
+    })
+}
+
+/// Asynchronous FNV-1a checksum of the entire headless/offscreen target. This
+/// is the browser-verifiable rendering oracle: it proves bytes produced by
+/// the GPU without depending on headless Chromium's canvas compositor.
+pub async fn readback_checksum_async(device_id: u32) -> u64 {
+    let Some((width, height)) = device_dimensions(device_id) else {
+        set_error(format!("invalid device handle {device_id}"));
+        return 0;
+    };
+    readback_window_async_impl(device_id, 0, 0, width, height).await
+}
+
+/// Asynchronous checksum of one pixel rectangle. Comparing two windows is a
+/// strong rendering oracle: a uniform clear produces equal hashes while real
+/// scene geometry makes them differ.
+pub async fn readback_checksum_window_async(
+    device_id: u32,
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+) -> u64 {
+    readback_window_async_impl(device_id, x, y, width, height).await
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn readback_window_sync_impl(device_id: u32, x: u32, y: u32, width: u32, height: u32) -> u64 {
+    let copy = match encode_readback_copy(device_id) {
+        Ok(copy) => copy,
+        Err(error) => {
+            set_error(error);
+            return 0;
+        }
+    };
+    let (sender, receiver) = std::sync::mpsc::channel();
+    copy.buffer
+        .map_async(wgpu::MapMode::Read, .., move |result| {
+            let _ = sender.send(result);
+        });
+    loop {
+        let _ = copy.device.poll(wgpu::PollType::Wait);
+        if let Ok(result) = receiver.try_recv() {
+            if let Err(error) = result {
+                set_error(format!("readback map failed: {error}"));
+                return 0;
+            }
+            break;
+        }
+    }
+    let hash = {
+        let view = copy.buffer.get_mapped_range(..);
+        checksum_mapped_copy_window(&copy, &view, x, y, width, height)
+    };
+    copy.buffer.unmap();
+    match hash {
+        Ok(hash) => {
+            clear_error();
+            hash
+        }
+        Err(error) => {
+            set_error(error);
+            0
+        }
+    }
+}
+
+/// Synchronous checksum of one pixel rectangle for native headless devices.
+/// Browser surfaces intentionally use the asynchronous version because the
+/// WebGPU event loop owns buffer mapping callbacks.
+pub fn readback_checksum_window(device_id: u32, x: u32, y: u32, width: u32, height: u32) -> u64 {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (device_id, x, y, width, height);
+        set_error("readback_checksum_window is only available for native headless devices");
+        0
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        readback_window_sync_impl(device_id, x, y, width, height)
+    }
+}
+
+/// FNV-1a checksum of the full native headless target.
+pub fn readback_checksum(device_id: u32) -> u64 {
+    let Some((width, height)) = device_dimensions(device_id) else {
+        set_error(format!("invalid device handle {device_id}"));
+        return 0;
+    };
+    readback_checksum_window(device_id, 0, 0, width, height)
+}

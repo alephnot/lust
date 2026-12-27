@@ -23,11 +23,18 @@ pub fn guide_json() -> Value {
                 "Rust performs final type, borrow, ownership, and optimization checking"
             ],
             "commands": {
-                "check": "parse, macro-expand, type-check, compile metadata through rustc, and report normalized diagnostics",
+                "check": "parse, macro-expand, type-check, compile metadata through rustc/Cargo for native or wasm targets, and report normalized diagnostics",
                 "expand": "print macro-expanded Lust source",
-                "emit": "print or write generated Rust source (--lib exports pub items as pub Rust)",
-                "build": "build a native binary or linkable Rust .rlib (--lib) through rustc",
-                "run": "build and execute a program",
+                "emit": "print or write generated Rust source (--lib exports pub items as pub Rust; --target selects ABI; --source-map emits .rs -> .lust mappings)",
+                "build": "build a native binary, wasm artifact, linkable Rust .rlib, Cargo crate graph, or self-contained --web browser bundle (--locked enforces lust.lock)",
+                "run": "build and execute a native program",
+                "serve": "serve a directory or web bundle with application/wasm, COOP/COEP headers, path hardening, and recursive live-reload SSE",
+                "new": "scaffold a binary, library, or self-contained runnable WebGPU triangle package",
+                "test": "run deftest suites, property tests, and fenced doc-tests for native or wasm targets",
+                "repl": "incremental transactional compilation REPL",
+                "cache": "inspect/prune/clear/export/import SHA-256-verified compiler cache entries",
+                "lsp": "run the stdio LSP server over the same inspect/check/fmt/patch engine",
+                "map-trace": "remap Rust panic/DWARF/PDB frames through source maps to .lust positions",
                 "fmt": "check or rewrite canonical formatting",
                 "fix": "apply mechanical fixes, selected --fix-id repairs, or reviewed rustc translations, then verify the repaired source",
                 "inspect": "emit resolved definitions and references with source spans, types, owners, and stable intra-file ids",
@@ -42,7 +49,7 @@ pub fn guide_json() -> Value {
         },
         "grammar": {
             "program": "topLevelForm*",
-            "topLevelForm": "mod | defstruct | defenum | defn | defextern | defopaque | defasync | defexport | defmacro | deftrait | impl",
+            "topLevelForm": "mod | defstruct | defenum | defn | defgen | defextern | defopaque | defasync | defexport | defmacro | defsyntax | defproc | deftrait | impl | cfg-gated forms",
             "defextern": "(defextern pub? name [target-spec] ((param Type) ...) ReturnType) — bind an external implementation. target-spec is a bare \"crate::path\", or (callback \"path\") marking function params 'static, (method \"name\") emitting (receiver).name(rest), (async \"path\") wrapping an async Rust future, (js \"name\") importing a JS global on the wasm-bindgen browser ABI, or (c \"name\") declaring a trusted C import restricted to i32/u32/f32/f64/unit",
             "defopaque": "(defopaque pub? name \"crate::path\") — declare a foreign type as a non-constructible alias usable in signatures and impls of local traits; fields and generics are rejected",
             "defasync": "(defasync pub? name [(T ...)] ((param Type) ...) ReturnType body ...) — an async function: callers observe (future ReturnType); use (await future) inside, (spawn-local future) on the wasm-bindgen browser ABI, or (block-on future) natively",
@@ -87,7 +94,14 @@ pub fn guide_json() -> Value {
                 "writer": "move-only buffered output stream",
                 "(ref T)": "shared reference &T",
                 "(mutref T)": "mutable reference &mut T",
-                "(Name T ...)": "instantiated generic struct or enum type"
+                "(array T N)": "fixed-size contiguous [T; N] for GPU/C layouts",
+                "(iter T)": "zero-allocation Iterator<Item = T> returned by defgen",
+                "(future T)": "Rust future produced by defasync or async externs",
+                "(plist T)": "persistent immutable list with Rc structural sharing",
+                "(pvec T)": "persistent 32-way radix vector",
+                "(pmap K V)": "persistent 32-way bitmap HAMT map",
+                "(pset T)": "persistent immutable set",
+                "(Name T ...)": "instantiated generic struct, enum, or foreign opaque alias type"
             },
             "preludeTypes": {
                 "Result": "(defenum (Result T E) (Ok T) (Err E)) is injected into every program; visible bare in every module with one shared type identity, and cannot be redefined",
@@ -199,12 +213,13 @@ pub fn guide_json() -> Value {
         "operatorTransparency": "binary operators — comparison and arithmetic alike — peel one reference layer per side before unifying because operators inspect rather than consume; arithmetic operands are copy types so dereference is never a move",
         "mutrefCoercion": "a mutable reference unifies into shared-reference expectations — passing a mutref where (ref T) is expected is free and the source stays usable; the reverse is refused",
         "macros": {
-            "kind": "template macros over homoiconic s-expressions",
+            "kind": "template, syntax-rules pattern, and sandboxed procedural macros over homoiconic s-expressions",
             "prelude": ["when", "unless", "cond (multi-clause: arity-discriminated recursive expansion; non-exhaustive input panics)", "unwrap (panic with the Err content)", "expect (panic with context plus the Err content)"],
             "example": "(defmacro whenever (condition body ...) (quasiquote (if (unquote condition) (do (unquote-splicing body)) pass)))",
             "limitations": [
-                "templates are data substitution, not arbitrary compile-time programs",
-                "recursive macros are capped at 128 expansion levels"
+                "recursive macro expansion is capped at 128 expansion levels",
+                "defproc evaluation is sandboxed and step-capped at 10000 steps with no compile-time filesystem/network/process access",
+                "defsyntax templates remain pattern-directed rather than arbitrary compile-time programs (use defproc for computation)"
             ],
             "hygiene": "template-introduced let/let*/letrec/define/for/fn/match bindings are alpha-renamed to fresh identifiers before unquote substitution, preventing accidental capture across nested, recursive, and cross-module expansions",
             "provenance": "expansion keeps natural spans and records a full provenance stack: diagnostics expose expansion (innermost frame) and expansionStack (innermost to outermost) in JSON and one note line per frame in human output"
@@ -275,10 +290,10 @@ pub fn guide_json() -> Value {
         },
         "diagnosticRegistry": registry,
         "roadmap": [
-            "v2.0 compiler: separate/incremental compilation database, ownership inference hints, effect/capability annotations, generic traits/supertraits/trait objects, bidirectional inference, package registry + lockfile, structured concurrency",
+            "remaining compiler architecture: separate/incremental compilation database, ownership inference hints, effect/capability annotations, generic traits/supertraits/trait objects, broader bidirectional inference, central package index + binary artifacts, structured concurrency",
             "v2.0 Scheme nice-to-haves: all shipped (letrec, proper tail-call lowering, let*, case, internal define, first-class defn values, destructuring, multi-arity defn, optional/default/rest params, dynamic-wind/unwind-protect, numeric tower, lust repl, value-level quasiquote/sexpr, plist/pvec/pmap/pset, defsyntax syntax-rules, defgen/yield generators, condition/restart conventions, defproc procedural macros)",
             "v2.0 tooling: all shipped (header-comment special-form formatting, lust cache CLI + offline bundle export/import, assoc-type projection / defextern / lifetime rename, lust test runner + property-based/doc-test helpers, lust lsp server, --source-map + lust map-trace)",
-            "v3.0 WebGPU browser games: Cargo-backed [crates] library system & lust.lock, conditional target compilation, wasm32-unknown-unknown + lust build --web / lust serve, expanded defextern + #[repr(C)] + (array T N) + async/await, f32 math & vector/matrix stdlib, naga-validated WGSL (plus Lisp-to-WGSL macro DSL), WebGPU/input/audio game loop, and examples/webgpu_game/"
+            "v3.0 WebGPU browser games: all shipped and browser-verified (versioned packages + lust.lock, Cargo-backed [crates], conditional target compilation, wasm32-unknown-unknown + lust build --web / lust serve, expanded defextern + #[repr(C)] + (array T N) + async/await, f32 math & vector/matrix stdlib, naga-validated WGSL + std/wgsl.lust fragment builders, std/wgpu.lust, std/game.lust, examples/webgpu_game and examples/webgpu_compute, headless-Chromium render/compute/input/panic/reload/compositor oracles)"
         ]
     })
 }
@@ -287,7 +302,7 @@ pub fn guide_human() -> String {
     format!(
         "Lust v{} — Rust-native agentic Lisp\n\
          \n\
-         Core forms: defn, defextern, defopaque, defasync, defexport, defstruct, defenum, deftrait, impl, match, case, defmacro, let, let*, letrec, define, if, while, for, vector, hashmap, hashset, make, field, ref, mutref, deref, clone, fmt.\n\
+         Core forms: defn, defgen, defextern, defopaque, defasync, defexport, defstruct, defenum, deftrait, impl, match, case, defmacro, defsyntax, defproc, let, let*, letrec, define, if, while, for, vector, array, hashmap, hashset, make, field, ref, mutref, deref, clone, fmt.\n\
          Agent contract: frozen schemaVersion=1 JSON envelopes, MCP stdio (2025-06-18), canonical formatting, explicit types, hygienic macros, inspectable provenance stacks.\n\
          Run `lust guide --json` for the complete versioned machine-readable grammar and diagnostic registry.\n",
         env!("CARGO_PKG_VERSION")

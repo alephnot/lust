@@ -18,6 +18,7 @@ const status = document.getElementById("lust-status");
 const decoder = new TextDecoder();
 let memory = null;
 let sourceMap = null;
+let sourceMapPromise = null;
 
 function setStatus(text) {
   if (status) status.textContent = text;
@@ -40,15 +41,20 @@ function emitLog(text, isStderr, newline) {
   }
 }
 
-async function loadSourceMap() {
-  if (sourceMap !== null) return sourceMap;
-  try {
-    const resp = await fetch(LUST_MAP_URL);
-    sourceMap = resp.ok ? await resp.json() : false;
-  } catch {
-    sourceMap = false;
+function loadSourceMap() {
+  if (sourceMap !== null) return Promise.resolve(sourceMap);
+  if (!sourceMapPromise) {
+    sourceMapPromise = (async () => {
+      try {
+        const resp = await fetch(LUST_MAP_URL);
+        sourceMap = resp.ok ? await resp.json() : false;
+      } catch {
+        sourceMap = false;
+      }
+      return sourceMap;
+    })();
   }
-  return sourceMap;
+  return sourceMapPromise;
 }
 
 // Mirror of Rust remap_trace_text's lookup_segment: narrowest covering
@@ -118,22 +124,35 @@ function describeMapped(seg) {
 }
 
 function reportPanic(text) {
-  const mapped = remapRustLocation(text);
-  if (mapped) {
+  const reportMapped = () => {
+    const mapped = remapRustLocation(text);
+    if (!mapped) return false;
     const where = describeMapped(mapped.seg);
     console.error(
       `[lust panic] ${where}\n  rust: ${mapped.rustLocation}\n  ${text}`
     );
     setStatus(`panic: ${where}`);
-  } else {
-    console.error("[lust panic]", text);
-    const first = String(text).split("\n")[0];
-    setStatus(`panic: ${first}`);
-  }
+    return true;
+  };
+  if (reportMapped()) return;
+  console.error("[lust panic]", text);
+  const first = String(text).split("\n")[0];
+  setStatus(`panic: ${first}`);
+  // The source map downloads concurrently with wasm instantiation so it does
+  // not add serial startup latency. If an early panic wins that race, upgrade
+  // the report in place as soon as the map arrives rather than losing the
+  // precise Lust/macro coordinates forever.
+  loadSourceMap().then((loaded) => {
+    if (loaded) reportMapped();
+  });
 }
 
 function reportBootError(err) {
   console.error("[lust] boot failed:", err);
+  // A mapped panic is more precise than the wasm trap that follows it
+  // ("unreachable"); keep the panic coordinates visible instead of
+  // overwriting them with the generic boot failure.
+  if (status && status.textContent && status.textContent.startsWith("panic:")) return;
   setStatus(`error: ${err && err.message ? err.message : err}`);
 }
 
@@ -152,9 +171,10 @@ function installHostGlobals() {
 installHostGlobals();
 
 async function boot() {
-  // The map is small and needed synchronously inside the panic hook, so it
-  // is fetched up front rather than lazily.
-  await loadSourceMap();
+  // Fetch the panic source map concurrently with the wasm/glue work below.
+  // Panic reporting uses it synchronously when already available and otherwise
+  // upgrades the report when this promise resolves.
+  loadSourceMap();
   /*__LUST_BOOT__*/
 }
 
