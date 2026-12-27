@@ -16840,3 +16840,72 @@ fn v5_p0_variadic_comparisons_and_assign_target_audit() {
         "{assign_json}"
     );
 }
+
+#[test]
+fn v5_p0_incremental_rlib_cache_hits_misses_and_prune() {
+    let dir = tempfile::tempdir().unwrap();
+    let proj = dir.path();
+    fs::write(
+        proj.join("math.lust"),
+        "(defn pub sq ((x i64)) i64 (* x x))\n",
+    )
+    .unwrap();
+    fs::write(
+        proj.join("alpha.lust"),
+        "(defn pub bump ((x i64)) i64 (+ x 1))\n",
+    )
+    .unwrap();
+    fs::write(
+        proj.join("main.lust"),
+        "(mod math)\n(mod alpha)\n(defn main () unit (println (+ (math/sq 3) (alpha/bump 4))))\n",
+    )
+    .unwrap();
+    let chk1 = json_stdout(&run_lust(
+        &["check", proj.join("main.lust").to_str().unwrap(), "--json"],
+        proj,
+    ));
+    assert_eq!(chk1["ok"], true, "{chk1}");
+    let status1 = json_stdout(&run_lust(&["cache", "status", "--json"], proj));
+    assert_eq!(status1["rlibCount"].as_u64(), Some(2), "{status1}");
+    assert_eq!(
+        status1["incrementalDb"]["rlibMisses"].as_u64(),
+        Some(2),
+        "{status1}"
+    );
+    assert_eq!(
+        status1["incrementalDb"]["rlibHits"].as_u64(),
+        Some(0),
+        "{status1}"
+    );
+
+    fs::write(
+        proj.join("alpha.lust"),
+        "(defn pub bump ((x i64)) i64 (+ x 2))\n",
+    )
+    .unwrap();
+    let chk2 = json_stdout(&run_lust(
+        &["check", proj.join("main.lust").to_str().unwrap(), "--json"],
+        proj,
+    ));
+    assert_eq!(chk2["ok"], true, "{chk2}");
+    let status2 = json_stdout(&run_lust(&["cache", "status", "--json"], proj));
+    assert_eq!(status2["rlibCount"].as_u64(), Some(3), "{status2}");
+    assert_eq!(
+        status2["incrementalDb"]["rlibHits"].as_u64(),
+        Some(1),
+        "{status2}"
+    );
+    assert_eq!(
+        status2["incrementalDb"]["rlibMisses"].as_u64(),
+        Some(1),
+        "{status2}"
+    );
+
+    let pruned = json_stdout(&run_lust(
+        &["cache", "prune", "--max-entries", "1", "--json"],
+        proj,
+    ));
+    assert_eq!(pruned["ok"], true, "{pruned}");
+    let status3 = json_stdout(&run_lust(&["cache", "status", "--json"], proj));
+    assert_eq!(status3["rlibCount"].as_u64(), Some(1), "{status3}");
+}

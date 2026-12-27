@@ -111,11 +111,15 @@ pub fn cache_command(
                 "entryCount": stats.entry_count,
                 "okCount": stats.ok_count,
                 "binCount": stats.bin_count,
+                "rlibCount": stats.rlib_count,
+                "rlibBytes": stats.rlib_bytes,
                 "totalBytes": stats.total_bytes,
                 "maxEntries": stats.max_entries,
                 "incrementalDb": {
                     "modules": db.modules.len(),
                     "definitions": db_defs,
+                    "rlibHits": db.rlib_hits,
+                    "rlibMisses": db.rlib_misses,
                 },
             })
         }
@@ -304,11 +308,12 @@ pub fn cache_command(
         let dir_str = obj["cacheDir"].as_str().unwrap_or("");
         match action {
             "status" => println!(
-                "cache: {} ({} entries: {} ok, {} bin, {} bytes, max {})",
+                "cache: {} ({} entries: {} ok, {} bin, {} rlib, {} bytes, max {})",
                 dir_str,
                 obj["entryCount"],
                 obj["okCount"],
                 obj["binCount"],
+                obj["rlibCount"],
                 obj["totalBytes"],
                 obj["maxEntries"]
             ),

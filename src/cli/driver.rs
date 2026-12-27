@@ -41,27 +41,71 @@ pub fn attach_backend_diagnostics(result: &mut CompileResult) {
     attach_backend_diagnostics_for_target(result, None);
 }
 
+fn update_incremental_db(result: &CompileResult, target: Option<&TargetSpec>, allow_rlibs: bool) {
+    let Some(checked) = &result.checked else {
+        return;
+    };
+    if result.files.is_empty() {
+        return;
+    }
+    let mut module_sources = std::collections::BTreeMap::new();
+    for module in &checked.program.modules {
+        if let Some(src) = result.files.get(&module.path) {
+            module_sources.insert(module.name.clone(), src.text.clone());
+        }
+    }
+    let cache_dir = lust::backend::resolve_cache_dir(None);
+    let prev_db = lust::db::IncrementalDb::load(&cache_dir);
+    let mut next_db = lust::db::IncrementalDb::snapshot(&checked.program, &module_sources);
+    let diff = prev_db.diff(&next_db);
+    next_db.preserve_rlibs(&prev_db, &diff);
+
+    if allow_rlibs && let Some(rust) = &result.rust {
+        let target_triple = target.and_then(|spec| spec.triple.as_deref());
+        for gm in &rust.modules {
+            // Only standalone leaf modules (no crate:: or super:: references)
+            // can compile into isolated cached .rlib artifacts without a shared
+            // prelude crate.
+            if gm.code.contains("crate::") || gm.code.contains("super::") {
+                continue;
+            }
+            let Some(rec) = next_db.modules.get_mut(&gm.name) else {
+                continue;
+            };
+            if diff.unchanged_modules.contains(&gm.name)
+                && rec
+                    .rlib_path
+                    .as_deref()
+                    .is_some_and(|p| Path::new(p).is_file())
+            {
+                next_db.rlib_hits += 1;
+                continue;
+            }
+            let crate_name = lust::ident::rust_value_ident(&gm.name);
+            if let Ok((artifact, hit)) =
+                lust::backend::compile_cached_rlib(&crate_name, &gm.code, target_triple, &cache_dir)
+            {
+                rec.rlib_path = Some(artifact.display().to_string());
+                if hit {
+                    next_db.rlib_hits += 1;
+                } else {
+                    next_db.rlib_misses += 1;
+                }
+            }
+        }
+    }
+
+    if prev_db != next_db {
+        let _ = next_db.save(&cache_dir);
+    }
+}
+
 pub fn attach_backend_diagnostics_for_target(
     result: &mut CompileResult,
     target_override: Option<&TargetSpec>,
 ) {
     if result.has_errors() {
         return;
-    }
-    if let Some(checked) = &result.checked
-        && !result.files.is_empty()
-    {
-        let mut module_sources = std::collections::BTreeMap::new();
-        for module in &checked.program.modules {
-            if let Some(src) = result.files.get(&module.path) {
-                module_sources.insert(module.name.clone(), src.text.clone());
-            }
-        }
-        let cache_dir = lust::backend::resolve_cache_dir(None);
-        let db = lust::db::IncrementalDb::snapshot(&checked.program, &module_sources);
-        if lust::db::IncrementalDb::load(&cache_dir) != db {
-            let _ = db.save(&cache_dir);
-        }
     }
     let Some(rust) = &result.rust else {
         return;
@@ -76,11 +120,17 @@ pub fn attach_backend_diagnostics_for_target(
             }
         },
     };
-    if result
+    let has_crates = result
         .manifest
         .as_ref()
-        .is_some_and(|manifest| !manifest.crates.is_empty())
-    {
+        .is_some_and(|manifest| !manifest.crates.is_empty());
+    let externs = extern_crates_of(result);
+    update_incremental_db(
+        result,
+        effective_target.as_ref(),
+        !has_crates && externs.is_empty() && !rust.modules.is_empty(),
+    );
+    if has_crates {
         // `[crates]` deps resolve through Cargo; `cargo check` gives the same
         // rustc diagnostics without producing a binary.
         if let Some(spec) = effective_target.as_ref()
@@ -114,7 +164,6 @@ pub fn attach_backend_diagnostics_for_target(
         }
         return;
     }
-    let externs = extern_crates_of(result);
     match tempfile::tempdir() {
         Ok(tempdir) => {
             let generated = tempdir.path().join(rust.safe_root_file_name("program.rs"));
@@ -381,6 +430,13 @@ pub fn build_internal_for_target(
         Err(error) => result
             .diagnostics
             .push(io_diagnostic(file, "invoke rustc", &error)),
+    }
+    if !result.has_errors() {
+        update_incremental_db(
+            &result,
+            effective_target.as_ref(),
+            !has_crates && externs.is_empty() && !rust.modules.is_empty(),
+        );
     }
     if !result.has_errors() && !locked {
         publish_package_lock(&mut result, None);

@@ -28,6 +28,10 @@ pub struct ModuleRecord {
 pub struct IncrementalDb {
     pub schema_version: u32,
     pub compiler_version: String,
+    #[serde(default)]
+    pub rlib_hits: usize,
+    #[serde(default)]
+    pub rlib_misses: usize,
     pub modules: BTreeMap<String, ModuleRecord>,
 }
 
@@ -36,6 +40,8 @@ impl Default for IncrementalDb {
         Self {
             schema_version: DB_SCHEMA_VERSION,
             compiler_version: env!("CARGO_PKG_VERSION").to_owned(),
+            rlib_hits: 0,
+            rlib_misses: 0,
             modules: BTreeMap::new(),
         }
     }
@@ -122,7 +128,23 @@ impl IncrementalDb {
         Self {
             schema_version: DB_SCHEMA_VERSION,
             compiler_version: env!("CARGO_PKG_VERSION").to_owned(),
+            rlib_hits: 0,
+            rlib_misses: 0,
             modules,
+        }
+    }
+
+    /// Carry forward verified `.rlib` artifact paths from `prev` for modules
+    /// whose content hash did not change and whose artifact still exists.
+    pub fn preserve_rlibs(&mut self, prev: &Self, diff: &IncrementalDiff) {
+        for name in &diff.unchanged_modules {
+            if let (Some(prev_rec), Some(next_rec)) =
+                (prev.modules.get(name), self.modules.get_mut(name))
+                && let Some(rlib) = &prev_rec.rlib_path
+                && Path::new(rlib).is_file()
+            {
+                next_rec.rlib_path = Some(rlib.clone());
+            }
         }
     }
 

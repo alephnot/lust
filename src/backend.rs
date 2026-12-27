@@ -61,6 +61,8 @@ pub struct CacheStats {
     pub entry_count: usize,
     pub ok_count: usize,
     pub bin_count: usize,
+    pub rlib_count: usize,
+    pub rlib_bytes: u64,
     pub total_bytes: u64,
     pub max_entries: usize,
 }
@@ -82,42 +84,93 @@ fn is_cache_artifact_name(name: &str) -> bool {
     !name.starts_with(".tmp.") && (name.ends_with(".ok") || name.ends_with(".bin"))
 }
 
+fn is_rlib_artifact_name(name: &str) -> bool {
+    !name.starts_with(".tmp.") && name.ends_with(".rlib")
+}
+
 pub fn cache_stats(cache_dir: &Path) -> CacheStats {
     let mut stats = CacheStats {
         cache_dir: cache_dir.to_path_buf(),
         entry_count: 0,
         ok_count: 0,
         bin_count: 0,
+        rlib_count: 0,
+        rlib_bytes: 0,
         total_bytes: 0,
         max_entries: MAX_CACHE_ENTRIES,
     };
-    let Ok(read_dir) = std::fs::read_dir(cache_dir) else {
-        return stats;
-    };
-    for entry in read_dir.flatten() {
-        let path = entry.path();
-        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-        if !is_cache_artifact_name(name) {
-            continue;
+    if let Ok(read_dir) = std::fs::read_dir(cache_dir) {
+        for entry in read_dir.flatten() {
+            let path = entry.path();
+            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if !is_cache_artifact_name(name) {
+                continue;
+            }
+            stats.entry_count += 1;
+            if name.ends_with(".ok") {
+                stats.ok_count += 1;
+            } else if name.ends_with(".bin") {
+                stats.bin_count += 1;
+            }
+            if let Ok(meta) = entry.metadata() {
+                stats.total_bytes += meta.len();
+            }
         }
-        stats.entry_count += 1;
-        if name.ends_with(".ok") {
-            stats.ok_count += 1;
-        } else if name.ends_with(".bin") {
-            stats.bin_count += 1;
-        }
-        if let Ok(meta) = entry.metadata() {
-            stats.total_bytes += meta.len();
+    }
+    if let Ok(read_dir) = std::fs::read_dir(cache_dir.join("rlibs")) {
+        for entry in read_dir.flatten() {
+            let path = entry.path();
+            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if !is_rlib_artifact_name(name) {
+                continue;
+            }
+            stats.rlib_count += 1;
+            if let Ok(meta) = entry.metadata() {
+                let bytes = meta.len();
+                stats.rlib_bytes += bytes;
+                stats.total_bytes += bytes;
+            }
         }
     }
     stats
 }
 
+fn prune_dir_matching(dir: &Path, max_entries: usize, keep: fn(&str) -> bool) -> usize {
+    let Ok(read_dir) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut entries: Vec<(std::time::SystemTime, std::path::PathBuf)> = Vec::new();
+    for entry in read_dir.flatten() {
+        let path = entry.path();
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if !keep(name) {
+            continue;
+        }
+        let modified = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .unwrap_or(std::time::UNIX_EPOCH);
+        entries.push((modified, path));
+    }
+    if entries.len() <= max_entries {
+        return 0;
+    }
+    entries.sort_by_key(|(modified, _)| *modified);
+    let remove_count = entries.len() - max_entries;
+    let mut removed = 0usize;
+    for (_, path) in entries.into_iter().take(remove_count) {
+        if std::fs::remove_file(path).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
 pub fn prune_cache_dir(cache_dir: &Path, max_entries: usize) -> (usize, CacheStats) {
-    let before = cache_stats(cache_dir).entry_count;
-    prune_cache(cache_dir, max_entries);
-    let after = cache_stats(cache_dir);
-    (before.saturating_sub(after.entry_count), after)
+    let removed_entries = prune_dir_matching(cache_dir, max_entries, is_cache_artifact_name);
+    let removed_rlibs =
+        prune_dir_matching(&cache_dir.join("rlibs"), max_entries, is_rlib_artifact_name);
+    (removed_entries + removed_rlibs, cache_stats(cache_dir))
 }
 
 pub fn clear_cache_dir(cache_dir: &Path) -> std::io::Result<(usize, CacheStats)> {
@@ -131,6 +184,21 @@ pub fn clear_cache_dir(cache_dir: &Path) -> std::io::Result<(usize, CacheStats)>
             }
             let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
             if is_cache_artifact_name(name) || name.starts_with(".tmp.") {
+                std::fs::remove_file(&path)?;
+                removed += 1;
+            }
+        }
+    }
+    let rlib_dir = cache_dir.join("rlibs");
+    if rlib_dir.exists() {
+        for entry in std::fs::read_dir(rlib_dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if is_rlib_artifact_name(name) || name.starts_with(".tmp.") {
                 std::fs::remove_file(&path)?;
                 removed += 1;
             }
@@ -276,30 +344,7 @@ pub fn import_cache_bundle(
 }
 
 fn prune_cache(cache_dir: &Path, max_entries: usize) {
-    let Ok(read_dir) = std::fs::read_dir(cache_dir) else {
-        return;
-    };
-    let mut entries: Vec<(std::time::SystemTime, std::path::PathBuf)> = Vec::new();
-    for entry in read_dir.flatten() {
-        let path = entry.path();
-        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-        if !is_cache_artifact_name(name) {
-            continue;
-        }
-        let modified = entry
-            .metadata()
-            .and_then(|m| m.modified())
-            .unwrap_or(std::time::UNIX_EPOCH);
-        entries.push((modified, path));
-    }
-    if entries.len() <= max_entries {
-        return;
-    }
-    entries.sort_by_key(|(modified, _)| *modified);
-    let remove_count = entries.len() - max_entries;
-    for (_, path) in entries.into_iter().take(remove_count) {
-        let _ = std::fs::remove_file(path);
-    }
+    let _ = prune_dir_matching(cache_dir, max_entries, is_cache_artifact_name);
 }
 
 fn resolve_crate_name(output_binary: Option<&Path>, library: bool) -> String {
