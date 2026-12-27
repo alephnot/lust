@@ -145,6 +145,7 @@ pub const DIAGNOSTIC_CODES: &[(&str, &str)] = &[
         "function exceeds its declared (effects ...) boundary or names an unknown effect",
     ),
     ("LST3501", "warning: discarding non-unit value"),
+    ("LST3502", "warning: redundant clone of Copy scalar value"),
     ("LST4001", "malformed defmacro definition"),
     ("LST4002", "duplicate macro definition"),
     ("LST4003", "macro arity mismatch"),

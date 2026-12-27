@@ -805,6 +805,12 @@ fn convert_diagnostic(
         diagnostic = diagnostic.help(
             "if a closure captures this value and outlives its creation scope, write it as (fn move ...) so captures move instead of borrowing",
         );
+    } else if diagnostic.help.is_none()
+        && rustc.code.as_ref().is_some_and(|code| code.code == "E0507")
+    {
+        diagnostic = diagnostic.help(
+            "cannot move out of a borrowed place; borrow with (ref value) or clone explicitly with (clone value) if the cost is acceptable",
+        );
     }
     diagnostic
 }

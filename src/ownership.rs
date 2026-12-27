@@ -1,0 +1,503 @@
+use crate::diagnostic::{Diagnostic, FixSafety, TextEdit, fix};
+use crate::source::Span;
+use crate::typed::{CheckedFunction, CheckedProgram, TypedExpr, TypedExprKind};
+use crate::types::Type;
+use serde_json::{Value, json};
+use std::collections::HashSet;
+
+#[derive(Clone, Debug)]
+pub struct OwnershipHint {
+    pub function_id: String,
+    pub kind: &'static str,
+    pub target: String,
+    pub message: String,
+    pub suggestion: String,
+    pub span: Span,
+    pub file: String,
+}
+
+fn is_copy_scalar(ty: &Type) -> bool {
+    matches!(
+        ty.strip_lifetimes(),
+        Type::Unit
+            | Type::Bool
+            | Type::Char
+            | Type::I8
+            | Type::I16
+            | Type::I32
+            | Type::I64
+            | Type::I128
+            | Type::Isize
+            | Type::U8
+            | Type::U16
+            | Type::U32
+            | Type::U64
+            | Type::U128
+            | Type::Usize
+            | Type::F32
+            | Type::F64
+            | Type::Complex
+    )
+}
+
+fn is_owned_non_copy_hint_candidate(ty: &Type) -> bool {
+    matches!(
+        ty.strip_lifetimes(),
+        Type::String | Type::Vec(_) | Type::HashMap(_, _) | Type::HashSet(_) | Type::Struct(_)
+    )
+}
+
+fn fn_id(root: &str, func: &CheckedFunction) -> String {
+    if func.is_test {
+        let base = if func.module == root {
+            func.name.clone()
+        } else {
+            format!("{}/{}", func.module, func.name)
+        };
+        format!("test/{}", base)
+    } else if func.module == root {
+        format!("function/{}", func.name)
+    } else {
+        format!("function/{}/{}", func.module, func.name)
+    }
+}
+
+/// Analyze whether `param` is only ever borrowed or inspected inside `expr`
+/// (never moved into a consuming slot, assigned, mutated, or returned).
+fn scan_param_uses(
+    expr: &TypedExpr,
+    param: &str,
+    under_borrow: bool,
+    moved_or_mutated: &mut bool,
+    borrowed_or_read: &mut bool,
+) {
+    if *moved_or_mutated {
+        return;
+    }
+    match &expr.kind {
+        TypedExprKind::Variable(name) if name == param => {
+            if under_borrow {
+                *borrowed_or_read = true;
+            } else {
+                *moved_or_mutated = true;
+            }
+        }
+        TypedExprKind::Ref {
+            mutable: true,
+            base,
+        } => {
+            if let TypedExprKind::Variable(name) = &base.kind
+                && name == param
+            {
+                *moved_or_mutated = true;
+            } else {
+                scan_param_uses(base, param, false, moved_or_mutated, borrowed_or_read);
+            }
+        }
+        TypedExprKind::Ref {
+            mutable: false,
+            base,
+        } => {
+            scan_param_uses(base, param, true, moved_or_mutated, borrowed_or_read);
+        }
+        TypedExprKind::Len(inner)
+        | TypedExprKind::Field { base: inner, .. }
+        | TypedExprKind::Deref(inner)
+        | TypedExprKind::Clone(inner)
+        | TypedExprKind::ToString(inner)
+        | TypedExprKind::StrBorrowCoerce { expr: inner }
+        | TypedExprKind::Assert(inner) => {
+            scan_param_uses(inner, param, true, moved_or_mutated, borrowed_or_read);
+        }
+        TypedExprKind::Print { expr: inner, .. } => {
+            scan_param_uses(inner, param, true, moved_or_mutated, borrowed_or_read);
+        }
+        TypedExprKind::Format { args, .. } => {
+            for arg in args {
+                scan_param_uses(arg, param, true, moved_or_mutated, borrowed_or_read);
+            }
+        }
+        TypedExprKind::Binary { left, right, .. } | TypedExprKind::Cmp { left, right } => {
+            scan_param_uses(left, param, true, moved_or_mutated, borrowed_or_read);
+            scan_param_uses(right, param, true, moved_or_mutated, borrowed_or_read);
+        }
+        TypedExprKind::Index { vector, index } => {
+            scan_param_uses(vector, param, true, moved_or_mutated, borrowed_or_read);
+            scan_param_uses(index, param, true, moved_or_mutated, borrowed_or_read);
+        }
+        TypedExprKind::MapContains { map, key } => {
+            scan_param_uses(map, param, true, moved_or_mutated, borrowed_or_read);
+            scan_param_uses(key, param, true, moved_or_mutated, borrowed_or_read);
+        }
+        TypedExprKind::MapGet { map, key, .. } => {
+            scan_param_uses(map, param, true, moved_or_mutated, borrowed_or_read);
+            scan_param_uses(key, param, true, moved_or_mutated, borrowed_or_read);
+        }
+        TypedExprKind::Builtin { args, .. } => {
+            for arg in args {
+                scan_param_uses(arg, param, true, moved_or_mutated, borrowed_or_read);
+            }
+        }
+        TypedExprKind::CollOp { op, args, .. } => {
+            for (idx, arg) in args.iter().enumerate() {
+                let borrow = !(idx == 0 && op.mutates_first_arg());
+                scan_param_uses(arg, param, borrow, moved_or_mutated, borrowed_or_read);
+            }
+        }
+        TypedExprKind::Do(items) => {
+            for item in items {
+                scan_param_uses(item, param, false, moved_or_mutated, borrowed_or_read);
+            }
+        }
+        TypedExprKind::Let { bindings, body } => {
+            for binding in bindings {
+                scan_param_uses(
+                    &binding.value,
+                    param,
+                    false,
+                    moved_or_mutated,
+                    borrowed_or_read,
+                );
+            }
+            if !bindings.iter().any(|b| b.name == param) {
+                scan_param_uses(body, param, false, moved_or_mutated, borrowed_or_read);
+            }
+        }
+        TypedExprKind::If {
+            condition,
+            then_branch,
+            else_branch,
+        } => {
+            scan_param_uses(condition, param, false, moved_or_mutated, borrowed_or_read);
+            scan_param_uses(
+                then_branch,
+                param,
+                false,
+                moved_or_mutated,
+                borrowed_or_read,
+            );
+            scan_param_uses(
+                else_branch,
+                param,
+                false,
+                moved_or_mutated,
+                borrowed_or_read,
+            );
+        }
+        TypedExprKind::While { condition, body } => {
+            scan_param_uses(condition, param, false, moved_or_mutated, borrowed_or_read);
+            scan_param_uses(body, param, false, moved_or_mutated, borrowed_or_read);
+        }
+        TypedExprKind::For { iterable, body, .. } => {
+            scan_param_uses(iterable, param, false, moved_or_mutated, borrowed_or_read);
+            scan_param_uses(body, param, false, moved_or_mutated, borrowed_or_read);
+        }
+        TypedExprKind::Match { scrutinee, arms } => {
+            scan_param_uses(scrutinee, param, true, moved_or_mutated, borrowed_or_read);
+            for arm in arms {
+                if let Some(guard) = &arm.guard {
+                    scan_param_uses(guard, param, false, moved_or_mutated, borrowed_or_read);
+                }
+                scan_param_uses(&arm.body, param, false, moved_or_mutated, borrowed_or_read);
+            }
+        }
+        TypedExprKind::Call { args, .. }
+        | TypedExprKind::LetrecCall { args, .. }
+        | TypedExprKind::TupleLiteral(args)
+        | TypedExprKind::Vector { elements: args, .. }
+        | TypedExprKind::ArrayLiteral { elements: args, .. }
+        | TypedExprKind::MakeEnum { args, .. } => {
+            for arg in args {
+                scan_param_uses(arg, param, false, moved_or_mutated, borrowed_or_read);
+            }
+        }
+        TypedExprKind::Closure { params, body, .. } => {
+            if !params.iter().any(|p| p.name == param) {
+                scan_param_uses(body, param, false, moved_or_mutated, borrowed_or_read);
+            }
+        }
+        TypedExprKind::Assign { target, value } => {
+            scan_param_uses(target, param, false, moved_or_mutated, borrowed_or_read);
+            scan_param_uses(value, param, false, moved_or_mutated, borrowed_or_read);
+        }
+        TypedExprKind::Push { vector, value }
+        | TypedExprKind::RcMutSet {
+            cell: vector,
+            value,
+        }
+        | TypedExprKind::ArcMutSet {
+            cell: vector,
+            value,
+        } => {
+            scan_param_uses(vector, param, false, moved_or_mutated, borrowed_or_read);
+            scan_param_uses(value, param, false, moved_or_mutated, borrowed_or_read);
+        }
+        TypedExprKind::Return(Some(inner))
+        | TypedExprKind::Yield(inner)
+        | TypedExprKind::BoxClosure(inner)
+        | TypedExprKind::StringCoerce { expr: inner }
+        | TypedExprKind::IndexCoerce { expr: inner }
+        | TypedExprKind::Cast { base: inner, .. }
+        | TypedExprKind::Not(inner)
+        | TypedExprKind::UnaryMinus(inner)
+        | TypedExprKind::TupleGet { tuple: inner, .. } => {
+            scan_param_uses(inner, param, false, moved_or_mutated, borrowed_or_read);
+        }
+        TypedExprKind::Try {
+            operand, map_err, ..
+        } => {
+            scan_param_uses(operand, param, false, moved_or_mutated, borrowed_or_read);
+            if let Some(m) = map_err {
+                scan_param_uses(m, param, false, moved_or_mutated, borrowed_or_read);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_redundant_clones(
+    expr: &TypedExpr,
+    file: &str,
+    fn_key: &str,
+    hints: &mut Vec<OwnershipHint>,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    match &expr.kind {
+        TypedExprKind::Clone(inner) if is_copy_scalar(&inner.ty) => {
+            hints.push(OwnershipHint {
+                function_id: fn_key.to_owned(),
+                kind: "redundant-clone",
+                target: inner.ty.to_string(),
+                message: format!("redundant clone of Copy value of type {}", inner.ty),
+                suggestion: "remove the (clone ...) wrapper".to_owned(),
+                span: expr.span,
+                file: file.to_owned(),
+            });
+            let mut diag = Diagnostic::warning(
+                "LST3502",
+                format!("redundant clone of Copy type {}", inner.ty),
+                Some(expr.span),
+            )
+            .help("Copy scalars duplicate by value without calling clone");
+            if inner.span.start > expr.span.start && inner.span.end < expr.span.end {
+                diag = diag.fix(fix(
+                    "remove-redundant-clone",
+                    "Remove the redundant (clone ...) wrapper around this Copy value",
+                    FixSafety::BehaviorPreserving,
+                    vec![
+                        TextEdit {
+                            start: expr.span.start,
+                            end: inner.span.start,
+                            replacement: String::new(),
+                        },
+                        TextEdit {
+                            start: inner.span.end,
+                            end: expr.span.end,
+                            replacement: String::new(),
+                        },
+                    ],
+                ));
+            }
+            diagnostics.push(diag);
+            collect_redundant_clones(inner, file, fn_key, hints, diagnostics);
+        }
+        TypedExprKind::Clone(inner)
+        | TypedExprKind::Yield(inner)
+        | TypedExprKind::GenNext(inner)
+        | TypedExprKind::Await(inner)
+        | TypedExprKind::SpawnLocal(inner)
+        | TypedExprKind::BlockOn(inner)
+        | TypedExprKind::Assert(inner)
+        | TypedExprKind::Panic(inner)
+        | TypedExprKind::UnaryMinus(inner)
+        | TypedExprKind::Not(inner)
+        | TypedExprKind::Deref(inner)
+        | TypedExprKind::Len(inner)
+        | TypedExprKind::Ref { base: inner, .. }
+        | TypedExprKind::Cast { base: inner, .. }
+        | TypedExprKind::Field { base: inner, .. }
+        | TypedExprKind::TupleGet { tuple: inner, .. }
+        | TypedExprKind::IndexCoerce { expr: inner }
+        | TypedExprKind::StringCoerce { expr: inner }
+        | TypedExprKind::StrBorrowCoerce { expr: inner }
+        | TypedExprKind::ToString(inner)
+        | TypedExprKind::BoxClosure(inner)
+        | TypedExprKind::Closure { body: inner, .. }
+        | TypedExprKind::Print { expr: inner, .. }
+        | TypedExprKind::Return(Some(inner))
+        | TypedExprKind::Pop { vector: inner }
+        | TypedExprKind::Sort { vector: inner } => {
+            collect_redundant_clones(inner, file, fn_key, hints, diagnostics);
+        }
+        TypedExprKind::Try {
+            operand, map_err, ..
+        } => {
+            collect_redundant_clones(operand, file, fn_key, hints, diagnostics);
+            if let Some(m) = map_err {
+                collect_redundant_clones(m, file, fn_key, hints, diagnostics);
+            }
+        }
+        TypedExprKind::Binary { left, right, .. }
+        | TypedExprKind::Cmp { left, right }
+        | TypedExprKind::Index {
+            vector: left,
+            index: right,
+        }
+        | TypedExprKind::IndexMut {
+            vector: left,
+            index: right,
+        }
+        | TypedExprKind::Push {
+            vector: left,
+            value: right,
+        }
+        | TypedExprKind::Assign {
+            target: left,
+            value: right,
+        }
+        | TypedExprKind::While {
+            condition: left,
+            body: right,
+        } => {
+            collect_redundant_clones(left, file, fn_key, hints, diagnostics);
+            collect_redundant_clones(right, file, fn_key, hints, diagnostics);
+        }
+        TypedExprKind::If {
+            condition,
+            then_branch,
+            else_branch,
+        } => {
+            collect_redundant_clones(condition, file, fn_key, hints, diagnostics);
+            collect_redundant_clones(then_branch, file, fn_key, hints, diagnostics);
+            collect_redundant_clones(else_branch, file, fn_key, hints, diagnostics);
+        }
+        TypedExprKind::Do(items)
+        | TypedExprKind::TupleLiteral(items)
+        | TypedExprKind::Vector {
+            elements: items, ..
+        }
+        | TypedExprKind::ArrayLiteral {
+            elements: items, ..
+        }
+        | TypedExprKind::Format { args: items, .. }
+        | TypedExprKind::Math { args: items, .. }
+        | TypedExprKind::CollOp { args: items, .. }
+        | TypedExprKind::Call { args: items, .. }
+        | TypedExprKind::LetrecCall { args: items, .. }
+        | TypedExprKind::MakeEnum { args: items, .. } => {
+            for item in items {
+                collect_redundant_clones(item, file, fn_key, hints, diagnostics);
+            }
+        }
+        TypedExprKind::Let { bindings, body } => {
+            for b in bindings {
+                collect_redundant_clones(&b.value, file, fn_key, hints, diagnostics);
+            }
+            collect_redundant_clones(body, file, fn_key, hints, diagnostics);
+        }
+        TypedExprKind::Letrec { bindings, body, .. } => {
+            for b in bindings {
+                collect_redundant_clones(&b.body, file, fn_key, hints, diagnostics);
+            }
+            collect_redundant_clones(body, file, fn_key, hints, diagnostics);
+        }
+        TypedExprKind::For { iterable, body, .. } => {
+            collect_redundant_clones(iterable, file, fn_key, hints, diagnostics);
+            collect_redundant_clones(body, file, fn_key, hints, diagnostics);
+        }
+        TypedExprKind::Match { scrutinee, arms } => {
+            collect_redundant_clones(scrutinee, file, fn_key, hints, diagnostics);
+            for arm in arms {
+                if let Some(g) = &arm.guard {
+                    collect_redundant_clones(g, file, fn_key, hints, diagnostics);
+                }
+                collect_redundant_clones(&arm.body, file, fn_key, hints, diagnostics);
+            }
+        }
+        TypedExprKind::Make { fields, base, .. } => {
+            if let Some(b) = base {
+                collect_redundant_clones(b, file, fn_key, hints, diagnostics);
+            }
+            for (_, v) in fields {
+                collect_redundant_clones(v, file, fn_key, hints, diagnostics);
+            }
+        }
+        _ => {}
+    }
+}
+
+pub fn analyze_ownership(program: &CheckedProgram) -> (Vec<OwnershipHint>, Vec<Diagnostic>) {
+    let root = &program.root_module;
+    let module_paths: HashSet<(&str, &str)> = program
+        .modules
+        .iter()
+        .map(|m| (m.name.as_str(), m.path.as_str()))
+        .collect();
+    let mut hints = Vec::new();
+    let mut diagnostics = Vec::new();
+    for func in &program.functions {
+        if func.extern_spec.is_some()
+            || func.export_kind.is_some()
+            || func.overload_wrapper
+            || func.gen_elem_type.is_some()
+            || func.async_fn
+        {
+            continue;
+        }
+        let file = module_paths
+            .iter()
+            .find(|(m, _)| *m == func.module)
+            .map(|(_, p)| *p)
+            .unwrap_or("");
+        let fid = fn_id(root, func);
+        collect_redundant_clones(&func.body, file, &fid, &mut hints, &mut diagnostics);
+        if !func.public {
+            for param in &func.params {
+                if !is_owned_non_copy_hint_candidate(&param.ty) {
+                    continue;
+                }
+                let mut moved_or_mutated = false;
+                let mut borrowed_or_read = false;
+                scan_param_uses(
+                    &func.body,
+                    &param.name,
+                    false,
+                    &mut moved_or_mutated,
+                    &mut borrowed_or_read,
+                );
+                if borrowed_or_read && !moved_or_mutated {
+                    hints.push(OwnershipHint {
+                        function_id: fid.clone(),
+                        kind: "borrow-param",
+                        target: param.name.clone(),
+                        message: format!(
+                            "parameter '{}' of type {} is only borrowed or inspected",
+                            param.name, param.ty
+                        ),
+                        suggestion: format!("({} (ref {}))", param.name, param.ty),
+                        span: param.span,
+                        file: file.to_owned(),
+                    });
+                }
+            }
+        }
+    }
+    (hints, diagnostics)
+}
+
+pub fn hints_json(hints: &[OwnershipHint]) -> Value {
+    json!(
+        hints
+            .iter()
+            .map(|h| {
+                json!({
+                    "function": h.function_id,
+                    "kind": h.kind,
+                    "target": h.target,
+                    "message": h.message,
+                    "suggestion": h.suggestion,
+                })
+            })
+            .collect::<Vec<_>>()
+    )
+}

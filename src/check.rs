@@ -1470,6 +1470,8 @@ impl Checker {
         };
         self.diagnostics
             .extend(crate::effects::check_declared_effects(&program));
+        let (_, ownership_diags) = crate::ownership::analyze_ownership(&program);
+        self.diagnostics.extend(ownership_diags);
         CheckOutput {
             program,
             diagnostics: self.diagnostics,

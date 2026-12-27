@@ -16,6 +16,7 @@ pub mod ident;
 pub mod inspect;
 pub mod lexer;
 pub mod manifest;
+pub mod ownership;
 pub mod packages;
 pub mod parser;
 pub mod patch;

@@ -155,7 +155,7 @@ Triaged from the post-v3.0 language audit. Every item preserves Lust's core cont
 - [ ] Modularize monolithic compiler files into focused submodules (`src/check.rs` 20.4k LOC, `src/codegen.rs` 8.4k LOC, `src/expand.rs` 3.0k LOC, `tests/end_to_end.rs` 14.9k LOC) with zero behavior change
 - [ ] Separate/incremental compilation database with content-addressed definitions and per-module artifact reuse
 - [x] Effect and capability annotations (`pure` / `io` / `fs` / `net` / `thread` / `gpu`) inferred transitively in `src/effects.rs`, surfaced on `inspect --json`, and enforced at `(effects ...)` call boundaries (`LST3044`)
-- [ ] Ownership inference hints and automated borrow/lifetime tightening suggestions above the `rustc` safety floor (paired with expanded `lust fix` repairs)
+- [x] Ownership inference hints and automated borrow/lifetime tightening suggestions above the `rustc` safety floor (`src/ownership.rs` borrow-param & redundant-clone hints on `inspect --json`, `LST3502` automated `remove-redundant-clone` `lust fix` repair, and `E0507` Lust-vocabulary guidance)
 - [ ] Structured concurrency and cancellation scopes (`task-scope`, cooperative cancellation tokens, timeout, and `select` over `defasync` futures)
 - [ ] Central published package registry index with discovery metadata and separate-compilation binary package caching (building on v3's local-directory/git/path resolution and `lust.lock`)
 - [x] Expand `lust mcp` parity (`test`, `new`, `cache`, `map-trace` delegating to the exact CLI `--json` contract via `run_self_json`), plus persistent content-hashed `inspect` IDs (`persistentId` + `contentHash` alongside stable `id`)

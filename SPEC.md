@@ -1119,6 +1119,8 @@ Trait objects and generic traits/impls: `(dyn Trait)` (behind `(ref (dyn Trait))
 
 Effect and capability tracking (`src/effects.rs`): the compiler infers transitive effects (`pure`, `io`, `fs`, `net`, `thread`, `gpu`) for every function via fixed-point call-graph propagation and surfaces them additively as `"effects": [...]` on `inspect --json` definitions. Functions may declare an optional `(effects pure | io fs net thread gpu ...)` clause immediately before the body; exceeding the declared boundary or naming an unknown effect reports `LST3044`.
 
+Ownership hints (`src/ownership.rs`): `inspect --json` exposes additive `ownershipHints` recommending `(ref T)` for non-public owned parameters that are only borrowed or inspected, and flagging redundant `(clone expr)` on concrete `Copy` scalars. Redundant scalar clones also emit warning `LST3502` with a `behavior-preserving` `remove-redundant-clone` fix executable via `lust fix`.
+
 ### Browser build and serve pipeline
 
 `lust build --web [-o DIR]` implies `wasm32-unknown-unknown`, validates the wasm magic/version, and emits a self-contained bundle:

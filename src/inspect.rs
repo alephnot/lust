@@ -36,6 +36,7 @@ pub struct Inspection {
     pub definitions: Vec<DefinitionInfo>,
     pub references: Vec<ReferenceInfo>,
     pub effects: HashMap<String, Vec<&'static str>>,
+    pub ownership_hints: Vec<crate::ownership::OwnershipHint>,
 }
 
 fn qualified(root: &str, module: &str, name: &str) -> String {
@@ -54,10 +55,12 @@ fn is_prelude_type(name: &str) -> bool {
 }
 
 pub fn inspect_program(program: &CheckedProgram) -> Inspection {
+    let (ownership_hints, _) = crate::ownership::analyze_ownership(program);
     let mut inspection = Inspection {
         definitions: Vec::new(),
         references: Vec::new(),
         effects: HashMap::new(),
+        ownership_hints,
     };
     let root = &program.root_module;
     let fn_effects = crate::effects::infer_program_effects(program);
@@ -1528,6 +1531,7 @@ pub fn inspection_json_in(
                 "span": span_json(source_of(&reference.file), reference.span),
             })
         }).collect::<Vec<_>>(),
+        "ownershipHints": crate::ownership::hints_json(&inspection.ownership_hints),
     })
 }
 

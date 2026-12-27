@@ -16334,3 +16334,53 @@ fn v4_p2_effects_inference_and_enforcement() {
         "{bad_j}"
     );
 }
+
+#[test]
+fn v4_p2_ownership_hints_and_clone_fix() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+
+    let source = dir.join("p2_own.lust");
+    write(
+        &source,
+        r#"(defn count-chars ((s string)) usize
+  (len (ref s)))
+
+(defn redundant ((x i64)) i64
+  (clone x))
+
+(defn main () unit
+  (assert (= (count-chars (string "abc")) 3))
+  (assert (= (redundant 42) 42)))
+"#,
+    );
+    let insp = json_stdout(&run_lust(
+        &["inspect", source.to_str().unwrap(), "--json"],
+        dir,
+    ));
+    let hints = insp["ownershipHints"].as_array().unwrap();
+    assert!(
+        hints
+            .iter()
+            .any(|h| h["kind"] == "borrow-param" && h["target"] == "s"),
+        "{hints:?}"
+    );
+    assert!(
+        hints.iter().any(|h| h["kind"] == "redundant-clone"),
+        "{hints:?}"
+    );
+
+    let fixed = json_stdout(&run_lust(
+        &["fix", source.to_str().unwrap(), "--dry-run", "--json"],
+        dir,
+    ));
+    assert!(
+        fixed["ok"] == true && fixed["verificationOk"] == true,
+        "{fixed}"
+    );
+    let fixed_src = fixed["repairedSource"].as_str().unwrap();
+    assert!(
+        !fixed_src.contains("(clone x)"),
+        "expected redundant clone removed: {fixed_src}"
+    );
+}
