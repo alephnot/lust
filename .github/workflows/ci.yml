@@ -25,6 +25,23 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: ./verify
 
+  cross-platform:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.os }}
+      - run: cargo test --lib
+      - run: cargo test --test fuzz_and_mutation
+      - run: cargo test --test end_to_end frozen_protocol_contract_and_diagnostic_registry_hold
+      - run: cargo test --manifest-path host/lust-wgpu/Cargo.toml
+
   benchmark:
     needs: verify
     runs-on: ubuntu-latest
