@@ -1271,10 +1271,21 @@ fn inspect_expr(
         TypedExprKind::StringCoerce { expr } | TypedExprKind::StrBorrowCoerce { expr } => {
             inspect_expr(expr, owner, file, scopes, inspection);
         }
-        TypedExprKind::Make { fields, .. } => {
+        TypedExprKind::Make { fields, base, .. } => {
             for (_, value) in fields {
                 inspect_expr(value, owner, file, scopes, inspection);
             }
+            if let Some(base) = base {
+                inspect_expr(base, owner, file, scopes, inspection);
+            }
+        }
+        TypedExprKind::TupleLiteral(elements) => {
+            for elem in elements {
+                inspect_expr(elem, owner, file, scopes, inspection);
+            }
+        }
+        TypedExprKind::TupleGet { tuple, .. } => {
+            inspect_expr(tuple, owner, file, scopes, inspection);
         }
         TypedExprKind::MakeEnum { args, .. } => {
             for argument in args {

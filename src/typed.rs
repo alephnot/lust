@@ -1145,6 +1145,12 @@ pub enum TypedExprKind {
         struct_name: String,
         type_args: Vec<Type>,
         fields: Vec<(String, TypedExpr)>,
+        base: Option<Box<TypedExpr>>,
+    },
+    TupleLiteral(Vec<TypedExpr>),
+    TupleGet {
+        tuple: Box<TypedExpr>,
+        index: usize,
     },
     MakeEnum {
         enum_name: String,

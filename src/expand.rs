@@ -2781,6 +2781,8 @@ fn is_reserved_form(name: &str) -> bool {
             | "size-of"
             | "align-of"
             | "to-le-bytes"
+            | "tuple"
+            | "tuple-get"
             | "sin"
             | "cos"
             | "tan"

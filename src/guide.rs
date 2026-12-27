@@ -97,6 +97,7 @@ pub fn guide_json() -> Value {
                 "(ref T)": "shared reference &T",
                 "(mutref T)": "mutable reference &mut T",
                 "(array T N)": "fixed-size contiguous [T; N] for GPU/C layouts",
+                "(tuple A B ...)": "first-class heterogeneous tuple (A, B, ...) with arity >= 2; construct with (tuple a b ...), project with (tuple-get t 0), destructure with (tuple a b ...)",
                 "(iter T)": "zero-allocation Iterator<Item = T> returned by defgen",
                 "(future T)": "Rust future produced by defasync or async externs",
                 "(plist T)": "persistent immutable list with Rc structural sharing",

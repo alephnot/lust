@@ -323,6 +323,12 @@ fn canonicalize_type(ty: &Type, root: &str, module: &str) -> Type {
         Type::Array(inner, len) => {
             Type::Array(Box::new(canonicalize_type(inner, root, module)), *len)
         }
+        Type::Tuple(elems) => Type::Tuple(
+            elems
+                .iter()
+                .map(|e| canonicalize_type(e, root, module))
+                .collect(),
+        ),
         Type::Iter(inner) => Type::Iter(Box::new(canonicalize_type(inner, root, module))),
         Type::Future(inner) => Type::Future(Box::new(canonicalize_type(inner, root, module))),
         Type::PMap(k, v) => Type::PMap(
@@ -2287,6 +2293,12 @@ impl Checker {
             Type::Array(inner, len) => {
                 Type::Array(Box::new(self.apply_reexports_to_type(inner)), *len)
             }
+            Type::Tuple(elems) => Type::Tuple(
+                elems
+                    .iter()
+                    .map(|e| self.apply_reexports_to_type(e))
+                    .collect(),
+            ),
             Type::Rc(inner) => Type::Rc(Box::new(self.apply_reexports_to_type(inner))),
             Type::RcMut(inner) => Type::RcMut(Box::new(self.apply_reexports_to_type(inner))),
             Type::Arc(inner) => Type::Arc(Box::new(self.apply_reexports_to_type(inner))),
@@ -2446,6 +2458,7 @@ impl Checker {
         }
         match ty {
             Type::Array(inner, _) => self.type_is_copy(inner),
+            Type::Tuple(elems) => elems.iter().all(|e| self.type_is_copy(e)),
             Type::Struct(_) | Type::Generic { .. } | Type::LifetimeApp { .. } => {
                 let stripped = ty.strip_lifetimes();
                 let Some((name, args)) = stripped.named_parts() else {
@@ -2558,6 +2571,9 @@ impl Checker {
             | Type::F64 => true,
             Type::Bool | Type::Char => allow_bool_char,
             Type::Array(inner, _) => self.is_plain_data_type(inner, allow_bool_char, depth + 1),
+            Type::Tuple(elems) => elems
+                .iter()
+                .all(|e| self.is_plain_data_type(e, allow_bool_char, depth + 1)),
             Type::Struct(name) => self.structs.get(name).is_some_and(|s| {
                 s.repr.is_some()
                     && s.fields
@@ -3169,6 +3185,12 @@ impl Checker {
                 Box::new(self.resolve_assoc_type_depth(inner, span, depth + 1)),
                 *len,
             ),
+            Type::Tuple(elems) => Type::Tuple(
+                elems
+                    .iter()
+                    .map(|e| self.resolve_assoc_type_depth(e, span, depth + 1))
+                    .collect(),
+            ),
             Type::PSet(inner) => Type::PSet(Box::new(self.resolve_assoc_type_depth(
                 inner,
                 span,
@@ -3402,6 +3424,12 @@ impl Checker {
             Type::Array(inner, len) => Type::Array(
                 Box::new(self.normalize_assoc_type_depth(inner, depth + 1)),
                 *len,
+            ),
+            Type::Tuple(elems) => Type::Tuple(
+                elems
+                    .iter()
+                    .map(|e| self.normalize_assoc_type_depth(e, depth + 1))
+                    .collect(),
             ),
             Type::PSet(inner) => {
                 Type::PSet(Box::new(self.normalize_assoc_type_depth(inner, depth + 1)))
@@ -5836,6 +5864,19 @@ impl Checker {
                 let (i, c) = self.expand_alias_type_rec(inner, span, visiting, check_visibility);
                 (Type::Array(Box::new(i), *len), c)
             }
+            Type::Tuple(elems) => {
+                let mut changed = false;
+                let ne = elems
+                    .iter()
+                    .map(|e| {
+                        let (ee, c) =
+                            self.expand_alias_type_rec(e, span, visiting, check_visibility);
+                        changed |= c;
+                        ee
+                    })
+                    .collect();
+                (Type::Tuple(ne), changed)
+            }
             Type::Rc(inner) => {
                 let (i, c) = self.expand_alias_type_rec(inner, span, visiting, check_visibility);
                 (Type::Rc(Box::new(i)), c)
@@ -6909,6 +6950,8 @@ impl Checker {
             | "array-to-vec" | "size-of" | "align-of" | "to-le-bytes" => {
                 self.check_array_or_layout_op(expression, head, args, env)
             }
+            "tuple" => self.check_tuple_literal(expression, args, env, expected),
+            "tuple-get" => self.check_tuple_get(expression, args, env),
             "string" => self.check_string(expression, args, env),
             "not" => self.check_not(expression, args, env),
             "and" | "or" => self.check_logical(expression, args, env, head),
@@ -7601,6 +7644,64 @@ impl Checker {
                 self.check_field_from_base(source_expr, "second", items[2].span, items[2].span);
             self.emit_destr_bindings(&items[1], first_expr, env, seen, out);
             self.emit_destr_bindings(&items[2], second_expr, env, seen, out);
+            return;
+        }
+        if head == "tuple" {
+            if items.len() < 3 {
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        "LST3003",
+                        "tuple destructuring expects at least two elements",
+                        Some(pattern.span),
+                    )
+                    .expected("(tuple a b ...)"),
+                );
+                return;
+            }
+            let base_ty = peel_read_indirections(&source_expr.ty);
+            let Type::Tuple(elem_tys) = base_ty else {
+                if !matches!(base_ty, Type::Error) {
+                    self.diagnostics.push(
+                        Diagnostic::error(
+                            "LST3004",
+                            format!(
+                                "tuple destructuring requires a tuple value, found {}",
+                                source_expr.ty
+                            ),
+                            Some(pattern.span),
+                        )
+                        .actual(source_expr.ty.to_string()),
+                    );
+                }
+                return;
+            };
+            if elem_tys.len() != items.len() - 1 {
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        "LST3003",
+                        format!(
+                            "tuple destructuring has {} binding(s) for {}-element tuple",
+                            items.len() - 1,
+                            elem_tys.len()
+                        ),
+                        Some(pattern.span),
+                    )
+                    .expected(elem_tys.len().to_string())
+                    .actual((items.len() - 1).to_string()),
+                );
+                return;
+            }
+            for (idx, (elem_pat, elem_ty)) in items[1..].iter().zip(elem_tys.iter()).enumerate() {
+                let elem_expr = TypedExpr {
+                    kind: TypedExprKind::TupleGet {
+                        tuple: Box::new(source_expr.clone()),
+                        index: idx,
+                    },
+                    ty: elem_ty.clone(),
+                    span: elem_pat.span,
+                };
+                self.emit_destr_bindings(elem_pat, elem_expr, env, seen, out);
+            }
             return;
         }
 
@@ -14026,6 +14127,107 @@ impl Checker {
         })
     }
 
+    fn check_tuple_literal(
+        &mut self,
+        expression: &Expr,
+        args: &[Expr],
+        env: &mut Env,
+        expected: Option<&Type>,
+    ) -> TypedExpr {
+        if args.len() < 2 {
+            self.diagnostics.push(
+                Diagnostic::error(
+                    "LST3003",
+                    "tuple requires at least two elements",
+                    Some(expression.span),
+                )
+                .expected("(tuple a b ...)"),
+            );
+            return TypedExpr::error(expression.span);
+        }
+        let expected_elems = match expected.map(Type::strip_lifetimes) {
+            Some(Type::Tuple(elems)) if elems.len() == args.len() => Some(elems),
+            _ => None,
+        };
+        let mut checked = Vec::with_capacity(args.len());
+        let mut elem_tys = Vec::with_capacity(args.len());
+        for (i, arg) in args.iter().enumerate() {
+            let hint = expected_elems.as_ref().map(|e| &e[i]);
+            let mut value = self.check_expr(arg, env, hint);
+            if let Some(target_ty) = hint {
+                unify_or_report(
+                    &mut self.diagnostics,
+                    &value.ty,
+                    target_ty,
+                    arg.span,
+                    "tuple element",
+                );
+                force_type(&mut value, target_ty);
+            }
+            default_inference(&mut value);
+            elem_tys.push(value.ty.clone());
+            checked.push(value);
+        }
+        TypedExpr {
+            kind: TypedExprKind::TupleLiteral(checked),
+            ty: Type::Tuple(elem_tys),
+            span: expression.span,
+        }
+    }
+
+    fn check_tuple_get(&mut self, expression: &Expr, args: &[Expr], env: &mut Env) -> TypedExpr {
+        if args.len() != 2 {
+            return self.arity_error(expression, "tuple-get", 2, args.len());
+        }
+        let tuple = self.check_expr(&args[0], env, None);
+        let peeled = peel_references(&tuple.ty);
+        let Type::Tuple(elems) = peeled else {
+            if !matches!(tuple.ty, Type::Error) {
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        "LST3004",
+                        "tuple-get requires a tuple value or reference",
+                        Some(args[0].span),
+                    )
+                    .actual(tuple.ty.to_string()),
+                );
+            }
+            return TypedExpr::error(expression.span);
+        };
+        let idx = match &args[1].kind {
+            ExprKind::Integer(raw) => raw.replace('_', "").parse::<usize>().ok(),
+            _ => None,
+        };
+        let Some(index) = idx else {
+            self.diagnostics.push(Diagnostic::error(
+                "LST3003",
+                "tuple-get index must be a non-negative integer literal",
+                Some(args[1].span),
+            ));
+            return TypedExpr::error(expression.span);
+        };
+        let Some(elem_ty) = elems.get(index).cloned() else {
+            self.diagnostics.push(Diagnostic::error(
+                "LST3003",
+                format!(
+                    "tuple index {} out of range for {}-element tuple",
+                    index,
+                    elems.len()
+                ),
+                Some(args[1].span),
+            ));
+            return TypedExpr::error(expression.span);
+        };
+        TypedExpr {
+            kind: TypedExprKind::TupleGet {
+                tuple: Box::new(tuple),
+                index,
+            },
+            ty: elem_ty,
+            span: expression.span,
+        }
+    }
+
     fn check_make(&mut self, expression: &Expr, args: &[Expr], env: &mut Env) -> TypedExpr {
         if args.len() < 2 {
             self.diagnostics.push(
@@ -14034,7 +14236,7 @@ impl Checker {
                     "make requires a struct type and fields",
                     Some(expression.span),
                 )
-                .expected("(make Type (field value) ...)"),
+                .expected("(make Type [(.. base)] (field value) ...)"),
             );
             return TypedExpr::error(expression.span);
         }
@@ -14091,11 +14293,12 @@ impl Checker {
             .collect();
         let mut seen = HashSet::new();
         let mut fields = Vec::new();
+        let mut base: Option<Box<TypedExpr>> = None;
         for field_init in &args[1..] {
             let Some(parts) = field_init.as_list() else {
                 self.diagnostics.push(Diagnostic::error(
                     "LST3003",
-                    "struct initializer field must be (name value)",
+                    "struct initializer field must be (name value) or (.. base)",
                     Some(field_init.span),
                 ));
                 continue;
@@ -14116,6 +14319,27 @@ impl Checker {
                 ));
                 continue;
             };
+            if field_name == ".." {
+                if base.is_some() {
+                    self.diagnostics.push(Diagnostic::error(
+                        "LST3007",
+                        "duplicate struct update base (.. expr)",
+                        Some(field_init.span),
+                    ));
+                    continue;
+                }
+                let mut base_expr = self.check_expr(&parts[1], env, Some(&struct_type));
+                unify_or_report(
+                    &mut self.diagnostics,
+                    &base_expr.ty,
+                    &struct_type,
+                    parts[1].span,
+                    "struct update base",
+                );
+                default_inference(&mut base_expr);
+                base = Some(Box::new(base_expr));
+                continue;
+            }
             if !seen.insert(field_name.clone()) {
                 self.diagnostics.push(Diagnostic::error(
                     "LST3007",
@@ -14157,13 +14381,15 @@ impl Checker {
             );
             fields.push((field_name, value));
         }
-        for required in expected_fields.keys() {
-            if !seen.contains(required) {
-                self.diagnostics.push(Diagnostic::error(
-                    "LST3008",
-                    format!("missing initializer for field '{}'", required),
-                    Some(expression.span),
-                ));
+        if base.is_none() {
+            for required in expected_fields.keys() {
+                if !seen.contains(required) {
+                    self.diagnostics.push(Diagnostic::error(
+                        "LST3008",
+                        format!("missing initializer for field '{}'", required),
+                        Some(expression.span),
+                    ));
+                }
             }
         }
         TypedExpr {
@@ -14171,6 +14397,7 @@ impl Checker {
                 struct_name: struct_name.clone(),
                 type_args,
                 fields,
+                base,
             },
             ty: struct_type,
             span: expression.span,
@@ -17909,6 +18136,7 @@ fn default_type_inference(ty: &Type) -> Type {
         Type::PVec(inner) => Type::PVec(Box::new(default_type_inference(inner))),
         Type::PSet(inner) => Type::PSet(Box::new(default_type_inference(inner))),
         Type::Array(inner, len) => Type::Array(Box::new(default_type_inference(inner)), *len),
+        Type::Tuple(elems) => Type::Tuple(elems.iter().map(default_type_inference).collect()),
         Type::Iter(inner) => Type::Iter(Box::new(default_type_inference(inner))),
         Type::Future(inner) => Type::Future(Box::new(default_type_inference(inner))),
         Type::PMap(k, v) => Type::PMap(
@@ -18597,6 +18825,13 @@ fn infer_type_arguments(
             }
             _ => false,
         },
+        Type::Tuple(param_elems) => match actual_type {
+            Type::Tuple(actual_elems) if param_elems.len() == actual_elems.len() => param_elems
+                .iter()
+                .zip(actual_elems.iter())
+                .all(|(p, a)| infer_type_arguments(p, a, substitutions)),
+            _ => false,
+        },
         Type::Range(parameter_inner) => match actual_type {
             Type::Range(actual_inner) => {
                 infer_type_arguments(parameter_inner, actual_inner, substitutions)
@@ -19229,6 +19464,9 @@ fn substitute_self(ty: &Type, concrete: &Type) -> Type {
         Type::PVec(inner) => Type::PVec(Box::new(substitute_self(inner, concrete))),
         Type::PSet(inner) => Type::PSet(Box::new(substitute_self(inner, concrete))),
         Type::Array(inner, len) => Type::Array(Box::new(substitute_self(inner, concrete)), *len),
+        Type::Tuple(elems) => {
+            Type::Tuple(elems.iter().map(|e| substitute_self(e, concrete)).collect())
+        }
         Type::Iter(inner) => Type::Iter(Box::new(substitute_self(inner, concrete))),
         Type::Future(inner) => Type::Future(Box::new(substitute_self(inner, concrete))),
         Type::PMap(k, v) => Type::PMap(
@@ -19649,11 +19887,20 @@ fn default_inference(expression: &mut TypedExpr) {
             default_inference(vector);
             default_inference(value);
         }
-        TypedExprKind::Make { fields, .. } => {
+        TypedExprKind::Make { fields, base, .. } => {
             for (_, value) in fields {
                 default_inference(value);
             }
+            if let Some(base) = base {
+                default_inference(base);
+            }
         }
+        TypedExprKind::TupleLiteral(elements) => {
+            for elem in elements {
+                default_inference(elem);
+            }
+        }
+        TypedExprKind::TupleGet { tuple, .. } => default_inference(tuple),
         TypedExprKind::MakeEnum { args, .. } => {
             for value in args {
                 default_inference(value);
@@ -20111,10 +20358,21 @@ fn walk_expr_captures(expr: &TypedExpr, local_scope: &HashSet<String>, ctx: &mut
             mark_place_mut(set, local_scope, ctx);
             walk_expr_captures(element, local_scope, ctx);
         }
-        TypedExprKind::Make { fields, .. } => {
+        TypedExprKind::Make { fields, base, .. } => {
             for (_, value) in fields {
                 walk_expr_captures(value, local_scope, ctx);
             }
+            if let Some(base) = base {
+                walk_expr_captures(base, local_scope, ctx);
+            }
+        }
+        TypedExprKind::TupleLiteral(elements) => {
+            for elem in elements {
+                walk_expr_captures(elem, local_scope, ctx);
+            }
+        }
+        TypedExprKind::TupleGet { tuple, .. } => {
+            walk_expr_captures(tuple, local_scope, ctx);
         }
         TypedExprKind::Match { scrutinee, arms } => {
             walk_expr_captures(scrutinee, local_scope, ctx);
@@ -20355,7 +20613,10 @@ fn collect_expr_type_and_lifetime_refs(
             }
         }
         TypedExprKind::Make {
-            type_args, fields, ..
+            type_args,
+            fields,
+            base,
+            ..
         } => {
             for arg in type_args {
                 collect_type_param_names(arg, type_params);
@@ -20364,6 +20625,17 @@ fn collect_expr_type_and_lifetime_refs(
             for (_, value) in fields {
                 collect_expr_type_and_lifetime_refs(value, type_params, lifetimes);
             }
+            if let Some(base) = base {
+                collect_expr_type_and_lifetime_refs(base, type_params, lifetimes);
+            }
+        }
+        TypedExprKind::TupleLiteral(elements) => {
+            for elem in elements {
+                collect_expr_type_and_lifetime_refs(elem, type_params, lifetimes);
+            }
+        }
+        TypedExprKind::TupleGet { tuple, .. } => {
+            collect_expr_type_and_lifetime_refs(tuple, type_params, lifetimes);
         }
         TypedExprKind::Vector {
             element_type,

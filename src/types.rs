@@ -116,6 +116,8 @@ pub enum Type {
     PSet(Box<Type>),
     /// Fixed-size stack array (`[T; N]`) for zero-copy GPU vertex/uniform layout.
     Array(Box<Type>, usize),
+    /// First-class heterogeneous tuple (`(A, B, ...)`), arity >= 2.
+    Tuple(Vec<Type>),
     /// A half-open integer range `[lo, hi)` — the numeric iteration value.
     /// The type is internal-only in v0: range values appear as `for`
     /// iterables but cannot be named in surface type annotations, since
@@ -222,6 +224,7 @@ impl Type {
             | Type::F64 => true,
             Type::Range(_) => true,
             Type::Array(inner, _) => inner.is_copy(),
+            Type::Tuple(elems) => elems.iter().all(Type::is_copy),
             Type::Ref { mutable, .. } => !mutable,
             Type::Lifetime { inner, .. } => inner.is_copy(),
             _ => false,
@@ -242,6 +245,7 @@ impl Type {
             | Type::PMap(..)
             | Type::PSet(_)
             | Type::Array(..)
+            | Type::Tuple(..)
             | Type::Range(_)
             | Type::Iter(_)
             | Type::Future(_)
@@ -296,6 +300,7 @@ impl Type {
             }
             Type::PSet(inner) => Type::PSet(Box::new(inner.strip_lifetimes())),
             Type::Array(inner, len) => Type::Array(Box::new(inner.strip_lifetimes()), *len),
+            Type::Tuple(elems) => Type::Tuple(elems.iter().map(Type::strip_lifetimes).collect()),
             Type::Range(inner) => Type::Range(Box::new(inner.strip_lifetimes())),
             Type::Iter(inner) => Type::Iter(Box::new(inner.strip_lifetimes())),
             Type::Future(inner) => Type::Future(Box::new(inner.strip_lifetimes())),
@@ -421,6 +426,14 @@ impl Type {
                 "[{}; {}]",
                 inner.rust_name_at_lifetime_depth(lifetime.clone(), depth),
                 len
+            ),
+            Type::Tuple(elems) => format!(
+                "({})",
+                elems
+                    .iter()
+                    .map(|e| e.rust_name_at_lifetime_depth(lifetime.clone(), depth))
+                    .collect::<Vec<_>>()
+                    .join(", ")
             ),
             Type::Range(inner) => format!(
                 "std::ops::Range<{}>",
@@ -586,6 +599,7 @@ impl Type {
             | Type::Iter(inner)
             | Type::Future(inner) => inner.contains_borrow(),
             Type::PMap(k, v) => k.contains_borrow() || v.contains_borrow(),
+            Type::Tuple(elems) => elems.iter().any(Type::contains_borrow),
             Type::HashMap(key, value) => key.contains_borrow() || value.contains_borrow(),
             Type::Generic { args, .. } => args.iter().any(Type::contains_borrow),
             Type::Lifetime { lifetime, inner } => lifetime != "'static" && inner.contains_borrow(),
@@ -648,6 +662,14 @@ impl Type {
             Type::PMap(k, v) => format!("(pmap {} {})", k.language_name(), v.language_name()),
             Type::PSet(inner) => format!("(pset {})", inner.language_name()),
             Type::Array(inner, len) => format!("(array {} {})", inner.language_name(), len),
+            Type::Tuple(elems) => format!(
+                "(tuple {})",
+                elems
+                    .iter()
+                    .map(Type::language_name)
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            ),
             Type::Range(inner) => format!("(range {})", inner.language_name()),
             Type::Iter(inner) => format!("(iter {})", inner.language_name()),
             Type::Future(inner) => format!("(future {})", inner.language_name()),
@@ -959,6 +981,13 @@ fn unify_strict_composite(left: &Type, right: &Type) -> Option<Type> {
                 *left_len,
             ))
         }
+        (Type::Tuple(left), Type::Tuple(right)) if left.len() == right.len() => {
+            let mut out = Vec::with_capacity(left.len());
+            for (l, r) in left.iter().zip(right.iter()) {
+                out.push(unify_strict(l, r)?);
+            }
+            Some(Type::Tuple(out))
+        }
         (Type::PMap(lk, lv), Type::PMap(rk, rv)) => Some(Type::PMap(
             Box::new(unify_strict(lk, rk)?),
             Box::new(unify_strict(lv, rv)?),
@@ -1186,6 +1215,21 @@ pub fn parse_type_with_refs(expr: &Expr, refs: &mut Vec<TypeNameRef>) -> Result<
                 })?;
                 return Ok(Type::Array(Box::new(inner), len));
             }
+            if head == "tuple" {
+                if items.len() < 3 {
+                    return Err(Diagnostic::error(
+                        "LST2002",
+                        "tuple type requires at least two element types",
+                        Some(expr.span),
+                    )
+                    .expected("(tuple A B ...)"));
+                }
+                let mut elems = Vec::with_capacity(items.len() - 1);
+                for item in &items[1..] {
+                    elems.push(parse_type_with_refs(item, refs)?);
+                }
+                return Ok(Type::Tuple(elems));
+            }
             if head == "pmap" {
                 if items.len() != 3 {
                     return Err(invalid_type(expr));
@@ -1318,6 +1362,12 @@ pub fn qualify_type_params(ty: &Type, type_params: &[String]) -> Type {
         Type::Array(inner, len) => {
             Type::Array(Box::new(qualify_type_params(inner, type_params)), *len)
         }
+        Type::Tuple(elems) => Type::Tuple(
+            elems
+                .iter()
+                .map(|e| qualify_type_params(e, type_params))
+                .collect(),
+        ),
         Type::Iter(inner) => Type::Iter(Box::new(qualify_type_params(inner, type_params))),
         Type::Future(inner) => Type::Future(Box::new(qualify_type_params(inner, type_params))),
         Type::PMap(k, v) => Type::PMap(
@@ -1394,6 +1444,12 @@ pub fn substitute_type(ty: &Type, substitutions: &HashMap<String, Type>) -> Type
         Type::Array(inner, len) => {
             Type::Array(Box::new(substitute_type(inner, substitutions)), *len)
         }
+        Type::Tuple(elems) => Type::Tuple(
+            elems
+                .iter()
+                .map(|e| substitute_type(e, substitutions))
+                .collect(),
+        ),
         Type::Iter(inner) => Type::Iter(Box::new(substitute_type(inner, substitutions))),
         Type::Future(inner) => Type::Future(Box::new(substitute_type(inner, substitutions))),
         Type::PMap(k, v) => Type::PMap(
@@ -1491,6 +1547,11 @@ pub fn lifetime_names(ty: &Type, output: &mut Vec<String>) {
             lifetime_names(k, output);
             lifetime_names(v, output);
         }
+        Type::Tuple(elems) => {
+            for e in elems {
+                lifetime_names(e, output);
+            }
+        }
         Type::HashMap(key, value) => {
             lifetime_names(key, output);
             lifetime_names(value, output);
@@ -1539,6 +1600,11 @@ pub fn type_param_names(ty: &Type, output: &mut Vec<String>) {
         Type::PMap(k, v) => {
             type_param_names(k, output);
             type_param_names(v, output);
+        }
+        Type::Tuple(elems) => {
+            for e in elems {
+                type_param_names(e, output);
+            }
         }
         Type::Ref { inner, .. } | Type::Lifetime { inner, .. } => type_param_names(inner, output),
         Type::Generic { args, .. } | Type::LifetimeApp { args, .. } => {
@@ -1659,6 +1725,11 @@ pub fn collect_lifetime_names(ty: &Type, output: &mut Vec<String>) {
         Type::HashMap(k, v) | Type::PMap(k, v) => {
             collect_lifetime_names(k, output);
             collect_lifetime_names(v, output);
+        }
+        Type::Tuple(elems) => {
+            for e in elems {
+                collect_lifetime_names(e, output);
+            }
         }
         Type::Generic { args, .. } => {
             for arg in args {

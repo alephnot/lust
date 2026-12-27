@@ -494,6 +494,11 @@ fn scan_program_tower_usage(program: &CheckedProgram) -> (bool, bool, bool, bool
             Type::Array(inner, _) => {
                 scan_ty(inner, big, rat, cx, sx, plist, pmap);
             }
+            Type::Tuple(elems) => {
+                for e in elems {
+                    scan_ty(e, big, rat, cx, sx, plist, pmap);
+                }
+            }
             Type::PSet(inner) => {
                 *pmap = true;
                 scan_ty(inner, big, rat, cx, sx, plist, pmap);
@@ -724,6 +729,11 @@ fn scan_program_tower_usage(program: &CheckedProgram) -> (bool, bool, bool, bool
                     scan_expr(e, big, rat, cx, sx, plist, pmap);
                 }
             }
+            TypedExprKind::TupleLiteral(elements) => {
+                for e in elements {
+                    scan_expr(e, big, rat, cx, sx, plist, pmap);
+                }
+            }
             TypedExprKind::ArrayRepeat {
                 element_type,
                 value,
@@ -734,7 +744,8 @@ fn scan_program_tower_usage(program: &CheckedProgram) -> (bool, bool, bool, bool
             }
             TypedExprKind::ArrayLen(arr)
             | TypedExprKind::ArrayToVec(arr)
-            | TypedExprKind::ToLeBytes(arr) => {
+            | TypedExprKind::ToLeBytes(arr)
+            | TypedExprKind::TupleGet { tuple: arr, .. } => {
                 scan_expr(arr, big, rat, cx, sx, plist, pmap);
             }
             TypedExprKind::ArrayGet { array, index } => {
@@ -2855,6 +2866,7 @@ fn type_reaches_fn(ty: &crate::types::Type, fn_types: &std::collections::HashSet
         | Type::PVec(inner)
         | Type::PSet(inner)
         | Type::Array(inner, _) => type_reaches_fn(inner, fn_types),
+        Type::Tuple(elems) => elems.iter().any(|e| type_reaches_fn(e, fn_types)),
         Type::PMap(k, v) => type_reaches_fn(k, fn_types) || type_reaches_fn(v, fn_types),
         Type::HashMap(key, value) => {
             type_reaches_fn(key, fn_types) || type_reaches_fn(value, fn_types)
@@ -2892,6 +2904,7 @@ fn type_tree_any(
         | Type::HashSet(inner)
         | Type::Array(inner, _)
         | Type::Range(inner) => type_tree_any(inner, predicate),
+        Type::Tuple(elems) => elems.iter().any(|e| type_tree_any(e, predicate)),
         Type::HashMap(key, value) => {
             type_tree_any(key, predicate) || type_tree_any(value, predicate)
         }
@@ -2925,6 +2938,11 @@ fn collect_user_type_refs(ty: &crate::types::Type, output: &mut Vec<String>) {
         | Type::HashSet(inner)
         | Type::Array(inner, _)
         | Type::Range(inner) => collect_user_type_refs(inner, output),
+        Type::Tuple(elems) => {
+            for e in elems {
+                collect_user_type_refs(e, output);
+            }
+        }
         Type::HashMap(key, value) => {
             collect_user_type_refs(key, output);
             collect_user_type_refs(value, output);
@@ -6375,6 +6393,7 @@ impl Emitter {
                 struct_name,
                 type_args,
                 fields,
+                base,
             } => {
                 if matches!(expression.ty, Type::LifetimeApp { .. }) {
                     self.write(&rust_type_path(struct_name));
@@ -6390,7 +6409,29 @@ impl Emitter {
                     self.write(": ");
                     self.emit_expr(value);
                 }
+                if let Some(base) = base {
+                    if !fields.is_empty() {
+                        self.write(", ");
+                    }
+                    self.write("..");
+                    self.emit_expr(base);
+                }
                 self.write(" }");
+            }
+            TypedExprKind::TupleLiteral(elements) => {
+                self.write("(");
+                for (index, elem) in elements.iter().enumerate() {
+                    if index > 0 {
+                        self.write(", ");
+                    }
+                    self.emit_expr(elem);
+                }
+                self.write(")");
+            }
+            TypedExprKind::TupleGet { tuple, index } => {
+                self.write("(");
+                self.emit_expr(tuple);
+                self.write(&format!(").{}", index));
             }
             TypedExprKind::MakeEnum {
                 enum_name,

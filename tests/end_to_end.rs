@@ -15369,3 +15369,72 @@ fn v4_p0_defconst_and_deftype() {
             .success()
     );
 }
+
+#[test]
+fn v4_p0_tuples_and_struct_update() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+
+    let source = dir.join("p0_tuple_update.lust");
+    write(
+        &source,
+        r#"(defstruct Point (derive Copy)
+  (x i64)
+  (y i64)
+  (z i64))
+
+(deftype Triple (tuple u8 str bool))
+
+(defn swap-pair ((t (tuple i64 string))) (tuple string i64)
+  (let (((tuple n s) (tuple i64 string) t))
+    (tuple s n)))
+
+(defn main () unit
+  (let ((t Triple (tuple 7 "ok" true)))
+    (assert (= (tuple-get t 0) 7))
+    (assert (= (tuple-get t 1) "ok"))
+    (assert (tuple-get t 2))
+    (let (((tuple a b c) Triple t))
+      (assert (= a 7))
+      (assert (= b "ok"))
+      (assert c)))
+  (let ((sw (tuple string i64) (swap-pair (tuple 42 "hi"))))
+    (assert (= (ref (tuple-get sw 0)) "hi"))
+    (assert (= (tuple-get sw 1) 42)))
+  (let ((p1 Point (make Point (x 1) (y 2) (z 3))))
+    (let ((p2 Point (make Point (.. p1) (x 10)))
+          (p3 Point (make Point (.. p1))))
+      (assert (= (field p2 x) 10))
+      (assert (= (field p2 y) 2))
+      (assert (= (field p2 z) 3))
+      (assert (= (field p3 x) 1)))))
+"#,
+    );
+    let run = run_lust(&["run", source.to_str().unwrap()], dir);
+    assert!(
+        run.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr)
+    );
+
+    let bad = dir.join("bad_tuple.lust");
+    write(
+        &bad,
+        "(defstruct P (x i64) (y i64))\n(defn f ((t (tuple i64))) unit pass)\n(defn main () unit\n  (let ((a (tuple i64 i64) (tuple 1 2)) (p P (make P (x 1) (y 2))))\n    (println (tuple-get a 5))\n    (let ((_q P (make P (.. p) (.. p)))) pass)))\n",
+    );
+    let bad_j = json_stdout(&run_lust(
+        &["check", bad.to_str().unwrap(), "--frontend-only", "--json"],
+        dir,
+    ));
+    let codes: Vec<_> = bad_j["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| d["code"].as_str().unwrap())
+        .collect();
+    assert!(
+        codes.contains(&"LST2002") && codes.contains(&"LST3003") && codes.contains(&"LST3007"),
+        "{bad_j}"
+    );
+}
