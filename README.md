@@ -229,6 +229,7 @@ rustc dominates cold end-to-end latency as expected; repeat checks hit a content
 - `src/diagnostic.rs` — frozen `SCHEMA_VERSION`, `MCP_PROTOCOL_VERSION`, and `DIAGNOSTIC_CODES` registry (109 codes)
 - `src/inspect.rs` — multi-file resolved symbol/reference graph (including `test`, `fn-value`, `assoc` projections, and lifetimes)
 - `src/format.rs` — comment-preserving canonical formatter (including special-form header comments)
+- `src/guide.rs` — embedded machine-readable language guide and diagnostic registry
 - `src/effects.rs`, `src/ownership.rs`, `src/db.rs` — transitive effect inference & `(effects ...)` enforcement (`LST3044`), ownership hints & redundant-clone repair (`LST3502`), and content-addressed incremental fingerprint DB (`incremental-db.json`)
 - `src/project.rs`, `src/manifest.rs`, `src/packages.rs` — module-graph loading, `lust.toml` manifests, versioned path/registry/git dependencies, transitive crate merging, and authoritative `lust.lock` resolution
 - `src/patch.rs` — transactional patch engine (byte-exact spans, definition operations, graph-aware rename)
