@@ -1252,10 +1252,24 @@ fn handle_code_action(state: &LspState, params: &Value) -> Value {
             if hint.span.end < req_start || hint.span.start > req_end {
                 continue;
             }
-            actions.push(json!({
+            let mut action = json!({
                 "title": format!("hint ({}): {}", hint.kind, hint.suggestion),
-                "kind": "refactor",
-            }));
+                "kind": if hint.edits.is_empty() { "refactor" } else { "refactor.rewrite" },
+            });
+            if !hint.edits.is_empty() {
+                let edits: Vec<Value> = hint
+                    .edits
+                    .iter()
+                    .map(|e| {
+                        json!({
+                            "range": span_to_range(&text, Span::new(e.start, e.end)),
+                            "newText": e.replacement,
+                        })
+                    })
+                    .collect();
+                action["edit"] = json!({ "changes": { uri: edits } });
+            }
+            actions.push(action);
         }
     }
     Value::Array(actions)

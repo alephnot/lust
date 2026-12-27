@@ -17841,3 +17841,63 @@ fn v6_p0_inspect_slices_guide_filter_and_explain() {
         "expected zero false-positive unused-let hints on webgpu_game: {hints_game}"
     );
 }
+
+#[test]
+fn v6_p0_backend_ownership_help_and_actionable_hints() {
+    let dir = tempfile::tempdir().unwrap();
+    let proj = dir.path();
+
+    let moved = proj.join("moved.lust");
+    fs::write(
+        &moved,
+        "(defn take-str ((s string)) unit (println s))\n(defn main () unit (let ((s string (string \"hi\"))) (take-str s) (println s)))\n",
+    )
+    .unwrap();
+    let moved_json = json_stdout(&run_lust(
+        &["check", moved.to_str().unwrap(), "--json"],
+        proj,
+    ));
+    assert_eq!(moved_json["ok"], false, "{moved_json}");
+    assert!(
+        moved_json["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| {
+                d["backendCode"] == "E0382"
+                    && d["help"]
+                        .as_str()
+                        .is_some_and(|h| h.contains("(ref x)") && h.contains("(clone x)"))
+            }),
+        "{moved_json}"
+    );
+
+    let hints_file = proj.join("hints.lust");
+    fs::write(
+        &hints_file,
+        "(defn peek ((s string)) usize (len s))\n(defn ro ((x (mutref i64))) i64 (deref x))\n(defn main () unit\n  (let ((dead i64 1) (mut n i64 2))\n    (println (peek (string \"a\")))\n    (println (ro (mutref n)))))\n",
+    )
+    .unwrap();
+    let hints = json_stdout(&run_lust(
+        &[
+            "inspect",
+            hints_file.to_str().unwrap(),
+            "--hints-only",
+            "--json",
+        ],
+        proj,
+    ));
+    let arr = hints["ownershipHints"].as_array().unwrap();
+    for (kind, expected_prefix) in [
+        ("unused-let", "prefix-unused-dead"),
+        ("mutref-param", "weaken-mutref-x"),
+        ("borrow-param", "borrow-param-s"),
+    ] {
+        let hit = arr.iter().find(|h| h["kind"] == kind).unwrap();
+        assert_eq!(hit["fixId"], expected_prefix, "{hit}");
+        assert!(
+            hit["edits"].as_array().is_some_and(|e| !e.is_empty()),
+            "missing TextEdit on {kind}: {hit}"
+        );
+    }
+}

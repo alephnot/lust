@@ -838,24 +838,25 @@ fn convert_diagnostic(
             diagnostic = diagnostic.help(child_messages);
         }
     }
-    // rustc emits no structured suggestion for closure-capture lifetime
-    // escapes, but the repair is almost always move capture; surface it in
-    // the vocabulary of the source language.
-    if diagnostic.help.is_none()
-        && rustc
-            .code
-            .as_ref()
-            .is_some_and(|code| code.code == "E0597" || code.code == "E0373")
+    // Translate common rustc ownership/borrow/trait codes into Lust-vocabulary
+    // guidance via the single shared table in `diagnostic::explain_code`.
+    if let Some(code) = rustc.code.as_ref()
+        && let Some(info) = crate::diagnostic::explain_code(&code.code)
+        && info["kind"] == "rustc"
+        && let Some(advice) = info["advice"].as_str()
     {
-        diagnostic = diagnostic.help(
-            "if a closure captures this value and outlives its creation scope, write it as (fn move ...) so captures move instead of borrowing",
-        );
-    } else if diagnostic.help.is_none()
-        && rustc.code.as_ref().is_some_and(|code| code.code == "E0507")
-    {
-        diagnostic = diagnostic.help(
-            "cannot move out of a borrowed place; borrow with (ref value) or clone explicitly with (clone value) if the cost is acceptable",
-        );
+        diagnostic.help = match diagnostic.help.take() {
+            None => Some(advice.to_owned()),
+            Some(existing)
+                if existing.contains("(ref ")
+                    || existing.contains("(clone ")
+                    || existing.contains("(mutref ")
+                    || existing.contains("(fn move") =>
+            {
+                Some(existing)
+            }
+            Some(existing) => Some(format!("{existing}; Lust: {advice}")),
+        };
     }
     diagnostic
 }

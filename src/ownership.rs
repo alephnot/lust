@@ -14,6 +14,8 @@ pub struct OwnershipHint {
     pub suggestion: String,
     pub span: Span,
     pub file: String,
+    pub fix_id: Option<String>,
+    pub edits: Vec<TextEdit>,
 }
 
 fn is_copy_scalar(ty: &Type) -> bool {
@@ -264,26 +266,8 @@ fn collect_redundant_clones(
 ) {
     match &expr.kind {
         TypedExprKind::Clone(inner) if is_copy_scalar(&inner.ty) => {
-            hints.push(OwnershipHint {
-                function_id: fn_key.to_owned(),
-                kind: "redundant-clone",
-                target: inner.ty.to_string(),
-                message: format!("redundant clone of Copy value of type {}", inner.ty),
-                suggestion: "remove the (clone ...) wrapper".to_owned(),
-                span: expr.span,
-                file: file.to_owned(),
-            });
-            let mut diag = Diagnostic::warning(
-                "LST3502",
-                format!("redundant clone of Copy type {}", inner.ty),
-                Some(expr.span),
-            )
-            .help("Copy scalars duplicate by value without calling clone");
-            if inner.span.start > expr.span.start && inner.span.end < expr.span.end {
-                diag = diag.fix(fix(
-                    "remove-redundant-clone",
-                    "Remove the redundant (clone ...) wrapper around this Copy value",
-                    FixSafety::BehaviorPreserving,
+            let clone_edits =
+                if inner.span.start > expr.span.start && inner.span.end < expr.span.end {
                     vec![
                         TextEdit {
                             start: expr.span.start,
@@ -295,7 +279,33 @@ fn collect_redundant_clones(
                             end: expr.span.end,
                             replacement: String::new(),
                         },
-                    ],
+                    ]
+                } else {
+                    Vec::new()
+                };
+            hints.push(OwnershipHint {
+                function_id: fn_key.to_owned(),
+                kind: "redundant-clone",
+                target: inner.ty.to_string(),
+                message: format!("redundant clone of Copy value of type {}", inner.ty),
+                suggestion: "remove the (clone ...) wrapper".to_owned(),
+                span: expr.span,
+                file: file.to_owned(),
+                fix_id: (!clone_edits.is_empty()).then(|| "remove-redundant-clone".to_owned()),
+                edits: clone_edits.clone(),
+            });
+            let mut diag = Diagnostic::warning(
+                "LST3502",
+                format!("redundant clone of Copy type {}", inner.ty),
+                Some(expr.span),
+            )
+            .help("Copy scalars duplicate by value without calling clone");
+            if !clone_edits.is_empty() {
+                diag = diag.fix(fix(
+                    "remove-redundant-clone",
+                    "Remove the redundant (clone ...) wrapper around this Copy value",
+                    FixSafety::BehaviorPreserving,
+                    clone_edits,
                 ));
             }
             diagnostics.push(diag);
@@ -978,6 +988,12 @@ fn collect_unused_lets(expr: &TypedExpr, file: &str, fn_key: &str, hints: &mut V
                         ),
                         span: binding.name_span,
                         file: file.to_owned(),
+                        fix_id: Some(format!("prefix-unused-{}", binding.name)),
+                        edits: vec![TextEdit {
+                            start: binding.name_span.start,
+                            end: binding.name_span.end,
+                            replacement: format!("_{}", binding.name),
+                        }],
                     });
                 }
             }
@@ -1088,6 +1104,8 @@ pub fn analyze_ownership(program: &CheckedProgram) -> (Vec<OwnershipHint>, Vec<D
                 suggestion: "remove unused definition or mark pub if exported".to_owned(),
                 span: func.name_span,
                 file: file.to_owned(),
+                fix_id: None,
+                edits: Vec::new(),
             });
         }
         for lt in &func.lifetimes {
@@ -1110,6 +1128,8 @@ pub fn analyze_ownership(program: &CheckedProgram) -> (Vec<OwnershipHint>, Vec<D
                         .to_owned(),
                     span: func.name_span,
                     file: file.to_owned(),
+                    fix_id: None,
+                    edits: Vec::new(),
                 });
             }
         }
@@ -1124,6 +1144,7 @@ pub fn analyze_ownership(program: &CheckedProgram) -> (Vec<OwnershipHint>, Vec<D
                             Type::Ref { inner, .. } => inner.to_string(),
                             _ => unreachable!(),
                         };
+                        let replacement = format!("({} (ref {}))", param.name, inner_ty);
                         hints.push(OwnershipHint {
                             function_id: fid.clone(),
                             kind: "mutref-param",
@@ -1132,9 +1153,15 @@ pub fn analyze_ownership(program: &CheckedProgram) -> (Vec<OwnershipHint>, Vec<D
                                 "mutable reference parameter '{}' is only read",
                                 param.name
                             ),
-                            suggestion: format!("({} (ref {}))", param.name, inner_ty),
+                            suggestion: replacement.clone(),
                             span: param.span,
                             file: file.to_owned(),
+                            fix_id: Some(format!("weaken-mutref-{}", param.name)),
+                            edits: vec![TextEdit {
+                                start: param.span.start,
+                                end: param.span.end,
+                                replacement,
+                            }],
                         });
                     }
                     continue;
@@ -1152,6 +1179,7 @@ pub fn analyze_ownership(program: &CheckedProgram) -> (Vec<OwnershipHint>, Vec<D
                     &mut borrowed_or_read,
                 );
                 if borrowed_or_read && !moved_or_mutated {
+                    let replacement = format!("({} (ref {}))", param.name, param.ty);
                     hints.push(OwnershipHint {
                         function_id: fid.clone(),
                         kind: "borrow-param",
@@ -1160,9 +1188,15 @@ pub fn analyze_ownership(program: &CheckedProgram) -> (Vec<OwnershipHint>, Vec<D
                             "parameter '{}' of type {} is only borrowed or inspected",
                             param.name, param.ty
                         ),
-                        suggestion: format!("({} (ref {}))", param.name, param.ty),
+                        suggestion: replacement.clone(),
                         span: param.span,
                         file: file.to_owned(),
+                        fix_id: Some(format!("borrow-param-{}", param.name)),
+                        edits: vec![TextEdit {
+                            start: param.span.start,
+                            end: param.span.end,
+                            replacement,
+                        }],
                     });
                 }
             }
@@ -1176,13 +1210,29 @@ pub fn hints_json(hints: &[OwnershipHint]) -> Value {
         hints
             .iter()
             .map(|h| {
-                json!({
+                let mut obj = json!({
                     "function": h.function_id,
                     "kind": h.kind,
                     "target": h.target,
                     "message": h.message,
                     "suggestion": h.suggestion,
-                })
+                });
+                if let Some(id) = &h.fix_id {
+                    obj["fixId"] = json!(id);
+                }
+                if !h.edits.is_empty() {
+                    obj["edits"] = json!(
+                        h.edits
+                            .iter()
+                            .map(|e| json!({
+                                "startByte": e.start,
+                                "endByte": e.end,
+                                "replacement": e.replacement,
+                            }))
+                            .collect::<Vec<_>>()
+                    );
+                }
+                obj
             })
             .collect::<Vec<_>>()
     )
