@@ -210,7 +210,13 @@ pub fn clear_cache_dir(cache_dir: &Path) -> std::io::Result<(usize, CacheStats)>
 const CACHE_BUNDLE_MAGIC: &[u8] = b"LUSTCACHE1\n";
 
 fn is_safe_bundle_entry_name(name: &str) -> bool {
-    is_cache_artifact_name(name) && !name.contains(['/', '\\']) && !name.contains("..")
+    if name.contains('\\') || name.contains("..") {
+        return false;
+    }
+    if let Some(rest) = name.strip_prefix("rlibs/") {
+        return !rest.contains('/') && is_rlib_artifact_name(rest);
+    }
+    !name.contains('/') && is_cache_artifact_name(name)
 }
 
 pub fn export_cache_bundle(cache_dir: &Path, bundle_path: &Path) -> std::io::Result<(usize, u64)> {
@@ -228,6 +234,23 @@ pub fn export_cache_bundle(cache_dir: &Path, bundle_path: &Path) -> std::io::Res
             };
             if is_safe_bundle_entry_name(name) {
                 entries.push((name.to_owned(), path));
+            }
+        }
+    }
+    let rlib_dir = cache_dir.join("rlibs");
+    if rlib_dir.exists() {
+        for entry in std::fs::read_dir(rlib_dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            let rel = format!("rlibs/{}", name);
+            if is_safe_bundle_entry_name(&rel) {
+                entries.push((rel, path));
             }
         }
     }
@@ -338,6 +361,9 @@ pub fn import_cache_bundle(
     std::fs::create_dir_all(cache_dir)?;
     for (name, payload) in &staged {
         let dest = cache_dir.join(name);
+        if let Some(parent) = dest.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
         crate::fsutil::write_file_atomic(&dest, payload)?;
     }
     Ok((staged.len(), cache_stats(cache_dir)))
@@ -1055,5 +1081,36 @@ mod rlib_cache_tests {
         .unwrap();
         assert!(!hit3);
         assert_ne!(path1, path3);
+    }
+
+    #[test]
+    fn cache_bundle_roundtrips_root_and_rlib_entries_and_rejects_traversal() {
+        assert!(!is_safe_bundle_entry_name("../evil.ok"));
+        assert!(!is_safe_bundle_entry_name("rlibs/../evil.rlib"));
+        assert!(!is_safe_bundle_entry_name("other/libfoo.rlib"));
+        assert!(is_safe_bundle_entry_name("rlibs/liblust_demo-1234.rlib"));
+
+        let src_cache = tempfile::tempdir().unwrap();
+        let dst_cache = tempfile::tempdir().unwrap();
+        let bundle = src_cache.path().join("out.lustcache");
+        std::fs::write(src_cache.path().join("abc123.ok"), b"ok").unwrap();
+        std::fs::create_dir_all(src_cache.path().join("rlibs")).unwrap();
+        std::fs::write(
+            src_cache.path().join("rlibs/libdemo-deadbeef.rlib"),
+            b"rlib-bytes",
+        )
+        .unwrap();
+
+        let (exported, _) = export_cache_bundle(src_cache.path(), &bundle).unwrap();
+        assert_eq!(exported, 2);
+        let (imported, stats) = import_cache_bundle(dst_cache.path(), &bundle).unwrap();
+        assert_eq!(imported, 2);
+        assert_eq!(stats.rlib_count, 1);
+        assert!(
+            dst_cache
+                .path()
+                .join("rlibs/libdemo-deadbeef.rlib")
+                .is_file()
+        );
     }
 }

@@ -18083,3 +18083,69 @@ fn v6_p1_workspace_check_and_patch_persistent_id_apply_hint() {
     assert!(after.contains("(println (inc 41))"), "{after}");
     assert!(after.contains("(_dead i64 9)"), "{after}");
 }
+
+#[test]
+fn v6_p2_per_project_incremental_db_isolation() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let cache = root.join("shared_cache");
+    let p1 = root.join("p1");
+    let p2 = root.join("p2");
+    fs::create_dir_all(&p1).unwrap();
+    fs::create_dir_all(&p2).unwrap();
+    fs::write(p1.join("leaf.lust"), "(defn pub a ((x i64)) i64 (+ x 1))\n").unwrap();
+    fs::write(
+        p1.join("main.lust"),
+        "(mod leaf)\n(defn main () unit (println (leaf/a 1)))\n",
+    )
+    .unwrap();
+    fs::write(
+        p2.join("other.lust"),
+        "(defn pub b ((x i64)) i64 (* x 2))\n",
+    )
+    .unwrap();
+    fs::write(
+        p2.join("main.lust"),
+        "(mod other)\n(defn main () unit (println (other/b 2)))\n",
+    )
+    .unwrap();
+
+    let run_check = |entry: &Path| {
+        let out = Command::new(env!("CARGO_BIN_EXE_lust"))
+            .env("LUST_CACHE_DIR", &cache)
+            .args(["check", entry.to_str().unwrap(), "--json"])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    let status = || -> Value {
+        let out = Command::new(env!("CARGO_BIN_EXE_lust"))
+            .env("LUST_CACHE_DIR", &cache)
+            .args(["cache", "status", "--json"])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+
+    run_check(&p1.join("main.lust"));
+    let s1 = status();
+    assert_eq!(s1["incrementalDb"]["rlibMisses"], 1, "{s1}");
+    assert_eq!(s1["incrementalDb"]["rlibHits"], 0, "{s1}");
+
+    run_check(&p2.join("main.lust"));
+    let s2 = status();
+    assert_eq!(s2["incrementalDb"]["rlibMisses"], 1, "{s2}");
+    assert_eq!(s2["incrementalDb"]["rlibHits"], 0, "{s2}");
+
+    run_check(&p1.join("main.lust"));
+    let s3 = status();
+    assert_eq!(s3["incrementalDb"]["rlibHits"], 1, "{s3}");
+    assert_eq!(s3["incrementalDb"]["rlibMisses"], 0, "{s3}");
+    assert_eq!(s3["incrementalDb"]["totalRlibHits"], 1, "{s3}");
+    assert_eq!(s3["incrementalDb"]["totalRlibMisses"], 1, "{s3}");
+}

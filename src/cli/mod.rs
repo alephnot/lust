@@ -500,6 +500,8 @@ pub fn cache_command(
                     "definitions": db_defs,
                     "rlibHits": db.rlib_hits,
                     "rlibMisses": db.rlib_misses,
+                    "totalRlibHits": db.total_rlib_hits,
+                    "totalRlibMisses": db.total_rlib_misses,
                 },
             })
         }

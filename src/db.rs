@@ -32,6 +32,10 @@ pub struct IncrementalDb {
     pub rlib_hits: usize,
     #[serde(default)]
     pub rlib_misses: usize,
+    #[serde(default)]
+    pub total_rlib_hits: usize,
+    #[serde(default)]
+    pub total_rlib_misses: usize,
     pub modules: BTreeMap<String, ModuleRecord>,
 }
 
@@ -42,6 +46,8 @@ impl Default for IncrementalDb {
             compiler_version: env!("CARGO_PKG_VERSION").to_owned(),
             rlib_hits: 0,
             rlib_misses: 0,
+            total_rlib_hits: 0,
+            total_rlib_misses: 0,
             modules: BTreeMap::new(),
         }
     }
@@ -55,8 +61,12 @@ pub struct IncrementalDiff {
 }
 
 impl IncrementalDb {
-    pub fn load(cache_dir: &Path) -> Self {
-        let path = cache_dir.join(DB_FILE_NAME);
+    pub fn project_file_name(project_key: &str) -> String {
+        let hash = sha256_hex(project_key);
+        format!("incremental-db-{}.json", &hash[..16])
+    }
+
+    fn load_path(path: &Path) -> Self {
         let Ok(raw) = std::fs::read_to_string(path) else {
             return Self::default();
         };
@@ -71,11 +81,26 @@ impl IncrementalDb {
         db
     }
 
-    pub fn save(&self, cache_dir: &Path) -> std::io::Result<()> {
-        let path = cache_dir.join(DB_FILE_NAME);
+    fn save_path(&self, path: &Path) -> std::io::Result<()> {
         let payload = serde_json::to_string_pretty(self)
             .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
-        write_file_atomic(&path, payload.as_bytes())
+        write_file_atomic(path, payload.as_bytes())
+    }
+
+    pub fn load(cache_dir: &Path) -> Self {
+        Self::load_path(&cache_dir.join(DB_FILE_NAME))
+    }
+
+    pub fn save(&self, cache_dir: &Path) -> std::io::Result<()> {
+        self.save_path(&cache_dir.join(DB_FILE_NAME))
+    }
+
+    pub fn load_for_project(cache_dir: &Path, project_key: &str) -> Self {
+        Self::load_path(&cache_dir.join(Self::project_file_name(project_key)))
+    }
+
+    pub fn save_for_project(&self, cache_dir: &Path, project_key: &str) -> std::io::Result<()> {
+        self.save_path(&cache_dir.join(Self::project_file_name(project_key)))
     }
 
     /// Snapshot every module and definition in `program` into a fresh content-addressed DB.
@@ -130,6 +155,8 @@ impl IncrementalDb {
             compiler_version: env!("CARGO_PKG_VERSION").to_owned(),
             rlib_hits: 0,
             rlib_misses: 0,
+            total_rlib_hits: 0,
+            total_rlib_misses: 0,
             modules,
         }
     }

@@ -55,7 +55,11 @@ fn update_incremental_db(result: &CompileResult, target: Option<&TargetSpec>, al
         }
     }
     let cache_dir = lust::backend::resolve_cache_dir(None);
-    let prev_db = lust::db::IncrementalDb::load(&cache_dir);
+    let project_key = Path::new(&result.source.path)
+        .canonicalize()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|_| result.source.path.clone());
+    let prev_db = lust::db::IncrementalDb::load_for_project(&cache_dir, &project_key);
     let mut next_db = lust::db::IncrementalDb::snapshot(&checked.program, &module_sources);
     let diff = prev_db.diff(&next_db);
     next_db.preserve_rlibs(&prev_db, &diff);
@@ -95,9 +99,12 @@ fn update_incremental_db(result: &CompileResult, target: Option<&TargetSpec>, al
         }
     }
 
+    next_db.total_rlib_hits = prev_db.total_rlib_hits + next_db.rlib_hits;
+    next_db.total_rlib_misses = prev_db.total_rlib_misses + next_db.rlib_misses;
     if prev_db != next_db {
-        let _ = next_db.save(&cache_dir);
+        let _ = next_db.save_for_project(&cache_dir, &project_key);
     }
+    let _ = next_db.save(&cache_dir);
 }
 
 pub fn attach_backend_diagnostics_for_target(
