@@ -2,8 +2,43 @@
 
 Lust follows [Semantic Versioning 2.0.0](https://semver.org/) for `Cargo.toml`
 (currently `1.0.0`, keeping the `v1.0.0` JSON/MCP/CLI contract frozen).
-Roadmap milestone series (`v2.0`–`v5.0`) track backwards-compatible additive
+Roadmap milestone series (`v2.0`–`v6.0`) track backwards-compatible additive
 capabilities.
+
+## `v6.0-dev` — Agent-Native Scale, Precision Context & Zero-Friction Repair
+
+- **Context efficiency & diagnostics (P0 complete)**:
+  - Sliced/summary `lust inspect` (`--summary`, `--no-refs`, `--kind`,
+    `--file-filter`, `--symbol`, `--callers`, `--callees`, `--effects-only`,
+    `--hints-only`, `--max-items`), shrinking `examples/webgpu_game` from
+    `2.26 MB` to `111 KB` (all modules) / `8.2 KB` (root file).
+  - Fixed `expr_references_var` in `src/ownership.rs` to walk every
+    `TypedExprKind` exhaustively (79 -> 0 false-positive `unused-let` hints on
+    `examples/webgpu_game`).
+  - `lust guide --section` / `--lookup` (`< 4 KB` slices) and
+    `lust explain <code>` covering all `132` `LSTxxxx` codes + remapped
+    `rustc` ownership/trait codes (`E0382`, `E0499`, `E0502`, `E0505`, `E0506`,
+    `E0507`, `E0597`, `E0373`, `E0716`, `E0277`).
+  - Reused `diagnostic::explain_code` in `src/backend.rs` to append Lust
+    surface-syntax help even when `rustc` supplies its own help prose, and
+    attached exact `TextEdit`s/`fixId`s to `redundant-clone`, `unused-let`,
+    `mutref-param`, and `borrow-param` hints (wired into LSP `codeAction`
+    `edit.changes`).
+- **MCP parity & workspaces (P1 complete)**:
+  - Expanded `lust mcp` to **23** tools (added `symbol`, `references`,
+    `callers`, `callees`, `explain`, `tree`, `outdated`, `audit`, plus filter
+    args on `inspect` and `section`/`lookup` on `guide`), lockstep-tested
+    against `guide.mcp.tools`.
+  - Added `[workspace]` execution (`--member`) to `lust check`, directory &
+    `--stdin`/`-` modes to `lust fmt`, and `persistentId` + `apply-hint` to
+    `lust patch`.
+- **Caching, refactoring, fuzzing & DX (P2/P3)**:
+  - Per-project `IncrementalDb` keying (`incremental-db-<hash>.json`) with
+    cumulative `totalRlibHits`/`totalRlibMisses`, `LUSTCACHE1` `rlibs/` bundle
+    parity, `change-signature` multi-file patch op, extended
+    `tests/fuzz_and_mutation.rs`, `lust doc`, `lust watch`, full canonical
+    `.lust` format sweep enforced in `./verify`, and live Chromium smoke for
+    `examples/webgpu_3d/`.
 
 ## `v5.0` — Separate Compilation, IDE/Agent Excellence & Production 3D
 

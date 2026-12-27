@@ -69,6 +69,10 @@ pub enum PatchOperation {
     ApplyHint {
         fix_id: String,
     },
+    ChangeSignature {
+        id: String,
+        append_params: Vec<(String, String, String)>,
+    },
 }
 
 impl PatchOperation {
@@ -78,6 +82,7 @@ impl PatchOperation {
             PatchOperation::Rename { .. }
                 | PatchOperation::ConvertToRef { .. }
                 | PatchOperation::ApplyHint { .. }
+                | PatchOperation::ChangeSignature { .. }
         )
     }
 
@@ -91,6 +96,7 @@ impl PatchOperation {
                 | PatchOperation::ConvertToRef { .. }
                 | PatchOperation::ExtractFunction { .. }
                 | PatchOperation::ApplyHint { .. }
+                | PatchOperation::ChangeSignature { .. }
         )
     }
 }
@@ -552,13 +558,51 @@ fn parse_operation(index: usize, value: &Value) -> Result<PatchOperation, Vec<Di
                 Err(errors)
             }
         }
+        "change-signature" => {
+            let fn_id = id(&mut errors);
+            let mut append_params = Vec::new();
+            match object.get("appendParams").and_then(Value::as_array) {
+                Some(arr) if !arr.is_empty() => {
+                    for entry in arr {
+                        if let (Some(n), Some(t), Some(d)) = (
+                            entry.get("name").and_then(Value::as_str),
+                            entry.get("type").and_then(Value::as_str),
+                            entry.get("default").and_then(Value::as_str),
+                        ) {
+                            append_params.push((n.to_owned(), t.to_owned(), d.to_owned()));
+                        } else {
+                            errors.push(op_error(
+                                index,
+                                "LST8001",
+                                "change-signature appendParams entries require name, type, and default strings",
+                            ));
+                        }
+                    }
+                }
+                _ => {
+                    errors.push(op_error(
+                        index,
+                        "LST8001",
+                        "change-signature requires a non-empty \"appendParams\" array",
+                    ));
+                }
+            }
+            if errors.is_empty() {
+                Ok(PatchOperation::ChangeSignature {
+                    id: fn_id.expect("validated"),
+                    append_params,
+                })
+            } else {
+                Err(errors)
+            }
+        }
         other => Err(vec![op_error(
             index,
             "LST8003",
             format!("unknown operation '{}'", other),
         )
         .expected(
-            "replace | insert | delete | replace-definition | insert-definition | delete-definition | rename | convert-to-ref | extract-function | apply-hint",
+            "replace | insert | delete | replace-definition | insert-definition | delete-definition | rename | convert-to-ref | extract-function | apply-hint | change-signature",
         )]),
     }
 }
@@ -1143,7 +1187,162 @@ fn resolve_operation(
                 });
             }
         }
+        PatchOperation::ChangeSignature { id, append_params } => {
+            let Some(inspection) = input.inspection else {
+                diagnostics.push(op_error(
+                    index,
+                    "LST8011",
+                    "change-signature requires a resolved symbol graph",
+                ));
+                return;
+            };
+            let Some(def) = inspection.definitions.iter().find(|d| d.id == *id) else {
+                diagnostics.push(op_error(
+                    index,
+                    "LST8006",
+                    format!("no graph definition with id '{}'", id),
+                ));
+                return;
+            };
+            let def_file = if def.file.is_empty() {
+                primary.clone()
+            } else {
+                def.file.clone()
+            };
+            let def_src = if def_file == primary {
+                Some(text)
+            } else {
+                input
+                    .foreign_files
+                    .get(&def_file)
+                    .map(|sf| sf.text.as_str())
+            };
+            let Some(src_text) = def_src else {
+                diagnostics.push(op_error(
+                    index,
+                    "LST8004",
+                    format!("source unavailable for '{}'", def_file),
+                ));
+                return;
+            };
+            let existing_params: Vec<_> = inspection
+                .definitions
+                .iter()
+                .filter(|d| d.kind == "parameter" && d.owner.as_deref() == Some(def.id.as_str()))
+                .collect();
+            let param_text = append_params
+                .iter()
+                .map(|(n, t, _)| format!("({} {})", n, t))
+                .collect::<Vec<_>>()
+                .join(" ");
+            let insert_pos = if let Some(last) = existing_params.last() {
+                last.span.end
+            } else if let Some(name_span) = def.name_span
+                && let Some(open_rel) = src_text[name_span.end..def.span.end].find('(')
+            {
+                name_span.end + open_rel + 1
+            } else {
+                diagnostics.push(op_error(
+                    index,
+                    "LST8007",
+                    format!("could not locate parameter list for '{}'", id),
+                ));
+                return;
+            };
+            let prefix = if existing_params.is_empty() { "" } else { " " };
+            edits.push(ResolvedEdit {
+                operation: index,
+                file: def_file,
+                edit: TextEdit {
+                    start: insert_pos,
+                    end: insert_pos,
+                    replacement: format!("{}{}", prefix, param_text),
+                },
+            });
+            let arg_text = append_params
+                .iter()
+                .map(|(_, _, d)| d.as_str())
+                .collect::<Vec<_>>()
+                .join(" ");
+            for r in &inspection.references {
+                if r.target.as_deref() != Some(def.id.as_str()) || r.kind != "call" {
+                    continue;
+                }
+                let ref_file = if r.file.is_empty() {
+                    primary.clone()
+                } else {
+                    r.file.clone()
+                };
+                let ref_src = if ref_file == primary {
+                    Some(text)
+                } else {
+                    input
+                        .foreign_files
+                        .get(&ref_file)
+                        .map(|sf| sf.text.as_str())
+                };
+                let Some(rs) = ref_src else {
+                    continue;
+                };
+                let Some(close_pos) = find_enclosing_close_paren(rs, r.span.end) else {
+                    continue;
+                };
+                edits.push(ResolvedEdit {
+                    operation: index,
+                    file: ref_file,
+                    edit: TextEdit {
+                        start: close_pos,
+                        end: close_pos,
+                        replacement: format!(" {}", arg_text),
+                    },
+                });
+            }
+        }
     }
+}
+
+fn find_enclosing_close_paren(src: &str, from: usize) -> Option<usize> {
+    let bytes = src.as_bytes();
+    let mut i = from.min(bytes.len());
+    let mut depth = 0i32;
+    let mut in_str = false;
+    let mut escaped = false;
+    let mut in_comment = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_comment {
+            if b == b'\n' {
+                in_comment = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_str {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b';' => in_comment = true,
+            b'"' => in_str = true,
+            b'(' | b'[' => depth += 1,
+            b')' | b']' => {
+                if depth == 0 {
+                    return Some(i);
+                }
+                depth -= 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
 }
 
 fn resolve_rename(

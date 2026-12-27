@@ -18176,3 +18176,49 @@ fn v6_p3_doc_and_watch_once() {
     ));
     assert_eq!(watch_json["ok"], true, "{watch_json}");
 }
+
+#[test]
+fn v6_p2_change_signature_updates_def_and_call_sites() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let file = root.join("sig.lust");
+    fs::write(
+        &file,
+        "(defn add ((x i64)) i64 (+ x 1))\n(defn main () unit\n  (println (+ (add 10) (add 20))))\n",
+    )
+    .unwrap();
+    let ops_path = root.join("ops.json");
+    fs::write(
+        &ops_path,
+        json!({
+            "schemaVersion": 1,
+            "operations": [{
+                "op": "change-signature",
+                "id": "function/add",
+                "appendParams": [{ "name": "extra", "type": "i64", "default": "0" }]
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let res = json_stdout(&run_lust(
+        &[
+            "patch",
+            file.to_str().unwrap(),
+            "--ops",
+            ops_path.to_str().unwrap(),
+            "--require-clean",
+            "--json",
+        ],
+        root,
+    ));
+    assert_eq!(res["ok"], true, "{res}");
+    assert_eq!(res["verificationOk"], true, "{res}");
+    let after = fs::read_to_string(&file).unwrap();
+    assert!(
+        after.contains("(defn add ((x i64) (extra i64)) i64"),
+        "{after}"
+    );
+    assert!(after.contains("(add 10 0)"), "{after}");
+    assert!(after.contains("(add 20 0)"), "{after}");
+}

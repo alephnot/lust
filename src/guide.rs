@@ -255,7 +255,9 @@ pub fn guide_json() -> Value {
                 "delete-definition": "{\"op\": \"delete-definition\", \"id\": \"function/name\"}; consumes separation whitespace cleanly",
                 "rename": "{\"op\": \"rename\", \"id\": \"function/name\", \"newName\": \"other\"}; graph-aware: rewrites the definition token plus every reference whose inspect target is the id, with correct shadowing semantics; cross-file references rewrite in their own files as one rolled-back transaction",
                 "convert-to-ref": "{\"op\": \"convert-to-ref\", \"id\": \"function/name\", \"param\": \"s\"}; rewrites an owned parameter annotation (s T) into (s (ref T))",
-                "extract-function": "{\"op\": \"extract-function\", \"span\": {\"startByte\": 0, \"endByte\": 12}, \"name\": \"helper\", \"params\": [{\"name\": \"x\", \"type\": \"i64\"}], \"returnType\": \"i64\"}; hoists the selected expression above its enclosing top-level form and replaces the site with a call"
+                "extract-function": "{\"op\": \"extract-function\", \"span\": {\"startByte\": 0, \"endByte\": 12}, \"name\": \"helper\", \"params\": [{\"name\": \"x\", \"type\": \"i64\"}], \"returnType\": \"i64\"}; hoists the selected expression above its enclosing top-level form and replaces the site with a call",
+                "apply-hint": "{\"op\": \"apply-hint\", \"fixId\": \"prefix-unused-dead\"}; applies an ownershipHints TextEdit atomically",
+                "change-signature": "{\"op\": \"change-signature\", \"id\": \"function/name\", \"appendParams\": [{\"name\": \"extra\", \"type\": \"i64\", \"default\": \"0\"}]}; appends parameters and updates call sites across the project atomically"
             },
             "rules": [
                 "spans are UTF-8 byte offsets into the original file; overlapping edits are rejected atomically",

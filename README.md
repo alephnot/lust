@@ -10,10 +10,10 @@
 
 <p align="center">
   <a href="Cargo.toml"><img alt="Version" src="https://img.shields.io/badge/version-v1.0.0-f97316?style=flat-square"></a>
-  <img alt="Roadmap" src="https://img.shields.io/badge/v5.0-complete-38bdf8?style=flat-square">
+  <img alt="Roadmap" src="https://img.shields.io/badge/v6.0--dev-in%20progress-38bdf8?style=flat-square">
   <img alt="Backend" src="https://img.shields.io/badge/backend-rustc%20%2B%20wasm32-1e293b?style=flat-square">
   <img alt="Protocol" src="https://img.shields.io/badge/protocol-JSON%20%C2%B7%20MCP%20%C2%B7%20LSP-a855f7?style=flat-square">
-  <img alt="Tests" src="https://img.shields.io/badge/tests-134%20unit%20%C2%B7%20286%20e2e%20%C2%B7%204%20wgpu-22c55e?style=flat-square">
+  <img alt="Tests" src="https://img.shields.io/badge/tests-135%20unit%20%C2%B7%20294%20e2e%20%C2%B7%204%20wgpu-22c55e?style=flat-square">
 </p>
 
 ---
@@ -67,7 +67,7 @@ Deep specifications and guides:
 2. `lust inspect FILE --json` — resolved symbol/reference graph with `id`, `persistentId`, `contentHash`, `effects`, and `ownershipHints`.
 3. `lust patch FILE --ops ops.json` — atomic multi-file byte/definition edits, graph-aware `rename`, `convert-to-ref`, and `extract-function`, recompiled with `verificationOk` and `patchedSha256` chaining.
 4. `lust fix FILE --dry-run --json` — mechanical and `behavior-preserving` (`LST3502`) repairs translated back into surface `.lust`; ownership backend suggestions stay `manual-review` by default.
-5. `lust mcp` — **15** stdio JSON-RPC tools (`check`, `inspect`, `expand`, `emit`, `build`, `fix`, `run`, `patch`, `fmt`, `test`, `new`, `cache`, `registry`, `map-trace`, `guide`).
+5. `lust mcp` — **23** stdio JSON-RPC tools (`check`, `inspect`, `expand`, `emit`, `build`, `fix`, `run`, `patch`, `fmt`, `test`, `new`, `cache`, `registry`, `map-trace`, `guide`, `symbol`, `references`, `callers`, `callees`, `explain`, `tree`, `outdated`, `audit`).
 6. `lust lsp` — zero-dependency Content-Length stdio server (`textDocumentSync: 2` incremental `didChange`, `completion`, `signatureHelp`, `codeAction`, `inlayHint`, `semanticTokens/full`, `workspace/symbol`, `hover`, `definition`, `references`, `rename`, `formatting`).
 
 ```json
@@ -102,7 +102,8 @@ Deep specifications and guides:
 | `lust cache [status\|prune\|clear\|export\|import] [BUNDLE] [--dir D] [--max-entries N] [--json]` | cache, `.rlib`, `incrementalDb`, and `LUSTCACHE1` bundle management |
 | `lust registry index\|fetch DIR_OR_URL [-o PATH] [--json]` | generate or fetch static `index.json` catalogs (offline fallback) |
 | `lust tree\|outdated\|audit [PATH] [--json]` | workspace/package dependency inspection and lock/yank audit |
-| `lust lsp` / `lust mcp` / `lust guide [--json]` | LSP server, 15-tool MCP server, and embedded language guide |
+| `lust lsp` / `lust mcp` / `lust guide [--section S\|--lookup T]` | LSP server, 23-tool MCP server, and sliceable language guide |
+| `lust explain CODE [--json]` / `lust doc [PATH] [-o OUT]` / `lust watch [PATH] [--test]` | diagnostic explanations, Markdown API docs, and file-watching loop |
 
 ## Performance
 
@@ -149,7 +150,7 @@ cargo clippy --all-targets -- -D warnings
 ./bench/run --check
 ```
 
-Full `./verify` runs banner validation (`scripts/generate_banner.lust --check`), license-copy sync, `cargo fmt --check`, native + `wasm32-unknown-unknown` clippy for main and both host crates, all tests (`129` lib + `5` bin + `284` e2e + `2` fuzz), browser smoke + compositor oracle (when `node`, Chromium/Chrome, and `wasm32-unknown-unknown` are installed), all examples, `scripts/*.lust`, `bench/kernels/*.lust`, and all 5 multi-file example packages.
+Full `./verify` runs banner validation (`scripts/generate_banner.lust --check`), license-copy sync, `cargo fmt --check`, native + `wasm32-unknown-unknown` clippy for main and both host crates, all tests (`130` lib + `5` bin + `291` e2e + `3` fuzz), live browser smoke including `examples/webgpu_3d/` and compositor oracle (when `node`, Chromium/Chrome, and `wasm32-unknown-unknown` are installed), and check + `lust fmt --check` across all examples, `std/*.lust`, `scripts/*.lust`, `bench/kernels/*.lust`, and all 5 multi-file packages.
 
 ## Versioning & license
 
