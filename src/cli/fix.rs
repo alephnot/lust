@@ -199,21 +199,34 @@ pub fn fix_hint_command(
     };
     let source = SourceFile::new(file.display().to_string(), text.clone());
     let outcome = lust::patch::patch_source(&file.display().to_string(), &text, &doc);
-    let ok = !outcome
-        .diagnostics
-        .iter()
-        .any(|d| d.severity == Severity::Error)
+    let verification_clean = outcome.compile.as_ref().is_none_or(|c| !c.has_errors());
+    let ok = verification_clean
+        && !outcome
+            .diagnostics
+            .iter()
+            .any(|d| d.severity == Severity::Error)
         && !outcome.resolved_edits.is_empty();
     let mut written = false;
     let mut write_diags = outcome.diagnostics;
-    if ok
-        && !dry_run
-        && let Some(patched) = &outcome.patched_text
-    {
-        if let Err(err) = lust::fsutil::write_file_atomic(file, patched.as_bytes()) {
-            write_diags.push(io_diagnostic(file, "write hint repair", &err));
-        } else {
-            written = true;
+    if ok && !dry_run {
+        if !outcome.patched_files.is_empty() {
+            let mut all_written = true;
+            for pf in &outcome.patched_files {
+                let target = Path::new(&pf.path);
+                if let Err(err) =
+                    lust::fsutil::write_file_atomic(target, pf.patched_text.as_bytes())
+                {
+                    write_diags.push(io_diagnostic(target, "write hint repair", &err));
+                    all_written = false;
+                }
+            }
+            written = all_written;
+        } else if let Some(patched) = &outcome.patched_text {
+            if let Err(err) = lust::fsutil::write_file_atomic(file, patched.as_bytes()) {
+                write_diags.push(io_diagnostic(file, "write hint repair", &err));
+            } else {
+                written = true;
+            }
         }
     }
     let final_ok = ok && !write_diags.iter().any(|d| d.severity == Severity::Error);

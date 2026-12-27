@@ -132,7 +132,7 @@ Compile latency overhead vs bare `rustc --emit=metadata` on synthetic programs m
 
 ## Repository layout
 
-- `src/` — compiler library (`lexer`, `parser`, `expand` + `expand_proc`, `check` + `check_analysis`, `codegen` + `codegen_runtime`, `types`, `typed`, `effects`, `ownership`, `db`, `backend`, `format`, `inspect`, `patch`, `manifest`, `packages`, `cargo_graph`, `web`, `shader`, `diagnostic`, `guide`, `fsutil`) + `src/cli/`, `lsp_server.rs`, `mcp_server.rs`, `main.rs`
+- `src/` — compiler library (`lexer`, `parser`, `expand` + `expand_proc`/`expand_syntax`, `check` + `check_analysis`/`check_decls`/`check_traits`/`check_sigs`/`check_exprs`/`check_forms`/`check_collections`/`check_patterns`/`check_builtins`/`check_calls`, `codegen` + `codegen_runtime`/`codegen_types`/`codegen_gen`/`codegen_tco`/`codegen_exprs`, `types`, `typed`, `effects`, `ownership`, `db`, `backend`, `format`, `inspect`, `patch` + `patch_refactors`, `manifest`, `packages`, `cargo_graph`, `web`, `shader`, `diagnostic`, `guide`, `fsutil`) + `src/cli/`, `lsp_server.rs`, `mcp_server.rs`, `main.rs`
 - `std/` — `math.lust`, `ecs.lust`, `wgsl.lust`, `wgpu.lust`, `game.lust`, `concurrency.lust`, `json.lust`
 - `host/` — `lust-wgpu` (headless, browser, and `init_surface` desktop support) and `lust-game`
 - `examples/` — 21 standalone `.lust` programs + `logtool/`, `webgpu_game/`, `webgpu_compute/`, `webgpu_3d/`, `desktop_game/`

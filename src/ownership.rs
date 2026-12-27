@@ -2131,6 +2131,19 @@ pub fn redundant_lifetime_edits(src: &str, func_span: Span, lt: &str) -> Vec<Tex
     if !collect_type_lt_edits(ret_ty, lt, func_span.start, func_slice, &mut edits) {
         return Vec::new();
     }
+    fn expr_mentions_symbol(expr: &Expr, sym: &str) -> bool {
+        match &expr.kind {
+            ExprKind::List(items) => items.iter().any(|i| expr_mentions_symbol(i, sym)),
+            _ => expr.is_symbol(sym),
+        }
+    }
+    if items
+        .iter()
+        .skip(header_idx + 3)
+        .any(|e| expr_mentions_symbol(e, lt))
+    {
+        return Vec::new();
+    }
     edits.sort_by_key(|e| (e.start, e.end));
     for pair in edits.windows(2) {
         if pair[0].end > pair[1].start {

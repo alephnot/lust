@@ -288,7 +288,7 @@ Goal: break up the remaining monolith files (94.4k LOC total), eliminate redunda
 
 - [x] Split `src/check.rs` (`20,345` LOC -> `1,717` LOC) into 9 pure `#[path]` submodules (`check_decls.rs`, `check_traits.rs`, `check_sigs.rs`, `check_exprs.rs`, `check_forms.rs`, `check_collections.rs`, `check_patterns.rs`, `check_builtins.rs`, `check_calls.rs`) with zero behavior change.
 - [x] Split `src/codegen.rs` (`7,727` LOC -> `1,503` LOC) into 4 pure `#[path]` submodules (`codegen_types.rs`, `codegen_gen.rs`, `codegen_tco.rs`, `codegen_exprs.rs`); all 21 `examples/*.lust` emit byte-identical Rust.
-- [x] Split `tests/end_to_end.rs` (`19,190` LOC -> `~125` LOC harness root) into 5 domain submodules (`tests/e2e_1_core.rs`, `e2e_2_lang.rs`, `e2e_3_stdlib.rs`, `e2e_4_v2_v3.rs`, `e2e_5_v4_v7.rs`), preserving `cargo test --test end_to_end`, CI filters, and all `297` tests.
+- [x] Split `tests/end_to_end.rs` (`19,190` LOC -> `~125` LOC harness root) into 5 domain submodules (`tests/end_to_end/e2e_1_core.rs`, `e2e_2_lang.rs`, `e2e_3_stdlib.rs`, `e2e_4_v2_v3.rs`, `e2e_5_v4_v7.rs`), preserving `cargo test --test end_to_end`, CI filters, and all `297` tests.
 - [x] Modularize remaining oversized files: `src/patch.rs` (`3,222` -> `1,482` + `patch_refactors.rs`/`patch_tests.rs`), `src/expand.rs` (`2,567` -> `1,515` + `expand_syntax.rs`), and `host/lust-wgpu/src/lib.rs` (`3,329` -> `2,195` + `frame.rs`).
 
 ### P2 — Smart Refactoring, Agent Ergonomics & Non-Leaf Separate Compilation

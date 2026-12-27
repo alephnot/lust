@@ -47,6 +47,12 @@ pub(super) fn resolve_extract_function(
             ));
             return;
         };
+        let def_by_id: std::collections::HashMap<&str, &crate::inspect::DefinitionInfo> =
+            inspection
+                .definitions
+                .iter()
+                .map(|d| (d.id.as_str(), d))
+                .collect();
         let mut seen = std::collections::HashSet::new();
         let mut inferred = Vec::new();
         for r in &inspection.references {
@@ -64,7 +70,7 @@ pub(super) fn resolve_extract_function(
             if !seen.insert(target_id) {
                 continue;
             }
-            let Some(def) = inspection.definitions.iter().find(|d| d.id == target_id) else {
+            let Some(def) = def_by_id.get(target_id).copied() else {
                 continue;
             };
             if !matches!(
