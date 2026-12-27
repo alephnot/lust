@@ -7,6 +7,7 @@ pub mod cargo_graph;
 pub mod check;
 pub mod codegen;
 pub mod diagnostic;
+pub mod effects;
 pub mod expand;
 pub mod format;
 pub mod fsutil;

@@ -16257,3 +16257,80 @@ fn v4_p2_mcp_parity_and_persistent_inspect_ids() {
     assert_eq!(lines[2]["result"]["isError"], false, "{:?}", lines[2]);
     assert_eq!(lines[3]["result"]["isError"], false, "{:?}", lines[3]);
 }
+
+#[test]
+fn v4_p2_effects_inference_and_enforcement() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+
+    let source = dir.join("p2_effects.lust");
+    write(
+        &source,
+        r#"(defn add-pure ((a i64) (b i64)) i64
+  (effects pure)
+  (+ a b))
+
+(defn greet ((name str)) unit
+  (effects io)
+  (println name))
+
+(defn call-greet ((name str)) unit
+  (greet name))
+
+(defn load-it ((p str)) (Result string string)
+  (effects fs)
+  (read-file p))
+
+(defn main () unit
+  (assert (= (add-pure 20 22) 42))
+  (greet "ok"))
+"#,
+    );
+    let run = run_lust(&["run", source.to_str().unwrap()], dir);
+    assert!(
+        run.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr)
+    );
+
+    let insp = json_stdout(&run_lust(
+        &["inspect", source.to_str().unwrap(), "--json"],
+        dir,
+    ));
+    let effects_of = |id: &str| -> Vec<String> {
+        insp["definitions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|d| d["id"] == id)
+            .unwrap()["effects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap().to_owned())
+            .collect()
+    };
+    assert_eq!(effects_of("function/add-pure"), vec!["pure"]);
+    assert_eq!(effects_of("function/call-greet"), vec!["io"]);
+    assert_eq!(effects_of("function/load-it"), vec!["fs"]);
+
+    // Transitive violation: pure function calling an io helper reports LST3044.
+    let bad = dir.join("bad_effects.lust");
+    write(
+        &bad,
+        "(defn emit-msg ((s str)) unit (println s))\n(defn liar () unit (effects pure) (emit-msg \"nope\"))\n(defn main () unit pass)\n",
+    );
+    let bad_j = json_stdout(&run_lust(
+        &["check", bad.to_str().unwrap(), "--frontend-only", "--json"],
+        dir,
+    ));
+    assert!(
+        bad_j["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["code"] == "LST3044"),
+        "{bad_j}"
+    );
+}

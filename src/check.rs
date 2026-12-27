@@ -439,6 +439,7 @@ struct FunctionSig {
     overload_wrapper: bool,
     is_test: bool,
     gen_elem_type: Option<Type>,
+    declared_effects: Option<u8>,
     span: Span,
 }
 
@@ -1442,32 +1443,35 @@ impl Checker {
                 )
             })
             .collect();
+        let program = CheckedProgram {
+            root_module: root.clone(),
+            modules: modules
+                .iter()
+                .map(|module| crate::typed::ModuleInfo {
+                    name: module.name.clone(),
+                    path: module.path.clone(),
+                })
+                .collect(),
+            type_references: std::mem::take(&mut self.type_references),
+            member_references: std::mem::take(&mut self.member_references),
+            lifetime_defs: std::mem::take(&mut self.lifetime_defs),
+            lifetime_references: std::mem::take(&mut self.lifetime_references),
+            embedded_assets,
+            browser_abi: self.browser_abi,
+            expansion_indices,
+            structs: checked_structs,
+            enums: checked_enums,
+            type_aliases: checked_aliases,
+            consts: checked_consts,
+            functions: checked_functions,
+            traits: sorted_traits,
+            impls: checked_impls,
+            reexports: std::mem::take(&mut self.checked_reexports),
+        };
+        self.diagnostics
+            .extend(crate::effects::check_declared_effects(&program));
         CheckOutput {
-            program: CheckedProgram {
-                root_module: root.clone(),
-                modules: modules
-                    .iter()
-                    .map(|module| crate::typed::ModuleInfo {
-                        name: module.name.clone(),
-                        path: module.path.clone(),
-                    })
-                    .collect(),
-                type_references: std::mem::take(&mut self.type_references),
-                member_references: std::mem::take(&mut self.member_references),
-                lifetime_defs: std::mem::take(&mut self.lifetime_defs),
-                lifetime_references: std::mem::take(&mut self.lifetime_references),
-                embedded_assets,
-                browser_abi: self.browser_abi,
-                expansion_indices,
-                structs: checked_structs,
-                enums: checked_enums,
-                type_aliases: checked_aliases,
-                consts: checked_consts,
-                functions: checked_functions,
-                traits: sorted_traits,
-                impls: checked_impls,
-                reexports: std::mem::take(&mut self.checked_reexports),
-            },
+            program,
             diagnostics: self.diagnostics,
         }
     }
@@ -5110,6 +5114,7 @@ impl Checker {
             overload_wrapper: false,
             is_test: true,
             gen_elem_type: None,
+            declared_effects: None,
             span: expression.span,
         })
     }
@@ -5451,8 +5456,42 @@ impl Checker {
                     overload_wrapper: true,
                     is_test: false,
                     gen_elem_type: None,
+                    declared_effects: None,
                     span: default_expr.span,
                 });
+            }
+        }
+        let mut declared_effects: Option<u8> = None;
+        let mut body_start = body_index;
+        if let Some(clause) = items.get(body_index).and_then(Expr::as_list)
+            && clause.first().and_then(Expr::as_symbol) == Some("effects")
+        {
+            let mut bits = crate::effects::EFFECT_PURE;
+            for eff in &clause[1..] {
+                if let Some(eff_name) = eff.as_symbol()
+                    && let Some(flag) = crate::effects::parse_effect_name(eff_name)
+                {
+                    bits |= flag;
+                } else {
+                    self.diagnostics.push(
+                        Diagnostic::error(
+                            "LST3044",
+                            "unknown effect in (effects ...) clause",
+                            Some(eff.span),
+                        )
+                        .expected("pure, io, fs, net, thread, or gpu"),
+                    );
+                }
+            }
+            declared_effects = Some(bits);
+            body_start = body_index + 1;
+            if items.len() <= body_start {
+                self.diagnostics.push(Diagnostic::error(
+                    "LST2003",
+                    "defn with (effects ...) requires a body expression",
+                    Some(expression.span),
+                ));
+                return None;
             }
         }
         Some((
@@ -5466,7 +5505,7 @@ impl Checker {
                 params,
                 rest_elem_type,
                 return_type,
-                body: items[body_index..].to_vec(),
+                body: items[body_start..].to_vec(),
                 extern_spec: None,
                 export_kind: None,
                 async_fn: false,
@@ -5474,6 +5513,7 @@ impl Checker {
                 overload_wrapper: false,
                 is_test: false,
                 gen_elem_type: None,
+                declared_effects,
                 span: expression.span,
             },
             wrappers,
@@ -5649,6 +5689,7 @@ impl Checker {
                 overload_wrapper: false,
                 is_test: false,
                 gen_elem_type: None,
+                declared_effects: None,
                 span: clause_expr.span,
             });
         }
@@ -7070,6 +7111,7 @@ impl Checker {
                 overload_wrapper: signature.overload_wrapper,
                 is_test: signature.is_test,
                 gen_elem_type: signature.gen_elem_type.clone(),
+                declared_effects: signature.declared_effects,
                 span: signature.span,
             });
         }
@@ -7180,6 +7222,7 @@ impl Checker {
             overload_wrapper: signature.overload_wrapper,
             is_test: signature.is_test,
             gen_elem_type: signature.gen_elem_type.clone(),
+            declared_effects: signature.declared_effects,
             span: signature.span,
         })
     }

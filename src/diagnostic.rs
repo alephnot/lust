@@ -140,6 +140,10 @@ pub const DIAGNOSTIC_CODES: &[(&str, &str)] = &[
         "combinator callback return type mismatch or async form misuse",
     ),
     ("LST3043", "hash key type parameter missing Hash bound"),
+    (
+        "LST3044",
+        "function exceeds its declared (effects ...) boundary or names an unknown effect",
+    ),
     ("LST3501", "warning: discarding non-unit value"),
     ("LST4001", "malformed defmacro definition"),
     ("LST4002", "duplicate macro definition"),

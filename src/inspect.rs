@@ -35,6 +35,7 @@ pub struct ReferenceInfo {
 pub struct Inspection {
     pub definitions: Vec<DefinitionInfo>,
     pub references: Vec<ReferenceInfo>,
+    pub effects: HashMap<String, Vec<&'static str>>,
 }
 
 fn qualified(root: &str, module: &str, name: &str) -> String {
@@ -56,8 +57,21 @@ pub fn inspect_program(program: &CheckedProgram) -> Inspection {
     let mut inspection = Inspection {
         definitions: Vec::new(),
         references: Vec::new(),
+        effects: HashMap::new(),
     };
     let root = &program.root_module;
+    let fn_effects = crate::effects::infer_program_effects(program);
+    for (key, bits) in fn_effects {
+        inspection.effects.insert(
+            format!("function/{}", key),
+            crate::effects::effect_labels(bits),
+        );
+        if key.starts_with("test/") {
+            inspection
+                .effects
+                .insert(key, crate::effects::effect_labels(bits));
+        }
+    }
     let module_paths: HashMap<&str, &str> = program
         .modules
         .iter()
@@ -1488,7 +1502,7 @@ pub fn inspection_json_in(
                 .unwrap_or(definition.name.as_str());
             let content_hash = crate::patch::sha256_hex(slice);
             let persistent_id = format!("{}:{}", definition.kind, &content_hash[..16]);
-            json!({
+            let mut obj = json!({
                 "id": definition.id,
                 "persistentId": persistent_id,
                 "contentHash": content_hash,
@@ -1498,7 +1512,11 @@ pub fn inspection_json_in(
                 "signature": definition.signature,
                 "span": span_json(item_source, definition.span),
                 "nameSpan": definition.name_span.map(|span| span_json(item_source, span)),
-            })
+            });
+            if let Some(effects) = inspection.effects.get(&definition.id) {
+                obj["effects"] = json!(effects);
+            }
+            obj
         }).collect::<Vec<_>>(),
         "references": inspection.references.iter().map(|reference| {
             json!({

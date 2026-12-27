@@ -1117,6 +1117,8 @@ Trait objects and generic traits/impls: `(dyn Trait)` (behind `(ref (dyn Trait))
 
 `inspect --json` definitions carry additive `contentHash` (SHA-256 hex of the definition's source slice) and `persistentId` (`<kind>:<first-16-hex>`) fields alongside the existing path-based `id` used by `patch`/`rename`. `lust mcp` exposes 14 tools (`check`, `inspect`, `expand`, `emit`, `build`, `fix`, `run`, `patch`, `fmt`, `test`, `new`, `cache`, `map-trace`, `guide`), with `test`/`new`/`cache`/`map-trace` delegating to the exact CLI `--json` contract via isolated subprocess execution so stdout remains pure JSON-RPC.
 
+Effect and capability tracking (`src/effects.rs`): the compiler infers transitive effects (`pure`, `io`, `fs`, `net`, `thread`, `gpu`) for every function via fixed-point call-graph propagation and surfaces them additively as `"effects": [...]` on `inspect --json` definitions. Functions may declare an optional `(effects pure | io fs net thread gpu ...)` clause immediately before the body; exceeding the declared boundary or naming an unknown effect reports `LST3044`.
+
 ### Browser build and serve pipeline
 
 `lust build --web [-o DIR]` implies `wasm32-unknown-unknown`, validates the wasm magic/version, and emits a self-contained bundle:

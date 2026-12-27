@@ -342,6 +342,8 @@ pub struct CheckedFunction {
     /// When `Some(elem_ty)`, this function is a `(defgen ...)` lowered to a
     /// zero-allocation stack-frame `Iterator<Item = elem_ty>` state machine.
     pub gen_elem_type: Option<Type>,
+    /// Optional declared effect bitmask from `(effects pure | io fs net thread gpu ...)`.
+    pub declared_effects: Option<u8>,
     pub span: Span,
 }
 
