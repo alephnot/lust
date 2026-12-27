@@ -1,6 +1,6 @@
 # lust❤️‍🔥 Roadmap
 
-Grounded path from **`v0.1.0`** through **`v1.0.0`**, **`v2.0`**, **`v3.0`** (browser WebGPU games), **`v4.0`** (language completeness, modular architecture, and 3D host), **`v5.0`** (incremental `.rlib` caching, full LSP/formatter, higher-order effects, scoped async, workspaces/registry fetch, fuzzing, zero `include!` splits, `examples/webgpu_3d`, and docs), and **`v8.0`** (`--separate` root binary linking, demand-emitted `lust_runtime` `.rlib`, deduplicated `std/json.lust` + `std/path.lust` + `std/args.lust`, cached-AST LSP + `typeDefinition`/`implementation`/`linkedEditingRange`/`codeLens`, `Inspection::def_index`, auto-`(mutref)` `extract-function`, `lust fix --all-hints`, sub-`2.8k` LOC `src/` files, and `./bench/run --ide` telemetry). `Cargo.toml` follows SemVer 2.0.0 (currently `1.0.0` for the frozen `v1.0` contract); section headings below track milestone series, and `scripts/generate_banner.lust` automatically derives the `assets/banner.svg` pill (`v8.0`) from `Cargo.toml` and these checklists. All `v0.2.x`–`v8.0` milestones are complete and verified on `master`.
+Grounded path from **`v0.1.0`** through **`v1.0.0`**, **`v2.0`**, **`v3.0`** (browser WebGPU games), **`v4.0`** (language completeness, modular architecture, and 3D host), **`v5.0`** (incremental `.rlib` caching, full LSP/formatter, higher-order effects, scoped async, workspaces/registry fetch, fuzzing, zero `include!` splits, `examples/webgpu_3d`, and docs), and **`v8.0`** (`--separate` root binary linking, demand-emitted `lust_runtime` `.rlib`, deduplicated `std/json.lust` + `std/path.lust` + `std/args.lust`, cached-AST LSP + `typeDefinition`/`implementation`/`linkedEditingRange`/`codeLens`, `Inspection::def_index`, auto-`(mutref)` `extract-function`, `lust fix --all-hints`, sub-`2.8k` LOC `src/` files, and `./bench/run --ide` telemetry). Planned next: **`v9.0`** (lean `--separate` root emission + `--lib`/`wasm32` support, MCP `v8` parity + `doc` tool, LSP `semanticTokens/range`/`documentLink`/`executeCommand` + cached `LineIndex`, generic `inline-function`, inline `deftest`s across `std/`, `<3k` e2e splits, differential `--separate` fuzzing, and richer `examples/webgpu_3d/`). `Cargo.toml` follows SemVer 2.0.0 (currently `1.0.0` for the frozen `v1.0` contract); section headings below track milestone series, and `scripts/generate_banner.lust` automatically derives the `assets/banner.svg` pill (`v8.0`) from `Cargo.toml` and these checklists. All `v0.2.x`–`v8.0` milestones are complete and verified on `master`.
 
 ## `v0.2.x` — Compiler & Tooling Foundation
 
@@ -338,3 +338,36 @@ Grounded in the post-`v7.0` live measurements (banner stays `v7.0` until the fir
 - [x] Split remaining `>3k` LOC `src/` files (`src/codegen_exprs.rs` `3,866 -> 2,033` + `codegen_forms.rs` `1,837`; `src/check_forms.rs` `3,414 -> 1,497` + `check_control.rs` `1,921`). Zero non-test files in `src/` exceed `2,800` LOC (largest is `src/check_analysis.rs` at `2,798` LOC).
 - [x] Added `./bench/run --ide` telemetry mode reporting release `guide --json`, `inspect examples/webgpu_game --summary`, and `--hints-only` byte sizes and wall times without turning CI noisy.
 - [x] Completed full `ResizeObserver` lifecycle (`game/resize-observe` -> `game/resize-take-changed?` -> `wgpu/resize` -> `game/resize-unobserve`) in `examples/webgpu_3d/src/main.lust` (verified on native, `wasm32`, and live Chromium smoke).
+
+## `v9.0` — Lean Separate Compilation, MCP/LSP Completion, Stdlib Tests & Differential Fuzzing
+
+Grounded in the post-`v8.0` live measurements (banner stays `v8.0` until the first `v9.0` item lands):
+
+- **Codebase baseline (`94,971` LOC across `src/`/`host/`/`tests/`; `std/`+`scripts/` `3,852` LOC)**: zero non-test files in `src/` exceed `2,800` LOC (largest: `src/check_analysis.rs` `2,798`, `src/check_builtins.rs` `2,641`, `src/check_exprs.rs` `2,446`). Only two test files exceed `3k`: `tests/end_to_end/e2e_4_v2_v3.rs` (`6,463`) and `tests/end_to_end/e2e_5_v4_v7.rs` (`6,369`).
+- **LSP & MCP baseline**: `23` `handle_*` LSP handlers over cached `CompileResult`/`Inspection`/`Parsed` (`LineIndex` is still constructed per request); `23` MCP tools (missing `errorsOnly` on `check`, `separate` on `build`, `hint`/`allHints` on `fix`, and a `doc` tool).
+- **Stdlib test baseline**: `std/json.lust` (`2`), `std/path.lust` (`1`), and `std/args.lust` (`1`) carry inline `deftest` suites; `std/math.lust`, `std/ecs.lust`, `std/wgsl.lust`, and `std/concurrency.lust` do not yet carry inline `deftest`s.
+- **Release telemetry baseline (`./bench/run --ide` & `--check`)**: `guide --json` (`59,099` B / `3 ms`), `inspect webgpu_game --summary` (`116,096` B / `44 ms`), `inspect webgpu_game --hints-only` (`1,586` B / `39 ms`); runtime parity `0.959×–1.043×`; `lust check` `13.1 ms` / `15.8 ms` / `30.1 ms` (`10` / `100` / `500` fn).
+- **Recommended tranche order**: P0 (lean `separate_root.rs` + `--separate` `--lib`/`wasm32` + MCP parity & `doc` tool) -> P1 (LSP cached `LineIndex`, `semanticTokens/range`, `documentLink`, `executeCommand`, generic `inline-function`) -> P2 (inline `deftest`s in `std/math`/`ecs`/`wgsl`/`concurrency` + `<3k` `e2e_4`/`e2e_5` splits) -> P3 (differential `--separate` fuzzing + LSP incremental `didChange` fuzzing + richer `examples/webgpu_3d/` orbit/instancing/audio/clipboard showcase + `v9.0` banner & full `./verify`).
+
+### P0 — Lean Separate Compilation & MCP Parity
+
+- [ ] Strip duplicated inline prelude/runtime/helper definitions from `separate_root.rs` when linking via `--separate`, keeping generated root crates minimal and faster to compile. *Done when*: `separate_root.rs` references `lust_prelude`/`lust_runtime` exclusively with zero duplicate type/helper bodies and passes `examples/logtool` + `bigint`/`pmap` builds identically.
+- [ ] Extend `lust build --separate` to `--lib` and `--target wasm32-unknown-unknown` (for pure-Lust module graphs without `[crates]` or `[extern]`). *Done when*: E2E tests verify `--separate --lib` and native/wasm32 parity with clean single-crate fallback.
+- [ ] Bring `lust mcp` to full `v8` CLI parity: add `errorsOnly` on `check`, `separate` on `build`, `hint`/`function`/`allHints` on `fix`, and add the `doc` tool (`24` MCP tools total, lockstep-synced with `lust guide --section mcp`). *Done when*: MCP parity tests verify every new parameter/tool over stdio JSON-RPC.
+
+### P1 — LSP Range/Link/Command Polish & Generic `inline-function`
+
+- [ ] Cache `LineIndex` per document inside `LspState` (invalidated on `revision`) and reuse it across `hover`, `definition`, `references`, `documentHighlight`, `linkedEditingRange`, `codeLens`, `foldingRange`, `selectionRange`, and `callHierarchy`. *Done when*: repeated read requests allocate zero fresh `LineIndex` tables per revision.
+- [ ] Add `textDocument/semanticTokens/range`, `textDocument/documentLink` (clickable `(mod ...)` and `(include-str ...)`/`(include-bytes ...)` paths), and `workspace/executeCommand` (server-side hint application). *Done when*: stdio LSP E2E tests verify each provider with zero Content-Length framing violations.
+- [ ] Extend `inline-function` (`src/patch_refactors.rs`) to handle simple single-type-parameter generic helpers without lifetime/default/rest params (keeping `LST8007` guards for unsupported shapes). *Done when*: multi-file round-trip tests execute identically and invalid cases roll back cleanly.
+
+### P2 — Stdlib `deftest` Depth & Sub-3k Test Hygiene
+
+- [ ] Add inline `deftest` suites directly to `std/math.lust`, `std/ecs.lust`, `std/wgsl.lust`, and `std/concurrency.lust`, wired into `./verify`. *Done when*: `lust test std/` exercises every pure-Lust stdlib module cleanly.
+- [ ] Split `tests/end_to_end/e2e_4_v2_v3.rs` (`6,463` LOC) and `tests/end_to_end/e2e_5_v4_v7.rs` (`6,369` LOC) into cohesive `< 3k` LOC submodules under `tests/end_to_end/` with zero test loss. *Done when*: total integration test count matches exactly and no file in the repository exceeds `3,000` LOC.
+
+### P3 — Differential Fuzzing, 3D Showcase & Release Polish
+
+- [ ] Extend `tests/fuzz_and_mutation.rs` with deterministic `--separate` vs single-crate semantic-equivalence differential tests and incremental LSP `didChange` framing/offset fuzzing over Unicode documents. *Done when*: zero panics or output mismatches occur across the deterministic seed budget.
+- [ ] Upgrade `examples/webgpu_3d/` with interactive orbit camera math, instanced cube rendering, and optional `StereoPannerNode` / `Clipboard` hooks (kept deterministic under headless Chromium smoke). *Done when*: native check, `wasm32` check, and live Chromium smoke all pass.
+- [ ] Add optional warm-LSP request latency measurement to `./bench/run --ide`, sync docs/`src/guide.rs`/`CHANGELOG.md`, regenerate the `v9.0` banner, and pass full `./verify`. *Done when*: `./verify` and `./bench/run --check --ide` exit `0` with clean tree.
