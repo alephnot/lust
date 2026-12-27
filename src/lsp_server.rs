@@ -1284,10 +1284,26 @@ fn handle_signature_help(state: &LspState, params: &Value) -> Value {
     let (_result, Some(inspection)) = compile_and_inspect(state, &path, false) else {
         return Value::Null;
     };
-    let def = inspection.definitions.iter().find(|d| {
-        matches!(d.kind, "function" | "trait-method" | "letrec-function")
-            && (d.name == callee || d.id == format!("function/{}", callee))
-    });
+    let exact_id = format!("function/{}", callee);
+    let def = inspection
+        .definitions
+        .iter()
+        .find(|d| {
+            matches!(d.kind, "function" | "trait-method" | "letrec-function") && d.id == exact_id
+        })
+        .or_else(|| {
+            inspection.definitions.iter().find(|d| {
+                matches!(d.kind, "function" | "trait-method" | "letrec-function")
+                    && d.name == callee
+                    && file_matches(&d.file, &path)
+            })
+        })
+        .or_else(|| {
+            inspection.definitions.iter().find(|d| {
+                matches!(d.kind, "function" | "trait-method" | "letrec-function")
+                    && d.name == callee
+            })
+        });
     let Some(def) = def else {
         return Value::Null;
     };

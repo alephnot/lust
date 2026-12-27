@@ -5972,6 +5972,50 @@ fn v7_tradeoff_macro_help_and_non_leaf_prelude_rlib_cache() {
             && dag_rlibs.iter().any(|n| n.starts_with("libmid-")),
         "expected DAG rlibs (lust_prelude + leaf + mid): {dag_rlibs:?}"
     );
+    // Edit leaf.lust and verify transitive rebuild produces new leaf + mid .rlibs
+    // while lust_prelude stays a single cached artifact.
+    fs::write(
+        dag.join("leaf.lust"),
+        "(defn pub inc-res ((x i64)) (Result i64 string)\n  (Ok (+ x 10)))\n",
+    )
+    .unwrap();
+    let dag_check2 = json_stdout(
+        &Command::new(env!("CARGO_BIN_EXE_lust"))
+            .args(["check", dag.join("main.lust").to_str().unwrap(), "--json"])
+            .env("LUST_CACHE_DIR", &dag_cache)
+            .current_dir(&dag)
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(dag_check2["ok"], true, "{dag_check2}");
+    let dag_rlibs2: Vec<String> = fs::read_dir(dag_cache.join("rlibs"))
+        .expect("dag rlibs dir")
+        .filter_map(|e| e.ok().map(|e| e.file_name().to_string_lossy().into_owned()))
+        .collect();
+    assert_eq!(
+        dag_rlibs2
+            .iter()
+            .filter(|n| n.starts_with("liblust_prelude-"))
+            .count(),
+        1,
+        "lust_prelude should stay reused: {dag_rlibs2:?}"
+    );
+    assert_eq!(
+        dag_rlibs2
+            .iter()
+            .filter(|n| n.starts_with("libleaf-"))
+            .count(),
+        2,
+        "leaf should rebuild: {dag_rlibs2:?}"
+    );
+    assert_eq!(
+        dag_rlibs2
+            .iter()
+            .filter(|n| n.starts_with("libmid-"))
+            .count(),
+        2,
+        "mid should rebuild against updated leaf: {dag_rlibs2:?}"
+    );
     let mut_src =
         "(defn main () unit\n  (let ((mut c i64 0))\n    (set! c (+ c 1))\n    (println c)))\n";
     let mut_file = root.join("mut_extract.lust");

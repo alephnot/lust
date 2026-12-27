@@ -177,6 +177,8 @@ fn update_incremental_db(result: &CompileResult, target: Option<&TargetSpec>, al
             .collect();
         let mut built_rlibs: std::collections::HashMap<String, PathBuf> =
             std::collections::HashMap::new();
+        let mut rebuilt_crates: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
         let mut prelude_rlib: Option<PathBuf> = None;
         let mut prelude_attempted = false;
 
@@ -200,9 +202,10 @@ fn update_incremental_db(result: &CompileResult, target: Option<&TargetSpec>, al
                     continue;
                 };
                 let deps_unchanged = rw.sibling_deps.iter().all(|dep| {
-                    crate_to_mod
-                        .get(dep)
-                        .is_some_and(|m| diff.unchanged_modules.contains(m))
+                    !rebuilt_crates.contains(dep)
+                        && crate_to_mod
+                            .get(dep)
+                            .is_some_and(|m| diff.unchanged_modules.contains(m))
                 });
                 if deps_unchanged
                     && diff.unchanged_modules.contains(&mod_name)
@@ -253,8 +256,12 @@ fn update_incremental_db(result: &CompileResult, target: Option<&TargetSpec>, al
                     )
                 };
                 if let Ok((artifact, hit)) = compiled {
+                    let changed = rec.rlib_path.as_deref() != Some(artifact.to_str().unwrap_or(""));
                     rec.rlib_path = Some(artifact.display().to_string());
-                    built_rlibs.insert(crate_name, artifact);
+                    built_rlibs.insert(crate_name.clone(), artifact);
+                    if !hit || changed {
+                        rebuilt_crates.insert(crate_name);
+                    }
                     if hit {
                         next_db.rlib_hits += 1;
                     } else {
