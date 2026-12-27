@@ -834,6 +834,78 @@ mod browser {
         true
     }
 
+    pub fn audio_set_voice_gain(voice_handle: u32, volume: f32) -> bool {
+        let gain = MEDIA.with(|media| {
+            media
+                .borrow()
+                .voices
+                .get(&voice_handle)
+                .map(|v| v._gain.clone())
+        });
+        let Some(gain) = gain else {
+            set_error(format!("unknown audio voice handle {}", voice_handle));
+            return false;
+        };
+        gain.gain().set_value(volume.clamp(0.0, 1.0));
+        clear_error();
+        true
+    }
+
+    pub fn request_fullscreen(canvas_id: &str) -> bool {
+        let Some(doc) = web_sys::window().and_then(|w| w.document()) else {
+            set_error("no browser document available".to_owned());
+            return false;
+        };
+        let Some(el) = doc.get_element_by_id(canvas_id) else {
+            set_error(format!("canvas element '{}' not found", canvas_id));
+            return false;
+        };
+        match el.request_fullscreen() {
+            Ok(_) => {
+                clear_error();
+                true
+            }
+            Err(error) => {
+                set_error(format!("request_fullscreen failed: {error:?}"));
+                false
+            }
+        }
+    }
+
+    pub fn exit_fullscreen() -> bool {
+        let Some(doc) = web_sys::window().and_then(|w| w.document()) else {
+            set_error("no browser document available".to_owned());
+            return false;
+        };
+        doc.exit_fullscreen();
+        clear_error();
+        true
+    }
+
+    pub fn request_pointer_lock(canvas_id: &str) -> bool {
+        let Some(doc) = web_sys::window().and_then(|w| w.document()) else {
+            set_error("no browser document available".to_owned());
+            return false;
+        };
+        let Some(el) = doc.get_element_by_id(canvas_id) else {
+            set_error(format!("canvas element '{}' not found", canvas_id));
+            return false;
+        };
+        el.request_pointer_lock();
+        clear_error();
+        true
+    }
+
+    pub fn exit_pointer_lock() -> bool {
+        let Some(doc) = web_sys::window().and_then(|w| w.document()) else {
+            set_error("no browser document available".to_owned());
+            return false;
+        };
+        doc.exit_pointer_lock();
+        clear_error();
+        true
+    }
+
     fn gamepad(index: u32) -> Option<web_sys::Gamepad> {
         let pads = window()?.navigator().get_gamepads().ok()?;
         pads.get(index).dyn_into::<web_sys::Gamepad>().ok()
@@ -1351,4 +1423,54 @@ pub fn canvas_css_height(canvas_id: &str) -> f64 {
 #[cfg(not(target_arch = "wasm32"))]
 pub fn canvas_css_height(_canvas_id: &str) -> f64 {
     0.0
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn audio_set_voice_gain(voice_handle: u32, volume: f32) -> bool {
+    browser::audio_set_voice_gain(voice_handle, volume)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn audio_set_voice_gain(_voice_handle: u32, _volume: f32) -> bool {
+    false
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn request_fullscreen(canvas_id: &str) -> bool {
+    browser::request_fullscreen(canvas_id)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn request_fullscreen(_canvas_id: &str) -> bool {
+    false
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn exit_fullscreen() -> bool {
+    browser::exit_fullscreen()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn exit_fullscreen() -> bool {
+    false
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn request_pointer_lock(canvas_id: &str) -> bool {
+    browser::request_pointer_lock(canvas_id)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn request_pointer_lock(_canvas_id: &str) -> bool {
+    false
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn exit_pointer_lock() -> bool {
+    browser::exit_pointer_lock()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn exit_pointer_lock() -> bool {
+    false
 }

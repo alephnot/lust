@@ -10,10 +10,10 @@
 
 <p align="center">
   <a href="Cargo.toml"><img alt="Version" src="https://img.shields.io/badge/version-v1.0.0-f97316?style=flat-square"></a>
-  <img alt="Roadmap" src="https://img.shields.io/badge/v4.0-complete-38bdf8?style=flat-square">
+  <img alt="Roadmap" src="https://img.shields.io/badge/v5.0-complete-38bdf8?style=flat-square">
   <img alt="Backend" src="https://img.shields.io/badge/backend-rustc%20(native)-1e293b?style=flat-square">
   <img alt="Protocol" src="https://img.shields.io/badge/protocol-JSON%20%C2%B7%20MCP%20%C2%B7%20LSP-a855f7?style=flat-square">
-  <img alt="Tests" src="https://img.shields.io/badge/tests-133%20unit%20%2B%20275%20e2e-22c55e?style=flat-square">
+  <img alt="Tests" src="https://img.shields.io/badge/tests-134%20unit%20%2B%20286%20e2e-22c55e?style=flat-square">
 </p>
 
 ---
@@ -282,13 +282,13 @@ Protocol and roadmap versions are tracked separately:
 
 - **JSON envelope & source maps** use `schemaVersion` (`1`), which permits additive optional fields; breaking changes increment `SCHEMA_VERSION` in `src/diagnostic.rs`.
 - **MCP server** tracks `MCP_PROTOCOL_VERSION` (`2025-06-18`).
-- **Release banner** (`assets/banner.svg`) is auto-generated from `Cargo.toml` and `ROADMAP.md` by `scripts/generate_banner.lust` (showing `v4.0` once all `v4.0` items are checked off, and checked by `./verify`).
+- **Release banner** (`assets/banner.svg`) is auto-generated from `Cargo.toml` and `ROADMAP.md` by `scripts/generate_banner.lust` (showing `v5.0` once all `v5.0` items are checked off, and checked by `./verify`).
 
 ## Roadmap
 
-All **`v0.2.x`–`v1.0.0`** milestones, **100% of `v2.0`**, **100% of `v3.0` Browser WebGPU Games / Library System / WASM Platform**, and **100% of `v4.0` P0–P3** (core primitives, tuples/struct updates/match patterns, bidirectional inference, generic/super/`dyn` traits, enum struct variants, richer `defexport`, recursive `defproc`/`defsyntax` fragments, effect inference & enforcement, ownership hints/`lust fix`, `std/concurrency.lust`, `lust mcp` 15-tool parity, incremental fingerprint DB & `.rlib` cache, `lust registry index` & package artifact cache, compiler modularization, and 3D/multi-pass/surface WebGPU host) are implemented and verified on `master`. External hosted network registry servers remain out-of-repo infrastructure. Next planned milestone: **`v5.0`** (separate per-module compilation, 3D pipeline/MSAA resolve/math completeness, richer LSP & formatter, true submodule splits, higher-order effects, scoped async, static-HTTP registry/workspaces, fuzzing, `examples/webgpu_3d`, and `examples/desktop_game`).
+All **`v0.2.x`–`v1.0.0`** milestones and **100% of `v2.0`, `v3.0`, `v4.0`, and `v5.0` P0–P3** are implemented and verified on `master`: zero-Python dogfooded tooling (`scripts/*.lust`), incremental `.rlib` caching & pruning, `host/lust-wgpu` 3D pipeline layouts/MSAA resolve/viewports/scissors/stencil/query-resolve/texture-copy, 3D `std/math.lust`, variadic comparisons, full `lust lsp` (completion, signature help, code actions, inlay hints, semantic tokens, workspace symbols, incremental sync), expanded `src/format.rs` + `--range`, higher-order effects & deeper ownership hints, `thread-scope` + `mpsc`/`oneshot` + `async-select`/`async-timeout`, REPL history/commands, parallel/snapshot/`--bench` `lust test`, zero `include!` splits in `src/`, `const`/`trait`/`impl-method` rename + `convert-to-ref` + `extract-function`, `[workspace]` + `lust registry fetch` + `tree`/`outdated`/`audit`, 500-seed fuzzer & mutation tests, `examples/webgpu_3d/`, `examples/desktop_game/`, `host/lust-game` polish, and `CHANGELOG.md` + `docs/`.
 
-See `ROADMAP.md` for the full checklist and `SPEC.md` for the frozen `v1.0.0` contract plus shipped `v2.0`–`v4.0` extensions.
+See `ROADMAP.md` for the full checklist, `CHANGELOG.md` for release notes, `docs/` for user/3D/agent guides, and `SPEC.md` for the frozen `v1.0.0` contract.
 
 ## License
 

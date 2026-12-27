@@ -52,6 +52,11 @@
 (defextern raw-audio-play "lust_game_host::audio_play" ((buffer u32) (volume f32) (looping bool)) u32)
 (defextern raw-audio-destroy-buffer "lust_game_host::audio_destroy_buffer" ((buffer u32)) bool)
 (defextern raw-audio-stop "lust_game_host::audio_stop" ((voice u32)) bool)
+(defextern raw-audio-set-voice-gain "lust_game_host::audio_set_voice_gain" ((voice u32) (volume f32)) bool)
+(defextern raw-request-fullscreen "lust_game_host::request_fullscreen" ((canvas-id str)) bool)
+(defextern raw-exit-fullscreen "lust_game_host::exit_fullscreen" () bool)
+(defextern raw-request-pointer-lock "lust_game_host::request_pointer_lock" ((canvas-id str)) bool)
+(defextern raw-exit-pointer-lock "lust_game_host::exit_pointer_lock" () bool)
 (defextern raw-gamepad-count "lust_game_host::gamepad_count" () u32)
 (defextern raw-gamepad-connected "lust_game_host::gamepad_connected" ((index u32)) bool)
 (defextern raw-gamepad-axis "lust_game_host::gamepad_axis" ((index u32) (axis u32)) f64)
@@ -259,3 +264,55 @@
       (set! (field (deref state) accumulator)
         (min (field (deref state) accumulator) (field (deref state) step))))
     count))
+
+(defn pub fixed-alpha ((state (ref FixedStep))) f64
+  (let ((s f64 (field (deref state) step)))
+    (if (<= s 0.0)
+      0.0
+      (let ((raw f64 (/ (field (deref state) accumulator) s)))
+        (if (< raw 0.0) 0.0 (if (> raw 1.0) 1.0 raw))))))
+
+(defn pub audio-set-voice-gain ((voice AudioVoice) (volume f32)) bool
+  (raw-audio-set-voice-gain (field voice id) volume))
+
+(defn pub request-fullscreen ((canvas-id str)) bool
+  (raw-request-fullscreen canvas-id))
+
+(defn pub exit-fullscreen () bool
+  (raw-exit-fullscreen))
+
+(defn pub request-pointer-lock ((canvas-id str)) bool
+  (raw-request-pointer-lock canvas-id))
+
+(defn pub exit-pointer-lock () bool
+  (raw-exit-pointer-lock))
+
+(defstruct pub InputEvent
+  (frame u64)
+  (code string)
+  (down bool))
+
+(defstruct pub InputRecorder
+  (events (vec InputEvent)))
+
+(defn pub recorder-new () InputRecorder
+  (make InputRecorder (events (vector InputEvent))))
+
+(defn pub recorder-push! ((rec (mutref InputRecorder)) (frame u64) (code str) (down bool)) unit
+  (push! (field (deref rec) events)
+    (make InputEvent (frame frame) (code (string code)) (down down))))
+
+(defn pub recorder-events-at ((rec (ref InputRecorder)) (frame u64)) (vec InputEvent)
+  (let ((mut out (vec InputEvent) (vector InputEvent))
+        (evts (ref (vec InputEvent)) (ref (field (deref rec) events)))
+        (mut i usize 0))
+    (while (< i (len (deref evts)))
+      (let ((e (ref InputEvent) (at-ref (deref evts) i)))
+        (if (= (field (deref e) frame) frame)
+          (push! out (make InputEvent
+                       (frame (field (deref e) frame))
+                       (code (clone (field (deref e) code)))
+                       (down (field (deref e) down))))
+          pass))
+      (set! i (+ i 1)))
+    out))

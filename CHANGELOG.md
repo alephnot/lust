@@ -1,0 +1,93 @@
+# Changelog
+
+Lust follows [Semantic Versioning 2.0.0](https://semver.org/) for `Cargo.toml`
+(currently `1.0.0`, keeping the `v1.0.0` JSON/MCP/CLI contract frozen).
+Roadmap milestone series (`v2.0`–`v5.0`) track backwards-compatible additive
+capabilities.
+
+## `v5.0` — Separate Compilation, IDE/Agent Excellence & Production 3D
+
+- **Zero-Python dogfooded tooling**: replaced `scripts/generate_banner.py`,
+  `bench/run.py`, and all inline Python checks in `verify` and
+  `scripts/browser_smoke_test.sh` with pure-Lust tools (`scripts/json.lust`,
+  `scripts/verify_json.lust`, `scripts/generate_banner.lust`,
+  `scripts/bench.lust`, `scripts/smoke_oracle.lust` with RFC 1951
+  DEFLATE/PNG decoding and compositor oracle). Added `read-bytes` and
+  `mono-time-ns` builtins and fixed `parse_enum` variant canonicalization in
+  imported modules plus `lust serve --port 0` bound-port printing.
+- **P0**:
+  - Per-module incremental `.rlib` caching via `IncrementalDb::preserve_rlibs`,
+    `backend::compile_cached_rlib`, `rlibHits`/`rlibMisses` stats, and
+    `<cache_dir>/rlibs/` pruning in `lust cache prune`/`clear`.
+  - `host/lust-wgpu` 3D pipeline completeness: `pipeline_layout` handles,
+    `create_pipeline_with_layout`, `create_compute_pipeline_with_layout`,
+    `Depth24PlusStencil8` format `3`, MSAA `resolve_target` passes
+    (`frame_begin_target_resolve`, `frame_begin_msaa`), `frame_set_viewport`,
+    `frame_set_scissor_rect`, `frame_set_stencil_reference`,
+    `resolve_query_set` (`KIND_QUERY_RESOLVE = 5`), `write_texture_region`, and
+    `copy_texture_to_texture` with matching `std/wgpu.lust` wrappers.
+  - `std/math.lust` 3D expansion (`lerp-f32`, `clamp-f32`, `vec3-lerp`,
+    `quat-mul`, `quat-slerp`, `mat4-scale`, `mat4-transpose`, `mat4-from-quat`,
+    `mat4-transform-vec4`, `mat4-look-at`, `mat4-ortho`, `mat4-inverse`).
+  - Variadic chained comparisons (`=`, `<`, `<=`, `>`, `>=`) lowered through
+    single-evaluation ownership-safe `let` temporaries (`!=` kept binary via
+    `LST3003`), assignment-target audit (`array-set!` hint on `LST3024`), and
+    removal of all stale `"in v0"` diagnostics/comments across `src/`.
+- **P1**:
+  - `lust lsp`: incremental ranged `didChange` (`textDocumentSync: 2`),
+    `completion`, `signatureHelp`, `codeAction`, `inlayHint`,
+    `semanticTokens/full`, and `workspace/symbol`.
+  - `src/format.rs`: `(effects ...)` headers, `defstruct pub`/`defenum pub`
+    header fix, struct-variant `defenum`, `deftype`, `letrec`, atomic
+    `fmt --write`, and `lust fmt --range START:END`.
+  - Higher-order effects (`dyn Trait`, trait methods, default trait methods,
+    `FnValue`, `Print`/`Stream` operands) and deeper ownership hints
+    (`mutref-param`, `unused-let`, `dead-defn`, `redundant-lifetime`).
+  - Native `thread-scope` (`std::thread::scope`, `LST6028` on browser targets),
+    typed `mpsc`/`oneshot` channels in `std/concurrency.lust`, and cross-target
+    zero-`unsafe` `async-select`/`async-timeout`.
+  - Persistent REPL history plus `:history`, `:effects`, `:hints`, `:doc`;
+    `lust test --parallel`/`--jobs N`, `--snapshot`/`--update-snapshots`, and
+    `--bench`/`--bench-iters`.
+- **P2**:
+  - Eliminated all `include!` splits in `src/` (`mod check_analysis`,
+    `mod expand_proc` with `pub(super)` boundaries).
+  - `src/patch.rs`: enabled `rename` on `const`, `trait`, and `impl-method`,
+    and added `convert-to-ref` and `extract-function` structural operations.
+  - `[workspace]` manifests, `lust registry fetch` with offline cache
+    fallback, `lust tree`, `lust outdated`, and `lust audit`.
+  - `tests/fuzz_and_mutation.rs` (500-seed deterministic grammar fuzzer +
+    exhaustiveness/borrow/clone mutation tests), macOS/Windows CI matrix jobs,
+    and `--history` JSONL benchmark trend tracking.
+- **P3**:
+  - `examples/webgpu_3d/` lit textured 3D cube example, `examples/desktop_game/`
+    headless + `winit` runner guide, `host/lust-game` voice-gain / fullscreen /
+    pointer-lock APIs, `std/game.lust` `fixed-alpha` + `InputRecorder`, and
+    this documentation suite (`CHANGELOG.md`, `docs/`).
+
+## `v4.0` — Language Completeness, Modular Architecture & 3D WebGPU Host
+
+Shipped primitives, bitwise/overflow/euclidean math, collections & UTF-8 byte
+helpers, `defconst`/`deftype`, tuples, struct update syntax, rich match
+patterns, bidirectional inference, unannotated closures in expected function
+contexts, closure `return`/`try`, `with-context`, recursive `defproc`,
+`defsyntax` fragment specifiers, generic/lifetime `defgen`, richer
+`defexport js|c`, enum struct variants, first-class `letrec` values, generator
+`try`/`letrec`, supertraits, default associated types, inherent `impl`, generic
+traits/impls, `dyn Trait`, `effects` (`LST3044`), ownership hints (`LST3502`),
+`IncrementalDb`, `lust registry index`, `std/concurrency.lust`, 15-tool MCP
+parity, and 3D/multi-pass/surface `host/lust-wgpu`.
+
+## `v0.2.x` – `v3.0`
+
+Froze `Cargo.toml` `1.0.0`, `SCHEMA_VERSION = 1`, `MCP_PROTOCOL_VERSION =
+"2025-06-18"`, and the 132-code `LSTxxxx` registry; added Cargo/rlib interop,
+manifests & lockfiles, `lust serve`, WASM/WebGPU browser bundles, `naga` WGSL
+validation, `examples/logtool`, `examples/webgpu_game`, and
+`examples/webgpu_compute`.
+
+## SemVer Review
+
+No breaking changes to `SCHEMA_VERSION` (`1`), `MCP_PROTOCOL_VERSION`
+(`"2025-06-18"`), CLI contracts, or registered `LSTxxxx` diagnostic codes were
+introduced in `v4.0` or `v5.0`. `Cargo.toml` therefore remains at `1.0.0`.

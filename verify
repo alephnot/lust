@@ -53,7 +53,7 @@ for f in bench/kernels/*.lust; do
   "$lust_bin" check "$f" --json >"$verify_json"
   "$verify_json_bin" "$verify_json"
 done
-for pkg in examples/logtool examples/webgpu_game examples/webgpu_compute; do
+for pkg in examples/logtool examples/webgpu_game examples/webgpu_compute examples/webgpu_3d examples/desktop_game; do
   echo "checking $pkg"
   "$lust_bin" check "$pkg" --json >"$verify_json"
   "$verify_json_bin" "$verify_json"
