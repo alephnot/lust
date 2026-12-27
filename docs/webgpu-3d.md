@@ -32,7 +32,8 @@ Right-handed, column-major, WebGPU `[0, 1]` depth convention:
 ## Examples
 
 - `examples/webgpu_3d/` — lit rotating textured 3D cube with explicit layouts,
-  depth buffer, back-face culling, mipmaps, and browser `ResizeObserver`
-  integration (`game/resize-observe`, `game/resize-take-changed?`, `wgpu/resize`).
+  depth buffer, back-face culling, mipmaps, and full browser `ResizeObserver`
+  lifecycle (`game/resize-observe`, `game/resize-take-changed?`, `wgpu/resize`,
+  `game/resize-unobserve`).
 - `examples/desktop_game/` — headless check + guide for pairing `winit` with
   `host/lust-wgpu::init_surface` without adding `winit` to headless builds.

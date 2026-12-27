@@ -35,7 +35,7 @@ and ownership hints), `semanticTokens/full`, `formatting`, and graph-aware
 ## Context-Efficient Agent Loop
 
 1. **Discover cheaply**: use `lust guide --section <sec>` / `--lookup <term>`
-   (`< 4 KB`) instead of dumping the full ~58 KB guide.
+   (`< 4 KB`) instead of dumping the full ~59 KB guide.
 2. **Inspect cheaply**: use `lust inspect FILE --summary --file-filter <pkg>`
    (roughly `11 KB` vs `~2.3 MB` full on `examples/webgpu_game`; exact sizes drift with the example), or `--symbol`,
    `--callers`, `--callees`, `--effects-only`, `--hints-only`, `--max-items N`.
@@ -48,12 +48,13 @@ and ownership hints), `semanticTokens/full`, `formatting`, and graph-aware
 4. **Patch atomically**: apply `replace`/`insert`/`delete`/`*-definition`,
    `rename` (by `id` or `persistentId`, incl. macros, `deftype`, `const`,
    `trait`, `impl-method`, and shorthand pattern expansion), `convert-to-ref`,
-   `extract-function` (auto-infers omitted `params`/`returnType` from the
-   typed AST), `apply-hint`, `change-signature`, or `inline-function`;
-   chain `patchedSha256` as the next `baseSha256`.
-5. **Fix & verify**: run `lust fix [--hint ID [--function F]]`, `lust fmt
-   [DIR|--stdin]`, `lust check [WORKSPACE --member NAME] [--errors-only]`,
-   `lust test --parallel --json`, or `lust watch --test`. Repeat checks hit
-   per-project `IncrementalDb` records and the content-addressed `.rlib`/check
-   cache automatically (including the shared `lust_prelude` `.rlib` API in
-   `src/backend.rs`).
+   `extract-function` (auto-infers omitted `params`/`returnType` and promotes
+   mutated outer captures to `(mutref T)` + `(deref ...)`), `apply-hint`,
+   `change-signature`, or `inline-function`; chain `patchedSha256` as the next
+   `baseSha256`.
+5. **Fix & verify**: run `lust fix [--hint ID [--function F] | --all-hints]`,
+   `lust fmt [DIR|--stdin]`, `lust check [WORKSPACE --member NAME]
+   [--errors-only]`, `lust build --separate`, `lust test --parallel --json`, or
+   `lust watch --test`. Repeat checks hit per-project `IncrementalDb` records
+   and the content-addressed `.rlib`/check cache automatically (shared
+   `lust_prelude` + demand-emitted `lust_runtime` + acyclic sibling DAGs).

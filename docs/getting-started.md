@@ -28,7 +28,7 @@ lust test hello_app
 - `lust fix FILE [--dry-run | --apply-reviewed | --hint ID [--function F] | --all-hints]` — apply mechanical/behavior-preserving repairs or one-shot/batch ownership hints
 - `lust inspect FILE --json` — symbols, references, `persistentId`, `effects`, `ownershipHints`; add `--summary`, `--symbol`, `--callers`, `--callees`, `--effects-only`, `--hints-only`, or `--max-items` to bound agent context
 - `lust explain CODE [--json]` — explain `LSTxxxx` and common remapped `rustc` diagnostics in Lust vocabulary
-- `lust check|build|test WORKSPACE --member NAME` — operate on one package inside a `[workspace]` root
+- `lust check|build|test WORKSPACE --member NAME` — operate on one package inside a `[workspace]` root (`lust build --separate` links root binaries against cached `.rlib`s)
 - `lust doc PATH` / `lust watch PATH [--test]` — generate Markdown API docs or re-run verification on source changes
 - `lust completions bash|zsh|fish` — emit zero-dependency shell completion scripts
 - `lust repl [--load FILE] [--json]` — warm REPL with persistent history and `:effects`/`:hints`/`:doc`
@@ -44,6 +44,7 @@ Standard library modules live under `std/` (`math.lust`, `ecs.lust`, `wgsl.lust`
 ```sh
 ./verify
 ./bench/run --check
+./bench/run --ide
 ```
 
 Both suites are completely Python-free and dogfood pure-Lust tools under `scripts/`.
