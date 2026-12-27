@@ -1553,10 +1553,7 @@ fn qualify_template_pub_refs(
                 && !is_reserved_form(sym)
                 && pub_exports.contains(sym)
             {
-                let mut out = Expr::new(
-                    ExprKind::Symbol(format!("{def_module}/{sym}")),
-                    expr.span,
-                );
+                let mut out = Expr::new(ExprKind::Symbol(format!("{def_module}/{sym}")), expr.span);
                 out.provenance = expr.provenance.clone();
                 out
             } else {

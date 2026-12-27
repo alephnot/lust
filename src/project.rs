@@ -181,7 +181,9 @@ pub fn load_project_with_options(
 /// then each file expands with the public macros of its direct imports
 /// seeded under module-qualified names. Because registration completes
 /// before any expansion, circular module graphs expand consistently.
-fn collect_module_pub_exports(expressions: &[crate::ast::Expr]) -> std::collections::HashSet<String> {
+fn collect_module_pub_exports(
+    expressions: &[crate::ast::Expr],
+) -> std::collections::HashSet<String> {
     let mut exports = std::collections::HashSet::new();
     for expr in expressions {
         let Some(items) = expr.as_list() else {
