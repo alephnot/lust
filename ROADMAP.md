@@ -371,3 +371,34 @@ Grounded in the post-`v8.0` live measurements (banner stays `v8.0` until the fir
 - [x] Extended `tests/fuzz_and_mutation.rs` with `v9_p3_differential_separate_and_lsp_unicode_fuzz` (`--separate` vs single-crate semantic equivalence on `bigint` + `Result` + 40-round Unicode incremental `didChange` fuzzing over live stdio LSP).
 - [x] Upgraded `examples/webgpu_3d/src/main.lust` with `orbit-camera-view` math and `game/audio-set-voice-pan` dogfooding (kept deterministic under native, `wasm32`, and live Chromium smoke).
 - [x] Added warm-LSP request latency measurement (`documentSymbol` + `codeLens` + `foldingRange`) to `./bench/run --ide`, synced docs/`src/guide.rs`/`CHANGELOG.md`, regenerated `assets/banner.svg` to `v9.0`, and passed full `./verify`.
+
+## `v10.0` — Cross-Platform CI Green, Structured `EmitOptions`, Ergonomics, Stdlib Depth & Editor Tooling
+
+Every item shipped, verified locally (`./verify`), and proven green across all 5 hosted GitHub Actions jobs (`verify` with lavapipe Vulkan, `macos-latest`, `windows-latest`, `msrv` `rustc 1.89`, and `benchmark`):
+
+### P0 — Cross-Platform CI & MSRV Portability
+
+- [x] Boxed large `clap` subcommand payload structs with `#[derive(Args)]` in `src/main.rs` and removed `#![allow(clippy::large_unopt_stack_frames)]` (clean on both stable and nightly `rustc`).
+- [x] Refactored `guide_json()` in `src/guide.rs` into `#[inline(never)]` map-building helpers guarded by `guide_json_fits_within_small_thread_stack` (`512 KiB` thread stack, fixing Windows debug stack overflow).
+- [x] Accepted `E0373`/`E0597` in `closure_capture_lifetime_escape_suggests_move`, installed `libvulkan1` + `mesa-vulkan-drivers` (lavapipe) in Linux CI, added `clippy` to macOS/Windows jobs, and added `$GITHUB_STEP_SUMMARY` benchmark tables.
+- [x] Pinned exact MSRV `rust-version = "1.89"` in `Cargo.toml` (enforced by `clippy::incompatible_msrv` and a dedicated `msrv` CI job) and added live CI/MSRV badges to `README.md`.
+
+### P1 — Structured Separate Compilation & Macro Hygiene
+
+- [x] Added `codegen::EmitOptions` (`export_pub`, `module_export_pub`, `emit_mod_decls`, `emit_prelude`, `emit_runtime`) in `src/codegen.rs` and wired `defopaque` to `vis_prefix` in `src/codegen_types.rs`.
+- [x] Deleted `strip_top_level_def_blocks`, the `pub(crate) -> pub` string rewrite, and `mod`-decl line stripping from `src/cli/driver.rs`, and reused `result.rust.code` for `--separate` probing when `!library`.
+- [x] Added `pub_exports` collection (`src/project.rs`) and `qualify_template_pub_refs` (`src/expand.rs`) so cross-module `defmacro`/`defsyntax` templates auto-qualify bare references to `pub` sibling items before unquote substitution.
+
+### P2 — Language Ergonomics & Refactoring
+
+- [x] Enabled `(for ...)` iteration over persistent collections (`plist`, `pvec`, `pmap`, `pset`) and shared references to them (`src/check_analysis.rs`, `src/check_control.rs`, `src/codegen_exprs.rs`).
+- [x] Added user-trait `Iterable` protocol dispatch for `for` (`resolve_for_iterable` in `src/check_control.rs`) supporting `(iter T)`/`(vec T)`/collections with associated-type normalization and explicit receiver matching.
+- [x] Added first-class trait method values (`Trait/method`, `mod/Trait/method`, or bare method names with expected `(fn ...)` types) in `src/check_calls.rs` + `src/check_exprs.rs`.
+- [x] Extended `inline-function` in `src/patch_refactors.rs` to unbounded multi-type-parameter generics with conflict checking, and fixed `change-signature` `appendParams` AST lookup on zero-parameter generic functions.
+
+### P3 — Stdlib Depth, Editor Integrations & Releases
+
+- [x] Added RFC-8259 JSON serializer (`stringify`, `stringify-pretty`), constructors (`j-null`/`j-bool`/`j-num`/`j-str`), `keys`, typed getters (`as-obj`, `get-bool`/`get-f64`/`get-i64`/`get-str`/`get-arr`), `\u00XX` control escaping, `prop-check` round-trips, and typed `JsonError` (`parse-typed`, `json-error-message`) in `std/json.lust`.
+- [x] Added `std/io.lust` (incl. typed `IoError`, `read-file-typed`, `read-lines-typed`), `std/time.lust`, and `std/collections.lust` (incl. `filter-i64`/`map-i64`/`fold-i64`/`partition-i64`/`unique-i64`), expanded `deftest` suites across `args`/`concurrency`/`ecs`/`math`/`path` (`12` modules, `21` inline `deftest`s across all `10` pure-Lust modules tested in `./verify`).
+- [x] Added zero-dependency VS Code extension (`editors/vscode/` with TextMate grammar, `.vscodeignore`, and stdio LSP client covering hover/definition/typeDefinition/implementation/references/rename/documentSymbol/documentHighlight/foldingRange/codeLens/codeAction/completion/formatting/hint commands), Neovim config (`editors/neovim/lust.lua`), Windows `x86_64-pc-windows-msvc` target in `.github/workflows/release.yml`, and `scripts/install.sh`.
+- [x] Regenerated `assets/banner.svg` to `v10.0`, synced `README.md`/`SPEC.md`/`CHANGELOG.md`/`src/guide.rs`/`docs/getting-started.md`, and passed 5/5 hosted CI jobs.

@@ -12,7 +12,7 @@
   <a href="Cargo.toml"><img alt="Version" src="https://img.shields.io/badge/version-v1.0.0-f97316?style=flat-square"></a>
   <a href="https://github.com/alephnot/lust/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/alephnot/lust/actions/workflows/ci.yml/badge.svg"></a>
   <img alt="MSRV" src="https://img.shields.io/badge/rustc-1.89%2B-dea584?style=flat-square">
-  <img alt="Roadmap" src="https://img.shields.io/badge/v9.0-shipped-38bdf8?style=flat-square">
+  <img alt="Roadmap" src="https://img.shields.io/badge/v10.0-shipped-38bdf8?style=flat-square">
   <img alt="Backend" src="https://img.shields.io/badge/backend-rustc%20%2B%20wasm32-1e293b?style=flat-square">
   <img alt="Protocol" src="https://img.shields.io/badge/protocol-JSON%20%C2%B7%20MCP%20%C2%B7%20LSP-a855f7?style=flat-square">
   <img alt="Tests" src="https://img.shields.io/badge/tests-137%20unit%20%C2%B7%20313%20integration%20%C2%B7%204%20wgpu-22c55e?style=flat-square">
@@ -61,7 +61,7 @@ Deep specifications and guides:
 - [`docs/getting-started.md`](docs/getting-started.md) — install, first project, and daily commands
 - [`docs/webgpu-3d.md`](docs/webgpu-3d.md) — 3D math, explicit layouts, depth/MSAA, and examples
 - [`docs/agent-workflow.md`](docs/agent-workflow.md) — MCP, LSP, and `inspect -> patch -> fix -> verify` loop
-- [`CHANGELOG.md`](CHANGELOG.md) & [`ROADMAP.md`](ROADMAP.md) — release notes and completed `v0.2.x`–`v9.0` history
+- [`CHANGELOG.md`](CHANGELOG.md) & [`ROADMAP.md`](ROADMAP.md) — release notes and completed `v0.2.x`–`v10.0` history
 
 ## Agent & IDE protocol
 
@@ -161,6 +161,6 @@ Full `./verify` runs banner validation (`scripts/generate_banner.lust --check`),
 
 ## Versioning & license
 
-`Cargo.toml` follows [SemVer 2.0.0](https://semver.org/) (`1.0.0` frozen contract; `schemaVersion: 1`, `MCP_PROTOCOL_VERSION: "2025-06-18"`). Roadmap series (`v2.0`–`v9.0`) track backwards-compatible additive milestones, and `assets/banner.svg` is auto-generated from `Cargo.toml` + `ROADMAP.md`.
+`Cargo.toml` follows [SemVer 2.0.0](https://semver.org/) (`1.0.0` frozen contract; `schemaVersion: 1`, `MCP_PROTOCOL_VERSION: "2025-06-18"`). Roadmap series (`v2.0`–`v10.0`) track backwards-compatible additive milestones, and `assets/banner.svg` is auto-generated from `Cargo.toml` + `ROADMAP.md`.
 
 Licensed under the [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE) — a custom source-available license (not OSI-approved open source) granting MIT-style permissions except to the Excluded Parties defined in `LICENSE`.

@@ -2,10 +2,10 @@
 
 `lust` follows [Semantic Versioning 2.0.0](https://semver.org/) for `Cargo.toml`
 (currently `1.0.0`, keeping the `v1.0.0` JSON/MCP/CLI contract frozen).
-Roadmap milestone series (`v2.0`–`v9.0`) track backwards-compatible additive
+Roadmap milestone series (`v2.0`–`v10.0`) track backwards-compatible additive
 capabilities.
 
-## Unreleased — CI Portability, Structured `EmitOptions`, Stdlib Depth & Editor Configs
+## `v10.0` — Cross-Platform CI Green, Structured `EmitOptions`, Ergonomics, Stdlib Depth & Editor Tooling
 
 - **CI & cross-platform stack safety**:
   - Boxed large `clap` subcommand payload structs in `src/main.rs` and
@@ -14,13 +14,17 @@ capabilities.
   - Broke `guide_json()` in `src/guide.rs` into small helper functions
     building `serde_json::Map`s incrementally (verified on a `512 KiB`
     stack thread for Windows debug safety).
-  - Added `clippy` to macOS/Windows CI jobs and `$GITHUB_STEP_SUMMARY`
-    tables to the benchmark job in `.github/workflows/ci.yml`.
+  - Added `clippy` to macOS/Windows CI jobs, lavapipe software Vulkan
+    on Linux CI, `E0373`/`E0597` parity in `closure_capture_lifetime_escape_suggests_move`,
+    an `msrv` (`rustc 1.89`) job pinned via `Cargo.toml`, and
+    `$GITHUB_STEP_SUMMARY` tables to the benchmark job in
+    `.github/workflows/ci.yml`.
 - **Structured separate compilation**:
   - Added `codegen::EmitOptions` (`export_pub`, `module_export_pub`,
     `emit_mod_decls`, `emit_prelude`, `emit_runtime`), deleting
     `strip_top_level_def_blocks`, the `pub(crate) -> pub` string rewrite,
-    and `mod`-decl line stripping in `src/cli/driver.rs`.
+    and `mod`-decl line stripping in `src/cli/driver.rs`, and skipping
+    redundant root probe emission when `!library`.
 - **Language ergonomics & macro hygiene**:
   - Enabled `(for ...)` iteration over persistent collections (`plist`,
     `pvec`, `pmap`, `pset`) and shared references to them.
