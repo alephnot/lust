@@ -1196,12 +1196,15 @@ fn resolve_operation(
                 ));
                 return;
             };
-            let Some(def) = inspection.definitions.iter().find(|d| d.id == *id) else {
-                diagnostics.push(op_error(
-                    index,
-                    "LST8006",
-                    format!("no graph definition with id '{}'", id),
-                ));
+            let Some(def) = resolve_def_by_id_or_pid(
+                inspection,
+                id,
+                text,
+                input.path,
+                input.foreign_files,
+                index,
+                diagnostics,
+            ) else {
                 return;
             };
             let def_file = if def.file.is_empty() {
@@ -1345,6 +1348,73 @@ fn find_enclosing_close_paren(src: &str, from: usize) -> Option<usize> {
     None
 }
 
+fn resolve_def_by_id_or_pid<'a>(
+    inspection: &'a Inspection,
+    id: &str,
+    text: &str,
+    path: &str,
+    foreign_files: &std::collections::HashMap<String, SourceFile>,
+    index: usize,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> Option<&'a crate::inspect::DefinitionInfo> {
+    if let Some(def) = inspection
+        .definitions
+        .iter()
+        .find(|definition| definition.id == id)
+    {
+        return Some(def);
+    }
+    let pid_matches: Vec<_> = inspection
+        .definitions
+        .iter()
+        .filter(|d| {
+            let file_key = if d.file.is_empty() {
+                path
+            } else {
+                d.file.as_str()
+            };
+            let src = if file_key == path {
+                Some(text)
+            } else {
+                foreign_files.get(file_key).map(|sf| sf.text.as_str())
+            };
+            let slice = src
+                .and_then(|s| s.get(d.span.start..d.span.end))
+                .unwrap_or(d.name.as_str());
+            let hash = sha256_hex(slice);
+            format!("{}:{}", d.kind, &hash[..16]) == id
+        })
+        .collect();
+    match pid_matches.len() {
+        1 => Some(pid_matches[0]),
+        0 => {
+            diagnostics.push(
+                op_error(
+                    index,
+                    "LST8006",
+                    format!("no graph definition with id or persistentId '{}'", id),
+                )
+                .help("run lust inspect --summary --json and use an id or persistentId"),
+            );
+            None
+        }
+        n => {
+            diagnostics.push(
+                op_error(
+                    index,
+                    "LST8006",
+                    format!(
+                        "persistentId '{}' is ambiguous ({} matching definitions)",
+                        id, n
+                    ),
+                )
+                .help("use the path-based id from lust inspect --summary --json"),
+            );
+            None
+        }
+    }
+}
+
 fn resolve_rename(
     index: usize,
     id: &str,
@@ -1364,63 +1434,16 @@ fn resolve_rename(
         ));
         return;
     };
-    let definition = match inspection
-        .definitions
-        .iter()
-        .find(|definition| definition.id == id)
-    {
-        Some(def) => def,
-        None => {
-            let pid_matches: Vec<_> = inspection
-                .definitions
-                .iter()
-                .filter(|d| {
-                    let file_key = if d.file.is_empty() {
-                        path
-                    } else {
-                        d.file.as_str()
-                    };
-                    let src = if file_key == path {
-                        Some(text)
-                    } else {
-                        input.foreign_files.get(file_key).map(|sf| sf.text.as_str())
-                    };
-                    let slice = src
-                        .and_then(|s| s.get(d.span.start..d.span.end))
-                        .unwrap_or(d.name.as_str());
-                    let hash = sha256_hex(slice);
-                    format!("{}:{}", d.kind, &hash[..16]) == id
-                })
-                .collect();
-            match pid_matches.len() {
-                1 => pid_matches[0],
-                0 => {
-                    diagnostics.push(
-                        op_error(
-                            index,
-                            "LST8006",
-                            format!("no graph definition with id or persistentId '{}'", id),
-                        )
-                        .help("run lust inspect --summary --json and use an id or persistentId"),
-                    );
-                    return;
-                }
-                n => {
-                    diagnostics.push(
-                        op_error(
-                            index,
-                            "LST8006",
-                            format!(
-                                "persistentId '{}' is ambiguous ({} matching definitions)",
-                                id, n
-                            ),
-                        )
-                        .help("use the path-based id from lust inspect --summary --json"),
-                    );
-                    return;
-                }
-            }
-        }
+    let Some(definition) = resolve_def_by_id_or_pid(
+        inspection,
+        id,
+        text,
+        path,
+        input.foreign_files,
+        index,
+        diagnostics,
+    ) else {
+        return;
     };
     let renameable = matches!(
         definition.kind,

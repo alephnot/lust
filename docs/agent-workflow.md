@@ -1,34 +1,46 @@
 # Agent Workflow Guide
 
-Lust is designed around frozen, versioned machine contracts (`SCHEMA_VERSION = 1`,
+Lust is built around frozen, versioned machine contracts (`SCHEMA_VERSION = 1`,
 `MCP_PROTOCOL_VERSION = "2025-06-18"`, 132 locked `LSTxxxx` diagnostic codes).
 
 ## MCP Server (`lust mcp`)
 
-Exposes 15 tools over stdio JSON-RPC: `check`, `inspect`, `expand`, `emit`,
-`build`, `fix`, `run`, `patch`, `fmt`, `test`, `new`, `cache`, `registry`,
-`map-trace`, and `guide`.
+Exposes **23** tools over stdio JSON-RPC (lockstep-verified against
+`lust guide --section mcp --json`):
+
+- **Build & edit**: `check`, `inspect` (filterable), `expand`, `emit`, `build`,
+  `fix`, `run`, `patch`, `fmt` (supports `range`), `test` (supports
+  `parallel`/`jobs`/`snapshot`/`bench`), `new`, `cache`, `registry`
+  (`index`/`fetch`), `map-trace`, `guide` (supports `section`/`lookup`)
+- **Compact queries (`< 10 KB` on `webgpu_game`, in-process for symbol/ref/callgraph)**:
+  `symbol`, `references`, `callers`, `callees`, `explain`, `tree`, `outdated`,
+  `audit`
 
 ## LSP Server (`lust lsp`)
 
 Zero-dependency Content-Length stdio server supporting incremental ranged
 `didChange` (`textDocumentSync: 2`), `hover`, `definition`, `references`,
 `documentSymbol`, `workspace/symbol`, `completion`, `signatureHelp`,
-`codeAction` (surfacing `LST3502` and `ownershipHints`), `inlayHint` (inferred
-`effects` and ownership hints), `semanticTokens/full`, `formatting`, and
-graph-aware `rename`.
+`codeAction` (surfacing `LST3502` and actionable `ownershipHints`
+`WorkspaceEdit`s), `inlayHint` (inferred `effects` and ownership hints),
+`semanticTokens/full`, `formatting`, and graph-aware `rename`.
 
-## Inspect -> Patch -> Verify Loop
+## Context-Efficient Agent Loop
 
-1. Run `lust inspect FILE --json` to retrieve stable `id`, `persistentId`,
-   `contentHash`, `effects`, and `ownershipHints` (`borrow-param`,
-   `mutref-param`, `redundant-clone`, `unused-let`, `dead-defn`,
-   `redundant-lifetime`).
-2. Apply atomic multi-file transactions via `lust patch FILE --ops ops.json`
-   using `replace`, `insert`, `delete`, `*-definition`, `rename` (including
-   `const`, `trait`, `impl-method`), `convert-to-ref`, or `extract-function`.
-3. Pass `patchedSha256` as the next `baseSha256` for optimistic concurrency.
-4. Run `lust fix FILE` for mechanical and `behavior-preserving` (`LST3502`)
-   repairs; backend ownership suggestions stay `manual-review` by default.
-5. Run `lust check` / `lust test --parallel --json` to verify (repeat checks
-   hit the content-addressed cache and incremental `.rlib` DB automatically).
+1. **Discover cheaply**: use `lust guide --section <sec>` / `--lookup <term>`
+   (`< 4 KB`) instead of dumping the full 53 KB guide.
+2. **Inspect cheaply**: use `lust inspect FILE --summary --file-filter <pkg>`
+   (`8.2 KB` vs `2.26 MB` full on `examples/webgpu_game`), or `--symbol`,
+   `--callers`, `--callees`, `--effects-only`, `--hints-only`, `--max-items N`.
+3. **Explain failures**: run `lust explain LSTxxxx` or `lust explain E0382` for
+   Lust-vocabulary repair examples; `lust check` also appends Lust syntax help
+   directly on `E0382`/`E0499`/`E0502`/`E0505`/`E0506`/`E0507`/`E0597`/`E0373`/
+   `E0716`/`E0277`.
+4. **Patch atomically**: apply `replace`/`insert`/`delete`/`*-definition`,
+   `rename` (by `id` or `persistentId`, incl. `const`/`trait`/`impl-method`),
+   `convert-to-ref`, `extract-function`, `apply-hint`, or `change-signature`;
+   chain `patchedSha256` as the next `baseSha256`.
+5. **Fix & verify**: run `lust fix`, `lust fmt [DIR|--stdin]`, `lust check
+   [WORKSPACE --member NAME]`, `lust test --parallel --json`, or `lust watch
+   --test`. Repeat checks hit per-project `IncrementalDb` records and the
+   content-addressed `.rlib`/check cache automatically.

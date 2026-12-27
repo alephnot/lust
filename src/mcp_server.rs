@@ -797,50 +797,51 @@ fn inspect_query_tool(
 ) -> ToolResult {
     let file = required_path(arguments)?;
     let query = required_str(arguments, "query", tool)?;
-    let mut args = vec!["inspect".to_owned(), file.display().to_string()];
-    if callers {
-        args.push("--callers".to_owned());
-        args.push(query.to_owned());
-    } else if callees {
-        args.push("--callees".to_owned());
-        args.push(query.to_owned());
-    } else {
-        args.push("--symbol".to_owned());
-        args.push(query.to_owned());
-        if no_refs {
-            args.push("--no-refs".to_owned());
+    let result = compile_file_with_options(&file, None, false);
+    let mut extra = Map::new();
+    if !result.has_errors()
+        && let Some(checked) = &result.checked
+    {
+        let inspection = inspect_program(&checked.program);
+        let raw = inspection_json_in(&result.files, &result.source, &inspection);
+        let filter = lust::inspect::InspectFilter {
+            no_refs: no_refs || callers || callees,
+            symbol: (!callers && !callees).then(|| query.to_owned()),
+            callers: callers.then(|| query.to_owned()),
+            callees: callees.then(|| query.to_owned()),
+            ..Default::default()
+        };
+        let mut filtered = lust::inspect::filter_inspection_json(raw, &filter);
+        if let Some(obj) = filtered.as_object_mut() {
+            obj.remove("ownershipHints");
+            if tool == "references" {
+                obj.remove("definitions");
+            } else if (callers || callees)
+                && let Some(defs) = obj.get("definitions").and_then(Value::as_array)
+            {
+                let compact: Vec<Value> = defs
+                    .iter()
+                    .map(|d| {
+                        let mut item = serde_json::Map::new();
+                        item.insert("id".to_owned(), d["id"].clone());
+                        item.insert("kind".to_owned(), d["kind"].clone());
+                        if let Some(eff) = d.get("effects") {
+                            item.insert("effects".to_owned(), eff.clone());
+                        }
+                        if let (Some(p), Some(l)) =
+                            (d["span"]["path"].as_str(), d["span"]["line"].as_u64())
+                        {
+                            item.insert("loc".to_owned(), json!(format!("{}:{}", p, l)));
+                        }
+                        Value::Object(item)
+                    })
+                    .collect();
+                obj.insert("definitions".to_owned(), Value::Array(compact));
+            }
+            extra.extend(std::mem::take(obj));
         }
     }
-    args.push("--json".to_owned());
-    let (mut val, ok) = run_self_json(&args, None)?;
-    if let Some(obj) = val.as_object_mut() {
-        obj.remove("ownershipHints");
-        if tool == "references" {
-            obj.remove("definitions");
-        } else if (callers || callees)
-            && let Some(defs) = obj.get("definitions").and_then(Value::as_array)
-        {
-            let compact: Vec<Value> = defs
-                .iter()
-                .map(|d| {
-                    let mut item = serde_json::Map::new();
-                    item.insert("id".to_owned(), d["id"].clone());
-                    item.insert("kind".to_owned(), d["kind"].clone());
-                    if let Some(eff) = d.get("effects") {
-                        item.insert("effects".to_owned(), eff.clone());
-                    }
-                    if let (Some(p), Some(l)) =
-                        (d["span"]["path"].as_str(), d["span"]["line"].as_u64())
-                    {
-                        item.insert("loc".to_owned(), json!(format!("{}:{}", p, l)));
-                    }
-                    Value::Object(item)
-                })
-                .collect();
-            obj.insert("definitions".to_owned(), Value::Array(compact));
-        }
-    }
-    Ok((val, ok))
+    Ok(result_envelope("inspect", &file, &result, extra))
 }
 
 fn expand_tool(arguments: &Map<String, Value>) -> ToolResult {

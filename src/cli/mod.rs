@@ -1598,6 +1598,7 @@ pub fn doc_command(target: &Path, output: Option<&Path>, json_output: bool) -> E
         let res = compile_file(f);
         let mut md = format!("# `{}`\n\n", f.display());
         let src_lines: Vec<&str> = text.lines().collect();
+        let source_file = SourceFile::new(f.display().to_string(), text.clone());
         if let Some(checked) = &res.checked {
             let insp = inspect_program(&checked.program);
             for def in &insp.definitions {
@@ -1618,7 +1619,6 @@ pub fn doc_command(target: &Path, output: Option<&Path>, json_output: bool) -> E
                 ) {
                     continue;
                 }
-                let source_file = SourceFile::new(f.display().to_string(), text.clone());
                 let start_line = source_file.line_col(def.span.start).0;
                 let mut doc_lines = Vec::new();
                 let mut idx = start_line.saturating_sub(2);

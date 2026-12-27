@@ -103,8 +103,10 @@ fn update_incremental_db(result: &CompileResult, target: Option<&TargetSpec>, al
     next_db.total_rlib_misses = prev_db.total_rlib_misses + next_db.rlib_misses;
     if prev_db != next_db {
         let _ = next_db.save_for_project(&cache_dir, &project_key);
+        let _ = next_db.save(&cache_dir);
+    } else if lust::db::IncrementalDb::load(&cache_dir) != next_db {
+        let _ = next_db.save(&cache_dir);
     }
-    let _ = next_db.save(&cache_dir);
 }
 
 pub fn attach_backend_diagnostics_for_target(
