@@ -343,12 +343,19 @@ pub fn check_command(
 }
 
 pub fn expand_command(file: &Path, json_output: bool) -> ExitCode {
-    let (source, mut diagnostics) = match read_source(file) {
+    let (entry, _manifest, manifest_diags) = lust::manifest::resolve_entry(file);
+    let (source, mut diagnostics) = match read_source(&entry) {
         Ok(source) => {
             let parsed = parse_source(&source);
-            (source, parsed.diagnostics)
+            let mut diags = manifest_diags;
+            diags.extend(parsed.diagnostics);
+            (source, diags)
         }
-        Err((source, diagnostic)) => (source, vec![diagnostic]),
+        Err((source, diagnostic)) => {
+            let mut diags = manifest_diags;
+            diags.push(diagnostic);
+            (source, diags)
+        }
     };
     let mut expanded_source = String::new();
     if !diagnostics
@@ -374,7 +381,7 @@ pub fn expand_command(file: &Path, json_output: bool) -> ExitCode {
     if json_output {
         let mut extra = Map::new();
         extra.insert("expanded".to_owned(), json!(expanded_source));
-        print_command_json("expand", file, &source, &diagnostics, ok, extra);
+        print_command_json("expand", &entry, &source, &diagnostics, ok, extra);
     } else if ok {
         print!("{}", expanded_source);
     } else {
@@ -554,13 +561,7 @@ pub fn build_command(
         let bundle_dir = output
             .map(Path::to_path_buf)
             .unwrap_or_else(|| PathBuf::from("target/lust/web"));
-        let stem = result
-            .manifest
-            .as_ref()
-            .and_then(|m| m.package.name.as_deref())
-            .or_else(|| file.file_stem().and_then(|s| s.to_str()))
-            .filter(|s| lust::manifest::is_safe_package_name(s))
-            .unwrap_or("app");
+        let stem = self::driver::package_stem(file, &result);
         let root_name = generated
             .file_name()
             .and_then(|n| n.to_str())
@@ -596,7 +597,7 @@ pub fn build_command(
             .unwrap_or_default();
         match lust::web::emit_web_bundle(
             &bundle_dir,
-            stem,
+            &stem,
             &binary,
             rust,
             root_name,

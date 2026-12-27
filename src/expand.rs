@@ -863,6 +863,33 @@ impl Expander {
     }
 }
 
+fn proc_expect_arity(
+    head: &str,
+    args: &[Expr],
+    expected: usize,
+    span: Span,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> bool {
+    if args.len() == expected {
+        return true;
+    }
+    diagnostics.push(
+        Diagnostic::error(
+            "LST4001",
+            format!(
+                "defproc {} expects {} argument(s), received {}",
+                head,
+                expected,
+                args.len()
+            ),
+            Some(span),
+        )
+        .expected(expected.to_string())
+        .actual(args.len().to_string()),
+    );
+    false
+}
+
 fn eval_proc_expr(
     expr: &Expr,
     env: &HashMap<String, Expr>,
@@ -898,7 +925,14 @@ fn eval_proc_expr(
             if items.is_empty() {
                 return Some(expr.clone());
             }
-            let head = items[0].as_symbol()?;
+            let Some(head) = items[0].as_symbol() else {
+                diagnostics.push(Diagnostic::error(
+                    "LST4001",
+                    "defproc call head must be a symbol",
+                    Some(items[0].span),
+                ));
+                return None;
+            };
             let args = &items[1..];
             match head {
                 "quote" => {
@@ -966,14 +1000,40 @@ fn eval_proc_expr(
                         ));
                         return None;
                     }
-                    let binds = args[0].as_list()?;
+                    let Some(binds) = args[0].as_list() else {
+                        diagnostics.push(Diagnostic::error(
+                            "LST4001",
+                            "defproc let bindings must be a list",
+                            Some(args[0].span),
+                        ));
+                        return None;
+                    };
                     let mut next_env = env.clone();
                     for b in binds {
-                        let pair = b.as_list()?;
+                        let Some(pair) = b.as_list() else {
+                            diagnostics.push(Diagnostic::error(
+                                "LST4001",
+                                "defproc let binding must be a (name value) pair",
+                                Some(b.span),
+                            ));
+                            return None;
+                        };
                         if pair.len() != 2 {
+                            diagnostics.push(Diagnostic::error(
+                                "LST4001",
+                                "defproc let binding must be a (name value) pair",
+                                Some(b.span),
+                            ));
                             return None;
                         }
-                        let k = pair[0].as_symbol()?;
+                        let Some(k) = pair[0].as_symbol() else {
+                            diagnostics.push(Diagnostic::error(
+                                "LST4001",
+                                "defproc let binding name must be a symbol",
+                                Some(pair[0].span),
+                            ));
+                            return None;
+                        };
                         let v = eval_proc_expr(
                             &pair[1],
                             &next_env,
@@ -1026,8 +1086,11 @@ fn eval_proc_expr(
                     Some(Expr::new(ExprKind::List(out), invoke_span))
                 }
                 "cons" => {
+                    if !proc_expect_arity(head, args, 2, expr.span, diagnostics) {
+                        return None;
+                    }
                     let h = eval_proc_expr(
-                        args.first()?,
+                        &args[0],
                         env,
                         invoke_span,
                         hygiene_counter,
@@ -1035,7 +1098,7 @@ fn eval_proc_expr(
                         diagnostics,
                     )?;
                     let t = eval_proc_expr(
-                        args.get(1)?,
+                        &args[1],
                         env,
                         invoke_span,
                         hygiene_counter,
@@ -1080,8 +1143,11 @@ fn eval_proc_expr(
                     Some(Expr::new(ExprKind::List(out), invoke_span))
                 }
                 "reverse" => {
+                    if !proc_expect_arity(head, args, 1, expr.span, diagnostics) {
+                        return None;
+                    }
                     let v = eval_proc_expr(
-                        args.first()?,
+                        &args[0],
                         env,
                         invoke_span,
                         hygiene_counter,
@@ -1100,8 +1166,11 @@ fn eval_proc_expr(
                     Some(Expr::new(ExprKind::List(xs), invoke_span))
                 }
                 "car" => {
+                    if !proc_expect_arity(head, args, 1, expr.span, diagnostics) {
+                        return None;
+                    }
                     let v = eval_proc_expr(
-                        args.first()?,
+                        &args[0],
                         env,
                         invoke_span,
                         hygiene_counter,
@@ -1126,8 +1195,11 @@ fn eval_proc_expr(
                     })
                 }
                 "cdr" => {
+                    if !proc_expect_arity(head, args, 1, expr.span, diagnostics) {
+                        return None;
+                    }
                     let v = eval_proc_expr(
-                        args.first()?,
+                        &args[0],
                         env,
                         invoke_span,
                         hygiene_counter,
@@ -1153,8 +1225,11 @@ fn eval_proc_expr(
                     Some(Expr::new(ExprKind::List(xs[1..].to_vec()), invoke_span))
                 }
                 "len" => {
+                    if !proc_expect_arity(head, args, 1, expr.span, diagnostics) {
+                        return None;
+                    }
                     let v = eval_proc_expr(
-                        args.first()?,
+                        &args[0],
                         env,
                         invoke_span,
                         hygiene_counter,
@@ -1175,8 +1250,11 @@ fn eval_proc_expr(
                     ))
                 }
                 "null?" => {
+                    if !proc_expect_arity(head, args, 1, expr.span, diagnostics) {
+                        return None;
+                    }
                     let v = eval_proc_expr(
-                        args.first()?,
+                        &args[0],
                         env,
                         invoke_span,
                         hygiene_counter,
@@ -1187,8 +1265,11 @@ fn eval_proc_expr(
                     Some(Expr::new(ExprKind::Bool(empty), invoke_span))
                 }
                 "sym?" | "list?" | "int?" | "str?" => {
+                    if !proc_expect_arity(head, args, 1, expr.span, diagnostics) {
+                        return None;
+                    }
                     let v = eval_proc_expr(
-                        args.first()?,
+                        &args[0],
                         env,
                         invoke_span,
                         hygiene_counter,
@@ -1204,8 +1285,11 @@ fn eval_proc_expr(
                     Some(Expr::new(ExprKind::Bool(ok), invoke_span))
                 }
                 "sym" => {
+                    if !proc_expect_arity(head, args, 1, expr.span, diagnostics) {
+                        return None;
+                    }
                     let v = eval_proc_expr(
-                        args.first()?,
+                        &args[0],
                         env,
                         invoke_span,
                         hygiene_counter,
@@ -1226,8 +1310,11 @@ fn eval_proc_expr(
                     Some(Expr::new(ExprKind::Symbol(text), invoke_span))
                 }
                 "str-of" => {
+                    if !proc_expect_arity(head, args, 1, expr.span, diagnostics) {
+                        return None;
+                    }
                     let v = eval_proc_expr(
-                        args.first()?,
+                        &args[0],
                         env,
                         invoke_span,
                         hygiene_counter,
@@ -1305,8 +1392,11 @@ fn eval_proc_expr(
                     ))
                 }
                 "+" | "-" | "*" | "<" | ">" => {
+                    if !proc_expect_arity(head, args, 2, expr.span, diagnostics) {
+                        return None;
+                    }
                     let a = eval_proc_expr(
-                        args.first()?,
+                        &args[0],
                         env,
                         invoke_span,
                         hygiene_counter,
@@ -1314,7 +1404,7 @@ fn eval_proc_expr(
                         diagnostics,
                     )?;
                     let b = eval_proc_expr(
-                        args.get(1)?,
+                        &args[1],
                         env,
                         invoke_span,
                         hygiene_counter,
@@ -1329,18 +1419,37 @@ fn eval_proc_expr(
                         ));
                         return None;
                     };
-                    let (ia, ib) = (sa.parse::<i64>().ok()?, sb.parse::<i64>().ok()?);
-                    Some(match head {
-                        "+" => Expr::new(ExprKind::Integer((ia + ib).to_string()), invoke_span),
-                        "-" => Expr::new(ExprKind::Integer((ia - ib).to_string()), invoke_span),
-                        "*" => Expr::new(ExprKind::Integer((ia * ib).to_string()), invoke_span),
-                        "<" => Expr::new(ExprKind::Bool(ia < ib), invoke_span),
-                        _ => Expr::new(ExprKind::Bool(ia > ib), invoke_span),
-                    })
+                    let (Ok(ia), Ok(ib)) = (sa.parse::<i64>(), sb.parse::<i64>()) else {
+                        diagnostics.push(Diagnostic::error(
+                            "LST4001",
+                            format!("defproc '{}' integer literal is out of i64 range", head),
+                            Some(expr.span),
+                        ));
+                        return None;
+                    };
+                    let result = match head {
+                        "+" => ia.checked_add(ib).map(|v| ExprKind::Integer(v.to_string())),
+                        "-" => ia.checked_sub(ib).map(|v| ExprKind::Integer(v.to_string())),
+                        "*" => ia.checked_mul(ib).map(|v| ExprKind::Integer(v.to_string())),
+                        "<" => Some(ExprKind::Bool(ia < ib)),
+                        _ => Some(ExprKind::Bool(ia > ib)),
+                    };
+                    let Some(kind) = result else {
+                        diagnostics.push(Diagnostic::error(
+                            "LST4001",
+                            format!("defproc '{}' integer overflow", head),
+                            Some(expr.span),
+                        ));
+                        return None;
+                    };
+                    Some(Expr::new(kind, invoke_span))
                 }
                 "=" | "!=" => {
+                    if !proc_expect_arity(head, args, 2, expr.span, diagnostics) {
+                        return None;
+                    }
                     let a = eval_proc_expr(
-                        args.first()?,
+                        &args[0],
                         env,
                         invoke_span,
                         hygiene_counter,
@@ -1348,7 +1457,7 @@ fn eval_proc_expr(
                         diagnostics,
                     )?;
                     let b = eval_proc_expr(
-                        args.get(1)?,
+                        &args[1],
                         env,
                         invoke_span,
                         hygiene_counter,
@@ -1362,8 +1471,11 @@ fn eval_proc_expr(
                     ))
                 }
                 "not" => {
+                    if !proc_expect_arity(head, args, 1, expr.span, diagnostics) {
+                        return None;
+                    }
                     let a = eval_proc_expr(
-                        args.first()?,
+                        &args[0],
                         env,
                         invoke_span,
                         hygiene_counter,
@@ -1376,8 +1488,11 @@ fn eval_proc_expr(
                     ))
                 }
                 "error" => {
+                    if !proc_expect_arity(head, args, 1, expr.span, diagnostics) {
+                        return None;
+                    }
                     let v = eval_proc_expr(
-                        args.first()?,
+                        &args[0],
                         env,
                         invoke_span,
                         hygiene_counter,

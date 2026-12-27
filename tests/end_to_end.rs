@@ -14755,3 +14755,149 @@ fn v3_wgpu_compute_example_typechecks_zero_diagnostics() {
         String::from_utf8_lossy(&output.stderr)
     );
 }
+
+#[test]
+fn audit_repairs_defproc_diagnostics_overflow_and_expand_dir() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+
+    let cases = [
+        (
+            "bad_arity.lust",
+            "(defproc bad () (car))\n(defn main () unit (println (bad)))\n",
+        ),
+        (
+            "bad_let.lust",
+            "(defproc bad () (let ((x)) x))\n(defn main () unit (println (bad)))\n",
+        ),
+        (
+            "bad_head.lust",
+            "(defproc bad () ((list) 1))\n(defn main () unit (println (bad)))\n",
+        ),
+        (
+            "overflow.lust",
+            "(defproc bad () (+ 9223372036854775807 1))\n(defn main () unit (println (bad)))\n",
+        ),
+    ];
+    for (name, source) in cases {
+        let path = dir.join(name);
+        write(&path, source);
+        let j = json_stdout(&run_lust(
+            &["check", path.to_str().unwrap(), "--frontend-only", "--json"],
+            dir,
+        ));
+        assert!(
+            j["ok"] == false
+                && j["diagnostics"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|d| d["code"] == "LST4001"),
+            "{name} should emit LST4001: {j}"
+        );
+    }
+
+    let pkg = dir.join("expand_pkg");
+    fs::create_dir_all(pkg.join("src")).unwrap();
+    write(
+        &pkg.join("lust.toml"),
+        "[package]\nname = \"expand_pkg\"\nentry = \"src/main.lust\"\n",
+    );
+    write(
+        &pkg.join("src/main.lust"),
+        "(defmacro id (x) (quasiquote (unquote x)))\n(defn main () unit (println (id 7)))\n",
+    );
+    let expanded = run_lust(&["expand", pkg.to_str().unwrap(), "--json"], dir);
+    let j = json_stdout(&expanded);
+    assert!(
+        expanded.status.success()
+            && j["ok"] == true
+            && j["expanded"].as_str().unwrap().contains("(println 7)"),
+        "expand should resolve package directories via lust.toml: {j}"
+    );
+}
+
+#[test]
+fn audit_repairs_web_escaping_manifest_validation_and_registry_escape() {
+    let html =
+        lust::web::render_index_html("<script>&\"'", &[std::path::PathBuf::from("src/a\"b.js")]);
+    assert!(!html.contains("<script>&"), "{html}");
+    assert!(html.contains("&lt;script&gt;&amp;&quot;&#39;"), "{html}");
+    assert!(html.contains("./src/a&quot;b.js"), "{html}");
+
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let bad_manifests = [
+        "[package]\nname = \"w\"\n[web]\nassets = [\"assets/\"]\n",
+        "[package]\nname = \"w\"\n[web]\nassets = [\"assets//a.bin\"]\n",
+        "[package]\nname = \"w\"\n[web]\nassets = [\"assets/A.bin\", \"assets/a.bin\"]\n",
+        "[package]\nname = \"w\"\n[crates]\nfoo = { git = \"--upload-pack=x\" }\n",
+        "[package]\nname = \"w\"\n[crates]\nfoo = { git = \"https://example.com/r.git\", tag = \"--bad\" }\n",
+    ];
+    for (idx, body) in bad_manifests.iter().enumerate() {
+        let p = dir.join(format!("bad_{idx}.toml"));
+        write(&p, body);
+        let (_, diags) = lust::manifest::load_manifest(&p);
+        assert!(
+            diags
+                .iter()
+                .any(|d| d.severity == lust::diagnostic::Severity::Error),
+            "manifest {idx} should fail validation:\n{body}"
+        );
+    }
+
+    #[cfg(unix)]
+    {
+        let reg = dir.join("registry");
+        let outside = dir.join("outside");
+        fs::create_dir_all(reg.join("evil")).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, reg.join("evil/1.0.0")).unwrap();
+        let app = dir.join("app");
+        fs::create_dir_all(&app).unwrap();
+        write(
+            &app.join("lust.toml"),
+            "[package]\nname = \"app\"\n[dependencies]\nevil = { registry = \"../registry\", version = \"1\" }\n",
+        );
+        let (mut manifest, diags) = lust::manifest::load_manifest(&app.join("lust.toml"));
+        assert!(diags.is_empty(), "{diags:?}");
+        let res_diags = lust::packages::resolve(manifest.as_mut().unwrap());
+        assert!(
+            res_diags
+                .iter()
+                .any(|d| d.code == "LST6025" && d.message.contains("resolves outside registry")),
+            "registry symlink escape must fail before reading/hashing: {res_diags:?}"
+        );
+    }
+}
+
+#[test]
+fn audit_repairs_spawn_local_expected_unit_inference() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    fs::create_dir_all(dir.join("src")).unwrap();
+    write(
+        &dir.join("lust.toml"),
+        "[package]\nname = \"spawn_infer\"\nentry = \"src/main.lust\"\n\n[crates]\nwasm-bindgen = \"=0.2.105\"\nwasm-bindgen-futures = \"=0.4.55\"\n",
+    );
+    write(
+        &dir.join("src/main.lust"),
+        "(defasync return-only (T) () T (panic \"unreachable\"))\n(defn main () unit (spawn-local (return-only)))\n",
+    );
+    let out = run_lust(
+        &[
+            "check",
+            dir.to_str().unwrap(),
+            "--target",
+            "wasm32-unknown-unknown",
+            "--frontend-only",
+            "--json",
+        ],
+        dir,
+    );
+    let j = json_stdout(&out);
+    assert!(
+        out.status.success() && j["ok"] == true && j["diagnostics"].as_array().unwrap().is_empty(),
+        "spawn-local should propagate expected (future unit): {j}"
+    );
+}

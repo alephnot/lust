@@ -577,22 +577,6 @@ impl Resolver {
             };
             (version, dir, None)
         };
-        let dep_manifest = load_dep_manifest(&version_dir.join("lust.toml"), &spec.name)?;
-        verify_registry_identity(&dep_manifest, &spec.name, &version, &version_dir)?;
-        let entry = dep_entry(&dep_manifest, &version_dir, &spec.name)?;
-        let sha256 = package_sha256(&version_dir)?;
-        if let Some(expected) = locked_sha
-            && expected != sha256
-        {
-            return Err(Diagnostic::error(
-                "LST6025",
-                format!(
-                    "registry package '{}' {} was tampered with: content SHA-256 {} does not match locked {}",
-                    spec.name, version, sha256, expected
-                ),
-                None,
-            ));
-        }
         let canonical_dir = version_dir
             .canonicalize()
             .unwrap_or_else(|_| version_dir.clone());
@@ -603,6 +587,22 @@ impl Resolver {
                     "registry version dir '{}' resolves outside registry '{}'",
                     version_dir.display(),
                     registry_root.display()
+                ),
+                None,
+            ));
+        }
+        let dep_manifest = load_dep_manifest(&canonical_dir.join("lust.toml"), &spec.name)?;
+        verify_registry_identity(&dep_manifest, &spec.name, &version, &canonical_dir)?;
+        let entry = dep_entry(&dep_manifest, &canonical_dir, &spec.name)?;
+        let sha256 = package_sha256(&canonical_dir)?;
+        if let Some(expected) = locked_sha
+            && expected != sha256
+        {
+            return Err(Diagnostic::error(
+                "LST6025",
+                format!(
+                    "registry package '{}' {} was tampered with: content SHA-256 {} does not match locked {}",
+                    spec.name, version, sha256, expected
                 ),
                 None,
             ));
@@ -863,8 +863,7 @@ fn resolve_git_commit(
     // Remote: ask the remote what the reference points at. A full commit id
     // needs no lookup — checkout verifies it exists.
     if let GitReference::Rev(rev) = reference
-        && rev.len() == 40
-        && rev.chars().all(|c| c.is_ascii_hexdigit())
+        && valid_git_commit(rev)
     {
         return Ok(rev.clone());
     }
@@ -881,7 +880,7 @@ fn resolve_git_commit(
             format!("refs/tags/{}^{{}}", tag),
         ],
     };
-    let mut args = vec!["ls-remote".to_owned(), location.to_owned()];
+    let mut args = vec!["ls-remote".to_owned(), "--".to_owned(), location.to_owned()];
     args.extend(patterns.iter().cloned());
     let output = Command::new("git")
         .args(&args)
@@ -907,7 +906,7 @@ fn resolve_git_commit(
             continue;
         };
         let sha = sha.trim();
-        if sha.len() != 40 || !sha.chars().all(|c| c.is_ascii_hexdigit()) {
+        if !valid_git_commit(sha) {
             continue;
         }
         if name.ends_with("^{}") {

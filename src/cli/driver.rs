@@ -193,6 +193,23 @@ pub fn build_internal_with_options(
     build_internal_for_target(file, output, release, library, None, false)
 }
 
+pub fn package_stem(file: &Path, result: &CompileResult) -> String {
+    result
+        .manifest
+        .as_ref()
+        .and_then(|manifest| manifest.package.name.as_deref())
+        .or_else(|| {
+            if file.is_dir() {
+                None
+            } else {
+                file.file_stem().and_then(|stem| stem.to_str())
+            }
+        })
+        .filter(|candidate| lust::manifest::is_safe_package_name(candidate))
+        .unwrap_or("program")
+        .to_owned()
+}
+
 pub fn build_internal_for_target(
     file: &Path,
     output: Option<&Path>,
@@ -221,20 +238,7 @@ pub fn build_internal_for_target(
             }
         },
     };
-    let stem = result
-        .manifest
-        .as_ref()
-        .and_then(|manifest| manifest.package.name.as_deref())
-        .or_else(|| {
-            if file.is_dir() {
-                None
-            } else {
-                file.file_stem().and_then(|stem| stem.to_str())
-            }
-        })
-        .filter(|candidate| lust::manifest::is_safe_package_name(candidate))
-        .unwrap_or("program")
-        .to_owned();
+    let stem = package_stem(file, &result);
     let binary = output.map(Path::to_path_buf).unwrap_or_else(|| {
         if library {
             build_dir.join(format!("lib{}.rlib", lust::ident::rust_value_ident(&stem)))

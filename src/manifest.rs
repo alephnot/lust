@@ -702,6 +702,9 @@ fn parse_dependency_spec(name: &str, raw: &str) -> Result<DependencySpec, String
 /// Git dependency locations are local paths (resolved against the declaring
 /// manifest) or `https://` URLs; every other scheme is rejected up front.
 fn validate_git_location(location: &str) -> Result<(), String> {
+    if location.is_empty() || location.starts_with('-') || location.chars().any(char::is_control) {
+        return Err(format!("invalid git location '{}'", location));
+    }
     if location.starts_with("https://") {
         return Ok(());
     }
@@ -781,6 +784,8 @@ fn parse_web_paths(raw: &str, key: &str, scripts_only: bool) -> Result<Vec<PathB
     for item in wrapper.items {
         let path = PathBuf::from(&item);
         let valid_shape = !item.is_empty()
+            && !item.ends_with('/')
+            && !item.contains("//")
             && !path.is_absolute()
             && path
                 .components()
@@ -797,7 +802,7 @@ fn parse_web_paths(raw: &str, key: &str, scripts_only: bool) -> Result<Vec<PathB
             };
             return Err(format!("invalid [web] entry '{}' ({})", item, requirement));
         }
-        if !seen.insert(item.clone()) {
+        if !seen.insert(item.to_ascii_lowercase()) {
             return Err(format!("duplicate [web] entry '{}'", item));
         }
         out.push(path);
@@ -956,6 +961,22 @@ fn parse_crate_dep(name: &str, raw: &str) -> Result<CrateDep, String> {
     }
     if let Some(version) = &table.version {
         validate_version_req(name, version)?;
+    }
+    if let Some(git) = &table.git
+        && (git.is_empty() || git.starts_with('-') || git.chars().any(char::is_control))
+    {
+        return Err(format!(
+            "[crates] entry '{}': invalid git location '{}'",
+            name, git
+        ));
+    }
+    if let Some(tag) = &table.tag {
+        validate_git_ref("tag", tag)
+            .map_err(|error| format!("[crates] entry '{}': {}", name, error))?;
+    }
+    if let Some(rev) = &table.rev {
+        validate_git_ref("rev", rev)
+            .map_err(|error| format!("[crates] entry '{}': {}", name, error))?;
     }
     Ok(CrateDep {
         name: name.to_owned(),

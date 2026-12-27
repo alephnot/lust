@@ -7522,7 +7522,8 @@ impl Checker {
             );
             return TypedExpr::error(expression.span);
         }
-        let mut future = self.check_expr(&args[0], env, None);
+        let expected_future = Type::Future(Box::new(Type::Unit));
+        let mut future = self.check_expr(&args[0], env, Some(&expected_future));
         default_inference(&mut future);
         let unit = matches!(
             future.ty.strip_lifetimes(),
