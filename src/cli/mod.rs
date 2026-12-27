@@ -1715,8 +1715,10 @@ fn watch_fingerprint(root: &Path) -> Vec<(PathBuf, u64, std::time::SystemTime)> 
             }
             if p.is_dir() {
                 walk(&p, out);
-            } else if (matches!(p.extension().and_then(|e| e.to_str()), Some("lust" | "wgsl"))
-                || name == "lust.toml")
+            } else if (matches!(
+                p.extension().and_then(|e| e.to_str()),
+                Some("lust" | "wgsl")
+            ) || name == "lust.toml")
                 && let Ok(meta) = p.metadata()
             {
                 let mtime = meta.modified().unwrap_or(std::time::UNIX_EPOCH);

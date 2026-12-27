@@ -99,6 +99,8 @@ target/debug/lust build "$rawpkg" --web -o "$rawout" --json >/dev/null
 target/debug/lust build "$root/panicpkg" --web -o "$panicout" --json >/dev/null
 target/debug/lust build examples/webgpu_game --web --locked -o "$gameout" --json > "$root/game-build.json"
 target/debug/lust build examples/webgpu_compute --web --locked -o "$computeout" --json > "$root/compute-build.json"
+game3dout="$root/webgpu_3d_out"
+target/debug/lust build examples/webgpu_3d --web -o "$game3dout" --json > "$root/game3d-build.json"
 target/debug/lust new "$templatepkg" --webgpu --json > "$root/template-new.json"
 target/debug/lust build "$templatepkg" --web -o "$templateout" --json > "$root/template-build.json"
 cp -R "$out" "$www/bindgen"
@@ -106,6 +108,7 @@ cp -R "$rawout" "$www/raw"
 cp -R "$panicout" "$www/panic"
 cp -R "$gameout" "$www/game"
 cp -R "$computeout" "$www/compute"
+cp -R "$game3dout" "$www/webgpu3d"
 cp -R "$templateout" "$www/template"
 mkdir -p "$www/nested/assets" target/lust/tools
 printf 'reload probe' > "$www/nested/assets/reload.txt"
@@ -233,6 +236,15 @@ node scripts/browser_smoke.mjs \
   --expect-console 'webgpu-compute values 3 5 7 9' \
   --require-webgpu \
   > "$root/compute-result.json"
+
+node scripts/browser_smoke.mjs \
+  "http://127.0.0.1:$port/webgpu3d/index.html" \
+  --timeout 20000 \
+  --settle 500 \
+  --expect running \
+  --expect-console 'webgpu-3d browser ok' \
+  --require-webgpu \
+  > "$root/game3d-result.json"
 
 node scripts/browser_smoke.mjs \
   "http://127.0.0.1:$port/template/index.html" \

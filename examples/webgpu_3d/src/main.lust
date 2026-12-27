@@ -133,7 +133,8 @@
   (defasync boot-web () unit
     (let ((device wgpu/Device (await (wgpu/init-canvas "lust-canvas" 640 480))))
       (render-scene device 640 480)
-      (assert (game/set-status "running")))))
+      (assert (game/set-status "running"))
+      (println "webgpu-3d browser ok"))))
 
 (defn main () unit
   (cfg native
