@@ -313,6 +313,19 @@ function activate(context) {
         });
       },
     }),
+    vscode.languages.registerDocumentRangeFormattingEditProvider("lust", {
+      async provideDocumentRangeFormattingEdits(doc, range) {
+        const res = await client.request("textDocument/rangeFormatting", {
+          textDocument: { uri: doc.uri.toString() },
+          range: {
+            start: { line: range.start.line, character: range.start.character },
+            end: { line: range.end.line, character: range.end.character },
+          },
+          options: { tabSize: 2, insertSpaces: true },
+        });
+        return (res || []).map((e) => vscode.TextEdit.replace(toVscodeRange(e.range), e.newText));
+      },
+    }),
     vscode.commands.registerCommand("lust.applyHint", (uri, fixId, fnId) =>
       client.request("workspace/executeCommand", {
         command: "lust.applyHint",
@@ -326,7 +339,27 @@ function activate(context) {
         command: "lust.applyAllHints",
         arguments: [target],
       });
-    })
+    }),
+    vscode.commands.registerCommand("lust.explainDiagnostic", async (code) => {
+      const target = code || await vscode.window.showInputBox({ prompt: "Lust or rustc code (e.g. LST3502, E0382)" });
+      if (!target) return null;
+      const res = await client.request("workspace/executeCommand", {
+        command: "lust.explainDiagnostic",
+        arguments: [target],
+      });
+      if (res?.ok && res.explanation) {
+        vscode.window.showInformationMessage(`${res.explanation.code}: ${res.explanation.summary} — ${res.explanation.advice}`);
+      } else if (res?.error) {
+        vscode.window.showWarningMessage(res.error);
+      }
+      return res;
+    }),
+    vscode.commands.registerCommand("lust.previewPatch", (uri, ops) =>
+      client.request("workspace/executeCommand", {
+        command: "lust.previewPatch",
+        arguments: [uri, ops],
+      })
+    )
   );
 }
 

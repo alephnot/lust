@@ -37,6 +37,10 @@
       {
         "command": "lust.applyAllHints",
         "title": "Lust: Apply All Safe Ownership Hints"
+      },
+      {
+        "command": "lust.explainDiagnostic",
+        "title": "Lust: Explain Diagnostic Code"
       }
     ],
     "configuration": {

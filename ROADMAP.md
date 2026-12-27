@@ -465,10 +465,10 @@ Grounded in live post-`v11.0` measurements:
 
 ### P2 — LSP Pull Diagnostics, Cancellation, Range Formatting & Agent-Aware Actions
 
-- [ ] Add LSP 3.17 pull diagnostics (`textDocument/diagnostic` + `workspace/diagnostic` with `resultId` / `unchanged` caching) and `$/cancelRequest` propagation across slow compile paths.
-- [ ] Add `textDocument/rangeFormatting` (reusing `lust fmt --range`), `workspace/codeLens/refresh`, and `workspace/inlayHint/refresh`.
-- [ ] Enrich `textDocument/codeAction` with structured `data` (`code`, `hintId`, `safety`, `patchOp`, `explainUri`) plus `lust.explainDiagnostic` and `lust.previewPatch` commands consumed by `editors/vscode/` and `editors/neovim/lust.lua`.
-- [ ] Split `src/lsp_server.rs` (`2,375` LOC) cleanly via pure `#[path]` submodules before new handlers push it past `2,800` LOC (zero `include!`).
+- [x] Add LSP 3.17 pull diagnostics (`textDocument/diagnostic` + `workspace/diagnostic` with `resultId` / `unchanged` caching) and `$/cancelRequest` (`-32800`) propagation in `src/lsp_server.rs` + `src/lsp_extras.rs`.
+- [x] Add `textDocument/rangeFormatting` (reusing `lust::format::format_range_with_comments`), capability-gated `workspace/codeLens/refresh`, and `workspace/inlayHint/refresh`.
+- [x] Enrich `textDocument/codeAction` with structured `data` (`code`, `fixId`/`hintId`, `safety`, `cost`, `patchOp`/`patchOps`, `explainUri`), surface `tags`/`codeDescription`/`relatedInformation` in `diagnostic_to_lsp`, and add `lust.explainDiagnostic` + `lust.previewPatch` commands consumed by `editors/vscode/` and `editors/neovim/lust.lua`.
+- [x] Split `src/lsp_server.rs` (`2,375` LOC -> `< 2,340` LOC) cleanly via pure `#[path]` submodule `src/lsp_extras.rs` (zero `include!`).
 
 ### P3 — Shared Session Bridge, Telemetry & Cross-Protocol Fuzzing
 

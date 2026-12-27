@@ -490,3 +490,239 @@ fn v12_p1_mcp_resources_prompts_logging_progress_cancel_and_batch() {
     drop(stdin);
     assert!(child.wait().unwrap().success());
 }
+
+#[test]
+fn v12_p2_lsp_pull_diagnostics_cancel_range_format_and_agent_actions() {
+    use std::io::Read;
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let file = root.join("p2.lust");
+    let src =
+        "(defn   a ((x i64)) i64 (+ (clone x) 1))\n\n(defn  main () unit   (println (a 1)))\n";
+    fs::write(&file, src).unwrap();
+    let uri = format!("file://{}", file.display());
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_lust"))
+        .arg("lsp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut reader = BufReader::new(child.stdout.take().unwrap());
+    let send = |stdin: &mut std::process::ChildStdin, msg: &Value| {
+        let body = serde_json::to_vec(msg).unwrap();
+        write!(stdin, "Content-Length: {}\r\n\r\n", body.len()).unwrap();
+        stdin.write_all(&body).unwrap();
+        stdin.flush().unwrap();
+    };
+    let recv_id =
+        |reader: &mut BufReader<std::process::ChildStdout>, want_id: i64| -> (Vec<Value>, Value) {
+            let mut notes = Vec::new();
+            loop {
+                let mut len = 0usize;
+                loop {
+                    let mut line = String::new();
+                    assert!(reader.read_line(&mut line).unwrap() > 0);
+                    let t = line.trim();
+                    if t.is_empty() {
+                        break;
+                    }
+                    if let Some(v) = t.strip_prefix("Content-Length:") {
+                        len = v.trim().parse().unwrap();
+                    }
+                }
+                let mut buf = vec![0u8; len];
+                reader.read_exact(&mut buf).unwrap();
+                let v: Value = serde_json::from_slice(&buf).unwrap();
+                if v.get("id").and_then(Value::as_i64) == Some(want_id) {
+                    return (notes, v);
+                }
+                notes.push(v);
+            }
+        };
+
+    send(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": {
+                "capabilities": {
+                    "workspace": {
+                        "codeLens": { "refreshSupport": true },
+                        "inlayHint": { "refreshSupport": true }
+                    }
+                }
+            }
+        }),
+    );
+    let (_, init) = recv_id(&mut reader, 1);
+    assert!(init["result"]["capabilities"]["diagnosticProvider"].is_object());
+    assert_eq!(
+        init["result"]["capabilities"]["documentRangeFormattingProvider"],
+        true
+    );
+    let cmds = init["result"]["capabilities"]["executeCommandProvider"]["commands"]
+        .as_array()
+        .unwrap();
+    assert!(cmds.iter().any(|c| c == "lust.explainDiagnostic"));
+    assert!(cmds.iter().any(|c| c == "lust.previewPatch"));
+
+    send(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0", "method": "textDocument/didOpen",
+            "params": { "textDocument": { "uri": uri, "languageId": "lust", "version": 1, "text": src } }
+        }),
+    );
+
+    // 1. Pull diagnostics: full -> unchanged on matching previousResultId.
+    send(
+        &mut stdin,
+        &json!({ "jsonrpc": "2.0", "id": 2, "method": "textDocument/diagnostic", "params": { "textDocument": { "uri": uri } } }),
+    );
+    let (_, d1) = recv_id(&mut reader, 2);
+    assert_eq!(d1["result"]["kind"], "full", "{d1}");
+    let rid = d1["result"]["resultId"].as_str().unwrap().to_owned();
+    let lst3502 = d1["result"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["code"] == "LST3502")
+        .expect("LST3502 diagnostic");
+    assert_eq!(lst3502["tags"], json!([1]), "{lst3502}");
+    assert_eq!(
+        lst3502["codeDescription"]["href"],
+        "lust://diagnostics/LST3502"
+    );
+
+    send(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0", "id": 3, "method": "textDocument/diagnostic",
+            "params": { "textDocument": { "uri": uri }, "previousResultId": rid }
+        }),
+    );
+    let (_, d2) = recv_id(&mut reader, 3);
+    assert_eq!(d2["result"]["kind"], "unchanged", "{d2}");
+
+    send(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0", "id": 4, "method": "workspace/diagnostic",
+            "params": { "previousResultIds": [{ "uri": uri, "value": rid }] }
+        }),
+    );
+    let (_, wd) = recv_id(&mut reader, 4);
+    assert_eq!(wd["result"]["items"][0]["kind"], "unchanged", "{wd}");
+
+    // 2. Range formatting touches only the first defn.
+    send(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0", "id": 5, "method": "textDocument/rangeFormatting",
+            "params": {
+                "textDocument": { "uri": uri },
+                "range": { "start": { "line": 0, "character": 0 }, "end": { "line": 0, "character": 12 } }
+            }
+        }),
+    );
+    let (_, rf) = recv_id(&mut reader, 5);
+    let formatted = rf["result"][0]["newText"].as_str().unwrap();
+    assert!(
+        formatted.starts_with("(defn a ((x i64)) i64"),
+        "{formatted}"
+    );
+    assert!(formatted.contains("(defn  main () unit   "), "{formatted}");
+
+    // 3. Enriched codeAction.data + lust.explainDiagnostic + lust.previewPatch.
+    send(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0", "id": 6, "method": "textDocument/codeAction",
+            "params": {
+                "textDocument": { "uri": uri },
+                "range": { "start": { "line": 0, "character": 0 }, "end": { "line": 0, "character": 45 } },
+                "context": { "diagnostics": [] }
+            }
+        }),
+    );
+    let (_, ca) = recv_id(&mut reader, 6);
+    let qf = ca["result"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["data"]["code"] == "LST3502")
+        .expect("LST3502 codeAction with data");
+    assert_eq!(qf["data"]["cost"], "zero", "{qf}");
+    assert_eq!(qf["data"]["explainUri"], "lust://diagnostics/LST3502");
+
+    send(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0", "id": 7, "method": "workspace/executeCommand",
+            "params": { "command": "lust.explainDiagnostic", "arguments": ["LST3502"] }
+        }),
+    );
+    let (_, exp) = recv_id(&mut reader, 7);
+    assert_eq!(exp["result"]["ok"], true, "{exp}");
+    assert_eq!(exp["result"]["explanation"]["code"], "LST3502");
+
+    send(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0", "id": 8, "method": "workspace/executeCommand",
+            "params": {
+                "command": "lust.previewPatch",
+                "arguments": [uri, [{ "op": "rename", "id": "function/a", "newName": "alpha" }]]
+            }
+        }),
+    );
+    let (_, prev) = recv_id(&mut reader, 8);
+    assert_eq!(prev["result"]["ok"], true, "{prev}");
+    assert!(
+        prev["result"]["patchedSource"]
+            .as_str()
+            .unwrap()
+            .contains("alpha")
+    );
+
+    // 4. $/cancelRequest returns -32800.
+    send(
+        &mut stdin,
+        &json!({ "jsonrpc": "2.0", "method": "$/cancelRequest", "params": { "id": 9 } }),
+    );
+    send(
+        &mut stdin,
+        &json!({ "jsonrpc": "2.0", "id": 9, "method": "textDocument/hover", "params": { "textDocument": { "uri": uri }, "position": { "line": 0, "character": 6 } } }),
+    );
+    let (_, canc) = recv_id(&mut reader, 9);
+    assert_eq!(canc["error"]["code"], -32800, "{canc}");
+
+    // 5. Watched-file invalidation emits codeLens + inlayHint refresh notifications.
+    send(
+        &mut stdin,
+        &json!({ "jsonrpc": "2.0", "method": "workspace/didChangeWatchedFiles", "params": { "changes": [] } }),
+    );
+    send(
+        &mut stdin,
+        &json!({ "jsonrpc": "2.0", "id": 99, "method": "shutdown", "params": {} }),
+    );
+    let (notes, _) = recv_id(&mut reader, 99);
+    assert!(
+        notes
+            .iter()
+            .any(|n| n["method"] == "workspace/codeLens/refresh")
+    );
+    assert!(
+        notes
+            .iter()
+            .any(|n| n["method"] == "workspace/inlayHint/refresh")
+    );
+    send(
+        &mut stdin,
+        &json!({ "jsonrpc": "2.0", "method": "exit", "params": {} }),
+    );
+    assert!(child.wait().unwrap().success());
+}

@@ -6,6 +6,9 @@
 //!
 //! Transport: Content-Length framed JSON-RPC 2.0 on stdin/stdout.
 
+#[path = "lsp_extras.rs"]
+mod lsp_extras;
+
 use crate::cli::driver::attach_backend_diagnostics;
 use lust::diagnostic::{Diagnostic, Severity};
 use lust::format::format_program_with_comments;
@@ -43,6 +46,9 @@ struct LspState {
     revision: u64,
     cache: RefCell<HashMap<(PathBuf, bool), CachedCompile>>,
     parsed_cache: RefCell<HashMap<PathBuf, CachedParsed>>,
+    cancelled: std::collections::HashSet<String>,
+    codelens_refresh: bool,
+    inlay_hint_refresh: bool,
     shutdown_requested: bool,
 }
 
@@ -119,8 +125,29 @@ pub fn serve() -> ExitCode {
         let id = msg.get("id").cloned();
         let params = msg.get("params").cloned().unwrap_or_else(|| json!({}));
 
+        if method == "$/cancelRequest" {
+            if let Some(cancel_id) = params.get("id") {
+                state.cancelled.insert(lsp_extras::request_key(cancel_id));
+            }
+            continue;
+        }
+        if let Some(ref req_id) = id
+            && state.cancelled.remove(&lsp_extras::request_key(req_id))
+        {
+            let _ = write_error(&mut writer, req_id.clone(), -32800, "request cancelled");
+            continue;
+        }
+
         match method {
             "initialize" => {
+                state.codelens_refresh = params
+                    .pointer("/capabilities/workspace/codeLens/refreshSupport")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                state.inlay_hint_refresh = params
+                    .pointer("/capabilities/workspace/inlayHint/refreshSupport")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
                 let result = json!({
                     "capabilities": {
                         "textDocumentSync": 2,
@@ -130,6 +157,11 @@ pub fn serve() -> ExitCode {
                         "documentSymbolProvider": true,
                         "workspaceSymbolProvider": true,
                         "documentFormattingProvider": true,
+                        "documentRangeFormattingProvider": true,
+                        "diagnosticProvider": {
+                            "interFileDependencies": true,
+                            "workspaceDiagnostics": true
+                        },
                         "completionProvider": { "triggerCharacters": ["(", "/", " "] },
                         "signatureHelpProvider": { "triggerCharacters": ["(", " "] },
                         "codeActionProvider": true,
@@ -144,7 +176,12 @@ pub fn serve() -> ExitCode {
                         },
                         "documentLinkProvider": { "resolveProvider": false },
                         "executeCommandProvider": {
-                            "commands": ["lust.applyAllHints", "lust.applyHint"]
+                            "commands": [
+                                "lust.applyAllHints",
+                                "lust.applyHint",
+                                "lust.explainDiagnostic",
+                                "lust.previewPatch"
+                            ]
                         },
                         "documentHighlightProvider": true,
                         "foldingRangeProvider": true,
@@ -230,6 +267,24 @@ pub fn serve() -> ExitCode {
                     let _ = write_response(&mut writer, id, result);
                 }
             }
+            "textDocument/rangeFormatting" => {
+                if let Some(id) = id {
+                    let result = lsp_extras::handle_range_formatting(&state, &params);
+                    let _ = write_response(&mut writer, id, result);
+                }
+            }
+            "textDocument/diagnostic" => {
+                if let Some(id) = id {
+                    let result = lsp_extras::handle_pull_diagnostic(&state, &params);
+                    let _ = write_response(&mut writer, id, result);
+                }
+            }
+            "workspace/diagnostic" => {
+                if let Some(id) = id {
+                    let result = lsp_extras::handle_workspace_diagnostic(&state, &params);
+                    let _ = write_response(&mut writer, id, result);
+                }
+            }
             "textDocument/hover" => {
                 if let Some(id) = id {
                     let result = handle_hover(&state, &params);
@@ -298,14 +353,17 @@ pub fn serve() -> ExitCode {
             }
             "textDocument/documentLink" => {
                 if let Some(id) = id {
-                    let result = handle_document_link(&state, &params);
+                    let result = lsp_extras::handle_document_link(&state, &params);
                     let _ = write_response(&mut writer, id, result);
                 }
             }
             "workspace/executeCommand" => {
                 if let Some(id) = id {
-                    let result = handle_execute_command(&mut state, &params);
+                    let (result, mutated) = lsp_extras::handle_execute_command(&mut state, &params);
                     let _ = write_response(&mut writer, id, result);
+                    if mutated {
+                        lsp_extras::emit_refresh_notifications(&mut writer, &state);
+                    }
                 }
             }
             "textDocument/prepareRename" => {
@@ -316,6 +374,7 @@ pub fn serve() -> ExitCode {
             }
             "workspace/didChangeWatchedFiles" => {
                 state.invalidate();
+                lsp_extras::emit_refresh_notifications(&mut writer, &state);
             }
             "textDocument/documentHighlight" => {
                 if let Some(id) = id {
@@ -698,13 +757,15 @@ fn diagnostic_to_lsp(diag: &Diagnostic, text: &str) -> Value {
         Severity::Warning => 2,
         Severity::Note => 3,
     };
-    json!({
+    let mut out = json!({
         "range": range,
         "severity": severity,
         "code": diag.code,
         "source": "lust",
         "message": diag.message,
-    })
+    });
+    lsp_extras::lsp_diagnostic_extras(diag, text, &mut out);
+    out
 }
 
 fn doc_text(state: &LspState, path: &Path) -> Option<String> {
@@ -1513,6 +1574,22 @@ fn handle_code_action(state: &LspState, params: &Value) -> Value {
                 Severity::Warning => 2,
                 Severity::Note => 3,
             };
+            let safety = match fix.safety {
+                lust::diagnostic::FixSafety::Mechanical => "mechanical",
+                lust::diagnostic::FixSafety::BehaviorPreserving => "behavior-preserving",
+                lust::diagnostic::FixSafety::ManualReview => "manual-review",
+            };
+            let patch_ops: Vec<Value> = fix
+                .edits
+                .iter()
+                .map(|e| {
+                    json!({
+                        "op": "replace",
+                        "span": { "startByte": e.start, "endByte": e.end },
+                        "text": e.replacement,
+                    })
+                })
+                .collect();
             actions.push(json!({
                 "title": format!("{} ({})", fix.summary, diag.code),
                 "kind": "quickfix",
@@ -1524,6 +1601,14 @@ fn handle_code_action(state: &LspState, params: &Value) -> Value {
                     "message": diag.message,
                 }],
                 "edit": { "changes": { uri: edits } },
+                "data": {
+                    "code": diag.code,
+                    "fixId": fix.id,
+                    "safety": safety,
+                    "cost": lsp_extras::fix_cost_str(fix),
+                    "explainUri": format!("lust://diagnostics/{}", diag.code),
+                    "patchOps": patch_ops,
+                },
             }));
         }
     }
@@ -1550,6 +1635,17 @@ fn handle_code_action(state: &LspState, params: &Value) -> Value {
             let mut action = json!({
                 "title": format!("hint ({}): {}", hint.kind, hint.suggestion),
                 "kind": if raw_edits.is_empty() { "refactor" } else { "refactor.rewrite" },
+                "data": {
+                    "hintId": hint.fix_id,
+                    "hintKind": hint.kind,
+                    "functionId": hint.function_id,
+                    "safety": if lust::ownership::is_safe_auto_hint_kind(hint.kind) { "behavior-preserving" } else { "manual-review" },
+                    "patchOp": hint.fix_id.as_deref().map(|fid| json!({
+                        "op": "apply-hint",
+                        "fixId": fid,
+                        "function": hint.function_id,
+                    })),
+                },
             });
             if !raw_edits.is_empty() {
                 let edits: Vec<Value> = raw_edits
@@ -2234,142 +2330,4 @@ fn handle_code_lens(state: &LspState, params: &Value) -> Value {
         }));
     }
     Value::Array(lenses)
-}
-
-fn handle_document_link(state: &LspState, params: &Value) -> Value {
-    let Some(uri) = params.pointer("/textDocument/uri").and_then(Value::as_str) else {
-        return json!([]);
-    };
-    let Some(path) = uri_to_path(uri) else {
-        return json!([]);
-    };
-    let Some((sf, parsed, starts)) = parsed_with_lines_for(state, &path) else {
-        return json!([]);
-    };
-    let base_dir = path.parent().unwrap_or_else(|| Path::new("."));
-    let index = LineIndex::from_cached(&sf.text, &starts);
-    let mut links = Vec::new();
-    fn visit(
-        expr: &lust::ast::Expr,
-        base_dir: &Path,
-        index: &LineIndex<'_>,
-        links: &mut Vec<Value>,
-    ) {
-        let Some(items) = expr.as_list() else {
-            return;
-        };
-        match items.first().and_then(lust::ast::Expr::as_symbol) {
-            Some("mod") if items.len() >= 2 => {
-                if let Some(name) = items[1].as_symbol() {
-                    let cand1 = base_dir.join(format!("{name}.lust"));
-                    let cand2 = base_dir.join(name).join("mod.lust");
-                    let target = if cand1.is_file() {
-                        Some(cand1)
-                    } else if cand2.is_file() {
-                        Some(cand2)
-                    } else {
-                        None
-                    };
-                    if let Some(target) = target {
-                        links.push(json!({
-                            "range": index.range_json(items[1].span),
-                            "target": path_to_uri(&target),
-                        }));
-                    }
-                }
-            }
-            Some("include-str") | Some("include-bytes") if items.len() == 2 => {
-                if let lust::ast::ExprKind::String(rel) = &items[1].kind {
-                    let target = base_dir.join(rel);
-                    if target.is_file() {
-                        links.push(json!({
-                            "range": index.range_json(items[1].span),
-                            "target": path_to_uri(&target),
-                        }));
-                    }
-                }
-            }
-            _ => {}
-        }
-        for item in items {
-            visit(item, base_dir, index, links);
-        }
-    }
-    for expr in &parsed.expressions {
-        visit(expr, base_dir, &index, &mut links);
-    }
-    Value::Array(links)
-}
-
-fn handle_execute_command(state: &mut LspState, params: &Value) -> Value {
-    let command = params.get("command").and_then(Value::as_str).unwrap_or("");
-    let args = params
-        .get("arguments")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    let Some(uri) = args.first().and_then(Value::as_str) else {
-        return json!({ "ok": false, "error": "missing document URI" });
-    };
-    let Some(path) = uri_to_path(uri) else {
-        return json!({ "ok": false, "error": "invalid document URI" });
-    };
-    let Some(text) = doc_text(state, &path) else {
-        return json!({ "ok": false, "error": "document not found" });
-    };
-    let ops: Vec<Value> = match command {
-        "lust.applyHint" => {
-            let Some(fix_id) = args.get(1).and_then(Value::as_str) else {
-                return json!({ "ok": false, "error": "missing fixId" });
-            };
-            let mut op = json!({ "op": "apply-hint", "fixId": fix_id });
-            if let Some(func) = args.get(2).and_then(Value::as_str) {
-                op["function"] = json!(func);
-            }
-            vec![op]
-        }
-        "lust.applyAllHints" => {
-            let (_, Some(inspection)) = compile_and_inspect(state, &path, false) else {
-                return json!({ "ok": false, "error": "compile failed" });
-            };
-            let mut out = Vec::new();
-            let mut seen = std::collections::HashSet::new();
-            for h in &inspection.ownership_hints {
-                if lust::ownership::is_safe_auto_hint_kind(h.kind)
-                    && let Some(fid) = &h.fix_id
-                    && seen.insert((h.function_id.clone(), fid.clone()))
-                {
-                    out.push(json!({
-                        "op": "apply-hint",
-                        "fixId": fid,
-                        "function": h.function_id,
-                    }));
-                }
-            }
-            out
-        }
-        other => return json!({ "ok": false, "error": format!("unknown command '{other}'") }),
-    };
-    if ops.is_empty() {
-        return json!({ "ok": true, "appliedEdits": 0 });
-    }
-    let doc_val = json!({ "schemaVersion": 1, "operations": ops });
-    let Some(doc) = lust::patch::parse_patch_document(&doc_val).0 else {
-        return json!({ "ok": false, "error": "invalid patch document" });
-    };
-    let outcome = lust::patch::patch_source(&path.display().to_string(), &text, &doc);
-    let clean = outcome.compile.as_ref().is_none_or(|c| !c.has_errors())
-        && !outcome
-            .diagnostics
-            .iter()
-            .any(|d| d.severity == Severity::Error);
-    if clean
-        && let Some(patched) = outcome.patched_text
-        && lust::fsutil::write_file_atomic(&path, patched.as_bytes()).is_ok()
-    {
-        state.docs.insert(path, patched);
-        state.invalidate();
-        return json!({ "ok": true, "appliedEdits": outcome.resolved_edits.len() });
-    }
-    json!({ "ok": false, "appliedEdits": 0 })
 }

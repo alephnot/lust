@@ -45,8 +45,13 @@ and non-open disk mtime invalidation), supporting incremental ranged `didChange`
 `LST3502` and actionable `ownershipHints` incl. `redundant-lifetime` and
 `dead-defn` `WorkspaceEdit`s), `codeLens` (inferred effects + caller counts),
 `inlayHint` (inferred `effects` and ownership hints), `semanticTokens/full` +
-`range`, `workspace/executeCommand` (`lust.applyHint`, `lust.applyAllHints`),
-`formatting`, and graph-aware `rename`.
+`range`, `workspace/executeCommand` (`lust.applyHint`, `lust.applyAllHints`,
+`lust.explainDiagnostic`, `lust.previewPatch`), `formatting`,
+`rangeFormatting`, LSP 3.17 pull diagnostics (`textDocument/diagnostic`,
+`workspace/diagnostic` with `resultId`/`unchanged`), `$/cancelRequest`,
+`workspace/codeLens/refresh` + `workspace/inlayHint/refresh`, diagnostic
+`tags`/`codeDescription`/`relatedInformation`, structured `codeAction.data`,
+and graph-aware `rename`.
 
 ## Context-Efficient Agent Loop
 
