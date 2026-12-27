@@ -590,6 +590,7 @@ pub enum CollOp {
     StrAsBytes,
     FromUtf8,
     BytesSlice,
+    WithContext,
 }
 
 impl CollOp {
@@ -1037,6 +1038,7 @@ pub enum TypedExprKind {
     Try {
         operand: Box<TypedExpr>,
         is_maybe: bool,
+        map_err: Option<Box<TypedExpr>>,
     },
     /// A Result/Maybe transformation combinator: the checker decomposes the
     /// operand types structurally and emission is a Rust match, so rustc

@@ -1110,8 +1110,13 @@ fn inspect_expr(
                 inspect_expr(value, owner, file, scopes, inspection);
             }
         }
-        TypedExprKind::Try { operand, .. } => {
+        TypedExprKind::Try {
+            operand, map_err, ..
+        } => {
             inspect_expr(operand, owner, file, scopes, inspection);
+            if let Some(mapper) = map_err {
+                inspect_expr(mapper, owner, file, scopes, inspection);
+            }
         }
         TypedExprKind::ResultCombinator {
             result, operand, ..

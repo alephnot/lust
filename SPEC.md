@@ -1099,6 +1099,8 @@ First-class tuples `(tuple A B ...)` (arity >= 2, `LST2002` otherwise) lower dir
 
 `match` supports scrutinees behind arbitrary `ref`/`mutref`/`rc` depth (with shared borrowing winning whenever any layer is shared or `rc`) and destructuring patterns for structs (`(Struct field (field pat) ..)`), tuples (`(tuple pat ...)`), fixed-size arrays (`(array pat ...)`), exclusive/inclusive integer and char ranges (`(range lo hi)` / `(range= lo hi)`), enum variants, literals, `or`-patterns, wildcards, and guards. Irrefutable struct/tuple/array patterns satisfy exhaustiveness directly; refutable struct matches without a catch-all report `LST3029`.
 
+Bidirectional inference and error-handling extensions: comparisons propagate concrete operand types into shorthand variant constructors on either side (`(= opt (None))` and `(= (None) opt)`); closures accept unannotated parameter names `(fn (x y) ...)` when an expected `(fn ...)` type supplies matching arity; closures with explicit `-> ReturnType` annotations permit early `return` and `try` (unannotated closures still report `LST3012`); `(try expr map-err-fn)` converts `(Result T E)` errors into the enclosing function/closure error type; and `(with-context res msg)` wraps `Err(e)` into `(Result T string)` via `Display` (`LST3034` on unbounded generic errors).
+
 ### Browser build and serve pipeline
 
 `lust build --web [-o DIR]` implies `wasm32-unknown-unknown`, validates the wasm magic/version, and emits a self-contained bundle:

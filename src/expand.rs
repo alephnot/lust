@@ -2844,6 +2844,7 @@ fn is_reserved_form(name: &str) -> bool {
             | "str-as-bytes"
             | "from-utf8"
             | "bytes-slice"
+            | "with-context"
             | "defmacro"
             | "defsyntax"
             | "defproc"

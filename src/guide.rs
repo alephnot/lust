@@ -167,7 +167,7 @@ pub fn guide_json() -> Value {
             "for": "(for ((name Type) iterable) body ...); owned vectors yield T, (ref vec) yields (ref T), and (mutref vec) yields (mutref T); use (mut name Type) for an assignable loop variable",
             "range": "(range lo hi) is the numeric iterable: half-open [lo, hi), empty when lo >= hi, negative bounds count upward; bounds unify to one integer type — (range 0 (len xs)) counts in usize so loop variables index directly. Valid as a for iterable; cannot be named in type annotations in v0",
             "return": "(return expr) or (return)",
-            "try": "(try expr) unwraps Ok/Some or returns Err/None early from the enclosing Result/Maybe-returning function; Result operand and function error types must match exactly, with no conversion in v0; bridge with (ok r) or (ok-or m err); not supported inside closures",
+            "try": "(try expr [map-err-fn]) unwraps Ok/Some or returns Err/None early from the enclosing Result/Maybe-returning function or -> ReturnType-annotated closure; optional map-err-fn converts Result error types; (with-context res msg) wraps Err(e) into (Result T string) via Display",
             "vector": "(vector Type element ...)",
             "at": "(at vector index); any integer index type widens to usize mechanically; reading requires copy element types, but at is a valid mutable assignment place for any element type",
             "at-ref": "(at-ref vector index) returns (ref T)",

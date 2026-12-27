@@ -15537,3 +15537,77 @@ fn v4_p0_match_structs_arrays_tuples_ranges_and_deep_refs() {
         "{ne_j}"
     );
 }
+
+#[test]
+fn v4_p1_bidirectional_closure_try_and_with_context() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+
+    let source = dir.join("p1_t1.lust");
+    write(
+        &source,
+        r#"(defn apply-i64 ((f (fn (i64) i64)) (x i64)) i64
+  (f x))
+
+(defn parse-pair ((a str) (b str)) (Result i64 string)
+  (let ((x i64 (try (with-context (parse-int a) "first")))
+        (y i64 (try (parse-int b) (fn (e) (fmt "second: {}" e)))))
+    (make (Result i64 string) (Ok (+ x y)))))
+
+(defn early-in-closure ((x i64)) i64
+  (let ((f (fn (i64) i64) (fn ((n i64)) -> i64
+             (when (< n 0)
+               (return 0))
+             (* n 2))))
+    (f x)))
+
+(defn try-in-closure ((s str)) (Result i64 string)
+  (let ((f (fn (str) (Result i64 string)) (fn ((txt str)) -> (Result i64 string)
+             (let ((n i64 (try (parse-int txt))))
+               (make (Result i64 string) (Ok (+ n 1)))))))
+    (f s)))
+
+(defn main () unit
+  (let ((none-val (Maybe u8) (checked-add (as 200 u8) (as 100 u8))))
+    (assert (= none-val (None)))
+    (assert (= (None) none-val)))
+  (assert (= (apply-i64 (fn (n) (+ n 10)) 5) 15))
+  (assert (= (early-in-closure -4) 0))
+  (assert (= (early-in-closure 6) 12))
+  (assert (= (unwrap (try-in-closure "41")) 42))
+  (assert (= (unwrap (parse-pair "20" "22")) 42))
+  (match (parse-pair "bad" "22")
+    ((Ok _) (panic "expected error"))
+    ((Err msg) (assert (contains (ref msg) "first:"))))
+  (match (parse-pair "20" "bad")
+    ((Ok _) (panic "expected error"))
+    ((Err msg) (assert (contains (ref msg) "second:")))))
+"#,
+    );
+    let run = run_lust(&["run", source.to_str().unwrap()], dir);
+    assert!(
+        run.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr)
+    );
+
+    // Unannotated closure still rejects early return/try with LST3012.
+    let bad = dir.join("unann_closure.lust");
+    write(
+        &bad,
+        "(defn main () unit\n  (let ((f (fn (i64) i64) (fn ((x i64)) (return x))))\n    (println (f 1))))\n",
+    );
+    let bad_j = json_stdout(&run_lust(
+        &["check", bad.to_str().unwrap(), "--frontend-only", "--json"],
+        dir,
+    ));
+    assert!(
+        bad_j["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["code"] == "LST3012"),
+        "{bad_j}"
+    );
+}

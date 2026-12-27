@@ -6868,7 +6868,7 @@ impl Checker {
             "at-mut" => self.check_at_mut(expression, args, env),
             "vec-with-capacity" | "vec-clear!" | "vec-truncate!" | "vec-insert!"
             | "vec-remove!" | "vec-reverse!" | "vec-contains?" | "vec-extend!" | "map-keys"
-            | "map-values" | "str-as-bytes" | "from-utf8" | "bytes-slice" => {
+            | "map-values" | "str-as-bytes" | "from-utf8" | "bytes-slice" | "with-context" => {
                 self.check_coll_op(expression, head, args, env)
             }
             "len" => self.check_len(expression, args, env),
@@ -7066,15 +7066,52 @@ impl Checker {
             );
             return TypedExpr::error(expression.span);
         };
+        let expected_param_tys = match expected.map(Type::strip_lifetimes) {
+            Some(Type::Fn {
+                params: exp_params, ..
+            }) if exp_params.len() == param_exprs.len() => Some(exp_params),
+            _ => None,
+        };
         let mut params = Vec::new();
         let mut seen = HashSet::new();
-        for param_expr in param_exprs {
+        for (idx, param_expr) in param_exprs.iter().enumerate() {
+            if let Some(name) = param_expr.as_symbol().map(str::to_owned)
+                && let Some(ref exp_params) = expected_param_tys
+            {
+                if !is_value_ident(&name) {
+                    self.diagnostics.push(Diagnostic::error(
+                        "LST2008",
+                        format!("invalid parameter identifier '{}'", name),
+                        Some(param_expr.span),
+                    ));
+                }
+                if !seen.insert(name.clone()) {
+                    self.diagnostics.push(Diagnostic::error(
+                        "LST2009",
+                        format!("duplicate parameter '{}'", name),
+                        Some(param_expr.span),
+                    ));
+                }
+                params.push(crate::typed::CheckedParam {
+                    name,
+                    var_id: self.alloc_var_id(),
+                    ty: exp_params[idx].clone(),
+                    span: param_expr.span,
+                    name_span: param_expr.span,
+                    type_span: param_expr.span,
+                    static_fn: false,
+                });
+                continue;
+            }
             let Some(parts) = param_expr.as_list() else {
-                self.diagnostics.push(Diagnostic::error(
-                    "LST3003",
-                    "closure parameter must be a (name Type) list",
-                    Some(param_expr.span),
-                ));
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        "LST3003",
+                        "closure parameter must be a (name Type) list",
+                        Some(param_expr.span),
+                    )
+                    .help("add a type annotation, or pass the closure in an expected (fn ...) position"),
+                );
                 continue;
             };
             if parts.len() != 2 {
@@ -7176,7 +7213,18 @@ impl Checker {
                 },
             );
         }
-        self.closure_depth += 1;
+        let saved_closure_depth = self.closure_depth;
+        let saved_return = self.current_return.clone();
+        let saved_loop_depth = self.loop_depth;
+        if let Some(annotation) = &return_annotation {
+            // An explicit `-> Type` annotation defines a complete Rust return
+            // boundary, so early `return` and `try` are sound inside it.
+            self.closure_depth = 0;
+            self.current_return = Some(annotation.clone());
+            self.loop_depth = 0;
+        } else {
+            self.closure_depth += 1;
+        }
         let saved_async = std::mem::replace(&mut self.current_async, false);
         let expected_ret = return_annotation.as_ref().or_else(|| {
             expected.and_then(|e| match e {
@@ -7212,7 +7260,9 @@ impl Checker {
             self.in_impl_method,
             &mut self.diagnostics,
         );
-        self.closure_depth -= 1;
+        self.closure_depth = saved_closure_depth;
+        self.current_return = saved_return;
+        self.loop_depth = saved_loop_depth;
         self.current_async = saved_async;
         env.pop_scope();
 
@@ -11250,10 +11300,10 @@ impl Checker {
             self.diagnostics.push(
                 Diagnostic::error(
                     "LST3012",
-                    "return is not supported inside closures in v0",
+                    "return is not supported inside unannotated closures",
                     Some(expression.span),
                 )
-                .help("the final expression of the closure body is its return value"),
+                .help("add an explicit -> ReturnType annotation on the closure, or let the final expression be its return value"),
             );
         }
         if args.len() > 1 {
@@ -11837,17 +11887,17 @@ impl Checker {
     }
 
     fn check_try(&mut self, expression: &Expr, args: &[Expr], env: &mut Env) -> TypedExpr {
-        if args.len() != 1 {
+        if args.len() != 1 && args.len() != 2 {
             return self.arity_error(expression, "try", 1, args.len());
         }
         if self.closure_depth > 0 {
             self.diagnostics.push(
                 Diagnostic::error(
                     "LST3012",
-                    "try is not supported inside closures in v0",
+                    "try is not supported inside unannotated closures",
                     Some(expression.span),
                 )
-                .help("closures cannot return early; match the result inside the closure instead"),
+                .help("add an explicit -> ReturnType annotation on the closure, or match the result inside it"),
             );
         }
         let operand = self.check_expr(&args[0], env, None);
@@ -11872,7 +11922,15 @@ impl Checker {
             }
         };
         let return_type = self.current_return.clone().unwrap_or(Type::Error);
+        let mut map_err: Option<Box<TypedExpr>> = None;
         if is_maybe {
+            if args.len() == 2 {
+                self.diagnostics.push(Diagnostic::error(
+                    "LST3003",
+                    "try error mapper is only valid on (Result T E) operands",
+                    Some(args[1].span),
+                ));
+            }
             match &return_type {
                 Type::Generic { name, args } if name == "Maybe" && args.len() == 1 => {}
                 other => {
@@ -11894,17 +11952,35 @@ impl Checker {
         } else {
             let err_ty = err_ty.unwrap();
             match &return_type {
-                Type::Generic { name, args } if name == "Result" && args.len() == 2 => {
-                    if args[1] != err_ty {
+                Type::Generic {
+                    name,
+                    args: ret_args,
+                } if name == "Result" && ret_args.len() == 2 => {
+                    if let Some(map_expr) = args.get(1) {
+                        let expected_fn = Type::Fn {
+                            params: vec![err_ty],
+                            ret: Box::new(ret_args[1].clone()),
+                        };
+                        let mut mapper = self.check_expr(map_expr, env, Some(&expected_fn));
+                        unify_or_report(
+                            &mut self.diagnostics,
+                            &mapper.ty,
+                            &expected_fn,
+                            map_expr.span,
+                            "try error mapper",
+                        );
+                        default_inference(&mut mapper);
+                        map_err = Some(Box::new(mapper));
+                    } else if ret_args[1] != err_ty {
                         self.diagnostics.push(
                             Diagnostic::error(
                                 "LST3036",
                                 "try error type does not match the function's error type",
                                 Some(expression.span),
                             )
-                            .expected(args[1].to_string())
+                            .expected(ret_args[1].to_string())
                             .actual(err_ty.to_string())
-                            .help("error type conversion does not exist in v0; map the error explicitly with match"),
+                            .help("pass an error mapper (try expr (fn ((e E)) ...)) or wrap with (with-context expr \"msg\")"),
                         );
                     }
                 }
@@ -11929,6 +12005,7 @@ impl Checker {
             kind: TypedExprKind::Try {
                 operand: Box::new(operand),
                 is_maybe,
+                map_err,
             },
             ty: ok_ty,
             span: expression.span,
@@ -12795,6 +12872,60 @@ impl Checker {
                     None,
                     vec![bytes],
                     result_type(Type::String, Type::String),
+                )
+            }
+            "with-context" => {
+                if args.len() != 2 {
+                    return self.arity_error(expression, head, 2, args.len());
+                }
+                let res = self.check_expr(&args[0], env, None);
+                let (ok_ty, err_ty) = match &res.ty {
+                    Type::Generic { name, args: rargs } if name == "Result" && rargs.len() == 2 => {
+                        (rargs[0].clone(), rargs[1].clone())
+                    }
+                    other => {
+                        if !matches!(other, Type::Error) {
+                            self.diagnostics.push(
+                                Diagnostic::error(
+                                    "LST3040",
+                                    "with-context requires a (Result T E) operand",
+                                    Some(args[0].span),
+                                )
+                                .actual(other.to_string()),
+                            );
+                        }
+                        return TypedExpr::error(expression.span);
+                    }
+                };
+                if contains_type_param(&err_ty) && !self.capability_satisfied(&err_ty, "Display") {
+                    self.diagnostics.push(
+                        Diagnostic::error(
+                            "LST3034",
+                            format!("with-context requires Display on error type {}", err_ty),
+                            Some(args[0].span),
+                        )
+                        .help("add a Display bound or convert the error explicitly with try/map-error"),
+                    );
+                }
+                let msg = self.check_expr(&args[1], env, None);
+                if !matches!(
+                    peel_references(&msg.ty),
+                    Type::Str | Type::String | Type::Error
+                ) {
+                    self.diagnostics.push(
+                        Diagnostic::error(
+                            "LST3004",
+                            "with-context message must be str or string",
+                            Some(args[1].span),
+                        )
+                        .actual(msg.ty.to_string()),
+                    );
+                }
+                make(
+                    WithContext,
+                    None,
+                    vec![res, msg],
+                    result_type(ok_ty, Type::String),
                 )
             }
             "bytes-slice" => {
@@ -17264,16 +17395,30 @@ impl Checker {
             );
             return TypedExpr::error(expression.span);
         }
-        let mut left = self.check_expr(&args[0], env, None);
-        let mut right = self.check_expr(&args[1], env, None);
-        // Comparisons inspect and never consume — Rust's operators borrow
-        // both operands — so reference/owned distinctions do not matter
-        // semantically here. Peel one reference layer per side before
-        // unifying, mirroring the reference transparency of field access;
-        // emission dereferences reference operands back to places.
         let comparison_type = |ty: &Type| match ty.strip_lifetimes() {
             Type::Ref { inner, .. } => inner.as_ref().clone(),
             other => other,
+        };
+        let is_ctor_shorthand = |expr: &Expr| {
+            expr.as_list()
+                .and_then(|xs| xs.first())
+                .and_then(Expr::as_symbol)
+                .is_some_and(is_type_name)
+        };
+        let (mut left, mut right) = if is_ctor_shorthand(&args[0]) && !is_ctor_shorthand(&args[1]) {
+            let right = self.check_expr(&args[1], env, None);
+            let hint = comparison_type(&right.ty);
+            let hint =
+                (!matches!(hint, Type::Error | Type::InferInt | Type::InferFloat)).then_some(hint);
+            let left = self.check_expr(&args[0], env, hint.as_ref());
+            (left, right)
+        } else {
+            let left = self.check_expr(&args[0], env, None);
+            let hint = comparison_type(&left.ty);
+            let hint =
+                (!matches!(hint, Type::Error | Type::InferInt | Type::InferFloat)).then_some(hint);
+            let right = self.check_expr(&args[1], env, hint.as_ref());
+            (left, right)
         };
         let unified = match unify(&comparison_type(&left.ty), &comparison_type(&right.ty)) {
             Some(ty) => ty,
@@ -20057,7 +20202,14 @@ fn default_inference(expression: &mut TypedExpr) {
                 default_inference(value);
             }
         }
-        TypedExprKind::Try { operand, .. } => default_inference(operand),
+        TypedExprKind::Try {
+            operand, map_err, ..
+        } => {
+            default_inference(operand);
+            if let Some(mapper) = map_err {
+                default_inference(mapper);
+            }
+        }
         TypedExprKind::ResultCombinator {
             result, operand, ..
         } => {
@@ -20529,7 +20681,14 @@ fn walk_expr_captures(expr: &TypedExpr, local_scope: &HashSet<String>, ctx: &mut
                 walk_expr_captures(value, local_scope, ctx);
             }
         }
-        TypedExprKind::Try { operand, .. } => walk_expr_captures(operand, local_scope, ctx),
+        TypedExprKind::Try {
+            operand, map_err, ..
+        } => {
+            walk_expr_captures(operand, local_scope, ctx);
+            if let Some(mapper) = map_err {
+                walk_expr_captures(mapper, local_scope, ctx);
+            }
+        }
         TypedExprKind::ResultCombinator {
             result, operand, ..
         } => {
@@ -21069,8 +21228,15 @@ fn collect_expr_type_and_lifetime_refs(
                 collect_expr_type_and_lifetime_refs(value, type_params, lifetimes);
             }
         }
-        TypedExprKind::Try { operand, .. }
-        | TypedExprKind::UnaryMinus(operand)
+        TypedExprKind::Try {
+            operand, map_err, ..
+        } => {
+            collect_expr_type_and_lifetime_refs(operand, type_params, lifetimes);
+            if let Some(mapper) = map_err {
+                collect_expr_type_and_lifetime_refs(mapper, type_params, lifetimes);
+            }
+        }
+        TypedExprKind::UnaryMinus(operand)
         | TypedExprKind::Not(operand)
         | TypedExprKind::Len(operand)
         | TypedExprKind::Pop { vector: operand }

@@ -691,7 +691,6 @@ fn scan_program_tower_usage(program: &CheckedProgram) -> (bool, bool, bool, bool
             TypedExprKind::Assert(inner)
             | TypedExprKind::Print { expr: inner, .. }
             | TypedExprKind::Return(Some(inner))
-            | TypedExprKind::Try { operand: inner, .. }
             | TypedExprKind::Yield(inner)
             | TypedExprKind::GenNext(inner)
             | TypedExprKind::Await(inner)
@@ -700,6 +699,14 @@ fn scan_program_tower_usage(program: &CheckedProgram) -> (bool, bool, bool, bool
             | TypedExprKind::Deref(inner)
             | TypedExprKind::Clone(inner) => {
                 scan_expr(inner, big, rat, cx, sx, plist, pmap);
+            }
+            TypedExprKind::Try {
+                operand, map_err, ..
+            } => {
+                scan_expr(operand, big, rat, cx, sx, plist, pmap);
+                if let Some(mapper) = map_err {
+                    scan_expr(mapper, big, rat, cx, sx, plist, pmap);
+                }
             }
             TypedExprKind::Format { args, .. } | TypedExprKind::Math { args, .. } => {
                 for a in args {
@@ -5790,7 +5797,11 @@ impl Emitter {
                 self.emit_expression_block(body);
                 self.local_renames.pop();
             }
-            TypedExprKind::Try { operand, is_maybe } => {
+            TypedExprKind::Try {
+                operand,
+                is_maybe,
+                map_err,
+            } => {
                 // Rust's own inference rebuilds Err/None at the enclosing
                 // function's instantiation in return position, so emission
                 // needs no type ascription. Qualify every variant: module
@@ -5801,6 +5812,10 @@ impl Emitter {
                     self.write(
                         " { crate::Maybe::Some(v) => v, crate::Maybe::None => return crate::Maybe::None }",
                     );
+                } else if let Some(mapper) = map_err {
+                    self.write(" { crate::Result::Ok(v) => v, crate::Result::Err(e) => return crate::Result::Err((");
+                    self.emit_expr(mapper);
+                    self.write(")(e)) }");
                 } else {
                     self.write(
                         " { crate::Result::Ok(v) => v, crate::Result::Err(e) => return crate::Result::Err(e) }",
@@ -6208,6 +6223,13 @@ impl Emitter {
                             self.emit_expr(hi);
                         }
                         self.write("]).to_vec()");
+                    }
+                    WithContext => {
+                        self.write("match ");
+                        self.emit_expr(&args[0]);
+                        self.write(" { crate::Result::Ok(__lust_v) => crate::Result::Ok(__lust_v), crate::Result::Err(__lust_e) => crate::Result::Err(format!(\"{}: {}\", ");
+                        self.emit_expr(&args[1]);
+                        self.write(", __lust_e)) }");
                     }
                 }
             }
