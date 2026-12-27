@@ -6787,22 +6787,52 @@ impl Checker {
                     };
                 }
                 if let Some(info) = env.lookup(name) {
-                    if info.local_fn.is_some() {
-                        self.diagnostics.push(
-                            Diagnostic::error(
-                                "LST3001",
-                                format!(
-                                    "local letrec function '{}' cannot be used as a value",
-                                    name
-                                ),
-                                Some(expression.span),
-                            )
-                            .help(format!(
-                                "call ({} ...) directly or wrap it in (fn ...)",
-                                name
-                            )),
-                        );
-                        return TypedExpr::error(expression.span);
+                    if let Some(local_fn) = info.local_fn {
+                        let synth_params: Vec<CheckedParam> = local_fn
+                            .params
+                            .iter()
+                            .enumerate()
+                            .map(|(i, p)| CheckedParam {
+                                name: format!("__lust_lr_arg{}", i),
+                                var_id: self.alloc_var_id(),
+                                ty: p.ty.clone(),
+                                span: expression.span,
+                                name_span: expression.span,
+                                type_span: expression.span,
+                                static_fn: p.static_fn,
+                            })
+                            .collect();
+                        let call_args: Vec<TypedExpr> = synth_params
+                            .iter()
+                            .map(|p| TypedExpr {
+                                kind: TypedExprKind::Variable(p.name.clone()),
+                                ty: p.ty.clone(),
+                                span: expression.span,
+                            })
+                            .collect();
+                        let body = TypedExpr {
+                            kind: TypedExprKind::LetrecCall {
+                                letrec_id: local_fn.letrec_id,
+                                binding_index: local_fn.binding_index,
+                                name: name.clone(),
+                                name_span: expression.span,
+                                args: call_args,
+                            },
+                            ty: local_fn.return_type.clone(),
+                            span: expression.span,
+                        };
+                        return TypedExpr {
+                            kind: TypedExprKind::Closure {
+                                move_capture: false,
+                                params: synth_params,
+                                body: Box::new(body),
+                            },
+                            ty: Type::Fn {
+                                params: local_fn.params.iter().map(|p| p.ty.clone()).collect(),
+                                ret: Box::new(local_fn.return_type.clone()),
+                            },
+                            span: expression.span,
+                        };
                     }
                     return TypedExpr {
                         kind: TypedExprKind::Variable(name.clone()),
@@ -7318,12 +7348,14 @@ impl Checker {
         }
         let saved_closure_depth = self.closure_depth;
         let saved_return = self.current_return.clone();
+        let saved_yield = self.current_yield_type.clone();
         let saved_loop_depth = self.loop_depth;
         if let Some(annotation) = &return_annotation {
             // An explicit `-> Type` annotation defines a complete Rust return
             // boundary, so early `return` and `try` are sound inside it.
             self.closure_depth = 0;
             self.current_return = Some(annotation.clone());
+            self.current_yield_type = None;
             self.loop_depth = 0;
         } else {
             self.closure_depth += 1;
@@ -7365,6 +7397,7 @@ impl Checker {
         );
         self.closure_depth = saved_closure_depth;
         self.current_return = saved_return;
+        self.current_yield_type = saved_yield;
         self.loop_depth = saved_loop_depth;
         self.current_async = saved_async;
         env.pop_scope();
@@ -10470,6 +10503,7 @@ impl Checker {
                 );
             }
             let saved_return = self.current_return.replace(item.return_type.clone());
+            let saved_yield = self.current_yield_type.take();
             let saved_fn_key = self.current_fn_key.take();
             let saved_stored = std::mem::take(&mut self.stored_fn_params);
             let saved_loop = std::mem::replace(&mut self.loop_depth, 0);
@@ -10489,6 +10523,7 @@ impl Checker {
             default_inference(&mut fn_body);
 
             self.current_return = saved_return;
+            self.current_yield_type = saved_yield;
             self.current_fn_key = saved_fn_key;
             self.stored_fn_params = saved_stored;
             self.loop_depth = saved_loop;
@@ -12024,7 +12059,11 @@ impl Checker {
                 return TypedExpr::error(expression.span);
             }
         };
-        let return_type = self.current_return.clone().unwrap_or(Type::Error);
+        let return_type = self
+            .current_yield_type
+            .clone()
+            .or_else(|| self.current_return.clone())
+            .unwrap_or(Type::Error);
         let mut map_err: Option<Box<TypedExpr>> = None;
         if is_maybe {
             if args.len() == 2 {

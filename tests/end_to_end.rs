@@ -15950,3 +15950,55 @@ fn v4_p1_enum_struct_variants() {
         "{mixed_j}"
     );
 }
+
+#[test]
+fn v4_p1_letrec_values_and_generator_try_letrec() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+
+    let source = dir.join("p1_lr_gen.lust");
+    write(
+        &source,
+        r#"(defn apply-i64 ((f (fn (i64) i64)) (x i64)) i64
+  (f x))
+
+(defgen parse-stream ((inputs (vec string))) (Result i64 string)
+  (let ((mut i usize 0))
+    (while (< i (len inputs))
+      (let ((raw string (clone (at-ref inputs i))))
+        (letrec ((bump ((x i64)) i64 (+ x 10)))
+          (let ((n i64 (try (parse-int (ref raw)) (fn (e) (fmt "row {}: {}" i e)))))
+            (yield (make (Result i64 string) (Ok (bump n)))))))
+      (set! i (+ i 1)))))
+
+(defn main () unit
+  (let ((offset i64 5))
+    (letrec ((fact ((n i64)) i64
+               (if (<= n 1) 1 (* n (fact (- n 1)))))
+             (shifted ((n i64)) i64
+               (+ (fact n) offset)))
+      (let ((f (fn (i64) i64) fact))
+        (assert (= (f 5) 120)))
+      (assert (= (apply-i64 fact 6) 720))
+      (assert (= (apply-i64 shifted 4) 29))))
+  (let ((inputs (vec string) (vector string (string "1") (string "oops") (string "3")))
+        (mut ok-sum i64 0)
+        (mut err-count i64 0))
+    (for ((item (Result i64 string)) (parse-stream inputs))
+      (match item
+        ((Ok v) (set! ok-sum (+ ok-sum v)))
+        ((Err msg)
+         (assert (contains (ref msg) "row 1:"))
+         (set! err-count (+ err-count 1)))))
+    (assert (= ok-sum 11))
+    (assert (= err-count 1))))
+"#,
+    );
+    let run = run_lust(&["run", source.to_str().unwrap()], dir);
+    assert!(
+        run.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr)
+    );
+}

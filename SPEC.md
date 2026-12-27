@@ -1107,6 +1107,8 @@ Macro expressiveness: `defproc` bodies may invoke themselves recursively or call
 
 Enums support struct variants `(Variant (field Type) ...)` alongside unit and tuple variants (mixing named and positional fields inside one variant is rejected with `LST2003`). Construct via `(make Enum (Variant (field val) ...))` or shorthand `(Variant (field val) ...)` (with generic inference), match via `(Variant field (field pat) ..)` with full nested exhaustiveness checking (`LST3029`), and inspect/rename variant fields via `enum/Enum/variant/Variant/field/field`.
 
+Local `letrec` bindings are first-class function values: referencing a `letrec` name in value position lowers to a closure wrapper forwarding to the inner `letrec` call (preserving captures and recursion). Inside `defgen` bodies whose element type is `(Result T E)` or `(Maybe T)`, `try` (and optional `map-err-fn` on `Result`) transitions the generator state machine to its done state before yielding `Some(Err(e))` or terminating with `None`; non-yielding nested `letrec` blocks also lower directly inside generator steps.
+
 ### Browser build and serve pipeline
 
 `lust build --web [-o DIR]` implies `wasm32-unknown-unknown`, validates the wasm magic/version, and emits a self-contained bundle:
