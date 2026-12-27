@@ -20,7 +20,7 @@ use lust::format::format_program;
 use lust::fsutil::write_file_atomic;
 #[cfg(test)]
 use lust::guide::guide_json;
-use lust::inspect::{inspect_program, inspection_json_in};
+use lust::inspect::{inspect_program, inspection_json_in_filtered};
 use lust::manifest::resolve_entry;
 use lust::parser::parse_source;
 use lust::pipeline::CompileResult;
@@ -736,7 +736,6 @@ fn inspect_tool(arguments: &Map<String, Value>) -> ToolResult {
         && let Some(checked) = &result.checked
     {
         let inspection = inspect_program(&checked.program);
-        let raw = inspection_json_in(&result.files, &result.source, &inspection);
         let max_items = match arguments.get("maxItems") {
             None | Some(Value::Null) => None,
             Some(v) => Some(v.as_u64().ok_or((
@@ -756,7 +755,8 @@ fn inspect_tool(arguments: &Map<String, Value>) -> ToolResult {
             hints_only: optional_bool(arguments, "hintsOnly", "inspect")?,
             max_items,
         };
-        let filtered = lust::inspect::filter_inspection_json(raw, &filter);
+        let filtered =
+            inspection_json_in_filtered(&result.files, &result.source, &inspection, &filter);
         if let Value::Object(graph) = filtered {
             extra.extend(graph);
         }
@@ -797,7 +797,6 @@ fn inspect_query_tool(
         && let Some(checked) = &result.checked
     {
         let inspection = inspect_program(&checked.program);
-        let raw = inspection_json_in(&result.files, &result.source, &inspection);
         let filter = lust::inspect::InspectFilter {
             no_refs: no_refs || callers || callees,
             symbol: (!callers && !callees).then(|| query.to_owned()),
@@ -805,7 +804,8 @@ fn inspect_query_tool(
             callees: callees.then(|| query.to_owned()),
             ..Default::default()
         };
-        let mut filtered = lust::inspect::filter_inspection_json(raw, &filter);
+        let mut filtered =
+            inspection_json_in_filtered(&result.files, &result.source, &inspection, &filter);
         if let Some(obj) = filtered.as_object_mut() {
             obj.remove("ownershipHints");
             if tool == "references" {

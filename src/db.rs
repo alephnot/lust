@@ -103,34 +103,84 @@ impl IncrementalDb {
         self.save_path(&cache_dir.join(Self::project_file_name(project_key)))
     }
 
-    /// Snapshot every module and definition in `program` into a fresh content-addressed DB.
+    /// Snapshot every module and top-level definition in `program` into a
+    /// fresh content-addressed DB without running ownership/effect/reference
+    /// analysis passes.
     pub fn snapshot(program: &CheckedProgram, module_sources: &BTreeMap<String, String>) -> Self {
-        let inspection = crate::inspect::inspect_program(program);
+        let root = &program.root_module;
+        let qualify = |module: &str, name: &str| {
+            if module == root {
+                name.to_owned()
+            } else {
+                format!("{}/{}", module, name)
+            }
+        };
         let mut by_module: BTreeMap<String, Vec<DefDigest>> = BTreeMap::new();
-        for def in &inspection.definitions {
-            if !matches!(
-                def.kind,
-                "function" | "struct" | "enum" | "trait" | "const" | "type-alias"
-            ) {
+        let mut record =
+            |module: &str, kind: &str, id: String, name: &str, start: usize, end: usize| {
+                let text = module_sources
+                    .get(module)
+                    .and_then(|src| src.get(start..end))
+                    .unwrap_or(name);
+                let hash = sha256_hex(text);
+                let persistent_id = format!("{}:{}", kind, &hash[..16]);
+                by_module
+                    .entry(module.to_owned())
+                    .or_default()
+                    .push(DefDigest {
+                        id,
+                        persistent_id,
+                        hash,
+                    });
+            };
+        for s in &program.structs {
+            let id = format!("struct/{}", qualify(&s.module, &s.name));
+            record(&s.module, "struct", id, &s.name, s.span.start, s.span.end);
+        }
+        for e in &program.enums {
+            if crate::check::PRELUDE_TYPE_NAMES.contains(&e.name.as_str()) {
                 continue;
             }
-            let module = program
-                .modules
-                .iter()
-                .find(|m| m.path == def.file)
-                .map(|m| m.name.clone())
-                .unwrap_or_else(|| program.root_module.clone());
-            let text = module_sources
-                .get(&module)
-                .and_then(|src| src.get(def.span.start..def.span.end))
-                .unwrap_or(def.name.as_str());
-            let hash = sha256_hex(text);
-            let persistent_id = format!("{}:{}", def.kind, &hash[..16]);
-            by_module.entry(module).or_default().push(DefDigest {
-                id: def.id.clone(),
-                persistent_id,
-                hash,
-            });
+            let id = format!("enum/{}", qualify(&e.module, &e.name));
+            record(&e.module, "enum", id, &e.name, e.span.start, e.span.end);
+        }
+        for a in &program.type_aliases {
+            let id = format!("type-alias/{}", qualify(&a.module, &a.name));
+            record(
+                &a.module,
+                "type-alias",
+                id,
+                &a.name,
+                a.span.start,
+                a.span.end,
+            );
+        }
+        for c in &program.consts {
+            let id = format!("const/{}", qualify(&c.module, &c.name));
+            record(&c.module, "const", id, &c.name, c.span.start, c.span.end);
+        }
+        for t in &program.traits {
+            let id = format!("trait/{}", qualify(&t.module, &t.name));
+            record(&t.module, "trait", id, &t.name, t.span.start, t.span.end);
+        }
+        let mut seen_overloads = BTreeSet::new();
+        for f in &program.functions {
+            if f.overload_wrapper || f.is_test {
+                continue;
+            }
+            let (id, name) = if let Some((base_name, _)) = &f.overload_group {
+                let id = format!("function/{}", qualify(&f.module, base_name));
+                if !seen_overloads.insert(id.clone()) {
+                    continue;
+                }
+                (id, base_name.as_str())
+            } else {
+                (
+                    format!("function/{}", qualify(&f.module, &f.name)),
+                    f.name.as_str(),
+                )
+            };
+            record(&f.module, "function", id, name, f.span.start, f.span.end);
         }
         let mut modules = BTreeMap::new();
         for m in &program.modules {

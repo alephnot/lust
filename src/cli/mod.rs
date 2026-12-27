@@ -16,7 +16,7 @@ use self::output::{
 };
 use lust::diagnostic::{Diagnostic, Severity};
 use lust::format::{format_program, format_program_with_comments};
-use lust::inspect::{inspect_program, inspection_json_in};
+use lust::inspect::{inspect_program, inspection_json_in_filtered};
 use lust::parser::parse_source;
 use lust::source::SourceFile;
 use serde_json::{Map, Value, json};
@@ -1560,8 +1560,8 @@ pub fn inspect_command(
         && let Some(checked) = &result.checked
     {
         let inspection = inspect_program(&checked.program);
-        let raw = inspection_json_in(&result.files, &result.source, &inspection);
-        let filtered = lust::inspect::filter_inspection_json(raw, &filter);
+        let filtered =
+            inspection_json_in_filtered(&result.files, &result.source, &inspection, &filter);
         if let Value::Object(graph) = filtered {
             extra.extend(graph);
         }
@@ -1587,13 +1587,10 @@ pub fn doc_command(target: &Path, output: Option<&Path>, json_output: bool) -> E
     let mut sections = Vec::new();
     let mut doc_entries = Vec::new();
     for f in &files {
-        let Ok(text) = fs::read_to_string(f) else {
-            continue;
-        };
         let res = compile_file(f);
         let mut md = format!("# `{}`\n\n", f.display());
-        let src_lines: Vec<&str> = text.lines().collect();
-        let source_file = SourceFile::new(f.display().to_string(), text.clone());
+        let source_file = &res.source;
+        let src_lines: Vec<&str> = source_file.text.lines().collect();
         if let Some(checked) = &res.checked {
             let insp = inspect_program(&checked.program);
             for def in &insp.definitions {

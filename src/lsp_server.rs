@@ -1349,7 +1349,6 @@ fn handle_inlay_hints(state: &LspState, params: &Value) -> Value {
         return json!([]);
     };
     let inspection = inspect_program(&checked.program);
-    let effects = lust::effects::infer_program_effects(&checked.program);
     let line_index = LineIndex::new(&text);
     let mut hints = Vec::new();
     for def in &inspection.definitions {
@@ -1360,9 +1359,7 @@ fn handle_inlay_hints(state: &LspState, params: &Value) -> Value {
         if name_span.end < req_start || name_span.start > req_end {
             continue;
         }
-        let key = def.id.strip_prefix("function/").unwrap_or(&def.name);
-        if let Some(&bits) = effects.get(key) {
-            let labels = lust::effects::effect_labels(bits);
+        if let Some(labels) = inspection.effects.get(&def.id) {
             hints.push(json!({
                 "position": line_index.pos_json(name_span.end),
                 "label": format!(" [{}]", labels.join(", ")),
@@ -1370,8 +1367,7 @@ fn handle_inlay_hints(state: &LspState, params: &Value) -> Value {
             }));
         }
     }
-    let (ownership_hints, _) = lust::ownership::analyze_ownership(&checked.program);
-    for hint in &ownership_hints {
+    for hint in &inspection.ownership_hints {
         if !file_matches(&hint.file, &path)
             || hint.span.end < req_start
             || hint.span.start > req_end

@@ -1605,44 +1605,187 @@ pub fn inspection_json_in(
     source: &SourceFile,
     inspection: &Inspection,
 ) -> Value {
+    inspection_json_in_filtered(files, source, inspection, &InspectFilter::default())
+}
+
+/// Serialize an inspection with optional early filtering so summary/slice
+/// queries skip hashing excluded definitions and skip building omitted
+/// reference arrays.
+pub fn inspection_json_in_filtered(
+    files: &HashMap<String, SourceFile>,
+    source: &SourceFile,
+    inspection: &Inspection,
+    filter: &InspectFilter,
+) -> Value {
     let source_of = |file: &str| files.get(file).unwrap_or(source);
-    json!({
-        "definitions": inspection.definitions.iter().map(|definition| {
+    let total_defs = inspection.definitions.len();
+    let total_refs = inspection.references.len();
+
+    if filter.hints_only {
+        let mut kept = match crate::ownership::hints_json(&inspection.ownership_hints) {
+            Value::Array(items) => items,
+            _ => Vec::new(),
+        };
+        let truncated = filter.max_items.is_some_and(|n| kept.len() > n);
+        if let Some(n) = filter.max_items {
+            kept.truncate(n);
+        }
+        return json!({
+            "ownershipHints": kept,
+            "totalDefinitions": total_defs,
+            "totalReferences": total_refs,
+            "truncated": truncated,
+        });
+    }
+
+    let serialize_def = |definition: &DefinitionInfo| -> Value {
+        let item_source = source_of(&definition.file);
+        let slice = item_source
+            .text
+            .get(definition.span.start..definition.span.end)
+            .unwrap_or(definition.name.as_str());
+        let content_hash = crate::patch::sha256_hex(slice);
+        let persistent_id = format!("{}:{}", definition.kind, &content_hash[..16]);
+        let mut obj = json!({
+            "id": definition.id,
+            "persistentId": persistent_id,
+            "contentHash": content_hash,
+            "kind": definition.kind,
+            "name": definition.name,
+            "owner": definition.owner,
+            "signature": definition.signature,
+            "span": span_json(item_source, definition.span),
+            "nameSpan": definition.name_span.map(|span| span_json(item_source, span)),
+        });
+        if let Some(effects) = inspection.effects.get(&definition.id) {
+            obj["effects"] = json!(effects);
+        }
+        obj
+    };
+
+    if filter.summary
+        && filter.symbol.is_none()
+        && filter.callers.is_none()
+        && filter.callees.is_none()
+        && !filter.effects_only
+    {
+        let mut compact_defs = Vec::new();
+        let mut truncated = false;
+        for definition in &inspection.definitions {
+            if definition.owner.is_some() {
+                continue;
+            }
+            if let Some(k) = filter.kind.as_deref()
+                && definition.kind != k
+            {
+                continue;
+            }
             let item_source = source_of(&definition.file);
+            if let Some(f) = filter.file.as_deref()
+                && !item_source.path.contains(f)
+            {
+                continue;
+            }
+            if filter.max_items.is_some_and(|n| compact_defs.len() >= n) {
+                truncated = true;
+                break;
+            }
             let slice = item_source
                 .text
                 .get(definition.span.start..definition.span.end)
                 .unwrap_or(definition.name.as_str());
             let content_hash = crate::patch::sha256_hex(slice);
             let persistent_id = format!("{}:{}", definition.kind, &content_hash[..16]);
-            let mut obj = json!({
-                "id": definition.id,
-                "persistentId": persistent_id,
-                "contentHash": content_hash,
-                "kind": definition.kind,
-                "name": definition.name,
-                "owner": definition.owner,
-                "signature": definition.signature,
-                "span": span_json(item_source, definition.span),
-                "nameSpan": definition.name_span.map(|span| span_json(item_source, span)),
-            });
-            if let Some(effects) = inspection.effects.get(&definition.id) {
-                obj["effects"] = json!(effects);
+            let (line, _) = item_source.line_col(definition.span.start);
+            let mut item = serde_json::Map::new();
+            item.insert("id".to_owned(), json!(definition.id));
+            item.insert("persistentId".to_owned(), json!(persistent_id));
+            item.insert("kind".to_owned(), json!(definition.kind));
+            if let Some(sig) = &definition.signature {
+                item.insert("signature".to_owned(), json!(sig));
             }
-            obj
-        }).collect::<Vec<_>>(),
-        "references": inspection.references.iter().map(|reference| {
-            json!({
-                "kind": reference.kind,
-                "name": reference.name,
-                "target": reference.target,
-                "owner": reference.owner,
-                "type": reference.ty,
-                "span": span_json(source_of(&reference.file), reference.span),
+            if let Some(eff) = inspection.effects.get(&definition.id) {
+                item.insert("effects".to_owned(), json!(eff));
+            }
+            item.insert(
+                "loc".to_owned(),
+                json!(format!("{}:{}", item_source.path, line)),
+            );
+            compact_defs.push(Value::Object(item));
+        }
+        return json!({
+            "definitions": compact_defs,
+            "hintCount": inspection.ownership_hints.len(),
+            "totalDefinitions": total_defs,
+            "totalReferences": total_refs,
+            "truncated": truncated,
+        });
+    }
+
+    let omit_refs = filter.summary
+        || filter.no_refs
+        || filter.effects_only
+        || filter.callers.is_some()
+        || filter.callees.is_some();
+    let skip_refs = filter.summary || filter.no_refs || filter.effects_only;
+    let file_filter = filter.file.as_deref();
+    let refs_val = if skip_refs {
+        Vec::new()
+    } else if filter.callers.is_some() || filter.callees.is_some() {
+        inspection
+            .references
+            .iter()
+            .map(|r| {
+                json!({
+                    "target": r.target,
+                    "owner": r.owner,
+                })
             })
-        }).collect::<Vec<_>>(),
-        "ownershipHints": crate::ownership::hints_json(&inspection.ownership_hints),
-    })
+            .collect::<Vec<_>>()
+    } else {
+        inspection
+            .references
+            .iter()
+            .filter(|r| {
+                let src = source_of(&r.file);
+                file_filter.is_none_or(|f| src.path.contains(f))
+            })
+            .map(|reference| {
+                json!({
+                    "kind": reference.kind,
+                    "name": reference.name,
+                    "target": reference.target,
+                    "owner": reference.owner,
+                    "type": reference.ty,
+                    "span": span_json(source_of(&reference.file), reference.span),
+                })
+            })
+            .collect::<Vec<_>>()
+    };
+
+    let raw = json!({
+        "definitions": inspection.definitions.iter().map(serialize_def).collect::<Vec<_>>(),
+        "references": refs_val,
+        "ownershipHints": if filter.effects_only {
+            Value::Array(Vec::new())
+        } else {
+            crate::ownership::hints_json(&inspection.ownership_hints)
+        },
+    });
+    if filter.is_empty() {
+        return raw;
+    }
+    let mut filtered = filter_inspection_json(raw, filter);
+    if let Some(obj) = filtered.as_object_mut() {
+        obj.insert("totalDefinitions".to_owned(), json!(total_defs));
+        if !filter.effects_only {
+            obj.insert("totalReferences".to_owned(), json!(total_refs));
+        }
+        if omit_refs {
+            obj.remove("references");
+        }
+    }
+    filtered
 }
 
 #[derive(Clone, Debug, Default)]
