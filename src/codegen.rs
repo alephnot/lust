@@ -153,15 +153,10 @@ impl RustOutput {
             .parent()
             .filter(|parent| !parent.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
-        std::fs::write(root_path, &self.code)?;
+        crate::fsutil::write_file_atomic(root_path, self.code.as_bytes())?;
         for module in &self.modules {
             let module_path = dir.join(&module.file_name);
-            if let Some(parent) = module_path.parent()
-                && !parent.as_os_str().is_empty()
-            {
-                std::fs::create_dir_all(parent)?;
-            }
-            std::fs::write(module_path, &module.code)?;
+            crate::fsutil::write_file_atomic(&module_path, module.code.as_bytes())?;
         }
         Ok(())
     }

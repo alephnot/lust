@@ -169,23 +169,34 @@ pub fn export_cache_bundle(cache_dir: &Path, bundle_path: &Path) -> std::io::Res
     {
         std::fs::create_dir_all(parent)?;
     }
-    let tmp = bundle_path.with_extension(format!("tmp.{}", std::process::id()));
-    let mut out = std::fs::File::create(&tmp)?;
-    out.write_all(CACHE_BUNDLE_MAGIC)?;
+    let tmp = crate::fsutil::temp_sibling(bundle_path, "bundle");
     let mut total_bytes = CACHE_BUNDLE_MAGIC.len() as u64;
-    for (name, path) in &entries {
-        let data = std::fs::read(path)?;
-        let digest = Sha256::digest(&data);
-        out.write_all(name.as_bytes())?;
-        out.write_all(&[0])?;
-        out.write_all(&(data.len() as u64).to_be_bytes())?;
-        out.write_all(&digest)?;
-        out.write_all(&data)?;
-        total_bytes += name.len() as u64 + 1 + 8 + 32 + data.len() as u64;
+    let written = (|| -> std::io::Result<()> {
+        let mut out = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)?;
+        out.write_all(CACHE_BUNDLE_MAGIC)?;
+        for (name, path) in &entries {
+            let data = std::fs::read(path)?;
+            let digest = Sha256::digest(&data);
+            out.write_all(name.as_bytes())?;
+            out.write_all(&[0])?;
+            out.write_all(&(data.len() as u64).to_be_bytes())?;
+            out.write_all(&digest)?;
+            out.write_all(&data)?;
+            total_bytes += name.len() as u64 + 1 + 8 + 32 + data.len() as u64;
+        }
+        out.flush()
+    })();
+    if let Err(error) = written {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(error);
     }
-    out.flush()?;
-    drop(out);
-    std::fs::rename(&tmp, bundle_path)?;
+    if let Err(error) = crate::fsutil::rename_replacing(&tmp, bundle_path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(error);
+    }
     Ok((entries.len(), total_bytes))
 }
 
@@ -227,7 +238,16 @@ pub fn import_cache_bundle(
                 format!("truncated header for cache bundle entry '{}'", name),
             ));
         }
-        let len = u64::from_be_bytes(cursor[..8].try_into().unwrap()) as usize;
+        let len_u64 = u64::from_be_bytes(cursor[..8].try_into().unwrap());
+        let len = usize::try_from(len_u64).map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "cache bundle entry '{}' size {} overflows usize",
+                    name, len_u64
+                ),
+            )
+        })?;
         let expected_hash = &cursor[8..40];
         cursor = &cursor[40..];
         if cursor.len() < len {
@@ -250,9 +270,7 @@ pub fn import_cache_bundle(
     std::fs::create_dir_all(cache_dir)?;
     for (name, payload) in &staged {
         let dest = cache_dir.join(name);
-        let tmp = cache_dir.join(format!(".tmp.{}.{}", std::process::id(), name));
-        std::fs::write(&tmp, payload)?;
-        std::fs::rename(&tmp, &dest)?;
+        crate::fsutil::write_file_atomic(&dest, payload)?;
     }
     Ok((staged.len(), cache_stats(cache_dir)))
 }

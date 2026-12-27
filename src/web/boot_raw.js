@@ -1,28 +1,35 @@
 // Raw ABI boot: instantiate the cdylib wasm directly against the
 // `env.lust_*` host imports installed above.
 
+function makeRawImports() {
+  return {
+    env: {
+      lust_log: (ptr, len, stderr, newline) => {
+        globalThis.lust_log(
+          decoder.decode(new Uint8Array(memory.buffer, ptr, len)),
+          stderr,
+          newline
+        );
+      },
+      lust_now: (epoch) => globalThis.lust_now(epoch),
+      lust_panic: (ptr, len) => {
+        globalThis.lust_panic(
+          decoder.decode(new Uint8Array(memory.buffer, ptr, len))
+        );
+      },
+    },
+  };
+}
+
 async function instantiateRaw() {
+  const imports = makeRawImports();
   // Streaming first (it also enforces the application/wasm MIME type when
   // served by a real HTTP server); fall back to a buffered instantiate for
   // static file hosts and file:// URLs.
   try {
     const streaming = await WebAssembly.instantiateStreaming(
       fetch(LUST_WASM_URL),
-      { env: {
-          lust_log: (ptr, len, stderr, newline) => {
-            globalThis.lust_log(
-              decoder.decode(new Uint8Array(memory.buffer, ptr, len)),
-              stderr,
-              newline
-            );
-          },
-          lust_now: (epoch) => globalThis.lust_now(epoch),
-          lust_panic: (ptr, len) => {
-            globalThis.lust_panic(
-              decoder.decode(new Uint8Array(memory.buffer, ptr, len))
-            );
-          },
-        } },
+      imports,
     );
     return streaming.instance;
   } catch (streamErr) {
@@ -31,23 +38,7 @@ async function instantiateRaw() {
       throw new Error(`failed to fetch ${LUST_WASM_URL}: HTTP ${resp.status}`);
     }
     const bytes = await resp.arrayBuffer();
-    const { instance } = await WebAssembly.instantiate(bytes, {
-      env: {
-        lust_log: (ptr, len, stderr, newline) => {
-          globalThis.lust_log(
-            decoder.decode(new Uint8Array(memory.buffer, ptr, len)),
-            stderr,
-            newline
-          );
-        },
-        lust_now: (epoch) => globalThis.lust_now(epoch),
-        lust_panic: (ptr, len) => {
-          globalThis.lust_panic(
-            decoder.decode(new Uint8Array(memory.buffer, ptr, len))
-          );
-        },
-      },
-    });
+    const { instance } = await WebAssembly.instantiate(bytes, imports);
     return instance;
   }
 }

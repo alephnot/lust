@@ -11,7 +11,12 @@ use std::process::ExitCode;
 use std::time::{Duration, SystemTime};
 
 fn content_type_for(path: &Path) -> &'static str {
-    match path.extension().and_then(|e| e.to_str()).unwrap_or("") {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    match ext.as_str() {
         "html" | "htm" => "text/html; charset=utf-8",
         "js" | "mjs" => "application/javascript; charset=utf-8",
         "wasm" => "application/wasm",
@@ -60,6 +65,9 @@ fn percent_decode_path(raw: &str) -> Option<String> {
 pub fn resolve_safe_path(root: &Path, req_path: &str) -> Option<PathBuf> {
     let clean = req_path.split('?').next().unwrap_or(req_path);
     let decoded = percent_decode_path(clean)?;
+    if decoded.contains('\\') {
+        return None;
+    }
     let trimmed = decoded.trim_start_matches('/');
     let rel = if trimmed.is_empty() {
         Path::new("index.html")
@@ -140,6 +148,31 @@ fn read_request_line(reader: &mut BufReader<TcpStream>) -> Option<String> {
     String::from_utf8(line).ok()
 }
 
+fn drain_request_headers(reader: &mut BufReader<TcpStream>) -> bool {
+    // Drain request headers (capped at 64 KiB) before closing the socket so
+    // browsers do not observe sporadic TCP RSTs on unread header bytes.
+    let mut consumed = 0usize;
+    let mut line_len = 0usize;
+    let mut byte = [0u8; 1];
+    while consumed < 65_536 {
+        match reader.read(&mut byte) {
+            Ok(0) | Err(_) => return false,
+            Ok(_) => {
+                consumed += 1;
+                if byte[0] == b'\n' {
+                    if line_len == 0 {
+                        return true;
+                    }
+                    line_len = 0;
+                } else if byte[0] != b'\r' {
+                    line_len += 1;
+                }
+            }
+        }
+    }
+    false
+}
+
 fn handle_client(mut stream: TcpStream, root: PathBuf) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
@@ -156,6 +189,10 @@ fn handle_client(mut stream: TcpStream, root: PathBuf) {
     let mut parts = request_line.split_whitespace();
     let method = parts.next().unwrap_or("");
     let raw_path = parts.next().unwrap_or("/");
+    let clean_path = raw_path.split('?').next().unwrap_or(raw_path);
+    if !drain_request_headers(&mut reader) {
+        return;
+    }
     if method != "GET" && method != "HEAD" {
         send_response(
             &mut stream,
@@ -165,11 +202,11 @@ fn handle_client(mut stream: TcpStream, root: PathBuf) {
         );
         return;
     }
-    if raw_path.starts_with("/__lust_reload_probe") {
+    if clean_path == "/__lust_reload_probe" {
         send_response(&mut stream, "200 OK", "text/plain", b"lust-serve");
         return;
     }
-    if raw_path.starts_with("/__lust_reload") {
+    if clean_path == "/__lust_reload" {
         let header = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nX-Content-Type-Options: nosniff\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\nCross-Origin-Opener-Policy: same-origin\r\nCross-Origin-Embedder-Policy: require-corp\r\n\r\n: connected\n\n";
         if stream.write_all(header.as_bytes()).is_err() {
             return;
@@ -255,4 +292,51 @@ pub fn serve_command(dir: &Path, port: u16) -> ExitCode {
         std::thread::spawn(move || handle_client(stream, root_clone));
     }
     ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn content_type_is_case_insensitive() {
+        assert_eq!(content_type_for(Path::new("SPRITE.PNG")), "image/png");
+        assert_eq!(content_type_for(Path::new("APP.WASM")), "application/wasm");
+    }
+
+    #[test]
+    fn resolve_safe_path_rejects_backslashes_and_escapes() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("index.html");
+        fs::write(&file, "ok").unwrap();
+        assert_eq!(
+            resolve_safe_path(dir.path(), "/index.html"),
+            Some(file.canonicalize().unwrap())
+        );
+        assert_eq!(resolve_safe_path(dir.path(), "/..%5cindex.html"), None);
+        assert_eq!(resolve_safe_path(dir.path(), "/a\\b"), None);
+        assert_eq!(resolve_safe_path(dir.path(), "/%2e%2e/etc/passwd"), None);
+    }
+
+    #[test]
+    fn reload_routes_match_exact_path_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let root = dir.path().to_path_buf();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().take(2).flatten() {
+                handle_client(stream, root.clone());
+            }
+        });
+        let probe = |path: &str| -> String {
+            let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            write!(stream, "GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").unwrap();
+            let mut response = String::new();
+            stream.read_to_string(&mut response).unwrap();
+            response
+        };
+        assert!(probe("/__lust_reload_probe?t=1").starts_with("HTTP/1.1 200 OK"));
+        assert!(probe("/__lust_reload_probe_extra").starts_with("HTTP/1.1 404 Not Found"));
+    }
 }

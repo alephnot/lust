@@ -42,13 +42,29 @@ fn validate_wasm(bytes: &[u8]) -> bool {
     bytes.len() >= 8 && bytes[..4] == [0x00, 0x61, 0x73, 0x6d] && bytes[4..8] == [1, 0, 0, 0]
 }
 
+fn html_escape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
 pub fn render_index_html(title: &str, scripts: &[PathBuf]) -> String {
+    let title = html_escape(title);
     let script_tags = scripts
         .iter()
         .map(|path| {
             format!(
                 "  <script type=\"module\" src=\"./{}\"></script>\n",
-                path.display()
+                html_escape(&path.display().to_string())
             )
         })
         .collect::<String>();
@@ -218,17 +234,14 @@ fn run_wasm_opt(wasm_file: &Path) -> bool {
     if !tool_exists("wasm-opt") {
         return false;
     }
-    let tmp = wasm_file.with_extension("wasm.lustopt.tmp");
+    let tmp = crate::fsutil::temp_sibling(wasm_file, "lustopt");
     let status = std::process::Command::new("wasm-opt")
         .args(["-Oz", "-o"])
         .arg(&tmp)
         .arg(wasm_file)
         .status();
     if status.is_ok_and(|s| s.success()) && tmp.is_file() {
-        // rename(2) replaces the destination atomically on Unix-like hosts;
-        // if the platform refuses replacement, the original artifact remains
-        // intact and only the temporary output is removed.
-        if fs::rename(&tmp, wasm_file).is_ok() {
+        if crate::fsutil::rename_replacing(&tmp, wasm_file).is_ok() {
             return true;
         }
         let _ = fs::remove_file(&tmp);
