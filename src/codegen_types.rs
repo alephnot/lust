@@ -262,7 +262,8 @@ pub(super) fn emit_struct(
     // its own definition and trait impls.
     if let Some(path) = &struct_def.opaque_path {
         emitter.writeln(&format!(
-            "pub(crate) type {} = {};",
+            "{}type {} = {};",
+            vis_prefix(struct_def.public, emitter.export_pub),
             rust_type_ident(&struct_def.name),
             path
         ));

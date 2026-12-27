@@ -409,6 +409,27 @@ pub fn remap_trace_text(
     (joined, mapped_frames)
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct EmitOptions {
+    pub export_pub: bool,
+    pub module_export_pub: bool,
+    pub emit_mod_decls: bool,
+    pub emit_prelude: bool,
+    pub emit_runtime: bool,
+}
+
+impl Default for EmitOptions {
+    fn default() -> Self {
+        Self {
+            export_pub: false,
+            module_export_pub: false,
+            emit_mod_decls: true,
+            emit_prelude: true,
+            emit_runtime: true,
+        }
+    }
+}
+
 pub fn emit_rust(program: &CheckedProgram, source_text: &str) -> RustOutput {
     emit_rust_with_options(program, source_text, &HashMap::new(), false)
 }
@@ -427,7 +448,24 @@ pub fn emit_rust_with_options(
     module_sources: &HashMap<String, String>,
     export_pub: bool,
 ) -> RustOutput {
-    emit_rust_internal(program, source_text, module_sources, export_pub, None)
+    emit_rust_with_emit_options(
+        program,
+        source_text,
+        module_sources,
+        EmitOptions {
+            export_pub,
+            ..EmitOptions::default()
+        },
+    )
+}
+
+pub fn emit_rust_with_emit_options(
+    program: &CheckedProgram,
+    source_text: &str,
+    module_sources: &HashMap<String, String>,
+    options: EmitOptions,
+) -> RustOutput {
+    emit_rust_internal(program, source_text, module_sources, options, None)
 }
 
 /// Emit a standalone Rust test-runner crate executing all `(deftest ...)`
@@ -460,7 +498,7 @@ pub fn emit_test_runner_rust(
         program,
         source_text,
         module_sources,
-        false,
+        EmitOptions::default(),
         Some(filter.unwrap_or("")),
     );
     (output, skipped, selected)
@@ -816,9 +854,10 @@ fn emit_rust_internal(
     program: &CheckedProgram,
     source_text: &str,
     module_sources: &HashMap<String, String>,
-    export_pub: bool,
+    options: EmitOptions,
     test_filter: Option<&str>,
 ) -> RustOutput {
+    let export_pub = options.export_pub;
     let mut emitter = Emitter {
         output: String::new(),
         segments: Vec::new(),
@@ -900,22 +939,24 @@ fn emit_rust_internal(
     // Declare non-root modules at the top of the crate root; each module body
     // is emitted into its own sibling `.rs` file below.
     let mut declared_mods = false;
-    for module_name in module_order
-        .iter()
-        .filter(|name| *name != &program.root_module)
-    {
-        if module_name.contains('/') {
+    if options.emit_mod_decls {
+        for module_name in module_order
+            .iter()
+            .filter(|name| *name != &program.root_module)
+        {
+            if module_name.contains('/') {
+                emitter.writeln(&format!(
+                    "#[path = \"{}\"]",
+                    rust_module_file_name(module_name)
+                ));
+            }
             emitter.writeln(&format!(
-                "#[path = \"{}\"]",
-                rust_module_file_name(module_name)
+                "{}mod {};",
+                if export_pub { "pub " } else { "pub(crate) " },
+                rust_module_ident(module_name)
             ));
+            declared_mods = true;
         }
-        emitter.writeln(&format!(
-            "{}mod {};",
-            if export_pub { "pub " } else { "pub(crate) " },
-            rust_module_ident(module_name)
-        ));
-        declared_mods = true;
     }
     if declared_mods {
         emitter.writeln("");
@@ -1039,11 +1080,25 @@ fn emit_rust_internal(
             None
         };
         emitter.current_file = path.clone();
+        emitter.export_pub = if is_root {
+            options.export_pub
+        } else {
+            options.export_pub || options.module_export_pub
+        };
         for struct_def in program
             .structs
             .iter()
             .filter(|definition| &definition.module == module_name)
         {
+            if is_root
+                && !options.emit_prelude
+                && matches!(
+                    struct_def.name.as_str(),
+                    "ProcessOutput" | "Pair" | "Condition"
+                )
+            {
+                continue;
+            }
             emit_struct(
                 &mut emitter,
                 struct_def,
@@ -1058,6 +1113,15 @@ fn emit_rust_internal(
             .iter()
             .filter(|definition| &definition.module == module_name)
         {
+            if is_root
+                && !options.emit_prelude
+                && matches!(
+                    enum_def.name.as_str(),
+                    "Result" | "Maybe" | "Ordering" | "Restart"
+                )
+            {
+                continue;
+            }
             emit_enum(
                 &mut emitter,
                 enum_def,
@@ -1240,7 +1304,8 @@ fn emit_rust_internal(
     for (index, ty) in helper_types.iter().enumerate() {
         emit_box_helper(&mut emitter, index, ty);
     }
-    if emitter.slice_helper_used {
+    emitter.export_pub = options.export_pub;
+    if options.emit_prelude && emitter.slice_helper_used {
         // One crate-root helper per program. A function boundary is what
         // makes slicing temporaries legal: the borrowed operand lives for
         // the caller's enclosing statement, where an inline block's let
@@ -1259,29 +1324,32 @@ fn emit_rust_internal(
     if emitter.prop_helper_used {
         emitter.writeln(LUST_PROP_RUNTIME);
     }
-    let (sig_big, sig_rat, sig_cx, sig_sx, sig_plist, sig_pmap) = scan_program_tower_usage(program);
-    let need_rat = emitter.rational_helper_used || sig_rat;
-    let need_big = emitter.bigint_helper_used || sig_big || need_rat;
-    let need_cx = emitter.complex_helper_used || sig_cx;
-    if need_big {
-        emitter.writeln(LUST_BIGINT_RUNTIME);
+    if options.emit_runtime {
+        let (sig_big, sig_rat, sig_cx, sig_sx, sig_plist, sig_pmap) =
+            scan_program_tower_usage(program);
+        let need_rat = emitter.rational_helper_used || sig_rat;
+        let need_big = emitter.bigint_helper_used || sig_big || need_rat;
+        let need_cx = emitter.complex_helper_used || sig_cx;
+        if need_big {
+            emitter.writeln(LUST_BIGINT_RUNTIME);
+        }
+        if need_rat {
+            emitter.writeln(LUST_RATIONAL_RUNTIME);
+        }
+        if need_cx {
+            emitter.writeln(LUST_COMPLEX_RUNTIME);
+        }
+        if sig_sx {
+            emitter.writeln(LUST_SEXPR_RUNTIME);
+        }
+        if sig_plist {
+            emitter.writeln(LUST_PLIST_RUNTIME);
+        }
+        if sig_pmap {
+            emitter.writeln(LUST_PMAP_RUNTIME);
+        }
     }
-    if need_rat {
-        emitter.writeln(LUST_RATIONAL_RUNTIME);
-    }
-    if need_cx {
-        emitter.writeln(LUST_COMPLEX_RUNTIME);
-    }
-    if sig_sx {
-        emitter.writeln(LUST_SEXPR_RUNTIME);
-    }
-    if sig_plist {
-        emitter.writeln(LUST_PLIST_RUNTIME);
-    }
-    if sig_pmap {
-        emitter.writeln(LUST_PMAP_RUNTIME);
-    }
-    if emitter.index_of_helper_used {
+    if options.emit_prelude && emitter.index_of_helper_used {
         // The byte index Rust's find returns is converted to a character
         // index by counting the characters before it — coherent with
         // slice, so (slice s (index-of s sub)) never splits a character
@@ -1305,7 +1373,7 @@ fn emit_rust_internal(
             "#[allow(dead_code)]\nfn __lust_mono_ns() -> i64 {\n    use std::sync::OnceLock;\n    static START: OnceLock<std::time::Instant> = OnceLock::new();\n    START.get_or_init(std::time::Instant::now).elapsed().as_nanos() as i64\n}\n",
         );
     }
-    if emitter.stream_helpers_used {
+    if options.emit_prelude && emitter.stream_helpers_used {
         // Stream operations centralize here: the io trait imports, the
         // newline discipline, and the error formats are single-sourced.
         // read-line mirrors std's lines() exactly — strip the trailing

@@ -151,22 +151,8 @@ fn rewrite_module_for_rlib(
         return None;
     }
     out.push_str(rest);
-    // In single-crate mode module items emit `pub(crate)` (the Lust frontend
-    // already enforces module visibility). Promote top-level `pub(crate)` to
-    // `pub` in cached `.rlib` copies so downstream sibling `.rlib`s can resolve
-    // cross-module references identically.
-    let source = if allow_self_only_as_root {
-        out
-    } else {
-        let promoted = if let Some(tail) = out.strip_prefix("pub(crate) ") {
-            format!("pub {tail}")
-        } else {
-            out
-        };
-        promoted.replace("\npub(crate) ", "\npub ")
-    };
     Some(RewrittenModule {
-        source,
+        source: out,
         needs_prelude,
         runtime_features,
         sibling_deps,
@@ -187,20 +173,41 @@ fn build_cached_module_rlibs(
     next_db: &mut lust::db::IncrementalDb,
     diff: &lust::db::IncrementalDiff,
 ) -> Option<CachedModuleRlibs> {
+    let checked = result.checked.as_ref()?;
     let rust = result.rust.as_ref()?;
+    if rust.modules.is_empty() {
+        return None;
+    }
+    let module_sources: std::collections::HashMap<String, String> = result
+        .files
+        .iter()
+        .map(|(path, source)| (path.clone(), source.text.clone()))
+        .collect();
+    let sep_rust = lust::codegen::emit_rust_with_emit_options(
+        &checked.program,
+        &result.source.text,
+        &module_sources,
+        lust::codegen::EmitOptions {
+            export_pub: false,
+            module_export_pub: true,
+            emit_mod_decls: false,
+            emit_prelude: true,
+            emit_runtime: true,
+        },
+    );
     let cache_dir = lust::backend::resolve_cache_dir(None);
     let target_triple = target.and_then(|spec| spec.triple.as_deref());
-    let known_siblings: std::collections::HashSet<String> = rust
+    let known_siblings: std::collections::HashSet<String> = sep_rust
         .modules
         .iter()
         .map(|gm| lust::ident::rust_value_ident(&gm.name))
         .collect();
-    let crate_to_mod: std::collections::HashMap<String, String> = rust
+    let crate_to_mod: std::collections::HashMap<String, String> = sep_rust
         .modules
         .iter()
         .map(|gm| (lust::ident::rust_value_ident(&gm.name), gm.name.clone()))
         .collect();
-    let mut prepared: Vec<(String, String, RewrittenModule)> = rust
+    let mut prepared: Vec<(String, String, RewrittenModule)> = sep_rust
         .modules
         .iter()
         .filter_map(|gm| {
@@ -391,119 +398,6 @@ fn update_incremental_db(result: &CompileResult, target: Option<&TargetSpec>, al
     }
 }
 
-fn strip_top_level_def_blocks(src: &str, strip_prelude: bool, strip_runtime: bool) -> String {
-    const PRELUDE_TYPE_HEADERS: &[&str] = &[
-        "pub(crate) struct ProcessOutput",
-        "pub(crate) struct Pair<",
-        "pub(crate) struct Condition",
-        "pub(crate) enum Result<",
-        "pub(crate) enum Maybe<",
-        "pub(crate) enum Ordering",
-        "pub(crate) enum Restart<",
-        "pub struct ProcessOutput",
-        "pub struct Pair<",
-        "pub struct Condition",
-        "pub enum Result<",
-        "pub enum Maybe<",
-        "pub enum Ordering",
-        "pub enum Restart<",
-    ];
-    const PRELUDE_FN_HEADERS: &[&str] = &[
-        "fn __lust_slice(",
-        "fn __lust_index_of(",
-        "fn __lust_read_line(",
-        "fn __lust_read_rest(",
-        "fn __lust_write_string(",
-        "fn __lust_write_line(",
-        "fn __lust_flush(",
-    ];
-    const RUNTIME_HEADERS: &[&str] = &[
-        "pub(crate) struct LustBigInt",
-        "impl LustBigInt",
-        "impl std::cmp::Ord for LustBigInt",
-        "impl std::cmp::PartialOrd for LustBigInt",
-        "impl std::fmt::Display for LustBigInt",
-        "impl std::fmt::Debug for LustBigInt",
-        "pub(crate) struct LustRational",
-        "impl LustRational",
-        "impl std::cmp::Ord for LustRational",
-        "impl std::cmp::PartialOrd for LustRational",
-        "impl std::fmt::Display for LustRational",
-        "impl std::fmt::Debug for LustRational",
-        "pub(crate) struct LustComplex",
-        "impl LustComplex",
-        "impl std::fmt::Display for LustComplex",
-        "pub(crate) enum LustSExpr",
-        "impl LustSExpr",
-        "impl std::fmt::Display for LustSExpr",
-        "pub(crate) struct LustPList<",
-        "struct LustPListNode<",
-        "impl<T> LustPList<",
-        "impl<T: PartialEq> PartialEq for LustPList<",
-        "impl<T: Eq> Eq for LustPList<",
-        "impl<T: std::hash::Hash> std::hash::Hash for LustPList<",
-        "pub(crate) struct LustPVec<",
-        "enum LustPVecNode<",
-        "impl<T> LustPVec<",
-        "impl<T: PartialEq + Clone> PartialEq for LustPVec<",
-        "impl<T: Eq + Clone> Eq for LustPVec<",
-        "impl<T: std::hash::Hash + Clone> std::hash::Hash for LustPVec<",
-        "pub(crate) struct LustPMap<",
-        "enum LustPMapNode<",
-        "impl<K: Eq + std::hash::Hash + Clone, V: Clone> LustPMap<",
-        "impl<K: Eq + std::hash::Hash + Clone, V: PartialEq + Clone> PartialEq for LustPMap<",
-        "impl<K: Eq + std::hash::Hash + Clone, V: Eq + Clone> Eq for LustPMap<",
-        "pub(crate) struct LustPSet<",
-        "impl<T: Eq + std::hash::Hash + Clone> LustPSet<",
-        "impl<T: Eq + std::hash::Hash + Clone> PartialEq for LustPSet<",
-        "impl<T: Eq + std::hash::Hash + Clone> Eq for LustPSet<",
-    ];
-    let lines: Vec<&str> = src.lines().collect();
-    let mut out = Vec::with_capacity(lines.len());
-    let mut pending_attrs: Vec<&str> = Vec::new();
-    let mut i = 0usize;
-    while i < lines.len() {
-        let line = lines[i];
-        let trimmed = line.trim();
-        if trimmed.starts_with("#[") && !trimmed.starts_with("#![") {
-            pending_attrs.push(line);
-            i += 1;
-            continue;
-        }
-        let is_prelude = strip_prelude
-            && (PRELUDE_TYPE_HEADERS.iter().any(|h| line.starts_with(h))
-                || PRELUDE_FN_HEADERS.iter().any(|h| line.starts_with(h)));
-        let is_runtime = strip_runtime && RUNTIME_HEADERS.iter().any(|h| line.starts_with(h));
-        if is_prelude || is_runtime {
-            pending_attrs.clear();
-            let mut depth = 0i32;
-            let mut saw_brace = false;
-            loop {
-                for b in lines[i].bytes() {
-                    if b == b'{' {
-                        depth += 1;
-                        saw_brace = true;
-                    } else if b == b'}' {
-                        depth -= 1;
-                    }
-                }
-                let done =
-                    (saw_brace && depth <= 0) || (!saw_brace && lines[i].trim_end().ends_with(';'));
-                i += 1;
-                if done || i >= lines.len() {
-                    break;
-                }
-            }
-            continue;
-        }
-        out.append(&mut pending_attrs);
-        out.push(line);
-        i += 1;
-    }
-    out.append(&mut pending_attrs);
-    out.join("\n")
-}
-
 #[allow(clippy::too_many_arguments)]
 fn try_build_separate_artifact(
     result: &CompileResult,
@@ -521,10 +415,14 @@ fn try_build_separate_artifact(
         return false;
     }
     let mut module_sources = std::collections::BTreeMap::new();
+    let mut module_sources_hm = std::collections::HashMap::new();
     for module in &checked.program.modules {
         if let Some(src) = result.files.get(&module.path) {
             module_sources.insert(module.name.clone(), src.text.clone());
         }
+    }
+    for (path, src) in &result.files {
+        module_sources_hm.insert(path.clone(), src.text.clone());
     }
     let cache_dir = lust::backend::resolve_cache_dir(None);
     let project_key = Path::new(&result.source.path)
@@ -544,20 +442,20 @@ fn try_build_separate_artifact(
     }
     let known_siblings: std::collections::HashSet<String> =
         built.module_rlibs.keys().cloned().collect();
-    let mut stripped_lines = Vec::new();
-    for line in rust.code.lines() {
-        let trimmed = line.trim();
-        let is_mod_decl = known_siblings.iter().any(|m| {
-            trimmed == format!("pub mod {m};")
-                || trimmed == format!("mod {m};")
-                || trimmed == format!("pub(crate) mod {m};")
-        });
-        if !is_mod_decl {
-            stripped_lines.push(line);
-        }
-    }
-    let stripped = stripped_lines.join("\n");
-    let Some(mut rw_root) = rewrite_module_for_rlib(&stripped, "", &known_siblings, true) else {
+    let probe_root = lust::codegen::emit_rust_with_emit_options(
+        &checked.program,
+        &result.source.text,
+        &module_sources_hm,
+        lust::codegen::EmitOptions {
+            export_pub: library,
+            module_export_pub: true,
+            emit_mod_decls: false,
+            emit_prelude: true,
+            emit_runtime: true,
+        },
+    );
+    let Some(mut rw_root) = rewrite_module_for_rlib(&probe_root.code, "", &known_siblings, true)
+    else {
         return false;
     };
     let target_triple = target.and_then(|spec| spec.triple.as_deref());
@@ -603,14 +501,26 @@ fn try_build_separate_artifact(
             return false;
         }
     }
-    // Keep separate_root.rs lean by stripping inline prelude/runtime bodies
-    // when those crates are already linked via --extern.
+    // Emit root without prelude/runtime bodies when those crates are linked
+    // via --extern so separate_root.rs is minimal by construction.
     if prelude_path.is_some() || runtime_path.is_some() {
-        rw_root.source = strip_top_level_def_blocks(
-            &rw_root.source,
-            prelude_path.is_some(),
-            runtime_path.is_some(),
+        let lean_root = lust::codegen::emit_rust_with_emit_options(
+            &checked.program,
+            &result.source.text,
+            &module_sources_hm,
+            lust::codegen::EmitOptions {
+                export_pub: library,
+                module_export_pub: true,
+                emit_mod_decls: false,
+                emit_prelude: prelude_path.is_none(),
+                emit_runtime: runtime_path.is_none(),
+            },
         );
+        let Some(lean_rw) = rewrite_module_for_rlib(&lean_root.code, "", &known_siblings, true)
+        else {
+            return false;
+        };
+        rw_root = lean_rw;
     }
     if let Some(p) = &prelude_path {
         cmd.arg("--extern")
