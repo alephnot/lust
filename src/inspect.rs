@@ -1717,21 +1717,19 @@ pub fn filter_inspection_json(raw: Value, filter: &InspectFilter) -> Value {
         Vec::new()
     } else if let Some(s) = filter.symbol.as_deref() {
         let ids = target_ids_for(s);
+        let file_filter = filter.file.as_deref();
         refs.into_iter()
-            .filter(|r| r["target"].as_str().is_some_and(|t| ids.contains(t)))
             .filter(|r| {
-                filter
-                    .file
-                    .as_deref()
-                    .is_none_or(|f| r["span"]["path"].as_str().is_some_and(|p| p.contains(f)))
+                r["target"].as_str().is_some_and(|t| ids.contains(t))
+                    && file_filter
+                        .is_none_or(|f| r["span"]["path"].as_str().is_some_and(|p| p.contains(f)))
             })
             .collect()
     } else {
+        let file_filter = filter.file.as_deref();
         refs.into_iter()
             .filter(|r| {
-                filter
-                    .file
-                    .as_deref()
+                file_filter
                     .is_none_or(|f| r["span"]["path"].as_str().is_some_and(|p| p.contains(f)))
             })
             .collect()

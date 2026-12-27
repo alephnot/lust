@@ -339,22 +339,49 @@ fn path_to_uri(path: &Path) -> String {
     encoded
 }
 
-fn byte_to_lsp_pos(text: &str, byte_offset: usize) -> Value {
-    let clamped = byte_offset.min(text.len());
-    let mut line = 0u64;
-    let mut col_utf16 = 0u64;
-    for (idx, ch) in text.char_indices() {
-        if idx >= clamped {
-            break;
+struct LineIndex<'a> {
+    text: &'a str,
+    starts: Vec<usize>,
+}
+
+impl<'a> LineIndex<'a> {
+    fn new(text: &'a str) -> Self {
+        let mut starts = vec![0usize];
+        for (idx, b) in text.bytes().enumerate() {
+            if b == b'\n' {
+                starts.push(idx + 1);
+            }
         }
-        if ch == '\n' {
-            line += 1;
-            col_utf16 = 0;
-        } else {
-            col_utf16 += ch.len_utf16() as u64;
-        }
+        Self { text, starts }
     }
-    json!({ "line": line, "character": col_utf16 })
+
+    fn pos_pair(&self, offset: usize) -> (u64, u64) {
+        let clamped = offset.min(self.text.len());
+        let line_idx = self
+            .starts
+            .partition_point(|&s| s <= clamped)
+            .saturating_sub(1);
+        let col_utf16 = self.text[self.starts[line_idx]..clamped]
+            .encode_utf16()
+            .count() as u64;
+        (line_idx as u64, col_utf16)
+    }
+
+    fn pos_json(&self, offset: usize) -> Value {
+        let (line, character) = self.pos_pair(offset);
+        json!({ "line": line, "character": character })
+    }
+
+    fn range_json(&self, span: Span) -> Value {
+        json!({
+            "start": self.pos_json(span.start),
+            "end": self.pos_json(span.end),
+        })
+    }
+}
+
+fn byte_to_lsp_pos(text: &str, byte_offset: usize) -> Value {
+    LineIndex::new(text).pos_json(byte_offset)
 }
 
 fn lsp_pos_to_byte(text: &str, target_line: u64, target_col_utf16: u64) -> usize {
@@ -698,6 +725,7 @@ fn handle_document_symbols(state: &LspState, params: &Value) -> Value {
         return json!([]);
     };
     let inspection = inspect_program(&checked.program);
+    let line_index = LineIndex::new(&text);
     let mut symbols = Vec::new();
     for def in &inspection.definitions {
         if def.owner.is_some() || !file_matches(&def.file, &path) {
@@ -715,8 +743,8 @@ fn handle_document_symbols(state: &LspState, params: &Value) -> Value {
             "name": def.name,
             "detail": def.signature,
             "kind": kind,
-            "range": span_to_range(&text, def.span),
-            "selectionRange": span_to_range(&text, sel),
+            "range": line_index.range_json(def.span),
+            "selectionRange": line_index.range_json(sel),
         }));
     }
     Value::Array(symbols)
@@ -1301,6 +1329,7 @@ fn handle_inlay_hints(state: &LspState, params: &Value) -> Value {
     };
     let inspection = inspect_program(&checked.program);
     let effects = lust::effects::infer_program_effects(&checked.program);
+    let line_index = LineIndex::new(&text);
     let mut hints = Vec::new();
     for def in &inspection.definitions {
         if def.kind != "function" || !file_matches(&def.file, &path) {
@@ -1314,7 +1343,7 @@ fn handle_inlay_hints(state: &LspState, params: &Value) -> Value {
         if let Some(&bits) = effects.get(key) {
             let labels = lust::effects::effect_labels(bits);
             hints.push(json!({
-                "position": byte_to_lsp_pos(&text, name_span.end),
+                "position": line_index.pos_json(name_span.end),
                 "label": format!(" [{}]", labels.join(", ")),
                 "kind": 1,
             }));
@@ -1329,7 +1358,7 @@ fn handle_inlay_hints(state: &LspState, params: &Value) -> Value {
             continue;
         }
         hints.push(json!({
-            "position": byte_to_lsp_pos(&text, hint.span.end),
+            "position": line_index.pos_json(hint.span.end),
             "label": format!(" /* {} */", hint.kind),
             "kind": 2,
         }));
@@ -1385,20 +1414,7 @@ fn handle_semantic_tokens(state: &LspState, params: &Value) -> Value {
             ref_kinds.insert((r.span.start, r.span.end), (ty, 0));
         }
     }
-    let mut line_starts = vec![0usize];
-    for (idx, b) in text.bytes().enumerate() {
-        if b == b'\n' {
-            line_starts.push(idx + 1);
-        }
-    }
-    let pos_fast = |offset: usize| -> (u64, u64) {
-        let clamped = offset.min(text.len());
-        let line_idx = line_starts
-            .partition_point(|&s| s <= clamped)
-            .saturating_sub(1);
-        let col_utf16 = text[line_starts[line_idx]..clamped].encode_utf16().count() as u64;
-        (line_idx as u64, col_utf16)
-    };
+    let line_index = LineIndex::new(&text);
     let mut raw: Vec<(u64, u64, u64, u32, u32)> = Vec::new();
     for tok in &tokens {
         let (tok_type, tok_mods) = match &tok.kind {
@@ -1425,7 +1441,7 @@ fn handle_semantic_tokens(state: &LspState, params: &Value) -> Value {
         if slice.contains('\n') {
             continue;
         }
-        let (line, col) = pos_fast(tok.span.start);
+        let (line, col) = line_index.pos_pair(tok.span.start);
         let len_utf16 = slice.encode_utf16().count() as u64;
         if len_utf16 > 0 {
             raw.push((line, col, len_utf16, tok_type, tok_mods));
@@ -1433,7 +1449,7 @@ fn handle_semantic_tokens(state: &LspState, params: &Value) -> Value {
     }
     for comment in &comments {
         let slice = &text[comment.span.start..comment.span.end.min(text.len())];
-        let (line, col) = pos_fast(comment.span.start);
+        let (line, col) = line_index.pos_pair(comment.span.start);
         let len_utf16 = slice.trim_end_matches(['\r', '\n']).encode_utf16().count() as u64;
         if len_utf16 > 0 {
             raw.push((line, col, len_utf16, 7, 0));
