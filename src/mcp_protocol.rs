@@ -289,7 +289,26 @@ fn safe_workspace_file(rel: &str) -> Result<PathBuf, (i64, String)> {
     }
     let cwd = std::env::current_dir()
         .map_err(|e| (-32603, format!("failed to resolve working directory: {e}")))?;
-    Ok(cwd.join(candidate))
+    let joined = cwd.join(candidate);
+    if joined.exists() {
+        let canon_cwd = cwd.canonicalize().map_err(|e| {
+            (
+                -32603,
+                format!("failed to canonicalize working directory: {e}"),
+            )
+        })?;
+        let canon_target = joined
+            .canonicalize()
+            .map_err(|e| (-32002, format!("failed to resolve '{rel}': {e}")))?;
+        if !canon_target.starts_with(&canon_cwd) {
+            return Err((
+                -32602,
+                format!("lust://file/ symlink escape rejected: '{rel}'"),
+            ));
+        }
+        return Ok(canon_target);
+    }
+    Ok(joined)
 }
 
 pub fn resources_read(params: &Value) -> Result<Value, (i64, String)> {

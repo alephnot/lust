@@ -176,30 +176,17 @@ pub(super) fn handle_range_formatting(state: &LspState, params: &Value) -> Value
 }
 
 pub(super) fn lsp_diagnostic_extras(diag: &Diagnostic, text: &str, out: &mut Value) {
-    let mut tags = Vec::new();
-    if diag.tags.contains(&DiagnosticTag::Unnecessary)
-        || diag.code == "LST3502"
-        || matches!(
-            diag.backend_code.as_deref(),
-            Some("dead_code" | "unused_variables" | "unused_mut" | "unused_imports")
-        )
-    {
-        tags.push(1);
-    }
-    if diag.tags.contains(&DiagnosticTag::Deprecated)
-        || diag.backend_code.as_deref() == Some("deprecated")
-    {
-        tags.push(2);
-    }
+    let tags: Vec<u8> = lust::diagnostic::effective_tags(diag)
+        .into_iter()
+        .map(|t| match t {
+            DiagnosticTag::Unnecessary => 1,
+            DiagnosticTag::Deprecated => 2,
+        })
+        .collect();
     if !tags.is_empty() {
         out["tags"] = json!(tags);
     }
-    if let Some(why) = diag.why.clone().or_else(|| {
-        lust::diagnostic::DIAGNOSTIC_CODES
-            .iter()
-            .any(|(c, _)| *c == diag.code)
-            .then(|| format!("lust://diagnostics/{}", diag.code))
-    }) {
+    if let Some(why) = lust::diagnostic::effective_why(diag) {
         out["codeDescription"] = json!({ "href": why });
     }
     let mut related = Vec::new();
@@ -235,21 +222,13 @@ pub(super) fn lsp_diagnostic_extras(diag: &Diagnostic, text: &str, out: &mut Val
 }
 
 pub(super) fn fix_cost_str(fix: &lust::diagnostic::Fix) -> &'static str {
-    match fix.cost {
-        Some(FixCost::Zero) => "zero",
-        Some(FixCost::Allocation) => "allocation",
-        Some(FixCost::BehaviorChange) => "behavior-change",
-        None => match fix.safety {
-            lust::diagnostic::FixSafety::Mechanical
-            | lust::diagnostic::FixSafety::BehaviorPreserving => "zero",
-            lust::diagnostic::FixSafety::ManualReview => {
-                if fix.summary.contains("clone") {
-                    "allocation"
-                } else {
-                    "behavior-change"
-                }
-            }
-        },
+    match fix
+        .cost
+        .unwrap_or_else(|| lust::diagnostic::infer_fix_cost(fix.safety, &fix.summary))
+    {
+        FixCost::Zero => "zero",
+        FixCost::Allocation => "allocation",
+        FixCost::BehaviorChange => "behavior-change",
     }
 }
 

@@ -350,8 +350,35 @@ pub fn all_schemas() -> BTreeMap<&'static str, Value> {
     map
 }
 
+struct CountingWriter(usize);
+
+impl std::io::Write for CountingWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 += buf.len();
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 fn encoded_len(value: &Value) -> usize {
-    serde_json::to_string(value).map_or(usize::MAX, |s| s.len())
+    let mut counter = CountingWriter(0);
+    if serde_json::to_writer(&mut counter, value).is_ok() {
+        counter.0
+    } else {
+        usize::MAX
+    }
+}
+
+fn map_encoded_len(map: &Map<String, Value>) -> usize {
+    let mut counter = CountingWriter(0);
+    if serde_json::to_writer(&mut counter, map).is_ok() {
+        counter.0
+    } else {
+        usize::MAX
+    }
 }
 
 fn truncate_utf8(s: &str, max_bytes: usize) -> String {
@@ -393,10 +420,9 @@ pub fn apply_max_bytes(value: &mut Value, max_bytes: usize, cursor: Option<usize
         .iter()
         .copied()
         .filter_map(|key| {
-            obj.get(key)
-                .and_then(Value::as_array)
-                .filter(|arr| !arr.is_empty() || start > 0)
-                .map(|arr| (key, encoded_len(&Value::Array(arr.clone()))))
+            let val = obj.get(key)?;
+            let arr = val.as_array()?;
+            (!arr.is_empty() || start > 0).then(|| (key, encoded_len(val)))
         })
         .collect();
     array_keys.sort_by_key(|(_, bytes)| std::cmp::Reverse(*bytes));
@@ -406,41 +432,40 @@ pub fn apply_max_bytes(value: &mut Value, max_bytes: usize, cursor: Option<usize
         let mut primary_next_cursor = Value::Null;
         for (pass_idx, (key, _)) in array_keys.iter().enumerate() {
             let full = obj
-                .get(*key)
-                .and_then(Value::as_array)
-                .cloned()
+                .remove(*key)
+                .and_then(|v| match v {
+                    Value::Array(items) => Some(items),
+                    _ => None,
+                })
                 .unwrap_or_default();
             let total = full.len();
             let offset = if pass_idx == 0 { start.min(total) } else { 0 };
             let available = &full[offset..];
-            let mut lo = 0usize;
-            let mut hi = available.len();
+
+            // Compute fixed overhead once with an empty array and worst-case metadata width.
+            let worst_omitted = total_omitted + total;
+            let worst_cursor = if pass_idx == 0 {
+                Value::from(total)
+            } else {
+                primary_next_cursor.clone()
+            };
+            obj.insert((*key).to_owned(), Value::Array(Vec::new()));
+            obj.insert("truncated".to_owned(), json!(true));
+            obj.insert("omittedCount".to_owned(), json!(worst_omitted));
+            obj.insert("nextCursor".to_owned(), worst_cursor);
+            obj.insert("maxBytes".to_owned(), json!(max_bytes));
+            let base_bytes = map_encoded_len(obj);
+
+            // Single linear scan summing element sizes (plus comma separators).
+            let mut running = base_bytes;
             let mut best = 0usize;
-            while lo <= hi {
-                let mid = lo + (hi - lo) / 2;
-                let omitted = total_omitted + offset + (available.len() - mid);
-                let next_cursor = if pass_idx == 0 {
-                    if offset + mid < total {
-                        Value::from(offset + mid)
-                    } else {
-                        Value::Null
-                    }
-                } else {
-                    primary_next_cursor.clone()
-                };
-                obj.insert((*key).to_owned(), Value::Array(available[..mid].to_vec()));
-                obj.insert("truncated".to_owned(), json!(omitted > 0));
-                obj.insert("omittedCount".to_owned(), json!(omitted));
-                obj.insert("nextCursor".to_owned(), next_cursor);
-                obj.insert("maxBytes".to_owned(), json!(max_bytes));
-                if encoded_len(&Value::Object(obj.clone())) <= max_bytes {
-                    best = mid;
-                    lo = mid + 1;
-                } else if mid == 0 {
+            for (idx, elem) in available.iter().enumerate() {
+                let extra = encoded_len(elem) + usize::from(idx > 0);
+                if running + extra > max_bytes {
                     break;
-                } else {
-                    hi = mid - 1;
                 }
+                running += extra;
+                best = idx + 1;
             }
             let this_omitted = offset + (available.len() - best);
             total_omitted += this_omitted;
@@ -456,22 +481,25 @@ pub fn apply_max_bytes(value: &mut Value, max_bytes: usize, cursor: Option<usize
             obj.insert("omittedCount".to_owned(), json!(total_omitted));
             obj.insert("nextCursor".to_owned(), primary_next_cursor.clone());
             obj.insert("maxBytes".to_owned(), json!(max_bytes));
-            if encoded_len(&Value::Object(obj.clone())) <= max_bytes {
+            if map_encoded_len(obj) <= max_bytes {
                 return;
             }
         }
         // If object maps such as `effects` still push the envelope over budget, drop entries deterministically.
         for map_key in ["effects", "calls", "members"] {
-            if encoded_len(&Value::Object(obj.clone())) <= max_bytes {
+            if map_encoded_len(obj) <= max_bytes {
                 break;
             }
-            if let Some(m) = obj.get(map_key).and_then(Value::as_object).cloned() {
+            if let Some(Value::Object(entries)) = obj.remove(map_key) {
+                obj.insert(map_key.to_owned(), Value::Object(Map::new()));
+                let mut running = map_encoded_len(obj);
                 let mut kept = Map::new();
-                for (k, v) in m {
-                    kept.insert(k.clone(), v);
-                    obj.insert(map_key.to_owned(), Value::Object(kept.clone()));
-                    if encoded_len(&Value::Object(obj.clone())) > max_bytes {
-                        kept.remove(&k);
+                for (k, v) in entries {
+                    let pair_bytes = k.len() + 3 + encoded_len(&v) + usize::from(!kept.is_empty());
+                    if running + pair_bytes <= max_bytes {
+                        running += pair_bytes;
+                        kept.insert(k, v);
+                    } else {
                         total_omitted += 1;
                     }
                 }

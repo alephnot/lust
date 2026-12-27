@@ -512,41 +512,15 @@ pub fn diagnostic_json(source: &SourceFile, diagnostic: &Diagnostic) -> Diagnost
             });
         }
     }
-    let mut tags = diagnostic.tags.clone();
-    if tags.is_empty() {
-        let is_unnecessary = diagnostic.code == "LST3502"
-            || matches!(
-                diagnostic.backend_code.as_deref(),
-                Some("dead_code" | "unused_variables" | "unused_mut" | "unused_imports")
-            );
-        if is_unnecessary {
-            tags.push(DiagnosticTag::Unnecessary);
-        } else if diagnostic.backend_code.as_deref() == Some("deprecated") {
-            tags.push(DiagnosticTag::Deprecated);
-        }
-    }
-    let why = diagnostic.why.clone().or_else(|| {
-        DIAGNOSTIC_CODES
-            .iter()
-            .any(|(c, _)| *c == diagnostic.code)
-            .then(|| format!("lust://diagnostics/{}", diagnostic.code))
-    });
+    let tags = effective_tags(diagnostic);
+    let why = effective_why(diagnostic);
     let fixes = diagnostic
         .fixes
         .iter()
         .cloned()
         .map(|mut f| {
             if f.cost.is_none() {
-                f.cost = Some(match f.safety {
-                    FixSafety::Mechanical | FixSafety::BehaviorPreserving => FixCost::Zero,
-                    FixSafety::ManualReview => {
-                        if f.summary.contains("clone") {
-                            FixCost::Allocation
-                        } else {
-                            FixCost::BehaviorChange
-                        }
-                    }
-                });
+                f.cost = Some(infer_fix_cost(f.safety, &f.summary));
             }
             f
         })
@@ -772,8 +746,8 @@ pub fn explain_code(raw: &str) -> Option<serde_json::Value> {
     }))
 }
 
-pub fn fix(id: &str, summary: &str, safety: FixSafety, edits: Vec<TextEdit>) -> Fix {
-    let cost = Some(match safety {
+pub fn infer_fix_cost(safety: FixSafety, summary: &str) -> FixCost {
+    match safety {
         FixSafety::Mechanical | FixSafety::BehaviorPreserving => FixCost::Zero,
         FixSafety::ManualReview => {
             if summary.contains("clone") {
@@ -782,12 +756,42 @@ pub fn fix(id: &str, summary: &str, safety: FixSafety, edits: Vec<TextEdit>) -> 
                 FixCost::BehaviorChange
             }
         }
-    });
+    }
+}
+
+pub fn effective_tags(diagnostic: &Diagnostic) -> Vec<DiagnosticTag> {
+    if !diagnostic.tags.is_empty() {
+        return diagnostic.tags.clone();
+    }
+    let mut tags = Vec::new();
+    let is_unnecessary = diagnostic.code == "LST3502"
+        || matches!(
+            diagnostic.backend_code.as_deref(),
+            Some("dead_code" | "unused_variables" | "unused_mut" | "unused_imports")
+        );
+    if is_unnecessary {
+        tags.push(DiagnosticTag::Unnecessary);
+    } else if diagnostic.backend_code.as_deref() == Some("deprecated") {
+        tags.push(DiagnosticTag::Deprecated);
+    }
+    tags
+}
+
+pub fn effective_why(diagnostic: &Diagnostic) -> Option<String> {
+    diagnostic.why.clone().or_else(|| {
+        DIAGNOSTIC_CODES
+            .iter()
+            .any(|(c, _)| *c == diagnostic.code)
+            .then(|| format!("lust://diagnostics/{}", diagnostic.code))
+    })
+}
+
+pub fn fix(id: &str, summary: &str, safety: FixSafety, edits: Vec<TextEdit>) -> Fix {
     Fix {
         id: id.to_owned(),
         summary: summary.to_owned(),
         safety,
-        cost,
+        cost: Some(infer_fix_cost(safety, summary)),
         edits,
     }
 }
