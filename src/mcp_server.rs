@@ -10,7 +10,7 @@
 
 use crate::cli::driver::{
     apply_library_emit, attach_backend_diagnostics_for_target, build_internal,
-    build_internal_for_target, compile_file_with_options,
+    compile_file_with_options,
 };
 use crate::cli::fix::fix_execute;
 use crate::cli::output::{command_json_value, command_json_value_in, read_source};
@@ -115,7 +115,7 @@ fn initialize_result() -> Value {
             "version": env!("CARGO_PKG_VERSION"),
         },
         "instructions": concat!(
-            "Lust compiler tools (contract v1.0.0, frozen schemaVersion=1, 23 tools). ",
+            "Lust compiler tools (contract v1.0.0, frozen schemaVersion=1, 24 tools). ",
             "Spans are UTF-8 byte offsets. Typical loop: inspect (includes persistentId, ",
             "contentHash, effects, and ownershipHints) or check a file/project, apply ",
             "mechanical/behavior-preserving repairs with fix or exact transactional edits ",
@@ -138,7 +138,8 @@ fn tool_definitions() -> Value {
                     "path": { "type": "string", "description": "path to the .lust source file, lust.toml, or project directory" },
                     "target": { "type": "string", "description": "optional Rust target triple (e.g. wasm32-unknown-unknown)" },
                     "member": { "type": "string", "description": "optional [workspace] member name or relative path" },
-                    "frontendOnly": { "type": "boolean", "description": "skip rustc validation for lower latency" }
+                    "frontendOnly": { "type": "boolean", "description": "skip rustc validation for lower latency" },
+                    "errorsOnly": { "type": "boolean", "description": "omit warnings and notes from diagnostics" }
                 },
                 "required": ["path"],
             },
@@ -205,7 +206,8 @@ fn tool_definitions() -> Value {
                     "release": { "type": "boolean", "description": "build with optimizations" },
                     "lib": { "type": "boolean", "description": "build a linkable Rust .rlib exporting pub items" },
                     "web": { "type": "boolean", "description": "build a wasm32 browser bundle (implies wasm32-unknown-unknown)" },
-                    "locked": { "type": "boolean", "description": "require lust.lock to match exactly without modifying it" }
+                    "locked": { "type": "boolean", "description": "require lust.lock to match exactly without modifying it" },
+                    "separate": { "type": "boolean", "description": "link root artifact against cached lust_prelude, lust_runtime, and sibling .rlib crates" }
                 },
                 "required": ["path"],
             },
@@ -220,7 +222,10 @@ fn tool_definitions() -> Value {
                     "path": { "type": "string", "description": "path to the .lust source file" },
                     "dryRun": { "type": "boolean", "description": "validate without writing; response includes repairedSource" },
                     "applyReviewed": { "type": "boolean", "description": "also apply manual-review suggestions such as clone insertion" },
-                    "fixId": { "type": "string", "description": "apply only the specified fix id" }
+                    "fixId": { "type": "string", "description": "apply only the specified fix id" },
+                    "hint": { "type": "string", "description": "apply one ownershipHints fixId transactionally" },
+                    "function": { "type": "string", "description": "optional owning function id to disambiguate hint" },
+                    "allHints": { "type": "boolean", "description": "apply all non-overlapping safe ownership hints transactionally" }
                 },
                 "required": ["path"],
             },
@@ -477,6 +482,18 @@ fn tool_definitions() -> Value {
                 "required": ["path"],
             },
         },
+        {
+            "name": "doc",
+            "description": "Generate deterministic Markdown API documentation from signatures, inferred effects, and doc-comments.",
+            "annotations": { "readOnlyHint": true, "destructiveHint": false },
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "path to .lust source file or package directory" }
+                },
+                "required": ["path"],
+            },
+        },
     ])
 }
 
@@ -547,6 +564,17 @@ fn call_tool(params: &Value) -> Result<Value, (i64, String)> {
             run_self_json(
                 &[
                     "audit".to_owned(),
+                    path.display().to_string(),
+                    "--json".to_owned(),
+                ],
+                None,
+            )?
+        }
+        "doc" => {
+            let path = required_path(arguments)?;
+            run_self_json(
+                &[
+                    "doc".to_owned(),
                     path.display().to_string(),
                     "--json".to_owned(),
                 ],
@@ -708,6 +736,7 @@ fn result_envelope(
 fn check_tool(arguments: &Map<String, Value>) -> ToolResult {
     let file = required_path(arguments)?;
     let frontend_only = optional_bool(arguments, "frontendOnly", "check")?;
+    let errors_only = optional_bool(arguments, "errorsOnly", "check")?;
     let member = optional_str(arguments, "member", "check")?;
     let target_str = optional_str(arguments, "target", "check")?;
     if member.is_some() || crate::cli::resolve_workspace_members(&file, None).is_some() {
@@ -722,6 +751,9 @@ fn check_tool(arguments: &Map<String, Value>) -> ToolResult {
         }
         if frontend_only {
             args.push("--frontend-only".to_owned());
+        }
+        if errors_only {
+            args.push("--errors-only".to_owned());
         }
         args.push("--json".to_owned());
         return run_self_json(&args, None);
@@ -746,6 +778,11 @@ fn check_tool(arguments: &Map<String, Value>) -> ToolResult {
     }
     if !frontend_only {
         attach_backend_diagnostics_for_target(&mut result, target.as_ref());
+    }
+    if errors_only {
+        result
+            .diagnostics
+            .retain(|d| d.severity == lust::diagnostic::Severity::Error);
     }
     Ok(result_envelope("check", &file, &result, extra))
 }
@@ -969,6 +1006,7 @@ fn build_tool(arguments: &Map<String, Value>) -> ToolResult {
     let library = optional_bool(arguments, "lib", "build")?;
     let web = optional_bool(arguments, "web", "build")?;
     let locked = optional_bool(arguments, "locked", "build")?;
+    let separate = optional_bool(arguments, "separate", "build")?;
     let target_str = optional_str(arguments, "target", "build")?;
     let member = optional_str(arguments, "member", "build")?;
     if web || member.is_some() || crate::cli::resolve_workspace_members(&file, None).is_some() {
@@ -997,18 +1035,23 @@ fn build_tool(arguments: &Map<String, Value>) -> ToolResult {
         if locked {
             args.push("--locked".to_owned());
         }
+        if separate {
+            args.push("--separate".to_owned());
+        }
         args.push("--json".to_owned());
         return run_self_json(&args, None);
     }
     let target = optional_target(arguments, "build")?;
-    let (result, binary, generated) = build_internal_for_target(
-        &file,
-        output.as_deref(),
-        release,
-        library,
-        target.as_ref(),
-        locked,
-    );
+    let (result, binary, generated, used_separate) =
+        crate::cli::driver::build_internal_for_target_separate(
+            &file,
+            output.as_deref(),
+            release,
+            library,
+            target.as_ref(),
+            locked,
+            separate,
+        );
     let mut extra = Map::new();
     extra.insert("binary".to_owned(), json!(binary.display().to_string()));
     extra.insert(
@@ -1018,6 +1061,9 @@ fn build_tool(arguments: &Map<String, Value>) -> ToolResult {
     extra.insert("release".to_owned(), json!(release));
     extra.insert("library".to_owned(), json!(library));
     extra.insert("locked".to_owned(), json!(locked));
+    if separate {
+        extra.insert("separate".to_owned(), json!(used_separate));
+    }
     Ok(result_envelope("build", &file, &result, extra))
 }
 
@@ -1026,6 +1072,27 @@ fn fix_tool(arguments: &Map<String, Value>) -> ToolResult {
     let dry_run = optional_bool(arguments, "dryRun", "fix")?;
     let apply_reviewed = optional_bool(arguments, "applyReviewed", "fix")?;
     let fix_id = optional_str(arguments, "fixId", "fix")?;
+    let hint = optional_str(arguments, "hint", "fix")?;
+    let function = optional_str(arguments, "function", "fix")?;
+    let all_hints = optional_bool(arguments, "allHints", "fix")?;
+    if all_hints || hint.is_some() {
+        let mut args = vec!["fix".to_owned(), file.display().to_string()];
+        if all_hints {
+            args.push("--all-hints".to_owned());
+        } else if let Some(h) = hint {
+            args.push("--hint".to_owned());
+            args.push(h.to_owned());
+            if let Some(f) = function {
+                args.push("--function".to_owned());
+                args.push(f.to_owned());
+            }
+        }
+        if dry_run {
+            args.push("--dry-run".to_owned());
+        }
+        args.push("--json".to_owned());
+        return run_self_json(&args, None);
+    }
     let (envelope, ok, _, _, _) = fix_execute(&file, dry_run, apply_reviewed, fix_id);
     Ok((envelope, ok))
 }

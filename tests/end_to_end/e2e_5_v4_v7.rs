@@ -2581,7 +2581,7 @@ fn v4_p2_mcp_parity_and_persistent_inspect_ids() {
             "missing {expected} in {tool_names:?}"
         );
     }
-    assert_eq!(tool_names.len(), 23, "{tool_names:?}");
+    assert_eq!(tool_names.len(), 24, "{tool_names:?}");
     assert_eq!(lines[1]["result"]["isError"], false, "{:?}", lines[1]);
     assert_eq!(lines[2]["result"]["isError"], false, "{:?}", lines[2]);
     assert_eq!(lines[3]["result"]["isError"], false, "{:?}", lines[3]);
@@ -6366,4 +6366,96 @@ fn v8_p2_fix_all_hints_and_std_modules() {
             String::from_utf8_lossy(&out.stderr)
         );
     }
+}
+
+#[test]
+fn v9_p0_separate_lib_wasm_and_mcp_parity() {
+    use std::io::Write;
+    use std::process::Stdio;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let cache = root.join("cache");
+
+    // 1. --separate --lib on a multi-file library crate.
+    let lib_proj = root.join("lib_proj");
+    fs::create_dir_all(&lib_proj).unwrap();
+    fs::write(
+        lib_proj.join("math_sub.lust"),
+        "(defn pub triple ((x i64)) (Result i64 string)\n  (Ok (* x 3)))\n",
+    )
+    .unwrap();
+    fs::write(
+        lib_proj.join("lib.lust"),
+        "(mod math_sub)\n(defn pub nine ((x i64)) (Result i64 string)\n  (let ((t i64 (try (math_sub/triple x))))\n    (math_sub/triple t)))\n",
+    )
+    .unwrap();
+    let out_lib = root.join("libnine.rlib");
+    let bl = json_stdout(
+        &Command::new(env!("CARGO_BIN_EXE_lust"))
+            .args([
+                "build",
+                lib_proj.join("lib.lust").to_str().unwrap(),
+                "--lib",
+                "--separate",
+                "-o",
+                out_lib.to_str().unwrap(),
+                "--json",
+            ])
+            .env("LUST_CACHE_DIR", &cache)
+            .current_dir(&lib_proj)
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(bl["ok"], true, "{bl}");
+    assert_eq!(bl["separate"], true, "{bl}");
+    assert!(out_lib.is_file());
+
+    // 2. MCP parity: errorsOnly on check, separate on build, allHints on fix, and new doc tool.
+    let warn_file = root.join("w.lust");
+    fs::write(
+        &warn_file,
+        "(defn dead-helper () i64 7)\n(defn main () unit\n  (println (clone 5)))\n",
+    )
+    .unwrap();
+    let reqs = [
+        json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"check","arguments":{"path":warn_file,"errorsOnly":true}}}).to_string(),
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"doc","arguments":{"path":lib_proj.join("lib.lust")}}}).to_string(),
+        json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"fix","arguments":{"path":warn_file,"allHints":true,"dryRun":true}}}).to_string(),
+        json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"build","arguments":{"path":lib_proj.join("lib.lust"),"lib":true,"separate":true,"output":root.join("libmcp.rlib")}}}).to_string(),
+    ]
+    .join("\n")
+        + "\n";
+    let mut child = Command::new(env!("CARGO_BIN_EXE_lust"))
+        .arg("mcp")
+        .env("LUST_CACHE_DIR", &cache)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(reqs.as_bytes())
+        .unwrap();
+    drop(child.stdin.take());
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success());
+    let lines: Vec<Value> = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(|l| serde_json::from_str(l).expect("json line"))
+        .collect();
+    assert_eq!(lines.len(), 4, "{lines:?}");
+    let sc0 = &lines[0]["result"]["structuredContent"];
+    assert_eq!(sc0["ok"], true, "{sc0}");
+    assert!(sc0["diagnostics"].as_array().unwrap().is_empty(), "{sc0}");
+    let sc1 = &lines[1]["result"]["structuredContent"];
+    assert_eq!(sc1["ok"], true, "{sc1}");
+    assert_eq!(sc1["command"], "doc", "{sc1}");
+    let sc2 = &lines[2]["result"]["structuredContent"];
+    assert_eq!(sc2["ok"], true, "{sc2}");
+    assert!(sc2["appliedHints"].as_u64().unwrap_or(0) >= 1, "{sc2}");
+    let sc3 = &lines[3]["result"]["structuredContent"];
+    assert_eq!(sc3["ok"], true, "{sc3}");
+    assert_eq!(sc3["separate"], true, "{sc3}");
 }

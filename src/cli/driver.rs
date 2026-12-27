@@ -157,12 +157,14 @@ fn rewrite_module_for_rlib(
     // cross-module references identically.
     let source = if allow_self_only_as_root {
         out
-    } else if let Some(tail) = out.strip_prefix("pub(crate) ") {
-        format!("pub {tail}")
     } else {
-        out
-    }
-    .replace("\npub(crate) ", "\npub ");
+        let promoted = if let Some(tail) = out.strip_prefix("pub(crate) ") {
+            format!("pub {tail}")
+        } else {
+            out
+        };
+        promoted.replace("\npub(crate) ", "\npub ")
+    };
     Some(RewrittenModule {
         source,
         needs_prelude,
@@ -389,11 +391,127 @@ fn update_incremental_db(result: &CompileResult, target: Option<&TargetSpec>, al
     }
 }
 
-fn try_build_separate_binary(
+fn strip_top_level_def_blocks(src: &str, strip_prelude: bool, strip_runtime: bool) -> String {
+    const PRELUDE_TYPE_HEADERS: &[&str] = &[
+        "pub(crate) struct ProcessOutput",
+        "pub(crate) struct Pair<",
+        "pub(crate) struct Condition",
+        "pub(crate) enum Result<",
+        "pub(crate) enum Maybe<",
+        "pub(crate) enum Ordering",
+        "pub(crate) enum Restart<",
+        "pub struct ProcessOutput",
+        "pub struct Pair<",
+        "pub struct Condition",
+        "pub enum Result<",
+        "pub enum Maybe<",
+        "pub enum Ordering",
+        "pub enum Restart<",
+    ];
+    const PRELUDE_FN_HEADERS: &[&str] = &[
+        "fn __lust_slice(",
+        "fn __lust_index_of(",
+        "fn __lust_read_line(",
+        "fn __lust_read_rest(",
+        "fn __lust_write_string(",
+        "fn __lust_write_line(",
+        "fn __lust_flush(",
+    ];
+    const RUNTIME_HEADERS: &[&str] = &[
+        "pub(crate) struct LustBigInt",
+        "impl LustBigInt",
+        "impl std::cmp::Ord for LustBigInt",
+        "impl std::cmp::PartialOrd for LustBigInt",
+        "impl std::fmt::Display for LustBigInt",
+        "impl std::fmt::Debug for LustBigInt",
+        "pub(crate) struct LustRational",
+        "impl LustRational",
+        "impl std::cmp::Ord for LustRational",
+        "impl std::cmp::PartialOrd for LustRational",
+        "impl std::fmt::Display for LustRational",
+        "impl std::fmt::Debug for LustRational",
+        "pub(crate) struct LustComplex",
+        "impl LustComplex",
+        "impl std::fmt::Display for LustComplex",
+        "pub(crate) enum LustSExpr",
+        "impl LustSExpr",
+        "impl std::fmt::Display for LustSExpr",
+        "pub(crate) struct LustPList<",
+        "struct LustPListNode<",
+        "impl<T> LustPList<",
+        "impl<T: PartialEq> PartialEq for LustPList<",
+        "impl<T: Eq> Eq for LustPList<",
+        "impl<T: std::hash::Hash> std::hash::Hash for LustPList<",
+        "pub(crate) struct LustPVec<",
+        "enum LustPVecNode<",
+        "impl<T> LustPVec<",
+        "impl<T: PartialEq + Clone> PartialEq for LustPVec<",
+        "impl<T: Eq + Clone> Eq for LustPVec<",
+        "impl<T: std::hash::Hash + Clone> std::hash::Hash for LustPVec<",
+        "pub(crate) struct LustPMap<",
+        "enum LustPMapNode<",
+        "impl<K: Eq + std::hash::Hash + Clone, V: Clone> LustPMap<",
+        "impl<K: Eq + std::hash::Hash + Clone, V: PartialEq + Clone> PartialEq for LustPMap<",
+        "impl<K: Eq + std::hash::Hash + Clone, V: Eq + Clone> Eq for LustPMap<",
+        "pub(crate) struct LustPSet<",
+        "impl<T: Eq + std::hash::Hash + Clone> LustPSet<",
+        "impl<T: Eq + std::hash::Hash + Clone> PartialEq for LustPSet<",
+        "impl<T: Eq + std::hash::Hash + Clone> Eq for LustPSet<",
+    ];
+    let lines: Vec<&str> = src.lines().collect();
+    let mut out = Vec::with_capacity(lines.len());
+    let mut pending_attrs: Vec<&str> = Vec::new();
+    let mut i = 0usize;
+    while i < lines.len() {
+        let line = lines[i];
+        let trimmed = line.trim();
+        if trimmed.starts_with("#[") && !trimmed.starts_with("#![") {
+            pending_attrs.push(line);
+            i += 1;
+            continue;
+        }
+        let is_prelude = strip_prelude
+            && (PRELUDE_TYPE_HEADERS.iter().any(|h| line.starts_with(h))
+                || PRELUDE_FN_HEADERS.iter().any(|h| line.starts_with(h)));
+        let is_runtime = strip_runtime && RUNTIME_HEADERS.iter().any(|h| line.starts_with(h));
+        if is_prelude || is_runtime {
+            pending_attrs.clear();
+            let mut depth = 0i32;
+            let mut saw_brace = false;
+            loop {
+                for b in lines[i].bytes() {
+                    if b == b'{' {
+                        depth += 1;
+                        saw_brace = true;
+                    } else if b == b'}' {
+                        depth -= 1;
+                    }
+                }
+                let done =
+                    (saw_brace && depth <= 0) || (!saw_brace && lines[i].trim_end().ends_with(';'));
+                i += 1;
+                if done || i >= lines.len() {
+                    break;
+                }
+            }
+            continue;
+        }
+        out.append(&mut pending_attrs);
+        out.push(line);
+        i += 1;
+    }
+    out.append(&mut pending_attrs);
+    out.join("\n")
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_build_separate_artifact(
     result: &CompileResult,
+    stem: &str,
     binary: &Path,
     build_dir: &Path,
     release: bool,
+    library: bool,
     target: Option<&TargetSpec>,
 ) -> bool {
     let (Some(checked), Some(rust)) = (&result.checked, &result.rust) else {
@@ -439,16 +557,21 @@ fn try_build_separate_binary(
         }
     }
     let stripped = stripped_lines.join("\n");
-    let Some(rw_root) = rewrite_module_for_rlib(&stripped, "", &known_siblings, true) else {
+    let Some(mut rw_root) = rewrite_module_for_rlib(&stripped, "", &known_siblings, true) else {
         return false;
     };
     let target_triple = target.and_then(|spec| spec.triple.as_deref());
     let mut cmd = std::process::Command::new("rustc");
-    cmd.arg("--edition")
-        .arg("2024")
-        .arg("--crate-name")
-        .arg("lust_separate_root")
-        .arg("-L")
+    cmd.arg("--edition").arg("2024");
+    if library {
+        cmd.arg("--crate-type")
+            .arg("lib")
+            .arg("--crate-name")
+            .arg(lust::ident::rust_value_ident(stem));
+    } else {
+        cmd.arg("--crate-name").arg("lust_separate_root");
+    }
+    cmd.arg("-L")
         .arg(format!("dependency={}", cache_dir.join("rlibs").display()));
     if release {
         cmd.arg("-C").arg("opt-level=3");
@@ -463,10 +586,6 @@ fn try_build_separate_binary(
         } else {
             return false;
         }
-    }
-    if let Some(p) = &prelude_path {
-        cmd.arg("--extern")
-            .arg(format!("lust_prelude={}", p.display()));
     }
     let mut runtime_path = built.runtime_rlib.clone();
     if !rw_root.runtime_features.is_empty() && runtime_path.is_none() {
@@ -483,6 +602,19 @@ fn try_build_separate_binary(
         } else {
             return false;
         }
+    }
+    // Keep separate_root.rs lean by stripping inline prelude/runtime bodies
+    // when those crates are already linked via --extern.
+    if prelude_path.is_some() || runtime_path.is_some() {
+        rw_root.source = strip_top_level_def_blocks(
+            &rw_root.source,
+            prelude_path.is_some(),
+            runtime_path.is_some(),
+        );
+    }
+    if let Some(p) = &prelude_path {
+        cmd.arg("--extern")
+            .arg(format!("lust_prelude={}", p.display()));
     }
     if let Some(rt) = &runtime_path {
         cmd.arg("--extern")
@@ -844,14 +976,15 @@ pub fn build_internal_for_target_separate(
         return (result, binary, generated, false);
     }
     let used_separate = separate
-        && !library
         && externs.is_empty()
         && !rust.modules.is_empty()
-        && try_build_separate_binary(
+        && try_build_separate_artifact(
             &result,
+            &stem,
             &binary,
             &build_dir,
             effective_release,
+            library,
             effective_target.as_ref(),
         );
     if !used_separate {

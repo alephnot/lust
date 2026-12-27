@@ -46,7 +46,7 @@ pub fn guide_json() -> Value {
                 "explain": "explain registered LSTxxxx diagnostics and common remapped rustc ownership/trait codes with Lust-vocabulary causes, advice, and examples",
                 "doc": "generate deterministic Markdown API documentation from signatures, inferred effects, and doc-comments",
                 "watch": "poll .lust/.wgsl/lust.toml changes and re-run check or test (--once for CI-style single passes)",
-                "mcp": "run the 23-tool stdio Model Context Protocol server",
+                "mcp": "run the 24-tool stdio Model Context Protocol server",
                 "completions": "emit zero-dependency bash, zsh, or fish shell completion scripts",
                 "guide": "emit this versioned machine-readable language guide, optionally filtered with --section or --lookup"
             },
@@ -295,7 +295,7 @@ pub fn guide_json() -> Value {
             "transport": "newline-delimited JSON-RPC 2.0 over stdio (MCP stdio binding); one message per line, no embedded newlines",
             "protocolVersion": crate::diagnostic::MCP_PROTOCOL_VERSION,
             "frozen": true,
-            "tools": ["check", "inspect", "expand", "emit", "build", "fix", "run", "patch", "fmt", "test", "new", "cache", "registry", "map-trace", "guide", "symbol", "references", "callers", "callees", "explain", "tree", "outdated", "audit"],
+            "tools": ["check", "inspect", "expand", "emit", "build", "fix", "run", "patch", "fmt", "test", "new", "cache", "registry", "map-trace", "guide", "symbol", "references", "callers", "callees", "explain", "tree", "outdated", "audit", "doc"],
             "notes": [
                 "every tool returns the frozen schemaVersion=1 envelope in both text content and structuredContent (guide returns {ok, guide})",
                 "tool failures (compile errors, missing files, invalid patches) arrive as isError results with diagnostics so agents can self-correct; malformed requests use JSON-RPC codes -32700/-32601/-32602/-32603",

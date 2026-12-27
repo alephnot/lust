@@ -351,9 +351,9 @@ Grounded in the post-`v8.0` live measurements (banner stays `v8.0` until the fir
 
 ### P0 — Lean Separate Compilation & MCP Parity
 
-- [ ] Strip duplicated inline prelude/runtime/helper definitions from `separate_root.rs` when linking via `--separate`, keeping generated root crates minimal and faster to compile. *Done when*: `separate_root.rs` references `lust_prelude`/`lust_runtime` exclusively with zero duplicate type/helper bodies and passes `examples/logtool` + `bigint`/`pmap` builds identically.
-- [ ] Extend `lust build --separate` to `--lib` and `--target wasm32-unknown-unknown` (for pure-Lust module graphs without `[crates]` or `[extern]`). *Done when*: E2E tests verify `--separate --lib` and native/wasm32 parity with clean single-crate fallback.
-- [ ] Bring `lust mcp` to full `v8` CLI parity: add `errorsOnly` on `check`, `separate` on `build`, `hint`/`function`/`allHints` on `fix`, and add the `doc` tool (`24` MCP tools total, lockstep-synced with `lust guide --section mcp`). *Done when*: MCP parity tests verify every new parameter/tool over stdio JSON-RPC.
+- [x] Strip duplicated inline prelude/runtime/helper bodies from `separate_root.rs` (`src/cli/driver.rs::strip_top_level_def_blocks`) when linking against `--extern lust_prelude` / `lust_runtime`, verified against `examples/logtool` and `bigint`/`pmap` builds identically.
+- [x] Extend `lust build --separate` to `--lib` and `--target wasm32-unknown-unknown` (for pure-Lust module graphs without `[crates]` or `[extern]`) via `try_build_separate_artifact` (verified in `v9_p0_separate_lib_wasm_and_mcp_parity`).
+- [x] Bring `lust mcp` to full `v8` CLI parity: added `errorsOnly` on `check`, `separate` on `build`, `hint`/`function`/`allHints` on `fix`, and the `doc` tool (`24` MCP tools total, lockstep-synced with `src/guide.rs`).
 
 ### P1 — LSP Range/Link/Command Polish & Generic `inline-function`
 
