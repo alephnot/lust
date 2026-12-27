@@ -402,3 +402,39 @@ Every item shipped, verified locally (`./verify`), and proven green across all 5
 - [x] Added `std/io.lust` (incl. typed `IoError`, `read-file-typed`, `read-lines-typed`), `std/time.lust`, and `std/collections.lust` (incl. `filter-i64`/`map-i64`/`fold-i64`/`partition-i64`/`unique-i64`), expanded `deftest` suites across `args`/`concurrency`/`ecs`/`math`/`path` (`12` modules, `21` inline `deftest`s across all `10` pure-Lust modules tested in `./verify`).
 - [x] Added zero-dependency VS Code extension (`editors/vscode/` with TextMate grammar, `.vscodeignore`, and stdio LSP client covering hover/definition/typeDefinition/implementation/references/rename/documentSymbol/documentHighlight/foldingRange/codeLens/codeAction/completion/formatting/hint commands), Neovim config (`editors/neovim/lust.lua`), Windows `x86_64-pc-windows-msvc` target in `.github/workflows/release.yml`, and `scripts/install.sh`.
 - [x] Regenerated `assets/banner.svg` to `v10.0`, synced `README.md`/`SPEC.md`/`CHANGELOG.md`/`src/guide.rs`/`docs/getting-started.md`, and passed 5/5 hosted CI jobs.
+
+## `v11.0` — Generic Stdlib, Deep AST Refactors, Interactive 3D Showcase & Ecosystem Distribution
+
+Grounded in live post-`v10.0` measurements (`assets/banner.svg` remains `v10.0` until the first `v11.0` item lands):
+
+- **Codebase baseline**: `97,532` LOC across `src/`/`host/`/`tests/` (`4,857` LOC across `std/`/`scripts/`/`editors/`); `src/check_analysis.rs` (`2,806` LOC) is the largest file (the only `.rs` file above `2,800` LOC).
+- **Stdlib baseline**: `12` `std/*.lust` modules (`2,904` LOC) with `21` inline `deftest`s across the `10` pure-Lust modules (`std/game.lust` `445` LOC and `std/wgpu.lust` `751` LOC have `0` inline `deftest`s; `std/collections.lust` specializes helpers to `i64`/`f64`/`string` instead of generic functions).
+- **Refactoring baseline**: `inline-function` supports unbounded single-/multi-type-parameter generics and `change-signature` handles zero-parameter generics in `appendParams`, while bounded generics, lifetimes, default/rest parameters, and multi-arity `defn`s still guard with `LST8007`.
+- **Showcase & distribution baseline**: `examples/webgpu_3d/src/main.lust` (`158` LOC) renders one indexed cube with `orbit-camera-view` math and `ResizeObserver` cleanup, without interactive drag/key orbit, instancing, audio trigger, or clipboard export. `editors/vscode/` is ready for packaging but not attached to releases; `scripts/install.sh` covers Linux/macOS (`x86_64-unknown-linux-gnu`, `aarch64-apple-darwin`) without a Windows PowerShell installer.
+- **Release telemetry (`./bench/run --ide`)**: `guide --json` (`60,634 B / 3 ms`), `inspect webgpu_game --summary` (`116,625 B / 45 ms`), `--hints-only` (`1,586 B / 40 ms`), warm LSP `sym+lens+fold` (`2.3 ms`).
+
+### P0 — Generic Stdlib & Pure-Logic Coverage
+
+- [ ] Add generic `(T ...)` helpers alongside existing typed wrappers in `std/collections.lust` (`filter`, `map`, `fold`, `partition`, `dedup`, `unique`, `reverse`, `take`, `drop`) with `deftest` + `prop-check` suites.
+- [ ] Add `std/csv.lust` (RFC-4180 parser/serializer with typed `CsvError`) and `std/fs.lust` (walk/glob/extension filtering) backed by inline `deftest`s and wired into `./verify`.
+- [ ] Add pure-logic inline `deftest`s to `std/game.lust` (`fixed-alpha`, `InputRecorder`) and `std/wgpu.lust` (vertex layout encoding, handle/spec helpers) without requiring a GPU device.
+
+### P1 — Deep AST-Driven Refactors & Ergonomics
+
+- [ ] Extend `inline-function` (`src/patch_refactors.rs`) to bounded generics and explicit-lifetime functions using checked-AST substitution, keeping explicit `LST8007` guards only for genuinely un-inlineable shapes (recursion, `main`, non-call refs).
+- [ ] Extend `change-signature` to AST-driven `appendParams`/`removeParams`/`reorderParams` on functions with lifetimes, optional/default params, and rest params (plus multi-arity diagnostics).
+- [ ] Add generic type-directed numeric literals for `bigint`/`rational`/`complex` bindings where expected type context already pins the target type (preserving zero implicit promotion between *variables*).
+- [ ] Split `src/check_analysis.rs` (`2,806` LOC) below `2,500` LOC via pure `#[path]` submodules (zero `include!`).
+
+### P2 — Interactive 3D Showcase & Real-World Dogfood App
+
+- [ ] Upgrade `examples/webgpu_3d/` into an interactive multi-cube showcase: mouse drag + keyboard orbit camera, GPU instancing (`draw-indexed` instance count > 1), Web Audio panning trigger on key press, and camera-state JSON export via `Clipboard` + `std/json.lust`.
+- [ ] Ship one substantial continuously exercised pure-Lust CLI tool (e.g. a real `lust-doc`/markdown-link-checker or `logtool` v2 with `std/io`, `std/json`, `std/args`, and `std/time`) wired into `./verify`.
+- [ ] Add headless-deterministic `lust test --bench` regression checks and optional `cargo fuzz` / expanded differential `for`/`Iterable`/`EmitOptions` fuzzing in `tests/fuzz_and_mutation.rs`.
+
+### P3 — Distribution, Editor Packaging & CI Resilience
+
+- [ ] Package `editors/vscode/` as a `.vsix` artifact in `.github/workflows/release.yml` (attached to tagged releases alongside Linux/macOS/Windows binaries) and document local/Marketplace install in `docs/getting-started.md`.
+- [ ] Add `scripts/install.ps1` for Windows `.zip` releases (with SHA-256 verification matching `lust-v*-x86_64-pc-windows-msvc.zip.sha256`) and add `aarch64-unknown-linux-gnu` / `x86_64-apple-darwin` release targets.
+- [ ] Add benchmark delta comparison against `bench/results.json` on pull requests and add resilient retry/timeout guidance for `macos-latest` arm64 runner queuing in `.github/workflows/ci.yml`.
+- [ ] Regenerate `assets/banner.svg` to `v11.0`, sync `README.md`/`SPEC.md`/`CHANGELOG.md`/`src/guide.rs`/`docs/`, and pass full `./verify` + 5/5 hosted CI.
