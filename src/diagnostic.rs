@@ -593,6 +593,36 @@ pub fn explain_code(raw: &str) -> Option<serde_json::Value> {
             "Bind the expression producing the temporary to a `let` local before taking `(ref ...)` or `(mutref ...)` of it.",
             "(let ((tmp string (fmt \"{}\" x))) (use-str (ref tmp)))",
         ),
+        "E0596" => (
+            "cannot borrow value as mutable",
+            "Declare the binding with `(mut name Type ...)` or accept `(mutref T)` in the function signature before mutating or passing `(mutref name)`.",
+            "(let ((mut xs (vec i64) (vector i64 1))) (push! xs 2))",
+        ),
+        "E0503" => (
+            "cannot use value because it was mutably borrowed",
+            "Finish mutating through `(mutref ...)` before reading the owner again, or copy a `Copy` value before starting the mutable borrow.",
+            "(let ((a (mutref i64) (mutref x))) (set! (deref a) 2)) (println x)",
+        ),
+        "E0384" => (
+            "cannot assign twice to immutable variable",
+            "Mark the binding mutable with `(mut name Type init)` (or pass `(mutref T)` for parameter mutation).",
+            "(let ((mut count i64 0)) (set! count (+ count 1)))",
+        ),
+        "E0515" => (
+            "cannot return value referencing local variable",
+            "Return an owned value (`string`, `(vec T)`, struct) or `(clone ...)` instead of returning `(ref local)` or a slice borrowed from a local.",
+            "(defn make-msg () string (string \"hello\"))",
+        ),
+        "E0521" => (
+            "borrowed data escapes outside of function",
+            "Return an owned value, tie input/output lifetimes with `('a)`, or move owned data into escaping closures with `(fn move ...)`.",
+            "(defn keep ('a) ((s (str 'a))) (str 'a) s)",
+        ),
+        "E0621" => (
+            "explicit lifetime required in the type of parameter",
+            "Add a shared lifetime parameter `('a)` on `defn`/`defstruct`/`defenum` linking the borrowed input and output types.",
+            "(defn pick ('a) ((flag bool) (a (str 'a)) (b (str 'a))) (str 'a) (if flag a b))",
+        ),
         "E0277" => (
             "trait bound not satisfied (Copy, Clone, Send, Pod, Zeroable, Display, Hash, or user trait)",
             "Add the missing bound on the generic function parameter (e.g. `((T Clone))`), add `(derive Copy Pod Zeroable)` for GPU structs, or avoid capturing `rc`/`rc-mut` in `thread-spawn`/`thread-scope`.",

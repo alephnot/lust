@@ -13,7 +13,7 @@
   <img alt="Roadmap" src="https://img.shields.io/badge/v7.0-shipped-38bdf8?style=flat-square">
   <img alt="Backend" src="https://img.shields.io/badge/backend-rustc%20%2B%20wasm32-1e293b?style=flat-square">
   <img alt="Protocol" src="https://img.shields.io/badge/protocol-JSON%20%C2%B7%20MCP%20%C2%B7%20LSP-a855f7?style=flat-square">
-  <img alt="Tests" src="https://img.shields.io/badge/tests-136%20unit%20%C2%B7%20303%20integration%20%C2%B7%204%20wgpu-22c55e?style=flat-square">
+  <img alt="Tests" src="https://img.shields.io/badge/tests-136%20unit%20%C2%B7%20304%20integration%20%C2%B7%204%20wgpu-22c55e?style=flat-square">
 </p>
 
 ---
@@ -123,12 +123,12 @@ Compile latency overhead vs bare `rustc --emit=metadata` on synthetic programs m
 
 ## Design trade-offs
 
-- Inherits `rustc` toolchain requirements and cold compile times; `lust check` appends Lust-syntax help on common ownership/trait errors (`E0382`/`E0499`/`E0502`/`E0505`/`E0506`/`E0507`/`E0597`/`E0373`/`E0716`/`E0277`), though errors crossing macro boundaries can still be subtle.
+- Inherits `rustc` toolchain requirements and cold compile times; `lust check` appends Lust-syntax help on 16 common ownership/borrow/lifetime/trait errors (`E0382`/`E0384`/`E0499`/`E0502`/`E0503`/`E0505`/`E0506`/`E0507`/`E0515`/`E0521`/`E0596`/`E0597`/`E0373`/`E0621`/`E0716`/`E0277`) and automatically notes macro-crossing backend errors with `lust expand` guidance.
 - Built-in with zero flags or imports (demand-emitted, so unused types add zero generated Rust): numeric tower (`bigint`, `rational`, `complex` with explicit constructors and ops), persistent collections (`plist`/`pvec`/`pmap`/`pset`), `sexpr`, `defsyntax`, `defproc`, `defgen`, `dynamic-wind`/`unwind-protect`, and automatic self/mutual TCO on eligible functions (extern, async, and foreign-ABI export functions are excluded).
 - Intentionally omitted: `call/cc` (Rust lacks first-class continuations) and implicit numeric promotion across `i64`/`bigint`/`rational`/`f64`/`complex` (use explicit `(bigint n)`, `(rational a b)`, `(complex re im)`, `big-add`/`rat-add`/`cx-add`, and `(as x T)`).
 - Explicit annotations, explicit `as` casts, and explicit `clone` trade brevity for cost visibility; generic inference is 2-pass local bidirectional (no whole-program Hindley-Milner).
 - `defproc` is intentionally sandboxed and step-capped (`10,000` steps, no compile-time I/O).
-- Leaf modules cache isolated `.rlib` artifacts and `src/backend.rs` provides a content-addressed shared `lust_prelude` `.rlib` (`compile_cached_prelude_rlib` / `compile_cached_rlib_with_externs`) for non-leaf modules, while root binary linking still emits a single crate; hosted central registry servers remain out-of-repo infrastructure.
+- Leaf modules **and** prelude-using non-leaf modules (`Result`, `Maybe`, `Ordering`, `Pair`, `ProcessOutput`, `Condition`, `Restart`) compile and cache into isolated `.rlib` artifacts in `update_incremental_db` against the shared content-addressed `lust_prelude` `.rlib`; root binary linking still emits a single crate, and hosted central registry servers remain out-of-repo infrastructure.
 - Reading via `at` requires `Copy` elements; non-`Copy` elements use `at-ref` (plus explicit `clone`) or `at-mut`.
 
 ## Repository layout
@@ -137,7 +137,7 @@ Compile latency overhead vs bare `rustc --emit=metadata` on synthetic programs m
 - `std/` — `math.lust`, `ecs.lust`, `wgsl.lust`, `wgpu.lust`, `game.lust`, `concurrency.lust`, `json.lust`
 - `host/` — `lust-wgpu` (headless, browser, and `init_surface` desktop support) and `lust-game`
 - `examples/` — 21 standalone `.lust` programs + `logtool/`, `webgpu_game/`, `webgpu_compute/`, `webgpu_3d/`, `desktop_game/`
-- `tests/` — `end_to_end.rs` + `end_to_end/` (`299` tests) and `fuzz_and_mutation.rs` (`4` tests including a `500`-seed grammar fuzzer, Unicode `line_col` fuzzing, mutation tests, and patch/effect invariants)
+- `tests/` — `end_to_end.rs` + `end_to_end/` (`300` tests) and `fuzz_and_mutation.rs` (`4` tests including a `500`-seed grammar fuzzer, Unicode `line_col` fuzzing, mutation tests, and patch/effect invariants)
 - `scripts/` — pure-Lust `json.lust`, `verify_json.lust`, `generate_banner.lust`, `bench.lust`, `smoke_oracle.lust`, plus `browser_smoke.mjs` / `browser_smoke_test.sh` (zero Python dependency)
 - `docs/`, `CHANGELOG.md`, `ROADMAP.md`, `SPEC.md`, `verify`, `bench/`
 
@@ -154,7 +154,7 @@ cargo clippy --all-targets -- -D warnings
 ./bench/run --check
 ```
 
-Full `./verify` runs banner validation (`scripts/generate_banner.lust --check`), license-copy sync, `cargo fmt --check`, native + `wasm32-unknown-unknown` clippy for main and both host crates, all tests (`131` lib + `5` bin + `299` e2e + `4` fuzz), live browser smoke including `examples/webgpu_3d/` and compositor oracle (when `node`, Chromium/Chrome, and `wasm32-unknown-unknown` are installed), and check + `lust fmt --check` across all examples, `std/*.lust`, `scripts/*.lust`, `bench/kernels/*.lust`, and all 5 multi-file packages.
+Full `./verify` runs banner validation (`scripts/generate_banner.lust --check`), license-copy sync, `cargo fmt --check`, native + `wasm32-unknown-unknown` clippy for main and both host crates, all tests (`131` lib + `5` bin + `300` e2e + `4` fuzz), live browser smoke including `examples/webgpu_3d/` and compositor oracle (when `node`, Chromium/Chrome, and `wasm32-unknown-unknown` are installed), and check + `lust fmt --check` across all examples, `std/*.lust`, `scripts/*.lust`, `bench/kernels/*.lust`, and all 5 multi-file packages.
 
 ## Versioning & license
 

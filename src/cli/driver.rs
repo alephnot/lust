@@ -41,6 +41,43 @@ pub fn attach_backend_diagnostics(result: &mut CompileResult) {
     attach_backend_diagnostics_for_target(result, None);
 }
 
+fn rewrite_prelude_only_refs(code: &str) -> Option<String> {
+    if code.contains("super::") {
+        return None;
+    }
+    const PRELUDE_TYPES: &[&str] = &[
+        "Result",
+        "Maybe",
+        "Ordering",
+        "Pair",
+        "ProcessOutput",
+        "Condition",
+        "Restart",
+    ];
+    let mut out = String::with_capacity(code.len() + 32);
+    let mut rest = code;
+    let mut saw_prelude = false;
+    while let Some(pos) = rest.find("crate::") {
+        out.push_str(&rest[..pos]);
+        let after = &rest[pos + "crate::".len()..];
+        let matched = PRELUDE_TYPES.iter().find(|name| {
+            after.strip_prefix(**name).is_some_and(|tail| {
+                !tail
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
+            })
+        });
+        let name = matched?;
+        out.push_str("lust_prelude::");
+        out.push_str(name);
+        rest = &after[name.len()..];
+        saw_prelude = true;
+    }
+    out.push_str(rest);
+    saw_prelude.then_some(out)
+}
+
 fn update_incremental_db(result: &CompileResult, target: Option<&TargetSpec>, allow_rlibs: bool) {
     let Some(checked) = &result.checked else {
         return;
@@ -66,13 +103,18 @@ fn update_incremental_db(result: &CompileResult, target: Option<&TargetSpec>, al
 
     if allow_rlibs && let Some(rust) = &result.rust {
         let target_triple = target.and_then(|spec| spec.triple.as_deref());
+        let mut prelude_rlib: Option<PathBuf> = None;
+        let mut prelude_attempted = false;
         for gm in &rust.modules {
-            // Only standalone leaf modules (no crate:: or super:: references)
-            // can compile into isolated cached .rlib artifacts without a shared
-            // prelude crate.
-            if gm.code.contains("crate::") || gm.code.contains("super::") {
-                continue;
-            }
+            let (source_for_rlib, uses_prelude) =
+                if gm.code.contains("crate::") || gm.code.contains("super::") {
+                    match rewrite_prelude_only_refs(&gm.code) {
+                        Some(rewritten) => (std::borrow::Cow::Owned(rewritten), true),
+                        None => continue,
+                    }
+                } else {
+                    (std::borrow::Cow::Borrowed(gm.code.as_str()), false)
+                };
             let Some(rec) = next_db.modules.get_mut(&gm.name) else {
                 continue;
             };
@@ -86,9 +128,39 @@ fn update_incremental_db(result: &CompileResult, target: Option<&TargetSpec>, al
                 continue;
             }
             let crate_name = lust::ident::rust_value_ident(&gm.name);
-            if let Ok((artifact, hit)) =
-                lust::backend::compile_cached_rlib(&crate_name, &gm.code, target_triple, &cache_dir)
-            {
+            let compiled = if uses_prelude {
+                if !prelude_attempted {
+                    prelude_attempted = true;
+                    if let Ok((artifact, hit)) =
+                        lust::backend::compile_cached_prelude_rlib(target_triple, &cache_dir)
+                    {
+                        if hit {
+                            next_db.rlib_hits += 1;
+                        } else {
+                            next_db.rlib_misses += 1;
+                        }
+                        prelude_rlib = Some(artifact);
+                    }
+                }
+                let Some(prelude_path) = prelude_rlib.as_deref() else {
+                    continue;
+                };
+                lust::backend::compile_cached_rlib_with_externs(
+                    &crate_name,
+                    &source_for_rlib,
+                    &[("lust_prelude", prelude_path)],
+                    target_triple,
+                    &cache_dir,
+                )
+            } else {
+                lust::backend::compile_cached_rlib(
+                    &crate_name,
+                    &source_for_rlib,
+                    target_triple,
+                    &cache_dir,
+                )
+            };
+            if let Ok((artifact, hit)) = compiled {
                 rec.rlib_path = Some(artifact.display().to_string());
                 if hit {
                     next_db.rlib_hits += 1;

@@ -385,6 +385,21 @@ pub fn apply_expansion_context(
         {
             diagnostic.expansion = Some(innermost.clone());
             diagnostic.expansion_stack = stack.clone();
+            if diagnostic.backend_code.is_some()
+                && diagnostic
+                    .help
+                    .as_deref()
+                    .is_none_or(|h| !h.contains("lust expand"))
+            {
+                let note = format!(
+                    "error crossed macro '{}' — run `lust expand` to inspect expanded bindings",
+                    innermost.macro_name
+                );
+                diagnostic.help = Some(match diagnostic.help.take() {
+                    Some(existing) => format!("{existing}; {note}"),
+                    None => note,
+                });
+            }
         }
     }
 }

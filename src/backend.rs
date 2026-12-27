@@ -973,6 +973,19 @@ pub struct ProcessOutput {
     pub stdout: String,
     pub stderr: String,
 }
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Condition {
+    pub kind: String,
+    pub message: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Restart<T, E> {
+    Retry,
+    UseValue(T),
+    Propagate(E),
+}
 "#;
 
 /// Compile and cache the shared `lust_prelude` `.rlib` artifact under

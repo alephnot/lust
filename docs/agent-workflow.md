@@ -39,8 +39,10 @@ supporting incremental ranged `didChange` (`textDocumentSync: 2`), `hover`,
    `--callers`, `--callees`, `--effects-only`, `--hints-only`, `--max-items N`.
 3. **Explain failures**: run `lust explain LSTxxxx` or `lust explain E0382` for
    Lust-vocabulary repair examples; `lust check [--errors-only]` also appends
-   Lust syntax help directly on `E0382`/`E0499`/`E0502`/`E0505`/`E0506`/`E0507`/
-   `E0597`/`E0373`/`E0716`/`E0277` (`--errors-only` omits warnings/notes).
+   Lust syntax help directly on 16 common `rustc` errors (`E0382`/`E0384`/
+   `E0499`/`E0502`/`E0503`/`E0505`/`E0506`/`E0507`/`E0515`/`E0521`/`E0596`/
+   `E0597`/`E0373`/`E0621`/`E0716`/`E0277`) plus `lust expand` guidance when
+   backend errors cross macro boundaries (`--errors-only` omits warnings/notes).
 4. **Patch atomically**: apply `replace`/`insert`/`delete`/`*-definition`,
    `rename` (by `id` or `persistentId`, incl. macros, `deftype`, `const`,
    `trait`, `impl-method`, and shorthand pattern expansion), `convert-to-ref`,

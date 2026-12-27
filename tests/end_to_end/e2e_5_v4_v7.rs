@@ -5790,3 +5790,105 @@ fn v7_p3_lsp_navigation_and_call_hierarchy() {
     );
     assert!(child.wait().unwrap().success());
 }
+
+#[test]
+fn v7_tradeoff_macro_help_and_non_leaf_prelude_rlib_cache() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+
+    // 1. All 6 newly added rustc ownership/lifetime explanations work.
+    for code in ["E0596", "E0503", "E0384", "E0515", "E0521", "E0621"] {
+        let j = json_stdout(&run_lust(&["explain", code, "--json"], root));
+        assert_eq!(j["ok"], true, "{code}: {j}");
+        assert!(
+            !j["explanation"]["advice"].as_str().unwrap_or("").is_empty(),
+            "{code}: {j}"
+        );
+    }
+
+    // 2. Macro-crossing backend ownership error attaches expansion + lust expand help.
+    let macro_file = root.join("macro_err.lust");
+    fs::write(
+        &macro_file,
+        "(defn take ((t string)) usize (len t))\n(defmacro use-twice (x)\n  (quasiquote (do (take (unquote x)) (take (unquote x)))))\n(defn main () unit\n  (let ((s string (string \"hi\")))\n    (println (use-twice s))))\n",
+    )
+    .unwrap();
+    let mc = json_stdout(&run_lust(
+        &["check", macro_file.to_str().unwrap(), "--json"],
+        root,
+    ));
+    assert_eq!(mc["ok"], false, "{mc}");
+    let err = mc["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["backendCode"] == "E0382")
+        .unwrap_or_else(|| panic!("expected E0382: {mc}"));
+    assert!(err["expansion"].is_object(), "{err}");
+    assert!(
+        err["help"].as_str().unwrap_or("").contains("lust expand"),
+        "{err}"
+    );
+
+    // 3. Non-leaf prelude-using module caches lust_prelude + module .rlib in driver.
+    let proj = root.join("proj");
+    let cache = root.join("cache");
+    fs::create_dir_all(&proj).unwrap();
+    fs::write(
+        proj.join("helpers.lust"),
+        "(defn pub parse-pos ((x i64)) (Result i64 string)\n  (if (> x 0) (Ok x) (Err (string \"neg\"))))\n(defn pub maybe-inc ((m (Maybe i64))) (Maybe i64)\n  (match m ((Some v) (Some (+ v 1))) ((None) (None))))\n",
+    )
+    .unwrap();
+    fs::write(
+        proj.join("main.lust"),
+        "(mod helpers)\n(defn main () unit\n  (match (helpers/parse-pos 5)\n    ((Ok v) (println v))\n    ((Err e) (println e))))\n",
+    )
+    .unwrap();
+    let run_check = || {
+        let out = Command::new(env!("CARGO_BIN_EXE_lust"))
+            .args(["check", proj.join("main.lust").to_str().unwrap(), "--json"])
+            .env("LUST_CACHE_DIR", &cache)
+            .current_dir(&proj)
+            .output()
+            .expect("lust runs");
+        json_stdout(&out)
+    };
+    let c1 = run_check();
+    assert_eq!(c1["ok"], true, "{c1}");
+    let rlib_dir = cache.join("rlibs");
+    let rlibs: Vec<String> = fs::read_dir(&rlib_dir)
+        .expect("rlibs dir created")
+        .filter_map(|e| e.ok().map(|e| e.file_name().to_string_lossy().into_owned()))
+        .collect();
+    assert!(
+        rlibs.iter().any(|n| n.starts_with("liblust_prelude-")),
+        "expected cached lust_prelude rlib: {rlibs:?}"
+    );
+    assert!(
+        rlibs.iter().any(|n| n.starts_with("libhelpers-")),
+        "expected cached helpers rlib: {rlibs:?}"
+    );
+    // Editing main.lust preserves helpers.lust .rlib cache hit.
+    fs::write(
+        proj.join("main.lust"),
+        "(mod helpers)\n(defn main () unit\n  (match (helpers/parse-pos 9)\n    ((Ok v) (println v))\n    ((Err e) (println e))))\n",
+    )
+    .unwrap();
+    let c2 = run_check();
+    assert_eq!(c2["ok"], true, "{c2}");
+    let status = json_stdout(
+        &Command::new(env!("CARGO_BIN_EXE_lust"))
+            .args(["cache", "status", "--json"])
+            .env("LUST_CACHE_DIR", &cache)
+            .current_dir(&proj)
+            .output()
+            .unwrap(),
+    );
+    assert!(
+        status["incrementalDb"]["totalRlibHits"]
+            .as_u64()
+            .unwrap_or(0)
+            >= 1,
+        "{status}"
+    );
+}
