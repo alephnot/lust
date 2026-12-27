@@ -80,3 +80,87 @@
     (let ((res (Result T string) (thread-join second)))
       (let ((_ (Result T string) (thread-join first)))
         res))))
+
+(defstruct pub (ChannelState T)
+  (items (vec T))
+  (closed bool))
+
+(defstruct pub (Sender T)
+  (state (arc-mut (ChannelState T))))
+
+(defstruct pub (Receiver T)
+  (state (arc-mut (ChannelState T))))
+
+(defn pub mpsc-channel (T) () (Pair (Sender T) (Receiver T))
+  (let ((cell (arc-mut (ChannelState T))
+              (arc-mut (make (ChannelState T) (items (vector T)) (closed false)))))
+    (make (Pair (Sender T) (Receiver T))
+      (first (make (Sender T) (state (clone cell))))
+      (second (make (Receiver T) (state cell))))))
+
+(defn pub sender-clone (T) ((tx (ref (Sender T)))) (Sender T)
+  (make (Sender T) (state (clone (field tx state)))))
+
+(defn pub channel-send! (T) ((tx (ref (Sender T))) (value T)) (Result unit string)
+  (with-lock (field tx state) (fn ((st (mutref (ChannelState T))))
+    (if (field (deref st) closed)
+      (make (Result unit string) (Err (string "channel closed")))
+      (do
+        (push! (field (deref st) items) value)
+        (make (Result unit string) (Ok pass)))))))
+
+(defn pub channel-close! (T) ((tx (ref (Sender T)))) unit
+  (with-lock (field tx state) (fn ((st (mutref (ChannelState T))))
+    (set! (field (deref st) closed) true))))
+
+(defn pub channel-try-recv! (T) ((rx (ref (Receiver T)))) (Maybe T)
+  (with-lock (field rx state) (fn ((st (mutref (ChannelState T))))
+    (if (= (len (field (deref st) items)) 0)
+      (make (Maybe T) (None))
+      (make (Maybe T) (Some (vec-remove! (field (deref st) items) 0)))))))
+
+(cfg native
+  (defn pub channel-recv-timeout-ms (T) ((rx (ref (Receiver T))) (timeout-ms i64) (step-ms i64))
+    (Result T string)
+    (let ((dl i64 (deadline-from-now timeout-ms))
+          (running bool true))
+      (while running
+        (match (channel-try-recv! rx)
+          ((Some val) (return (make (Result T string) (Ok val))))
+          ((None)
+            (when (deadline-exceeded? dl)
+              (return (make (Result T string) (Err (string "deadline exceeded")))))
+            (sleep-ms step-ms))))
+      (make (Result T string) (Err (string "deadline exceeded"))))))
+
+(defstruct pub (OneshotState T)
+  (items (vec T))
+  (closed bool))
+
+(defstruct pub (OneshotSender T)
+  (state (arc-mut (OneshotState T))))
+
+(defstruct pub (OneshotReceiver T)
+  (state (arc-mut (OneshotState T))))
+
+(defn pub oneshot-channel (T) () (Pair (OneshotSender T) (OneshotReceiver T))
+  (let ((cell (arc-mut (OneshotState T))
+              (arc-mut (make (OneshotState T) (items (vector T)) (closed false)))))
+    (make (Pair (OneshotSender T) (OneshotReceiver T))
+      (first (make (OneshotSender T) (state (clone cell))))
+      (second (make (OneshotReceiver T) (state cell))))))
+
+(defn pub oneshot-send! (T) ((tx (ref (OneshotSender T))) (value T)) (Result unit string)
+  (with-lock (field tx state) (fn ((st (mutref (OneshotState T))))
+    (if (field (deref st) closed)
+      (make (Result unit string) (Err (string "oneshot already sent")))
+      (do
+        (push! (field (deref st) items) value)
+        (set! (field (deref st) closed) true)
+        (make (Result unit string) (Ok pass)))))))
+
+(defn pub oneshot-try-recv! (T) ((rx (ref (OneshotReceiver T)))) (Maybe T)
+  (with-lock (field rx state) (fn ((st (mutref (OneshotState T))))
+    (if (= (len (field (deref st) items)) 0)
+      (make (Maybe T) (None))
+      (make (Maybe T) (Some (vec-remove! (field (deref st) items) 0)))))))

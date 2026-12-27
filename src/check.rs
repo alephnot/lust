@@ -7527,6 +7527,7 @@ impl Checker {
                     | "run-program"
                     | "sleep-ms"
                     | "thread-spawn"
+                    | "thread-scope"
                     | "thread-join"
                     | "thread-finished?"
             )
@@ -7631,6 +7632,7 @@ impl Checker {
             "arc-set!" => self.check_arc_set(expression, args, env),
             "with-lock" => self.check_arc_with(expression, args, env),
             "thread-spawn" => self.check_spawn(expression, args, env),
+            "thread-scope" => self.check_thread_scope(expression, args, env),
             "thread-join" => self.check_join(expression, args, env),
             "thread-finished?" => self.check_thread_finished(expression, args, env),
             "hashmap" => self.check_hashmap_new(expression, args, env),
@@ -7728,6 +7730,8 @@ impl Checker {
             "await" => self.check_await(expression, args, env, expected),
             "spawn-local" => self.check_spawn_local(expression, args, env),
             "block-on" => self.check_block_on(expression, args, env, expected),
+            "async-select" => self.check_async_select(expression, args, env),
+            "async-timeout" => self.check_async_timeout(expression, args, env),
             "wgsl" => self.check_wgsl_literal(expression, args),
             "with-restarts" => self.check_with_restarts(expression, args, env, expected),
             "or-recover" => self.check_or_recover(expression, args, env, expected),
@@ -9191,6 +9195,121 @@ impl Checker {
         TypedExpr {
             kind: TypedExprKind::BlockOn(Box::new(future)),
             ty: inner,
+            span: expression.span,
+        }
+    }
+
+    fn check_async_select(&mut self, expression: &Expr, args: &[Expr], env: &mut Env) -> TypedExpr {
+        if args.len() != 2 {
+            return self.arity_error(expression, "async-select", 2, args.len());
+        }
+        let mut first = self.check_expr(&args[0], env, None);
+        let mut second = self.check_expr(&args[1], env, Some(&first.ty));
+        default_inference(&mut first);
+        default_inference(&mut second);
+        let t1 = match first.ty.strip_lifetimes() {
+            Type::Future(inner) => *inner,
+            Type::Error => Type::Error,
+            other => {
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        "LST3042",
+                        format!("async-select expects (future T) operands, found {}", other),
+                        Some(args[0].span),
+                    )
+                    .expected("(future T)")
+                    .actual(other.to_string()),
+                );
+                Type::Error
+            }
+        };
+        let t2 = match second.ty.strip_lifetimes() {
+            Type::Future(inner) => *inner,
+            Type::Error => Type::Error,
+            other => {
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        "LST3042",
+                        format!("async-select expects (future T) operands, found {}", other),
+                        Some(args[1].span),
+                    )
+                    .expected("(future T)")
+                    .actual(other.to_string()),
+                );
+                Type::Error
+            }
+        };
+        let unified = match unify(&t1, &t2) {
+            Some(ty) => ty,
+            None => {
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        "LST3004",
+                        "async-select futures must produce the same type",
+                        Some(expression.span),
+                    )
+                    .expected(t1.to_string())
+                    .actual(t2.to_string()),
+                );
+                Type::Error
+            }
+        };
+        TypedExpr {
+            kind: TypedExprKind::AsyncSelect {
+                first: Box::new(first),
+                second: Box::new(second),
+            },
+            ty: Type::Future(Box::new(default_type_inference(&unified))),
+            span: expression.span,
+        }
+    }
+
+    fn check_async_timeout(
+        &mut self,
+        expression: &Expr,
+        args: &[Expr],
+        env: &mut Env,
+    ) -> TypedExpr {
+        if args.len() != 2 {
+            return self.arity_error(expression, "async-timeout", 2, args.len());
+        }
+        let mut future = self.check_expr(&args[0], env, None);
+        let mut timeout_ms = self.check_expr(&args[1], env, Some(&Type::I64));
+        default_inference(&mut future);
+        force_type(&mut timeout_ms, &Type::I64);
+        default_inference(&mut timeout_ms);
+        unify_or_report(
+            &mut self.diagnostics,
+            &timeout_ms.ty,
+            &Type::I64,
+            args[1].span,
+            "async-timeout milliseconds",
+        );
+        let inner = match future.ty.strip_lifetimes() {
+            Type::Future(inner) => *inner,
+            Type::Error => Type::Error,
+            other => {
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        "LST3042",
+                        format!("async-timeout expects a (future T) value, found {}", other),
+                        Some(args[0].span),
+                    )
+                    .expected("(future T)")
+                    .actual(other.to_string()),
+                );
+                Type::Error
+            }
+        };
+        TypedExpr {
+            kind: TypedExprKind::AsyncTimeout {
+                future: Box::new(future),
+                timeout_ms: Box::new(timeout_ms),
+            },
+            ty: Type::Future(Box::new(result_type(
+                default_type_inference(&inner),
+                Type::String,
+            ))),
             span: expression.span,
         }
     }
@@ -16778,6 +16897,73 @@ impl Checker {
         TypedExpr {
             kind: TypedExprKind::ThreadSpawn(Box::new(closure)),
             ty,
+            span: expression.span,
+        }
+    }
+
+    fn check_thread_scope(&mut self, expression: &Expr, args: &[Expr], env: &mut Env) -> TypedExpr {
+        if args.is_empty() {
+            self.diagnostics.push(Diagnostic::error(
+                "LST3003",
+                "thread-scope requires at least one zero-parameter thunk",
+                Some(expression.span),
+            ));
+            return TypedExpr::error(expression.span);
+        }
+        let mut thunks = Vec::with_capacity(args.len());
+        let mut elem_ty: Option<Type> = None;
+        for arg in args {
+            let mut closure = self.check_expr(arg, env, None);
+            default_inference(&mut closure);
+            let Type::Fn { params, ret } = closure.ty.strip_lifetimes() else {
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        "LST3004",
+                        "thread-scope expects zero-parameter (fn () T) thunks",
+                        Some(arg.span),
+                    )
+                    .expected("(fn () T)")
+                    .actual(closure.ty.to_string()),
+                );
+                return TypedExpr::error(expression.span);
+            };
+            if !params.is_empty() {
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        "LST3003",
+                        format!(
+                            "thread-scope thunk must take 0 parameters, found {}",
+                            params.len()
+                        ),
+                        Some(arg.span),
+                    )
+                    .expected("(fn () T)"),
+                );
+                return TypedExpr::error(expression.span);
+            }
+            let ret_ty = default_type_inference(&ret);
+            if let Some(prev) = &elem_ty {
+                if let Some(u) = unify(prev, &ret_ty) {
+                    elem_ty = Some(u);
+                } else {
+                    self.diagnostics.push(
+                        Diagnostic::error(
+                            "LST3004",
+                            "thread-scope thunks must return the same type",
+                            Some(arg.span),
+                        )
+                        .expected(prev.to_string())
+                        .actual(ret_ty.to_string()),
+                    );
+                }
+            } else {
+                elem_ty = Some(ret_ty);
+            }
+            thunks.push(closure);
+        }
+        TypedExpr {
+            kind: TypedExprKind::ThreadScope(thunks),
+            ty: Type::Vec(Box::new(elem_ty.unwrap_or(Type::Unit))),
             span: expression.span,
         }
     }

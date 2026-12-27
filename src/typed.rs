@@ -966,6 +966,14 @@ pub enum TypedExprKind {
     /// `(block-on future)` on native targets: parks the current thread until
     /// the future completes.
     BlockOn(Box<TypedExpr>),
+    AsyncSelect {
+        first: Box<TypedExpr>,
+        second: Box<TypedExpr>,
+    },
+    AsyncTimeout {
+        future: Box<TypedExpr>,
+        timeout_ms: Box<TypedExpr>,
+    },
     /// Structured condition/restart protocol layered over `Result`.
     WithRestarts {
         max_retries: Box<TypedExpr>,
@@ -1269,6 +1277,7 @@ pub enum TypedExprKind {
     /// yielding its join handle. Send and 'static correctness stay with
     /// rustc, whose errors name the offending capture.
     ThreadSpawn(Box<TypedExpr>),
+    ThreadScope(Vec<TypedExpr>),
     /// `(thread-join handle)` — consume the handle and block for the thread's
     /// result: `(Result T string)`, where the Err carries the panic payload
     /// text when the thread panicked.

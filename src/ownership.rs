@@ -643,6 +643,19 @@ fn collect_called_functions(expr: &TypedExpr, out: &mut HashSet<String>) {
         | TypedExprKind::StrBorrowCoerce { expr: body }
         | TypedExprKind::IndexCoerce { expr: body }
         | TypedExprKind::ToString(body) => collect_called_functions(body, out),
+        TypedExprKind::ThreadScope(thunks) => {
+            for thunk in thunks {
+                collect_called_functions(thunk, out);
+            }
+        }
+        TypedExprKind::AsyncSelect { first, second } => {
+            collect_called_functions(first, out);
+            collect_called_functions(second, out);
+        }
+        TypedExprKind::AsyncTimeout { future, timeout_ms } => {
+            collect_called_functions(future, out);
+            collect_called_functions(timeout_ms, out);
+        }
         TypedExprKind::Return(Some(inner)) => collect_called_functions(inner, out),
         TypedExprKind::Try {
             operand, map_err, ..

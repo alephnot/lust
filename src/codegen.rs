@@ -4464,6 +4464,25 @@ impl Emitter {
                 self.emit_expr(inner);
                 self.write(")");
             }
+            TypedExprKind::AsyncSelect { first, second } => {
+                self.write("{ fn __lust_select<T>(f1: impl std::future::Future<Output = T>, f2: impl std::future::Future<Output = T>) -> impl std::future::Future<Output = T> { let mut p1 = Box::pin(f1); let mut p2 = Box::pin(f2); std::future::poll_fn(move |cx| { if let std::task::Poll::Ready(v) = p1.as_mut().poll(cx) { return std::task::Poll::Ready(v); } p2.as_mut().poll(cx) }) } __lust_select(");
+                self.emit_expr(first);
+                self.write(", ");
+                self.emit_expr(second);
+                self.write(") }");
+            }
+            TypedExprKind::AsyncTimeout { future, timeout_ms } => {
+                if self.browser_abi.is_browser() {
+                    self.web_host_used = true;
+                    self.write("{ fn __lust_timeout<T>(fut: impl std::future::Future<Output = T>, ms: i64) -> impl std::future::Future<Output = crate::Result<T, String>> { let mut pinned = Box::pin(fut); let start = crate::__lust_web::now(false); let limit = ms.max(0) as f64; std::future::poll_fn(move |cx| { if let std::task::Poll::Ready(v) = pinned.as_mut().poll(cx) { return std::task::Poll::Ready(crate::Result::Ok(v)); } if crate::__lust_web::now(false) - start >= limit { return std::task::Poll::Ready(crate::Result::Err(\"timeout\".to_string())); } cx.waker().wake_by_ref(); std::task::Poll::Pending }) } __lust_timeout(");
+                } else {
+                    self.write("{ fn __lust_timeout<T>(fut: impl std::future::Future<Output = T>, ms: i64) -> impl std::future::Future<Output = crate::Result<T, String>> { let mut pinned = Box::pin(fut); let start = std::time::Instant::now(); let limit = std::time::Duration::from_millis(ms.max(0) as u64); std::future::poll_fn(move |cx| { if let std::task::Poll::Ready(v) = pinned.as_mut().poll(cx) { return std::task::Poll::Ready(crate::Result::Ok(v)); } if start.elapsed() >= limit { return std::task::Poll::Ready(crate::Result::Err(\"timeout\".to_string())); } cx.waker().wake_by_ref(); std::task::Poll::Pending }) } __lust_timeout(");
+                }
+                self.emit_expr(future);
+                self.write(", ");
+                self.emit_expr(timeout_ms);
+                self.write(") }");
+            }
             TypedExprKind::Prop { op, args } => self.emit_prop(*op, args),
             TypedExprKind::DynamicWind {
                 before,
@@ -5535,6 +5554,37 @@ impl Emitter {
                 self.write("; move || -> ");
                 self.write(&payload);
                 self.write(" { (__lust_f)() } })");
+            }
+            TypedExprKind::ThreadScope(thunks) => {
+                let elem = match &expression.ty {
+                    crate::types::Type::Vec(inner) => inner.rust_name(),
+                    _ => "()".to_owned(),
+                };
+                self.write("std::thread::scope(|__lust_scope| { ");
+                for (i, thunk) in thunks.iter().enumerate() {
+                    self.write(&format!("let __lust_h{} = __lust_scope.spawn(", i));
+                    if let TypedExprKind::Closure { body, .. } = &thunk.kind {
+                        self.write(&format!("|| -> {} {{ ", elem));
+                        self.emit_expr(body);
+                        self.write(" }");
+                    } else {
+                        self.write("{ let __lust_f = ");
+                        self.emit_expr(thunk);
+                        self.write(&format!("; move || -> {} {{ (__lust_f)() }} }}", elem));
+                    }
+                    self.write("); ");
+                }
+                self.write("vec![");
+                for i in 0..thunks.len() {
+                    if i > 0 {
+                        self.write(", ");
+                    }
+                    self.write(&format!(
+                        "__lust_h{}.join().expect(\"thread-scope: worker panicked\")",
+                        i
+                    ));
+                }
+                self.write("] })");
             }
             TypedExprKind::ThreadFinished(handle) => {
                 self.write("(");

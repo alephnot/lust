@@ -17235,3 +17235,109 @@ fn v5_p1_higher_order_effects_and_ownership_hints() {
         "{bad_json}"
     );
 }
+
+#[test]
+fn v5_p1_thread_scope_channels_and_async_combinators() {
+    let dir = tempfile::tempdir().unwrap();
+    let proj = dir.path();
+    fs::copy(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("std/concurrency.lust"),
+        proj.join("concurrency.lust"),
+    )
+    .unwrap();
+    let main_path = proj.join("main.lust");
+    fs::write(
+        &main_path,
+        r#"(mod concurrency)
+
+(defasync compute ((x i64)) i64
+  x)
+
+(defn main () unit
+  (let ((data (vec i64) (vector i64 10 20 30)))
+    (let ((results (vec i64)
+            (thread-scope
+              (fn () (+ (at data 0) (at data 1)))
+              (fn () (+ (at data 1) (at data 2))))))
+      (assert (= (at results 0) 30))
+      (assert (= (at results 1) 50))))
+
+  (let ((pair (Pair (concurrency/Sender i64) (concurrency/Receiver i64))
+              (concurrency/mpsc-channel))
+        (tx (concurrency/Sender i64) (field pair first))
+        (rx (concurrency/Receiver i64) (field pair second)))
+    (unwrap (concurrency/channel-send! (ref tx) 11))
+    (unwrap (concurrency/channel-send! (ref tx) 22))
+    (concurrency/channel-close! (ref tx))
+    (match (concurrency/channel-send! (ref tx) 33)
+      ((Ok _) (panic "expected closed channel Err"))
+      ((Err _) pass))
+    (assert (= (unwrap (concurrency/channel-recv-timeout-ms (ref rx) 100 1)) 11))
+    (match (concurrency/channel-try-recv! (ref rx))
+      ((Some v) (assert (= v 22)))
+      ((None) (panic "expected 22")))
+    (match (concurrency/channel-try-recv! (ref rx))
+      ((None) pass)
+      ((Some _) (panic "expected empty channel"))))
+
+  (let ((op (Pair (concurrency/OneshotSender string) (concurrency/OneshotReceiver string))
+            (concurrency/oneshot-channel))
+        (otx (concurrency/OneshotSender string) (field op first))
+        (orx (concurrency/OneshotReceiver string) (field op second)))
+    (unwrap (concurrency/oneshot-send! (ref otx) (string "done")))
+    (match (concurrency/oneshot-send! (ref otx) (string "dup"))
+      ((Ok _) (panic "expected duplicate oneshot Err"))
+      ((Err _) pass))
+    (match (concurrency/oneshot-try-recv! (ref orx))
+      ((Some s) (assert (= s "done")))
+      ((None) (panic "expected oneshot value")))
+    (match (concurrency/oneshot-try-recv! (ref orx))
+      ((None) pass)
+      ((Some _) (panic "expected consumed oneshot"))))
+
+  (let ((picked i64 (block-on (async-select (compute 7) (compute 9)))))
+    (assert (= picked 7)))
+  (let ((timed (Result i64 string) (block-on (async-timeout (compute 42) 500))))
+    (assert (= (unwrap timed) 42)))
+
+  (println "concurrency ok"))
+"#,
+    )
+    .unwrap();
+    let out = run_lust(&["run", main_path.to_str().unwrap()], proj);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        "concurrency ok"
+    );
+
+    let wasm_bad = proj.join("wasm_scope.lust");
+    fs::write(
+        &wasm_bad,
+        "(defn main () unit (let ((_ (vec i64) (thread-scope (fn () 1)))) pass))\n",
+    )
+    .unwrap();
+    let wasm_json = json_stdout(&run_lust(
+        &[
+            "check",
+            wasm_bad.to_str().unwrap(),
+            "--target",
+            "wasm32-unknown-unknown",
+            "--json",
+        ],
+        proj,
+    ));
+    assert_eq!(wasm_json["ok"], false, "{wasm_json}");
+    assert!(
+        wasm_json["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["code"] == "LST6028"),
+        "{wasm_json}"
+    );
+}

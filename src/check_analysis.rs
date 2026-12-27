@@ -1484,6 +1484,19 @@ fn default_inference(expression: &mut TypedExpr) {
         | TypedExprKind::BlockOn(inner) => {
             default_inference(inner);
         }
+        TypedExprKind::ThreadScope(thunks) => {
+            for thunk in thunks {
+                default_inference(thunk);
+            }
+        }
+        TypedExprKind::AsyncSelect { first, second } => {
+            default_inference(first);
+            default_inference(second);
+        }
+        TypedExprKind::AsyncTimeout { future, timeout_ms } => {
+            default_inference(future);
+            default_inference(timeout_ms);
+        }
         TypedExprKind::Math { args, .. } | TypedExprKind::CollOp { args, .. } => {
             for arg in args {
                 default_inference(arg);
@@ -1914,6 +1927,19 @@ fn walk_expr_captures(expr: &TypedExpr, local_scope: &HashSet<String>, ctx: &mut
         | TypedExprKind::SpawnLocal(inner)
         | TypedExprKind::BlockOn(inner) => {
             walk_expr_captures(inner, local_scope, ctx);
+        }
+        TypedExprKind::ThreadScope(thunks) => {
+            for thunk in thunks {
+                walk_expr_captures(thunk, local_scope, ctx);
+            }
+        }
+        TypedExprKind::AsyncSelect { first, second } => {
+            walk_expr_captures(first, local_scope, ctx);
+            walk_expr_captures(second, local_scope, ctx);
+        }
+        TypedExprKind::AsyncTimeout { future, timeout_ms } => {
+            walk_expr_captures(future, local_scope, ctx);
+            walk_expr_captures(timeout_ms, local_scope, ctx);
         }
         TypedExprKind::Math { args, .. } => {
             for arg in args {
@@ -2389,6 +2415,19 @@ fn collect_expr_type_and_lifetime_refs(
         | TypedExprKind::SpawnLocal(inner)
         | TypedExprKind::BlockOn(inner) => {
             collect_expr_type_and_lifetime_refs(inner, type_params, lifetimes);
+        }
+        TypedExprKind::ThreadScope(thunks) => {
+            for thunk in thunks {
+                collect_expr_type_and_lifetime_refs(thunk, type_params, lifetimes);
+            }
+        }
+        TypedExprKind::AsyncSelect { first, second } => {
+            collect_expr_type_and_lifetime_refs(first, type_params, lifetimes);
+            collect_expr_type_and_lifetime_refs(second, type_params, lifetimes);
+        }
+        TypedExprKind::AsyncTimeout { future, timeout_ms } => {
+            collect_expr_type_and_lifetime_refs(future, type_params, lifetimes);
+            collect_expr_type_and_lifetime_refs(timeout_ms, type_params, lifetimes);
         }
         TypedExprKind::Math { args, .. } => {
             for arg in args {

@@ -866,6 +866,19 @@ fn inspect_expr(
         | TypedExprKind::BlockOn(inner) => {
             inspect_expr(inner, owner, file, scopes, inspection);
         }
+        TypedExprKind::ThreadScope(thunks) => {
+            for thunk in thunks {
+                inspect_expr(thunk, owner, file, scopes, inspection);
+            }
+        }
+        TypedExprKind::AsyncSelect { first, second } => {
+            inspect_expr(first, owner, file, scopes, inspection);
+            inspect_expr(second, owner, file, scopes, inspection);
+        }
+        TypedExprKind::AsyncTimeout { future, timeout_ms } => {
+            inspect_expr(future, owner, file, scopes, inspection);
+            inspect_expr(timeout_ms, owner, file, scopes, inspection);
+        }
         TypedExprKind::Math { args, .. } => {
             for arg in args {
                 inspect_expr(arg, owner, file, scopes, inspection);

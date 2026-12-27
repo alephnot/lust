@@ -101,6 +101,20 @@ fn collect_direct_effects(expr: &TypedExpr, effects: &mut u8, callees: &mut Hash
             *effects |= EFFECT_THREAD;
             collect_direct_effects(inner, effects, callees);
         }
+        TypedExprKind::ThreadScope(thunks) => {
+            *effects |= EFFECT_THREAD;
+            for thunk in thunks {
+                collect_direct_effects(thunk, effects, callees);
+            }
+        }
+        TypedExprKind::AsyncSelect { first, second } => {
+            collect_direct_effects(first, effects, callees);
+            collect_direct_effects(second, effects, callees);
+        }
+        TypedExprKind::AsyncTimeout { future, timeout_ms } => {
+            collect_direct_effects(future, effects, callees);
+            collect_direct_effects(timeout_ms, effects, callees);
+        }
         TypedExprKind::ThreadJoin(inner)
         | TypedExprKind::ThreadFinished(inner)
         | TypedExprKind::ArcNew(inner)
