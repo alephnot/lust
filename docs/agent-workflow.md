@@ -5,13 +5,14 @@ Lust is built around frozen, versioned machine contracts (`SCHEMA_VERSION = 1`,
 
 ## MCP Server (`lust mcp`)
 
-Exposes **23** tools over stdio JSON-RPC (lockstep-verified against
+Exposes **24** tools over stdio JSON-RPC (lockstep-verified against
 `lust guide --section mcp --json`):
 
-- **Build & edit**: `check`, `inspect` (filterable), `expand`, `emit`, `build`,
-  `fix`, `run`, `patch`, `fmt` (supports `range`), `test` (supports
+- **Build & edit**: `check` (`errorsOnly`), `inspect` (filterable), `expand`,
+  `emit`, `build` (`separate`), `fix` (`hint`/`function`/`allHints`), `run`,
+  `patch`, `fmt` (supports `range`), `test` (supports
   `parallel`/`jobs`/`snapshot`/`bench`), `new`, `cache`, `registry`
-  (`index`/`fetch`), `map-trace`, `guide` (supports `section`/`lookup`)
+  (`index`/`fetch`), `map-trace`, `guide` (supports `section`/`lookup`), `doc`
 - **Compact queries (`< 10 KB` on `webgpu_game`, in-process for symbol/ref/callgraph)**:
   `symbol`, `references`, `callers`, `callees`, `explain`, `tree`, `outdated`,
   `audit`

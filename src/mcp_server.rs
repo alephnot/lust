@@ -1433,7 +1433,7 @@ mod tests {
         assert_eq!(bad_reg["error"]["code"], -32602);
 
         let tools = tool_definitions();
-        assert_eq!(tools.as_array().unwrap().len(), 23);
+        assert_eq!(tools.as_array().unwrap().len(), 24);
         let mcp_names: Vec<&str> = tools
             .as_array()
             .unwrap()

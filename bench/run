@@ -25,6 +25,49 @@ if [[ "${1:-}" == "--ide" ]]; then
     t1="$(date +%s%3N)"
     printf "  %-36s %9s B  %4d ms\n" "$label" "$bytes" "$((t1 - t0))"
   done
+  python3 - "$lust_bin" <<'PY'
+import json, subprocess, sys, time
+from pathlib import Path
+bin_path = sys.argv[1]
+target = Path("examples/webgpu_game/src/main.lust").resolve()
+uri = f"file://{target}"
+text = target.read_text()
+p = subprocess.Popen([bin_path, "lsp"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+def send(msg):
+    body = json.dumps(msg).encode()
+    p.stdin.write(f"Content-Length: {len(body)}\r\n\r\n".encode() + body)
+    p.stdin.flush()
+def recv_id(want):
+    while True:
+        length = 0
+        while True:
+            line = p.stdout.readline().decode()
+            if not line or line.strip() == "":
+                break
+            if line.lower().startswith("content-length:"):
+                length = int(line.split(":", 1)[1].strip())
+        data = json.loads(p.stdout.read(length).decode())
+        if data.get("id") == want:
+            return data
+send({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}})
+recv_id(1)
+send({"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":uri,"languageId":"lust","version":1,"text":text}}})
+send({"jsonrpc":"2.0","id":2,"method":"textDocument/documentSymbol","params":{"textDocument":{"uri":uri}}})
+recv_id(2)
+t0 = time.perf_counter()
+send({"jsonrpc":"2.0","id":3,"method":"textDocument/documentSymbol","params":{"textDocument":{"uri":uri}}})
+recv_id(3)
+send({"jsonrpc":"2.0","id":4,"method":"textDocument/codeLens","params":{"textDocument":{"uri":uri}}})
+recv_id(4)
+send({"jsonrpc":"2.0","id":5,"method":"textDocument/foldingRange","params":{"textDocument":{"uri":uri}}})
+recv_id(5)
+dt = (time.perf_counter() - t0) * 1000
+send({"jsonrpc":"2.0","id":6,"method":"shutdown","params":{}})
+recv_id(6)
+send({"jsonrpc":"2.0","method":"exit","params":{}})
+p.wait()
+print(f"  {'lsp warm (sym+lens+fold)':36s} {'cached':>9s}   {dt:4.1f} ms")
+PY
   exit 0
 fi
 

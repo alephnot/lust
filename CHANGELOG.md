@@ -2,8 +2,40 @@
 
 `lust` follows [Semantic Versioning 2.0.0](https://semver.org/) for `Cargo.toml`
 (currently `1.0.0`, keeping the `v1.0.0` JSON/MCP/CLI contract frozen).
-Roadmap milestone series (`v2.0`–`v8.0`) track backwards-compatible additive
+Roadmap milestone series (`v2.0`–`v9.0`) track backwards-compatible additive
 capabilities.
+
+## `v9.0` — Lean Separate Compilation, MCP/LSP Completion, Stdlib Tests & Differential Fuzzing
+
+- **Lean `--separate` & 24-tool MCP parity (P0)**:
+  - Added `strip_top_level_def_blocks` in `src/cli/driver.rs`, removing
+    duplicated inline prelude/runtime/helper bodies from
+    `separate_root.rs` (`781 -> 32` lines on the `bigint`/`pmap` package),
+    and generalized `try_build_separate_artifact` to `--lib` and `wasm32`.
+  - Brought `lust mcp` to 24 tools with `errorsOnly` on `check`,
+    `separate` on `build`, `hint`/`function`/`allHints` on `fix`, and
+    the new `doc` tool (lockstep-synced with `src/guide.rs`).
+- **Cached LSP `LineIndex`, range/link/command & generic inline (P1)**:
+  - Cached `line_starts` inside `LspState::parsed_cache` via
+    `LineIndex::from_cached`, and added `textDocument/semanticTokens/range`,
+    `textDocument/documentLink`, and `workspace/executeCommand`
+    (`lust.applyHint`, `lust.applyAllHints`).
+  - Extended `inline-function` to simple single-type-parameter generic
+    helpers (preserving `LST8007` guards for multi-param/bounded shapes).
+- **Stdlib `deftest` suites & repo-wide sub-`2.8k` LOC (P2)**:
+  - Added inline `deftest` suites to `std/math.lust`, `std/ecs.lust`,
+    `std/wgsl.lust`, and `std/concurrency.lust`, testing all 7 pure-Lust
+    `std/*.lust` modules in `./verify`.
+  - Split `e2e_4_v2_v3.rs` and `e2e_5_v4_v7.rs` into `e2e_4a`/`4b`/`4c`
+    and `e2e_5a`/`5b`/`5c` (no `.rs` file in the entire repository
+    exceeds `2,798` LOC).
+- **Differential fuzzing, orbit camera & warm-LSP telemetry (P3)**:
+  - Added `v9_p3_differential_separate_and_lsp_unicode_fuzz`
+    (`--separate` vs single-crate equivalence + 40-round Unicode LSP
+    `didChange` fuzzing).
+  - Upgraded `examples/webgpu_3d/` with `orbit-camera-view` math and
+    `game/audio-set-voice-pan` dogfooding, and added warm-LSP timing to
+    `./bench/run --ide`.
 
 ## `v8.0` — Separate-Compilation Linking, Deep IDE Polish & Stdlib Consolidation
 
@@ -209,4 +241,4 @@ validation, `examples/logtool`, `examples/webgpu_game`, and
 
 No breaking changes to `SCHEMA_VERSION` (`1`), `MCP_PROTOCOL_VERSION`
 (`"2025-06-18"`), CLI contracts, or registered `LSTxxxx` diagnostic codes were
-introduced in `v4.0`, `v5.0`, `v6.0`, `v7.0`, or `v8.0`. `Cargo.toml` therefore remains at `1.0.0`.
+introduced in `v4.0`, `v5.0`, `v6.0`, `v7.0`, `v8.0`, or `v9.0`. `Cargo.toml` therefore remains at `1.0.0`.

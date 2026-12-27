@@ -10,10 +10,10 @@
 
 <p align="center">
   <a href="Cargo.toml"><img alt="Version" src="https://img.shields.io/badge/version-v1.0.0-f97316?style=flat-square"></a>
-  <img alt="Roadmap" src="https://img.shields.io/badge/v8.0-shipped-38bdf8?style=flat-square">
+  <img alt="Roadmap" src="https://img.shields.io/badge/v9.0-shipped-38bdf8?style=flat-square">
   <img alt="Backend" src="https://img.shields.io/badge/backend-rustc%20%2B%20wasm32-1e293b?style=flat-square">
   <img alt="Protocol" src="https://img.shields.io/badge/protocol-JSON%20%C2%B7%20MCP%20%C2%B7%20LSP-a855f7?style=flat-square">
-  <img alt="Tests" src="https://img.shields.io/badge/tests-136%20unit%20%C2%B7%20307%20integration%20%C2%B7%204%20wgpu-22c55e?style=flat-square">
+  <img alt="Tests" src="https://img.shields.io/badge/tests-136%20unit%20%C2%B7%20310%20integration%20%C2%B7%204%20wgpu-22c55e?style=flat-square">
 </p>
 
 ---
@@ -59,7 +59,7 @@ Deep specifications and guides:
 - [`docs/getting-started.md`](docs/getting-started.md) — install, first project, and daily commands
 - [`docs/webgpu-3d.md`](docs/webgpu-3d.md) — 3D math, explicit layouts, depth/MSAA, and examples
 - [`docs/agent-workflow.md`](docs/agent-workflow.md) — MCP, LSP, and `inspect -> patch -> fix -> verify` loop
-- [`CHANGELOG.md`](CHANGELOG.md) & [`ROADMAP.md`](ROADMAP.md) — release notes, completed `v0.2.x`–`v8.0` history, and planned `v9.0` roadmap
+- [`CHANGELOG.md`](CHANGELOG.md) & [`ROADMAP.md`](ROADMAP.md) — release notes and completed `v0.2.x`–`v9.0` history
 
 ## Agent & IDE protocol
 
@@ -67,8 +67,8 @@ Deep specifications and guides:
 2. `lust inspect FILE --json` — resolved symbol/reference graph with `id`, `persistentId`, `contentHash`, `effects`, and `ownershipHints`.
 3. `lust patch FILE --ops ops.json` — atomic multi-file byte/definition edits, graph-aware `rename` by `id`/`persistentId` (including macros, `deftype`, and shorthand pattern expansion), `convert-to-ref`, `extract-function`, `apply-hint`, `change-signature`, and `inline-function`, recompiled with `verificationOk` and `patchedSha256` chaining.
 4. `lust fix FILE --dry-run --json` — mechanical and `behavior-preserving` (`LST3502`) repairs translated back into surface `.lust`; ownership backend suggestions stay `manual-review` by default.
-5. `lust mcp` — **23** stdio JSON-RPC tools (`check`, `inspect`, `expand`, `emit`, `build`, `fix`, `run`, `patch`, `fmt`, `test`, `new`, `cache`, `registry`, `map-trace`, `guide`, `symbol`, `references`, `callers`, `callees`, `explain`, `tree`, `outdated`, `audit`).
-6. `lust lsp` — zero-dependency Content-Length stdio server with per-revision compile & parsed-AST caching (`textDocumentSync: 2`, `completion`, `signatureHelp`, `codeAction` incl. `redundant-lifetime`/`dead-defn`, `codeLens`, `inlayHint`, `semanticTokens/full`, `workspace/symbol`, `hover`, `definition`, `typeDefinition`, `implementation`, `references`, `documentHighlight`, `linkedEditingRange`, `foldingRange`, `selectionRange`, `callHierarchy`, `rename`, `formatting`, `didChangeWatchedFiles`).
+5. `lust mcp` — **24** stdio JSON-RPC tools (`check`, `inspect`, `expand`, `emit`, `build`, `fix`, `run`, `patch`, `fmt`, `test`, `new`, `cache`, `registry`, `map-trace`, `guide`, `symbol`, `references`, `callers`, `callees`, `explain`, `tree`, `outdated`, `audit`, `doc`).
+6. `lust lsp` — zero-dependency Content-Length stdio server with per-revision compile, parsed-AST, and `LineIndex` caching (`textDocumentSync: 2`, `completion`, `signatureHelp`, `codeAction` incl. `redundant-lifetime`/`dead-defn`, `codeLens`, `inlayHint`, `semanticTokens/full` + `range`, `workspace/symbol`, `hover`, `definition`, `typeDefinition`, `implementation`, `references`, `documentHighlight`, `linkedEditingRange`, `documentLink`, `foldingRange`, `selectionRange`, `callHierarchy`, `rename`, `executeCommand`, `formatting`, `didChangeWatchedFiles`).
 
 ```json
 {
@@ -102,7 +102,7 @@ Deep specifications and guides:
 | `lust cache [status\|prune\|clear\|export\|import] [BUNDLE] [--dir D] [--max-entries N] [--json]` | cache, `.rlib`, `incrementalDb`, and `LUSTCACHE1` bundle management |
 | `lust registry index\|fetch DIR_OR_URL [-o PATH] [--json]` | generate or fetch static `index.json` catalogs (offline fallback) |
 | `lust tree\|outdated\|audit [PATH] [--json]` | workspace/package dependency inspection and lock/yank audit |
-| `lust lsp` / `lust mcp` / `lust guide [--section S\|--lookup T]` | LSP server, 23-tool MCP server, and sliceable language guide |
+| `lust lsp` / `lust mcp` / `lust guide [--section S\|--lookup T]` | LSP server, 24-tool MCP server, and sliceable language guide |
 | `lust explain CODE [--json]` | explain registered `LSTxxxx` and common remapped `rustc` codes with Lust repair examples |
 | `lust doc [PATH] [-o OUT] [--json]` | generate deterministic Markdown API docs from signatures, effects, and doc-comments |
 | `lust watch [PATH] [--test] [--interval-ms N] [--once] [--json]` | polling check/test development loop |
@@ -137,7 +137,7 @@ Compile latency overhead vs bare `rustc --emit=metadata` on synthetic programs m
 - `std/` — `math.lust`, `ecs.lust`, `wgsl.lust`, `wgpu.lust`, `game.lust`, `concurrency.lust`, `json.lust`, `path.lust`, `args.lust`
 - `host/` — `lust-wgpu` (headless, browser, and `init_surface` desktop support) and `lust-game`
 - `examples/` — 21 standalone `.lust` programs + `logtool/`, `webgpu_game/`, `webgpu_compute/`, `webgpu_3d/`, `desktop_game/`
-- `tests/` — `end_to_end.rs` + `end_to_end/` (`303` tests) and `fuzz_and_mutation.rs` (`4` tests including a `500`-seed grammar fuzzer, Unicode `line_col` fuzzing, mutation tests, and patch/effect invariants)
+- `tests/` — `end_to_end.rs` + `end_to_end/` (`305` tests) and `fuzz_and_mutation.rs` (`5` tests including a `500`-seed grammar fuzzer, Unicode `line_col` & LSP `didChange` fuzzing, `--separate` differential tests, mutation tests, and patch/effect invariants)
 - `scripts/` — pure-Lust `verify_json.lust`, `generate_banner.lust`, `bench.lust`, `smoke_oracle.lust` (`scripts/lust.toml` imports `std/json.lust`), plus `browser_smoke.mjs` / `browser_smoke_test.sh` (zero Python dependency)
 - `docs/`, `CHANGELOG.md`, `ROADMAP.md`, `SPEC.md`, `verify`, `bench/`
 
@@ -154,10 +154,10 @@ cargo clippy --all-targets -- -D warnings
 ./bench/run --check
 ```
 
-Full `./verify` runs banner validation (`scripts/generate_banner.lust --check`), license-copy sync, `cargo fmt --check`, native + `wasm32-unknown-unknown` clippy for main and both host crates, all tests (`131` lib + `5` bin + `303` e2e + `4` fuzz), live browser smoke including `examples/webgpu_3d/` and compositor oracle (when `node`, Chromium/Chrome, and `wasm32-unknown-unknown` are installed), and check + `lust fmt --check` across all examples, `std/*.lust`, `scripts/*.lust`, `bench/kernels/*.lust`, and all 5 multi-file packages.
+Full `./verify` runs banner validation (`scripts/generate_banner.lust --check`), license-copy sync, `cargo fmt --check`, native + `wasm32-unknown-unknown` clippy for main and both host crates, all tests (`131` lib + `5` bin + `305` e2e + `5` fuzz), live browser smoke including `examples/webgpu_3d/` and compositor oracle (when `node`, Chromium/Chrome, and `wasm32-unknown-unknown` are installed), and check + `lust fmt --check` across all examples, `std/*.lust`, `scripts/*.lust`, `bench/kernels/*.lust`, and all 5 multi-file packages.
 
 ## Versioning & license
 
-`Cargo.toml` follows [SemVer 2.0.0](https://semver.org/) (`1.0.0` frozen contract; `schemaVersion: 1`, `MCP_PROTOCOL_VERSION: "2025-06-18"`). Roadmap series (`v2.0`–`v8.0`) track backwards-compatible additive milestones, and `assets/banner.svg` is auto-generated from `Cargo.toml` + `ROADMAP.md`.
+`Cargo.toml` follows [SemVer 2.0.0](https://semver.org/) (`1.0.0` frozen contract; `schemaVersion: 1`, `MCP_PROTOCOL_VERSION: "2025-06-18"`). Roadmap series (`v2.0`–`v9.0`) track backwards-compatible additive milestones, and `assets/banner.svg` is auto-generated from `Cargo.toml` + `ROADMAP.md`.
 
 Licensed under the [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE) — a custom source-available license (not OSI-approved open source) granting MIT-style permissions except to the Excluded Parties defined in `LICENSE`.

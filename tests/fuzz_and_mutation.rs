@@ -319,3 +319,154 @@ fn v7_p3_effects_soundness_and_extract_roundtrip_invariants() {
         }
     }
 }
+
+#[test]
+fn v9_p3_differential_separate_and_lsp_unicode_fuzz() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::process::{Command, Stdio};
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let cache = root.join("cache");
+
+    // 1. Differential equivalence: --separate vs single-crate build on a multi-file package.
+    let proj = root.join("diff_proj");
+    std::fs::create_dir_all(&proj).unwrap();
+    std::fs::write(
+        proj.join("libmod.lust"),
+        "(defn pub compute ((x i64)) (Result bigint string)\n  (let ((b bigint (bigint x)))\n    (Ok (big-add (big-mul b b) (bigint 7)))))\n",
+    )
+    .unwrap();
+    std::fs::write(
+        proj.join("main.lust"),
+        "(mod libmod)\n(defn main () unit\n  (match (libmod/compute 9)\n    ((Ok v) (println (big-to-string v)))\n    ((Err e) (println e))))\n",
+    )
+    .unwrap();
+    let bin_a = root.join("diff_single");
+    let bin_b = root.join("diff_sep");
+    let b1 = Command::new(env!("CARGO_BIN_EXE_lust"))
+        .args([
+            "build",
+            proj.join("main.lust").to_str().unwrap(),
+            "-o",
+            bin_a.to_str().unwrap(),
+            "--json",
+        ])
+        .env("LUST_CACHE_DIR", &cache)
+        .current_dir(&proj)
+        .output()
+        .unwrap();
+    let b2 = Command::new(env!("CARGO_BIN_EXE_lust"))
+        .args([
+            "build",
+            proj.join("main.lust").to_str().unwrap(),
+            "--separate",
+            "-o",
+            bin_b.to_str().unwrap(),
+            "--json",
+        ])
+        .env("LUST_CACHE_DIR", &cache)
+        .current_dir(&proj)
+        .output()
+        .unwrap();
+    assert!(b1.status.success() && b2.status.success());
+    let j2: serde_json::Value = serde_json::from_slice(&b2.stdout).unwrap();
+    assert_eq!(j2["separate"], true, "{j2}");
+    let out_a = Command::new(&bin_a).output().unwrap();
+    let out_b = Command::new(&bin_b).output().unwrap();
+    assert_eq!(out_a.status.code(), out_b.status.code());
+    assert_eq!(out_a.stdout, out_b.stdout);
+    assert_eq!(String::from_utf8_lossy(&out_a.stdout), "88\n");
+
+    // 2. Deterministic Unicode incremental didChange fuzzing over live stdio LSP.
+    let lsp_file = root.join("uni.lust");
+    let init_src = "(defn main () unit\n  (println \"héllo 🔥 λ\"))\n";
+    std::fs::write(&lsp_file, init_src).unwrap();
+    let uri = format!("file://{}", lsp_file.display());
+    let mut child = Command::new(env!("CARGO_BIN_EXE_lust"))
+        .arg("lsp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut reader = BufReader::new(child.stdout.take().unwrap());
+    let send = |stdin: &mut std::process::ChildStdin, msg: &serde_json::Value| {
+        let body = serde_json::to_vec(msg).unwrap();
+        write!(stdin, "Content-Length: {}\r\n\r\n", body.len()).unwrap();
+        stdin.write_all(&body).unwrap();
+        stdin.flush().unwrap();
+    };
+    let recv_id =
+        |reader: &mut BufReader<std::process::ChildStdout>, want_id: i64| -> serde_json::Value {
+            loop {
+                let mut len = 0usize;
+                loop {
+                    let mut line = String::new();
+                    assert!(reader.read_line(&mut line).unwrap() > 0);
+                    let t = line.trim();
+                    if t.is_empty() {
+                        break;
+                    }
+                    if let Some(v) = t.strip_prefix("Content-Length:") {
+                        len = v.trim().parse().unwrap();
+                    }
+                }
+                let mut buf = vec![0u8; len];
+                reader.read_exact(&mut buf).unwrap();
+                let v: serde_json::Value = serde_json::from_slice(&buf).unwrap();
+                if v.get("id").and_then(serde_json::Value::as_i64) == Some(want_id) {
+                    return v;
+                }
+            }
+        };
+    send(
+        &mut stdin,
+        &serde_json::json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}),
+    );
+    let _ = recv_id(&mut reader, 1);
+    send(
+        &mut stdin,
+        &serde_json::json!({
+            "jsonrpc":"2.0","method":"textDocument/didOpen",
+            "params":{"textDocument":{"uri":uri,"languageId":"lust","version":1,"text":init_src}}
+        }),
+    );
+    let mut rng = Rng(0x9000_d1ff_cafe_4242);
+    let inserts = ["é", "🔥", "λ", " ", "x"];
+    for step in 0..40i64 {
+        let ins = inserts[rng.range(inserts.len())];
+        let line = rng.range(2);
+        let ch = rng.range(10);
+        send(
+            &mut stdin,
+            &serde_json::json!({
+                "jsonrpc":"2.0","method":"textDocument/didChange",
+                "params":{
+                    "textDocument":{"uri":uri,"version":step + 2},
+                    "contentChanges":[{"range":{"start":{"line":line,"character":ch},"end":{"line":line,"character":ch}},"text":ins}]
+                }
+            }),
+        );
+        let id = step + 10;
+        send(
+            &mut stdin,
+            &serde_json::json!({
+                "jsonrpc":"2.0","id":id,"method":"textDocument/foldingRange",
+                "params":{"textDocument":{"uri":uri}}
+            }),
+        );
+        let resp = recv_id(&mut reader, id);
+        assert!(resp["result"].is_array(), "{resp}");
+    }
+    send(
+        &mut stdin,
+        &serde_json::json!({"jsonrpc":"2.0","id":999,"method":"shutdown","params":{}}),
+    );
+    let _ = recv_id(&mut reader, 999);
+    send(
+        &mut stdin,
+        &serde_json::json!({"jsonrpc":"2.0","method":"exit","params":{}}),
+    );
+    assert!(child.wait().unwrap().success());
+}

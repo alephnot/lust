@@ -58,13 +58,18 @@
       (math/vec3 p0 n0 p0) (math/vec3 n0 n0 p0) (math/vec3 0.0 -1.0 0.0))
     (make (Pair (vec Vertex) (vec u16)) (first verts) (second indices))))
 
+(defn orbit-camera-view ((yaw f32) (pitch f32) (dist f32)) math/Mat4
+  (let
+    ((cp f32 (cos pitch)) (eye-x f32 (* dist (* (sin yaw) cp)))
+      (eye-y f32 (* dist (sin pitch))) (eye-z f32 (* dist (* (cos yaw) cp))))
+    (math/mat4-look-at (math/vec3 eye-x eye-y eye-z) (math/vec3 0.0 0.0 0.0)
+      (math/vec3 0.0 1.0 0.0))))
+
 (defn make-mvp ((angle f32) (aspect f32)) math/Mat4
   (let
     ((q math/Quat (math/quat-from-axis-angle (math/vec3 0.4 1.0 0.2) angle))
       (model math/Mat4 (math/mat4-from-quat q))
-      (view math/Mat4
-        (math/mat4-look-at (math/vec3 0.0 1.8 4.2) (math/vec3 0.0 0.0 0.0)
-          (math/vec3 0.0 1.0 0.0)))
+      (view math/Mat4 (orbit-camera-view (* angle 0.25) 0.4 4.5))
       (proj math/Mat4 (math/mat4-perspective 0.9 aspect 0.1 50.0)))
     (math/mat4-mul proj (math/mat4-mul view model))))
 
@@ -138,6 +143,8 @@
         (let ((w f64 (game/resize-last-width)) (h f64 (game/resize-last-height)))
           (when (and (> w 0.0) (> h 0.0)) (assert (wgpu/resize device (as w u32) (as h u32))))))
       (assert (game/resize-unobserve))
+      (let ((_pan bool (game/audio-set-voice-pan (make game/AudioVoice (id 0)) 0.25)))
+        pass)
       (assert (game/set-status "running"))
       (println "webgpu-3d browser ok"))))
 
