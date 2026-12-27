@@ -28,11 +28,15 @@ jobs:
       - run: ./verify
 
   cross-platform:
+    # GitHub arm64 macos-latest runners can queue under capacity spikes; if this
+    # job cancels while queued rather than failing in a step, retry with
+    # `gh run rerun <run-id> --failed` (or re-run failed jobs in the Actions UI).
     strategy:
       fail-fast: false
       matrix:
         os: [macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
@@ -76,6 +80,34 @@ jobs:
             "### Check Latency\n| Functions | lust check (ms) | rustc baseline (ms) | Overhead (ms) |\n| --- | ---: | ---: | ---: |",
             (.compileLatency[] | "| \(.functions) | \(.lustCheckMs) | \(.rustcBaselineMs) | \(.pipelineOverheadMs) |")
           ' bench/results.json >> "$GITHUB_STEP_SUMMARY"
+      - name: Compare benchmark deltas against PR base
+        if: github.event_name == 'pull_request' && hashFiles('bench/results.json') != ''
+        shell: bash
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          set -euo pipefail
+          git fetch --no-tags --depth=1 origin "$BASE_REF" || true
+          if ! git show "origin/${BASE_REF}:bench/results.json" > /tmp/base_bench.json 2>/dev/null; then
+            echo "No baseline bench/results.json on origin/${BASE_REF}; skipping delta table." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          jq -rn --slurpfile base /tmp/base_bench.json --slurpfile cur bench/results.json '
+            def fmt_delta(a; b):
+              ((b - a) * 1000 | round / 1000) as $d |
+              if $d >= 0 then "+\($d)" else "\($d)" end;
+            ($base[0].runtimeParity | map({key: .kernel, value: .}) | from_entries) as $br |
+            ($base[0].compileLatency | map({key: (.functions | tostring), value: .}) | from_entries) as $bl |
+            "",
+            "### PR Benchmark Deltas (vs base)",
+            "| Metric | Base | PR | Delta |",
+            "| --- | ---: | ---: | ---: |",
+            ($cur[0].runtimeParity[] | select($br[.kernel] != null) |
+              "| `\(.kernel)` ratio | \($br[.kernel].ratio)x | \(.ratio)x | \(fmt_delta($br[.kernel].ratio; .ratio))x |"),
+            ($cur[0].compileLatency[] | select($bl[.functions | tostring] != null) |
+              "| check `\(.functions)` fn | \($bl[.functions | tostring].lustCheckMs) ms | \(.lustCheckMs) ms | \(fmt_delta($bl[.functions | tostring].lustCheckMs; .lustCheckMs)) ms |")
+          ' >> "$GITHUB_STEP_SUMMARY"
+          rm -f /tmp/base_bench.json
       - uses: actions/upload-artifact@v7
         if: always()
         with:

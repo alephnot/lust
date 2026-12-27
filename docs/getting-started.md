@@ -37,7 +37,14 @@ lust test hello_app
 - `lust registry index DIR [-o index.json]` / `lust registry fetch URL_OR_PATH`
 - `lust cache status | prune | clear | export | import`
 
-Standard library modules live under `std/` (`args.lust`, `collections.lust`, `concurrency.lust`, `csv.lust`, `ecs.lust`, `fs.lust`, `game.lust`, `io.lust`, `json.lust`, `math.lust`, `path.lust`, `time.lust`, `wgpu.lust`, `wgsl.lust`). Editor integrations live under `editors/vscode/` and `editors/neovim/lust.lua`. Prebuilt Linux/macOS binaries install from GitHub Releases via `scripts/install.sh` (Windows `.zip` archives are attached to each release).
+Standard library modules live under `std/` (`args.lust`, `collections.lust`, `concurrency.lust`, `csv.lust`, `ecs.lust`, `fs.lust`, `game.lust`, `io.lust`, `json.lust`, `math.lust`, `path.lust`, `time.lust`, `wgpu.lust`, `wgsl.lust`).
+
+## Prebuilt Releases & Editors
+
+- **Linux / macOS** (`x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `aarch64-apple-darwin`, `x86_64-apple-darwin`): run `scripts/install.sh` (downloads tarball + verifies `.sha256` from GitHub Releases).
+- **Windows** (`x86_64-pc-windows-msvc`): run `scripts/install.ps1` in PowerShell (downloads `.zip` + verifies `.sha256` from GitHub Releases and installs `lust.exe` to `%LOCALAPPDATA%\lust\bin`).
+- **VS Code**: install the `.vsix` attached to each GitHub Release with `code --install-extension lust-lang-<version>.vsix` (or package locally via `scripts/package_vsix.sh dist`). Marketplace / Open VSX publication tracks the same `editors/vscode/` manifest.
+- **Neovim**: load `editors/neovim/lust.lua` to attach `lust lsp`.
 
 ## Verification & Benchmarks
 

@@ -17,24 +17,45 @@ jobs:
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
             ext: tar.gz
+            cross: false
+          - os: ubuntu-latest
+            target: aarch64-unknown-linux-gnu
+            ext: tar.gz
+            cross: true
           - os: macos-latest
             target: aarch64-apple-darwin
+            extra_target: x86_64-apple-darwin
             ext: tar.gz
+            cross: false
           - os: windows-latest
             target: x86_64-pc-windows-msvc
             ext: zip
+            cross: false
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.target }}
+          targets: ${{ matrix.extra_target != '' && format('{0},{1}', matrix.target, matrix.extra_target) || matrix.target }}
+      - name: Install Linux aarch64 cross-linker
+        if: matrix.target == 'aarch64-unknown-linux-gnu'
+        run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu
       - uses: Swatinem/rust-cache@v2
         with:
           key: ${{ matrix.target }}
       - name: Build release binary
-        run: cargo build --release --locked --target "${{ matrix.target }}"
-      - name: Smoke-test binary
+        shell: bash
+        env:
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+        run: |
+          set -euo pipefail
+          cargo build --release --locked --target "${{ matrix.target }}"
+          if [[ -n "${{ matrix.extra_target }}" ]]; then
+            cargo build --release --locked --target "${{ matrix.extra_target }}"
+          fi
+      - name: Smoke-test native binary
+        if: "!matrix.cross"
         shell: bash
         run: |
           if [[ "${{ matrix.os }}" == "windows-latest" ]]; then
@@ -47,26 +68,34 @@ jobs:
         env:
           TAG: ${{ github.ref_name }}
           TARGET: ${{ matrix.target }}
+          EXTRA_TARGET: ${{ matrix.extra_target }}
           EXT: ${{ matrix.ext }}
         run: |
           set -euo pipefail
-          pkg="lust-${TAG}-${TARGET}"
-          mkdir -p "dist/${pkg}"
-          if [[ "$EXT" == "zip" ]]; then
-            cp "target/${TARGET}/release/lust.exe" README.md SPEC.md "dist/${pkg}/"
-            pwsh -NoProfile -Command "Compress-Archive -Path 'dist/${pkg}' -DestinationPath 'dist/${pkg}.zip' -Force"
-            (cd dist && sha256sum "${pkg}.zip" > "${pkg}.zip.sha256")
-          else
-            cp "target/${TARGET}/release/lust" README.md SPEC.md "dist/${pkg}/"
-            tar -C dist -czf "dist/${pkg}.tar.gz" "${pkg}"
-            (
-              cd dist
-              if command -v sha256sum >/dev/null 2>&1; then
-                sha256sum "${pkg}.tar.gz"
-              else
-                shasum -a 256 "${pkg}.tar.gz"
-              fi > "${pkg}.tar.gz.sha256"
-            )
+          pack_one() {
+            local tgt="$1"
+            local pkg="lust-${TAG}-${tgt}"
+            mkdir -p "dist/${pkg}"
+            if [[ "$EXT" == "zip" ]]; then
+              cp "target/${tgt}/release/lust.exe" README.md SPEC.md "dist/${pkg}/"
+              pwsh -NoProfile -Command "Compress-Archive -Path 'dist/${pkg}' -DestinationPath 'dist/${pkg}.zip' -Force"
+              (cd dist && sha256sum "${pkg}.zip" > "${pkg}.zip.sha256")
+            else
+              cp "target/${tgt}/release/lust" README.md SPEC.md "dist/${pkg}/"
+              tar -C dist -czf "dist/${pkg}.tar.gz" "${pkg}"
+              (
+                cd dist
+                if command -v sha256sum >/dev/null 2>&1; then
+                  sha256sum "${pkg}.tar.gz"
+                else
+                  shasum -a 256 "${pkg}.tar.gz"
+                fi > "${pkg}.tar.gz.sha256"
+              )
+            fi
+          }
+          pack_one "$TARGET"
+          if [[ -n "$EXTRA_TARGET" ]]; then
+            pack_one "$EXTRA_TARGET"
           fi
       - uses: actions/upload-artifact@v7
         with:
@@ -77,8 +106,22 @@ jobs:
             dist/*.sha256
           if-no-files-found: error
 
+  vscode:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Package VS Code extension (.vsix)
+        run: scripts/package_vsix.sh dist
+      - uses: actions/upload-artifact@v7
+        with:
+          name: dist-vscode
+          path: |
+            dist/*.vsix
+            dist/*.vsix.sha256
+          if-no-files-found: error
+
   publish:
-    needs: build
+    needs: [build, vscode]
     runs-on: ubuntu-latest
     permissions:
       contents: write

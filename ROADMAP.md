@@ -1,6 +1,6 @@
 # lust❤️‍🔥 Roadmap
 
-Grounded path from **`v0.1.0`** through **`v1.0.0`**, **`v2.0`**, **`v3.0`** (browser WebGPU games), **`v4.0`** (language completeness, modular architecture, and 3D host), **`v5.0`** (incremental `.rlib` caching, full LSP/formatter, higher-order effects, scoped async, workspaces/registry fetch, fuzzing, zero `include!` splits, `examples/webgpu_3d`, and docs), **`v9.0`** (lean `--separate --lib`/`wasm32`, 24-tool MCP parity + `doc`, cached LSP `LineIndex`, inline stdlib `deftest`s, repo-wide sub-`2.8k` LOC splits, and differential fuzzing), and **`v10.0`** (5/5 green Linux/macOS/Windows/MSRV-`1.89`/benchmark CI, structured `codegen::EmitOptions`, cross-module `pub` macro auto-qualification, persistent-collection & user-trait `Iterable` `for`, first-class `Trait/method` values, multi-param generic `inline-function`, JSON serializer + typed `JsonError`/`IoError`, `std/io`+`time`+`collections` with `21` `deftest`s across `10` pure-Lust modules, VS Code/Neovim configs, `scripts/install.sh`, Windows release target, and published `v10.0` release). `Cargo.toml` follows SemVer 2.0.0 (currently `1.0.0` for the frozen `v1.0` contract); section headings below track milestone series, and `scripts/generate_banner.lust` automatically derives the `assets/banner.svg` pill (`v10.0`) from `Cargo.toml` and these checklists. All `v0.2.x`–`v10.0` milestones are complete and verified on `master`.
+Grounded path from **`v0.1.0`** through **`v1.0.0`**, **`v2.0`**, **`v3.0`** (browser WebGPU games), **`v4.0`** (language completeness, modular architecture, and 3D host), **`v5.0`** (incremental `.rlib` caching, full LSP/formatter, higher-order effects, scoped async, workspaces/registry fetch, fuzzing, zero `include!` splits, `examples/webgpu_3d`, and docs), **`v9.0`** (lean `--separate --lib`/`wasm32`, 24-tool MCP parity + `doc`, cached LSP `LineIndex`, inline stdlib `deftest`s, repo-wide sub-`2.8k` LOC splits, and differential fuzzing), **`v10.0`** (5/5 green Linux/macOS/Windows/MSRV-`1.89`/benchmark CI, structured `codegen::EmitOptions`, cross-module `pub` macro auto-qualification, persistent-collection & user-trait `Iterable` `for`, first-class `Trait/method` values, multi-param generic `inline-function`, JSON serializer + typed `JsonError`/`IoError`, `std/io`+`time`+`collections` with `21` `deftest`s across `10` pure-Lust modules, VS Code/Neovim configs, `scripts/install.sh`, Windows release target, and published `v10.0` release), and **`v11.0`** (generic `std/collections.lust`, `std/csv.lust`, `std/fs.lust`, 100% `std/*.lust` inline `deftest`s, bounded-generic/lifetime `inline-function` & AST-driven `change-signature`, type-directed numeric tower literals, `check_captures.rs` split, interactive 7-cube instanced `examples/webgpu_3d/`, `scripts/doc_check.lust`, differential `for`/`Iterable`/`EmitOptions` fuzzing, deterministic `--bench`, `.vsix` packager, `scripts/install.ps1`, 5 release targets, and PR benchmark deltas), with **`v12.0`** focused on expanding and refining agent communication (**MCP, JSON, and LSP**). `Cargo.toml` follows SemVer 2.0.0 (currently `1.0.0` for the frozen `v1.0` contract); section headings below track milestone series, and `scripts/generate_banner.lust` automatically derives the `assets/banner.svg` pill (`v11.0`) from `Cargo.toml` and these checklists. All `v0.2.x`–`v11.0` milestones are complete and verified on `master`.
 
 ## `v0.2.x` — Compiler & Tooling Foundation
 
@@ -434,7 +434,45 @@ Grounded in live post-`v10.0` measurements (`assets/banner.svg` remains `v10.0` 
 
 ### P3 — Distribution, Editor Packaging & CI Resilience
 
-- [ ] Package `editors/vscode/` as a `.vsix` artifact in `.github/workflows/release.yml` (attached to tagged releases alongside Linux/macOS/Windows binaries) and document local/Marketplace install in `docs/getting-started.md`.
-- [ ] Add `scripts/install.ps1` for Windows `.zip` releases (with SHA-256 verification matching `lust-v*-x86_64-pc-windows-msvc.zip.sha256`) and add `aarch64-unknown-linux-gnu` / `x86_64-apple-darwin` release targets.
-- [ ] Add benchmark delta comparison against `bench/results.json` on pull requests and add resilient retry/timeout guidance for `macos-latest` arm64 runner queuing in `.github/workflows/ci.yml`.
-- [ ] Regenerate `assets/banner.svg` to `v11.0`, sync `README.md`/`SPEC.md`/`CHANGELOG.md`/`src/guide.rs`/`docs/`, and pass full `./verify` + 5/5 hosted CI.
+- [x] Package `editors/vscode/` as a `.vsix` artifact via zero-dependency `scripts/package_vsix.sh` in `.github/workflows/release.yml` (attached to tagged releases alongside all binary archives) and document local/Marketplace install in `docs/getting-started.md`.
+- [x] Add `scripts/install.ps1` for Windows `.zip` releases (with SHA-256 verification matching `lust-v*-x86_64-pc-windows-msvc.zip.sha256`), add `aarch64-unknown-linux-gnu` / `x86_64-apple-darwin` release targets in `.github/workflows/release.yml`, and extend `scripts/install.sh` for all 4 Unix targets.
+- [x] Add PR benchmark delta comparison against `origin/${BASE_REF}:bench/results.json` and `timeout-minutes: 45` + `macos-latest` arm64 queue-retry guidance in `.github/workflows/ci.yml`.
+- [x] Regenerate `assets/banner.svg` to `v11.0`, sync `README.md`/`SPEC.md`/`CHANGELOG.md`/`src/guide.rs`/`docs/`/`assets/badges/`, and pass full `./verify`.
+
+## `v12.0` — Agent Communication: MCP, JSON & LSP
+
+Focused on making machine-to-machine compiler communication tighter, self-describing, cancellable, and token-efficient across **MCP**, **JSON**, and **LSP** (`assets/banner.svg` remains `v11.0` until the first `v12.0` item lands).
+
+Grounded in live post-`v11.0` measurements:
+
+- **MCP baseline (`src/mcp_server.rs`, `1,488` LOC)**: `24` tools (`tools/list`, `tools/call`) with `structuredContent` — no `outputSchema`, no tool safety annotations (`readOnlyHint`/`destructiveHint`/`idempotentHint`), no `resources/*` or `prompts/*`, no `logging/setLevel`, no `notifications/progress` or cancellation, and no batch transaction tool.
+- **LSP baseline (`src/lsp_server.rs`, `2,375` LOC)**: `27` `handle_*` handlers over cached `CompileResult`/`Inspection`/`Parsed`/`LineIndex` (`textDocumentSync: 2`) — no pull diagnostics (`textDocument/diagnostic`, `workspace/diagnostic`), no `textDocument/rangeFormatting`, no `$/cancelRequest`, no `workspace/codeLens/refresh`, and no structured `codeAction.data` carrying `LSTxxxx`/`patchOp`/`explainUri`.
+- **JSON protocol baseline (`src/diagnostic.rs` `707`, `src/inspect.rs` `2,085`, `src/patch.rs` `1,477`, `src/guide.rs` `1,348` LOC)**: frozen `schemaVersion: 1` and `132` locked `LSTxxxx` codes — no published JSON Schema Draft 2020-12 files, no uniform `maxBytes` token-budgeting with cursor/truncation metadata, no diagnostic `relatedInformation`/`tags`/`why` provenance chains, and no shared `sessionId`/`etag` tokens bridging MCP and LSP.
+
+### P0 — Formal JSON Schemas, Envelope Parity & Token-Budgeted Outputs
+
+- [ ] Publish versioned JSON Schema Draft 2020-12 documents (`lust schema [COMMAND] --json` + checked-in `schemas/`) for `check`, `inspect`, `patch`, `fix`, `test`, `explain`, and `guide` envelopes (additive `schemaVersion: 1`).
+- [ ] Add uniform `--max-bytes N` / `maxBytes` token-budget slicing with deterministic `truncated`, `omittedCount`, and `nextCursor` metadata across `inspect`, `check`, `doc`, and `guide`.
+- [ ] Enrich `Diagnostic` JSON additively with `relatedInformation` (multi-span macro/trait/borrow context), `tags` (`deprecated`, `unnecessary`), `fix.safety`/`fix.cost`, and `why` provenance links.
+- [ ] Add golden schema-conformance tests asserting live CLI and MCP JSON outputs validate against the published schemas.
+
+### P1 — MCP Protocol Depth (Resources, Prompts, Annotations & Streaming)
+
+- [ ] Add `outputSchema` and safety annotations (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`) on all 24 tools in `src/mcp_server.rs`, lockstep-tested with `src/guide.rs`.
+- [ ] Implement `resources/list` + `resources/read` (`lust://guide/{section}`, `lust://diagnostics/{code}`, `lust://project/manifest`, `lust://project/graph`, `lust://file/{path}`).
+- [ ] Implement `prompts/list` + `prompts/get` for curated agent workflows (`fix-diagnostic`, `refactor-safe`, `review-ownership`, `write-deftest`).
+- [ ] Implement `logging/setLevel`, `notifications/progress` for long `build`/`test`/`check` calls, `notifications/cancelled`, and a transactional `batch` MCP tool reducing agent round trips, backed by stdio conformance tests.
+
+### P2 — LSP Pull Diagnostics, Cancellation, Range Formatting & Agent-Aware Actions
+
+- [ ] Add LSP 3.17 pull diagnostics (`textDocument/diagnostic` + `workspace/diagnostic` with `resultId` / `unchanged` caching) and `$/cancelRequest` propagation across slow compile paths.
+- [ ] Add `textDocument/rangeFormatting` (reusing `lust fmt --range`), `workspace/codeLens/refresh`, and `workspace/inlayHint/refresh`.
+- [ ] Enrich `textDocument/codeAction` with structured `data` (`code`, `hintId`, `safety`, `patchOp`, `explainUri`) plus `lust.explainDiagnostic` and `lust.previewPatch` commands consumed by `editors/vscode/` and `editors/neovim/lust.lua`.
+- [ ] Split `src/lsp_server.rs` (`2,375` LOC) cleanly via pure `#[path]` submodules before new handlers push it past `2,800` LOC (zero `include!`).
+
+### P3 — Shared Session Bridge, Telemetry & Cross-Protocol Fuzzing
+
+- [ ] Add warm shared-session `sessionId` + `etag` (`patchedSha256`) concurrency tokens linking `inspect` -> `patch` -> `check` -> `fix` across MCP and LSP without cold recompilation or clobbered edits.
+- [ ] Extend `./bench/run --ide` with MCP `tools/list` + `resources/read` + `batch`, LSP pull-diagnostic `unchanged` latency, and JSON byte-budget benchmarks.
+- [ ] Add differential MCP-vs-CLI-vs-LSP parity and cancellation fuzzing in `tests/fuzz_and_mutation.rs`.
+- [ ] Sync `SPEC.md`, `docs/agent-workflow.md`, `README.md`, `CHANGELOG.md`, and `src/guide.rs`, regenerate `assets/banner.svg` to `v12.0`, and pass full `./verify` + hosted CI.

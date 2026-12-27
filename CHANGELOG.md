@@ -2,8 +2,64 @@
 
 `lust` follows [Semantic Versioning 2.0.0](https://semver.org/) for `Cargo.toml`
 (currently `1.0.0`, keeping the `v1.0.0` JSON/MCP/CLI contract frozen).
-Roadmap milestone series (`v2.0`–`v10.0`) track backwards-compatible additive
-capabilities.
+Roadmap milestone series (`v2.0`–`v11.0`) track backwards-compatible additive
+capabilities; `v12.0` is planned to expand and refine agent communication (MCP,
+JSON, LSP).
+
+## `v11.0` — Generic Stdlib, Deep AST Refactors, Interactive 3D Showcase & Ecosystem Distribution
+
+- **Generic stdlib & 100% `std/*.lust` inline test coverage (P0)**:
+  - Added generic `(T ...)` helpers (`filter`, `map`, `fold`, `partition`,
+    `dedup`, `reverse`, `take`, `drop`, `count-if`, `all?`, `any?`) plus
+    `prop-check` suites in `std/collections.lust`.
+  - Added `std/csv.lust` (RFC-4180 parser/serializer with typed `CsvError` and
+    round-trip property tests) and `std/fs.lust` (recursive `walk-files`,
+    `glob-match?`, `find-by-ext`, `find-matching`).
+  - Added `j-arr` and `j-obj` constructors to `std/json.lust` so callers stay
+    behind module boundaries.
+  - Added pure-logic inline `deftest`s to `std/game.lust` and `std/wgpu.lust`
+    (`29` `deftest`s across all `14` `std/*.lust` modules, executed via
+    `lust test examples/webgpu_3d` with zero GPU required).
+- **Deep AST-driven refactors, tower literals & file hygiene (P1)**:
+  - Extended `inline-function` (`src/patch_refactors.rs`) to bounded generics
+    and explicit lifetimes using checked-AST substitution
+    (`find_expr_type_by_span` + `strip_callee_lifetimes`), keeping `LST8007`
+    guards for recursion, default/rest/multi-arity, `main`, and non-call refs.
+  - Extended `change-signature` (`appendParams`, `removeParams`,
+    `reorderParams`) to generic, lifetime, and optional/default-param functions
+    via shared `parse_defn_header`.
+  - Added type-directed literals for expected `bigint`, `rational`, and
+    `complex` contexts (`src/check_exprs.rs`), preserving zero implicit
+    promotion between variables.
+  - Split `src/check_analysis.rs` (`2,806` LOC) into `1,806` + `1,001` LOC
+    pure `#[path]` `src/check_captures.rs` (zero `include!`).
+- **Interactive 3D showcase, dogfood CLI & differential fuzzing (P2)**:
+  - Upgraded `examples/webgpu_3d/` to an instanced 7-cube scene with
+    mouse-drag + keyboard orbit (`Arrow`/`WASD`, `KeyQ`/`KeyE` zoom, `KeyR`
+    reset), `ResizeObserver` teardown/recreation, Web Audio panning trigger
+    (`Space`), camera-state JSON clipboard export (`KeyC` via `std/json.lust`),
+    pure-logic tests, and interactive key-tap assertions in
+    `scripts/browser_smoke_test.sh`.
+  - Added `scripts/doc_check.lust` (pure-Lust Markdown heading, fence, local
+    link, and HTML `src=`/`href=` asset checker using `std/io`, `std/fs`,
+    `std/json`, `std/args`, and `std/time`) wired into `./verify`.
+  - Added `v11_p2_differential_for_iterable_emit_and_bench` in
+    `tests/fuzz_and_mutation.rs` (50-seed `vec`/`pvec`/`plist`/`Iterable`/
+    `defgen` `for` equivalence, `--separate` parity, `EmitOptions` matrix,
+    and dual-run deterministic `lust test --bench --seed`), plus `--bench`
+    verification in `./verify`.
+- **Distribution, editor packaging & CI resilience (P3)**:
+  - Added zero-dependency `scripts/package_vsix.sh` and wired `.vsix`
+    packaging into `.github/workflows/release.yml` alongside 5 binary targets
+    (`x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`,
+    `aarch64-apple-darwin`, `x86_64-apple-darwin`, `x86_64-pc-windows-msvc`).
+  - Added `scripts/install.ps1` (Windows `.zip` + SHA-256 verification) and
+    extended `scripts/install.sh` for all 4 Unix targets.
+  - Added PR benchmark delta tables against `bench/results.json` and
+    `timeout-minutes: 45` + `macos-latest` queue-retry guidance in
+    `.github/workflows/ci.yml`.
+  - Regenerated `assets/banner.svg` to `v11.0`, updated local README badges,
+    and synced docs/`src/guide.rs`.
 
 ## `v10.0` — Cross-Platform CI Green, Structured `EmitOptions`, Ergonomics, Stdlib Depth & Editor Tooling
 
