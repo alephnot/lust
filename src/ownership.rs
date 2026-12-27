@@ -1489,6 +1489,7 @@ pub fn analyze_ownership(program: &CheckedProgram) -> (Vec<OwnershipHint>, Vec<D
         let key_name = fid.strip_prefix("function/").unwrap_or(&func.name);
         if !func.public
             && !func.is_test
+            && func.overload_group.is_none()
             && func.name != "main"
             && !func.name.starts_with('_')
             && !called_fns.contains(key_name)
@@ -1502,8 +1503,12 @@ pub fn analyze_ownership(program: &CheckedProgram) -> (Vec<OwnershipHint>, Vec<D
                 suggestion: "remove unused definition or mark pub if exported".to_owned(),
                 span: func.name_span,
                 file: file.to_owned(),
-                fix_id: None,
-                edits: Vec::new(),
+                fix_id: Some(format!("remove-dead-{}", func.name)),
+                edits: vec![TextEdit {
+                    start: func.span.start,
+                    end: func.span.end,
+                    replacement: String::new(),
+                }],
             });
         }
         for lt in &func.lifetimes {

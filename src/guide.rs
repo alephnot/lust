@@ -26,7 +26,7 @@ pub fn guide_json() -> Value {
                 "check": "parse, macro-expand, type-check, compile metadata through rustc/Cargo for native or wasm targets, and report normalized diagnostics; workspace roots check every member or one --member",
                 "expand": "print macro-expanded Lust source (accepts a file or package directory)",
                 "emit": "print or write generated Rust source (--lib exports pub items as pub Rust; --target selects ABI; --source-map emits .rs -> .lust mappings)",
-                "build": "build a native binary, wasm artifact, linkable Rust .rlib, Cargo crate graph, or self-contained --web browser bundle (--locked enforces lust.lock)",
+                "build": "build a native binary, wasm artifact, linkable Rust .rlib, Cargo crate graph, [workspace] member(s) (--member), or self-contained --web browser bundle (--locked enforces lust.lock)",
                 "run": "build and execute a native program",
                 "serve": "serve a directory or web bundle with application/wasm, COOP/COEP headers, path hardening, and recursive live-reload SSE",
                 "new": "scaffold a binary, library, or self-contained runnable WebGPU triangle package",

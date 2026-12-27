@@ -767,6 +767,37 @@ fn write_source_map(
     }
 }
 
+pub(crate) fn resolve_workspace_members(
+    file: &Path,
+    member_filter: Option<&str>,
+) -> Option<Vec<(String, PathBuf)>> {
+    if !(file.is_dir() || file.file_name().and_then(|n| n.to_str()) == Some("lust.toml")) {
+        return None;
+    }
+    let mp = lust::manifest::find_manifest(file)?;
+    let (ws_opt, ws_diags) = lust::manifest::load_manifest(&mp);
+    let ws = ws_opt?;
+    if ws.workspace_members.is_empty() || ws_diags.iter().any(|d| d.severity == Severity::Error) {
+        return None;
+    }
+    let mut members = Vec::new();
+    for rel in &ws.workspace_members {
+        let member_dir = ws.root_dir.join(rel);
+        let m_name = lust::manifest::load_manifest(&member_dir.join("lust.toml"))
+            .0
+            .and_then(|m| m.package.name)
+            .unwrap_or_else(|| rel.display().to_string());
+        if let Some(want) = member_filter
+            && m_name != want
+            && rel.display().to_string() != want
+        {
+            continue;
+        }
+        members.push((m_name, member_dir));
+    }
+    Some(members)
+}
+
 pub fn check_command(
     file: &Path,
     target: Option<&str>,
@@ -778,26 +809,10 @@ pub fn check_command(
         Ok(spec) => target.map(|_| spec),
         Err(diag) => return target_error("check", file, diag, json_output),
     };
-    if (file.is_dir() || file.file_name().and_then(|n| n.to_str()) == Some("lust.toml"))
-        && let Some(mp) = lust::manifest::find_manifest(file)
-        && let (Some(ws), ws_diags) = lust::manifest::load_manifest(&mp)
-        && !ws.workspace_members.is_empty()
-        && !ws_diags.iter().any(|d| d.severity == Severity::Error)
-    {
+    if let Some(members) = resolve_workspace_members(file, member_filter) {
         let mut all_ok = true;
         let mut results = Vec::new();
-        for rel in &ws.workspace_members {
-            let member_dir = ws.root_dir.join(rel);
-            let m_name = lust::manifest::load_manifest(&member_dir.join("lust.toml"))
-                .0
-                .and_then(|m| m.package.name)
-                .unwrap_or_else(|| rel.display().to_string());
-            if let Some(want) = member_filter
-                && m_name != want
-                && rel.display().to_string() != want
-            {
-                continue;
-            }
+        for (m_name, member_dir) in members {
             let mut res = compile_file_with_options(&member_dir, parsed_target.as_ref(), false);
             if !frontend_only {
                 attach_backend_diagnostics_for_target(&mut res, parsed_target.as_ref());
@@ -1028,6 +1043,7 @@ pub fn build_command(
     output: Option<&Path>,
     source_map: Option<&Path>,
     target: Option<&str>,
+    member_filter: Option<&str>,
     release: bool,
     library: bool,
     web: bool,
@@ -1043,6 +1059,69 @@ pub fn build_command(
         Ok(spec) => effective_target_str.map(|_| spec),
         Err(diag) => return target_error("build", file, diag, json_output),
     };
+    if let Some(members) = resolve_workspace_members(file, member_filter) {
+        if members.len() > 1 && (output.is_some() || source_map.is_some()) {
+            return target_error(
+                "build",
+                file,
+                Diagnostic::error(
+                    "LST6020",
+                    "--output and --source-map require --member when building a workspace with multiple members",
+                    None,
+                ),
+                json_output,
+            );
+        }
+        let mut all_ok = !(member_filter.is_some() && members.is_empty());
+        let mut results = Vec::new();
+        for (m_name, member_dir) in members {
+            let entry = lust::manifest::resolve_entry(&member_dir).0;
+            let member_lib =
+                library || (!web && entry.file_name().and_then(|n| n.to_str()) == Some("lib.lust"));
+            let (res, binary, _generated) = build_internal_for_target(
+                &member_dir,
+                output,
+                release,
+                member_lib,
+                parsed_target.as_ref(),
+                locked,
+            );
+            let ok = !res.has_errors();
+            if !ok {
+                all_ok = false;
+            }
+            results.push(json!({
+                "member": m_name,
+                "path": member_dir.display().to_string(),
+                "lib": member_lib,
+                "binary": binary.display().to_string(),
+                "ok": ok,
+                "diagnosticCount": res.diagnostics.len(),
+            }));
+        }
+        if json_output {
+            let payload = json!({
+                "schemaVersion": lust::diagnostic::SCHEMA_VERSION,
+                "tool": { "name": "lust", "version": env!("CARGO_PKG_VERSION") },
+                "command": "build",
+                "input": file.display().to_string(),
+                "workspace": true,
+                "ok": all_ok,
+                "members": results,
+                "diagnostics": [],
+            });
+            println!("{}", serde_json::to_string_pretty(&payload).expect("json"));
+        } else {
+            for r in &results {
+                println!(
+                    "{}: {}",
+                    if r["ok"] == true { "ok" } else { "error" },
+                    r["member"].as_str().unwrap_or("")
+                );
+            }
+        }
+        return exit_for(all_ok);
+    }
     if web {
         let browser_wasm = parsed_target
             .as_ref()

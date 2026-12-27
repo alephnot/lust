@@ -137,6 +137,7 @@ fn tool_definitions() -> Value {
                 "properties": {
                     "path": { "type": "string", "description": "path to the .lust source file, lust.toml, or project directory" },
                     "target": { "type": "string", "description": "optional Rust target triple (e.g. wasm32-unknown-unknown)" },
+                    "member": { "type": "string", "description": "optional [workspace] member name or relative path" },
                     "frontendOnly": { "type": "boolean", "description": "skip rustc validation for lower latency" }
                 },
                 "required": ["path"],
@@ -200,6 +201,7 @@ fn tool_definitions() -> Value {
                     "path": { "type": "string", "description": "path to the .lust source file, lust.toml, or project directory" },
                     "output": { "type": "string", "description": "optional output artifact path (bundle directory when web=true)" },
                     "target": { "type": "string", "description": "optional Rust target triple" },
+                    "member": { "type": "string", "description": "optional [workspace] member name or relative path" },
                     "release": { "type": "boolean", "description": "build with optimizations" },
                     "lib": { "type": "boolean", "description": "build a linkable Rust .rlib exporting pub items" },
                     "web": { "type": "boolean", "description": "build a wasm32 browser bundle (implies wasm32-unknown-unknown)" },
@@ -704,6 +706,24 @@ fn result_envelope(
 fn check_tool(arguments: &Map<String, Value>) -> ToolResult {
     let file = required_path(arguments)?;
     let frontend_only = optional_bool(arguments, "frontendOnly", "check")?;
+    let member = optional_str(arguments, "member", "check")?;
+    let target_str = optional_str(arguments, "target", "check")?;
+    if member.is_some() || crate::cli::resolve_workspace_members(&file, None).is_some() {
+        let mut args = vec!["check".to_owned(), file.display().to_string()];
+        if let Some(m) = member {
+            args.push("--member".to_owned());
+            args.push(m.to_owned());
+        }
+        if let Some(t) = target_str {
+            args.push("--target".to_owned());
+            args.push(t.to_owned());
+        }
+        if frontend_only {
+            args.push("--frontend-only".to_owned());
+        }
+        args.push("--json".to_owned());
+        return run_self_json(&args, None);
+    }
     let target = optional_target(arguments, "check")?;
     // Match CLI `lust check`: skip entrypoint validation so module and library
     // files typecheck cleanly without a main function.
@@ -948,12 +968,16 @@ fn build_tool(arguments: &Map<String, Value>) -> ToolResult {
     let web = optional_bool(arguments, "web", "build")?;
     let locked = optional_bool(arguments, "locked", "build")?;
     let target_str = optional_str(arguments, "target", "build")?;
-    if web {
-        let mut args = vec![
-            "build".to_owned(),
-            file.display().to_string(),
-            "--web".to_owned(),
-        ];
+    let member = optional_str(arguments, "member", "build")?;
+    if web || member.is_some() || crate::cli::resolve_workspace_members(&file, None).is_some() {
+        let mut args = vec!["build".to_owned(), file.display().to_string()];
+        if web {
+            args.push("--web".to_owned());
+        }
+        if let Some(m) = member {
+            args.push("--member".to_owned());
+            args.push(m.to_owned());
+        }
         if let Some(out) = &output {
             args.push("-o".to_owned());
             args.push(out.display().to_string());
@@ -964,6 +988,9 @@ fn build_tool(arguments: &Map<String, Value>) -> ToolResult {
         }
         if release {
             args.push("--release".to_owned());
+        }
+        if library {
+            args.push("--lib".to_owned());
         }
         if locked {
             args.push("--locked".to_owned());

@@ -18729,3 +18729,136 @@ fn v6_ownership_mutref_place_mutation_and_apply_hint_disambiguation() {
     );
     assert!(after.contains("(defn read-b ((s (ref State)))"), "{after}");
 }
+
+#[test]
+fn v6_workspace_build_and_actionable_dead_defn_hint() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+
+    // 1. Workspace build compiles lib + bin members automatically and honors --member.
+    let ws = root.join("ws");
+    fs::create_dir_all(ws.join("libpkg/src")).unwrap();
+    fs::create_dir_all(ws.join("binpkg/src")).unwrap();
+    fs::write(
+        ws.join("lust.toml"),
+        "[workspace]\nmembers = [\"libpkg\", \"binpkg\"]\n",
+    )
+    .unwrap();
+    fs::write(
+        ws.join("libpkg/lust.toml"),
+        "[package]\nname = \"libpkg\"\nversion = \"0.1.0\"\nentry = \"src/lib.lust\"\n",
+    )
+    .unwrap();
+    fs::write(
+        ws.join("libpkg/src/lib.lust"),
+        "(defn pub answer () i64 42)\n",
+    )
+    .unwrap();
+    fs::write(
+        ws.join("binpkg/lust.toml"),
+        "[package]\nname = \"binpkg\"\nversion = \"0.1.0\"\nentry = \"src/main.lust\"\n",
+    )
+    .unwrap();
+    fs::write(
+        ws.join("binpkg/src/main.lust"),
+        "(defn main () unit (println 7))\n",
+    )
+    .unwrap();
+
+    let build_all = json_stdout(&run_lust(&["build", ws.to_str().unwrap(), "--json"], root));
+    assert_eq!(build_all["ok"], true, "{build_all}");
+    assert_eq!(build_all["workspace"], true, "{build_all}");
+    let members = build_all["members"].as_array().unwrap();
+    assert_eq!(members.len(), 2, "{build_all}");
+    assert_eq!(members[0]["member"], "libpkg");
+    assert_eq!(members[0]["lib"], true);
+    assert_eq!(members[1]["member"], "binpkg");
+    assert_eq!(members[1]["lib"], false);
+
+    let build_one = json_stdout(&run_lust(
+        &[
+            "build",
+            ws.to_str().unwrap(),
+            "--member",
+            "binpkg",
+            "--json",
+        ],
+        root,
+    ));
+    assert_eq!(build_one["ok"], true, "{build_one}");
+    assert_eq!(build_one["members"].as_array().unwrap().len(), 1);
+
+    let multi_out = json_stdout(&run_lust(
+        &[
+            "build",
+            ws.to_str().unwrap(),
+            "-o",
+            root.join("out").to_str().unwrap(),
+            "--json",
+        ],
+        root,
+    ));
+    assert_eq!(multi_out["ok"], false, "{multi_out}");
+    assert!(
+        multi_out["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["code"] == "LST6020"),
+        "{multi_out}"
+    );
+
+    // 2. Actionable dead-defn hint removes the unused function cleanly via apply-hint.
+    let dead_file = root.join("dead.lust");
+    fs::write(
+        &dead_file,
+        "(defn unused-helper () i64\n  99)\n\n(defn main () unit\n  (println 1))\n",
+    )
+    .unwrap();
+    let insp = json_stdout(&run_lust(
+        &[
+            "inspect",
+            dead_file.to_str().unwrap(),
+            "--hints-only",
+            "--json",
+        ],
+        root,
+    ));
+    let dead_hint = insp["ownershipHints"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|h| h["kind"] == "dead-defn" && h["target"] == "unused-helper")
+        .expect("expected dead-defn hint");
+    assert_eq!(dead_hint["fixId"], "remove-dead-unused-helper");
+    assert!(
+        !dead_hint["edits"].as_array().unwrap().is_empty(),
+        "{dead_hint}"
+    );
+
+    let ops = root.join("rm_dead.json");
+    fs::write(
+        &ops,
+        json!({
+            "schemaVersion": 1,
+            "operations": [{ "op": "apply-hint", "fixId": "remove-dead-unused-helper" }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let patched = json_stdout(&run_lust(
+        &[
+            "patch",
+            dead_file.to_str().unwrap(),
+            "--ops",
+            ops.to_str().unwrap(),
+            "--require-clean",
+            "--json",
+        ],
+        root,
+    ));
+    assert_eq!(patched["ok"], true, "{patched}");
+    assert_eq!(patched["verificationOk"], true, "{patched}");
+    let after = fs::read_to_string(&dead_file).unwrap();
+    assert_eq!(after, "(defn main () unit\n  (println 1))\n");
+}

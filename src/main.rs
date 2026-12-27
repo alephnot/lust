@@ -81,6 +81,9 @@ enum Commands {
         /// Target triple (for example wasm32-unknown-unknown)
         #[arg(long)]
         target: Option<String>,
+        /// Build only the named member when targeting a [workspace]
+        #[arg(long)]
+        member: Option<String>,
         #[arg(long)]
         release: bool,
         /// Build a linkable Rust library (.rlib) exporting pub items
@@ -398,6 +401,7 @@ fn main() -> ExitCode {
             output,
             source_map,
             target,
+            member,
             release,
             lib,
             web,
@@ -408,6 +412,7 @@ fn main() -> ExitCode {
             output.as_deref(),
             source_map.as_deref(),
             target.as_deref(),
+            member.as_deref(),
             release,
             lib,
             web,

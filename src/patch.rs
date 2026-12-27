@@ -1252,14 +1252,30 @@ fn resolve_operation(
                 return;
             }
             for e in &hint.edits {
+                let target_file = if hint.file.is_empty() {
+                    primary.clone()
+                } else {
+                    hint.file.clone()
+                };
+                let edit = if hint.kind == "dead-defn" && e.replacement.is_empty() {
+                    let file_src = if target_file == primary {
+                        Some(text)
+                    } else {
+                        input
+                            .foreign_files
+                            .get(&target_file)
+                            .map(|sf| sf.text.as_str())
+                    };
+                    file_src
+                        .map(|src| deletion_edit_for_form(src, e.start, e.end))
+                        .unwrap_or_else(|| e.clone())
+                } else {
+                    e.clone()
+                };
                 edits.push(ResolvedEdit {
                     operation: index,
-                    file: if hint.file.is_empty() {
-                        primary.clone()
-                    } else {
-                        hint.file.clone()
-                    },
-                    edit: e.clone(),
+                    file: target_file,
+                    edit,
                 });
             }
         }

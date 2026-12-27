@@ -29,9 +29,12 @@ capabilities.
     `callers`, `callees`, `explain`, `tree`, `outdated`, `audit`, plus filter
     args on `inspect` and `section`/`lookup` on `guide`), lockstep-tested
     against `guide.mcp.tools`.
-  - Added `[workspace]` execution (`--member`) to `lust check`, directory &
-    `--stdin`/`-` modes to `lust fmt`, and `persistentId` + `apply-hint` to
-    `lust patch`.
+  - Added `[workspace]` execution (`--member`) to `lust check` and `lust build`
+    (auto-compiling `lib.lust` members as `.rlib`, also plumbed through MCP
+    `check`/`build`), directory & `--stdin`/`-` modes to `lust fmt`,
+    actionable `remove-dead-<name>` edits on `dead-defn` hints, and
+    `persistentId` + `apply-hint` (with optional `"function"` disambiguation)
+    to `lust patch`.
 - **Caching, refactoring, fuzzing & DX (P2/P3)**:
   - Per-project `IncrementalDb` keying (`incremental-db-<hash>.json`) with
     cumulative `totalRlibHits`/`totalRlibMisses`, `LUSTCACHE1` `rlibs/` bundle
