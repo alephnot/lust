@@ -198,8 +198,16 @@ pub struct CheckedVariant {
     pub name_span: Span,
 }
 
+impl CheckedVariant {
+    pub fn is_struct_variant(&self) -> bool {
+        self.fields.iter().any(|field| field.name.is_some())
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct CheckedVariantField {
+    pub name: Option<String>,
+    pub name_span: Option<Span>,
     pub ty: Type,
     pub span: Span,
 }
@@ -415,6 +423,8 @@ pub enum TypedPattern {
         enum_name: String,
         variant: String,
         fields: Vec<TypedPattern>,
+        named_fields: Vec<String>,
+        rest: bool,
         span: Span,
     },
     Struct {
@@ -1187,6 +1197,7 @@ pub enum TypedExprKind {
         enum_name: String,
         type_args: Vec<Type>,
         variant: String,
+        named_fields: Vec<String>,
         args: Vec<TypedExpr>,
     },
     Match {

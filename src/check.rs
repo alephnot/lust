@@ -2989,26 +2989,107 @@ impl Checker {
                 ));
             }
             let mut fields = Vec::new();
-            for field_type in &variant_items[1..] {
+            let mut saw_named = false;
+            let mut saw_positional = false;
+            let mut seen_field_names = HashSet::new();
+            let is_type_head = |sym: &str| {
+                matches!(
+                    sym,
+                    "vec"
+                        | "ref"
+                        | "mutref"
+                        | "rc"
+                        | "rc-mut"
+                        | "arc"
+                        | "arc-mut"
+                        | "thread"
+                        | "str"
+                        | "fn"
+                        | "hashmap"
+                        | "hashset"
+                        | "plist"
+                        | "pvec"
+                        | "pmap"
+                        | "pset"
+                        | "array"
+                        | "tuple"
+                        | "iter"
+                        | "future"
+                        | "assoc"
+                )
+            };
+            for field_expr in &variant_items[1..] {
+                if let Some(parts) = field_expr.as_list()
+                    && parts.len() == 2
+                    && let Some(field_name) = parts[0].as_symbol()
+                    && is_value_ident(field_name)
+                    && field_name.starts_with(|c: char| c.is_ascii_lowercase() || c == '_')
+                    && !is_type_head(field_name)
+                {
+                    saw_named = true;
+                    if !seen_field_names.insert(field_name.to_owned()) {
+                        self.diagnostics.push(Diagnostic::error(
+                            "LST2009",
+                            format!(
+                                "duplicate field '{}' in variant '{}'",
+                                field_name, variant_name
+                            ),
+                            Some(parts[0].span),
+                        ));
+                    }
+                    let ref_start = self.type_references.len();
+                    match parse_type_with_refs(&parts[1], &mut self.type_references) {
+                        Ok(ty) => {
+                            let ty = qualify_type_params(&ty, &type_param_names);
+                            self.canonicalize_refs(ref_start, &type_param_names);
+                            self.validate_data_field_lifetimes(
+                                &ty,
+                                &lifetimes,
+                                parts[1].span,
+                                "enum variant",
+                            );
+                            fields.push(CheckedVariantField {
+                                name: Some(field_name.to_owned()),
+                                name_span: Some(parts[0].span),
+                                ty,
+                                span: field_expr.span,
+                            });
+                        }
+                        Err(diagnostic) => self.diagnostics.push(diagnostic),
+                    }
+                    continue;
+                }
+                saw_positional = true;
                 let ref_start = self.type_references.len();
-                match parse_type_with_refs(field_type, &mut self.type_references) {
+                match parse_type_with_refs(field_expr, &mut self.type_references) {
                     Ok(ty) => {
                         let ty = qualify_type_params(&ty, &type_param_names);
                         self.canonicalize_refs(ref_start, &type_param_names);
                         self.validate_data_field_lifetimes(
                             &ty,
                             &lifetimes,
-                            field_type.span,
+                            field_expr.span,
                             "enum variant",
                         );
-
                         fields.push(CheckedVariantField {
+                            name: None,
+                            name_span: None,
                             ty,
-                            span: field_type.span,
+                            span: field_expr.span,
                         });
                     }
                     Err(diagnostic) => self.diagnostics.push(diagnostic),
                 }
+            }
+            if saw_named && saw_positional {
+                self.diagnostics.push(Diagnostic::error(
+                    "LST2003",
+                    format!(
+                        "variant '{}' cannot mix named (field Type) and positional fields",
+                        variant_name
+                    ),
+                    Some(variant_expr.span),
+                ));
             }
             variants.push(CheckedVariant {
                 name: variant_name,
@@ -14470,6 +14551,108 @@ impl Checker {
 
         let substitutions =
             instantiate_type_arguments(&pattern_enum.type_params, &pattern_type_args);
+        if variant.is_struct_variant() {
+            let mut seen_fields = HashSet::new();
+            let mut fields = Vec::new();
+            let mut named_fields = Vec::new();
+            let mut rest = false;
+            for entry in &items[1..] {
+                if entry.is_symbol("..") {
+                    rest = true;
+                    continue;
+                }
+                let (field_name, field_span, nested_expr) = if let Some(sym) = entry.as_symbol() {
+                    (sym.to_owned(), entry.span, entry)
+                } else if let Some(pair) = entry.as_list()
+                    && pair.len() == 2
+                    && let Some(sym) = pair[0].as_symbol()
+                {
+                    (sym.to_owned(), pair[0].span, &pair[1])
+                } else {
+                    self.diagnostics.push(Diagnostic::error(
+                        "LST3003",
+                        "struct variant pattern field must be a field name, (field pattern), or ..",
+                        Some(entry.span),
+                    ));
+                    continue;
+                };
+                if !seen_fields.insert(field_name.clone()) {
+                    self.diagnostics.push(Diagnostic::error(
+                        "LST3007",
+                        format!(
+                            "duplicate field '{}' in variant pattern '{}'",
+                            field_name, variant_name
+                        ),
+                        Some(field_span),
+                    ));
+                    continue;
+                }
+                let Some(field_def) = variant
+                    .fields
+                    .iter()
+                    .find(|f| f.name.as_deref() == Some(field_name.as_str()))
+                else {
+                    self.diagnostics.push(Diagnostic::error(
+                        "LST3006",
+                        format!("variant '{}' has no field '{}'", variant_name, field_name),
+                        Some(field_span),
+                    ));
+                    continue;
+                };
+                self.member_references.push(MemberReference {
+                    kind: MemberReferenceKind::Field,
+                    name: field_name.clone(),
+                    owner_type: format!("{}::{}", pattern_enum_name, variant_name),
+                    span: field_span,
+                    module: self.current_module.clone(),
+                });
+                let nested_type = substitute_type(&field_def.ty, &substitutions);
+                let nested = self
+                    .check_pattern(
+                        nested_expr,
+                        &nested_type,
+                        reference_mutability,
+                        binding_names,
+                        env,
+                    )
+                    .unwrap_or(TypedPattern::Wildcard {
+                        span: nested_expr.span,
+                    });
+                named_fields.push(field_name);
+                fields.push(nested);
+            }
+            if !rest {
+                for field_def in &variant.fields {
+                    if let Some(fname) = &field_def.name
+                        && !seen_fields.contains(fname)
+                    {
+                        self.diagnostics.push(Diagnostic::error(
+                            "LST3008",
+                            format!(
+                                "missing field '{}' in variant pattern '{}' (or add ..)",
+                                fname, variant_name
+                            ),
+                            Some(pattern_expr.span),
+                        ));
+                    }
+                }
+            }
+            self.member_references.push(MemberReference {
+                kind: MemberReferenceKind::Variant,
+                name: variant_name.clone(),
+                owner_type: pattern_enum_name.clone(),
+                span: items[0].span,
+                module: self.current_module.clone(),
+            });
+            return Some(TypedPattern::Variant {
+                enum_name: pattern_enum_name,
+                variant: variant_name,
+                fields,
+                named_fields,
+                rest,
+                span: pattern_expr.span,
+            });
+        }
         let pattern_count = items.len() - 1;
         if pattern_count != variant.fields.len() {
             self.diagnostics.push(
@@ -14520,6 +14703,8 @@ impl Checker {
             enum_name: pattern_enum_name.clone(),
             variant: variant_name,
             fields,
+            named_fields: Vec::new(),
+            rest: false,
             span: pattern_expr.span,
         })
     }
@@ -14935,6 +15120,181 @@ impl Checker {
             span: name_span,
             module: self.current_module.clone(),
         });
+        if variant.is_struct_variant() {
+            let mut seen = HashSet::new();
+            let mut named_entries: Vec<(String, &Expr, TypedExpr, Option<Type>)> = Vec::new();
+            for entry in payload_exprs {
+                let Some(parts) = entry.as_list() else {
+                    self.diagnostics.push(Diagnostic::error(
+                        "LST3003",
+                        "struct variant initializer must be (field value)",
+                        Some(entry.span),
+                    ));
+                    continue;
+                };
+                if parts.len() != 2 {
+                    self.diagnostics.push(Diagnostic::error(
+                        "LST3003",
+                        "struct variant initializer must be (field value)",
+                        Some(entry.span),
+                    ));
+                    continue;
+                }
+                let Some(field_name) = parts[0].as_symbol().map(str::to_owned) else {
+                    self.diagnostics.push(Diagnostic::error(
+                        "LST3003",
+                        "struct variant field name must be a symbol",
+                        Some(parts[0].span),
+                    ));
+                    continue;
+                };
+                if !seen.insert(field_name.clone()) {
+                    self.diagnostics.push(Diagnostic::error(
+                        "LST3007",
+                        format!("duplicate initializer for field '{}'", field_name),
+                        Some(parts[0].span),
+                    ));
+                    continue;
+                }
+                let field_ty = variant
+                    .fields
+                    .iter()
+                    .find(|f| f.name.as_deref() == Some(field_name.as_str()))
+                    .map(|f| f.ty.clone());
+                if field_ty.is_none() {
+                    self.diagnostics.push(Diagnostic::error(
+                        "LST3006",
+                        format!("variant '{}' has no field '{}'", variant_name, field_name),
+                        Some(parts[0].span),
+                    ));
+                    continue;
+                }
+                self.member_references.push(MemberReference {
+                    kind: MemberReferenceKind::Field,
+                    name: field_name.clone(),
+                    owner_type: format!("{}::{}", enum_key, variant_name),
+                    span: parts[0].span,
+                    module: self.current_module.clone(),
+                });
+                let typed = self.check_expr(&parts[1], env, None);
+                named_entries.push((field_name, &parts[1], typed, field_ty));
+            }
+            for f in &variant.fields {
+                if let Some(fname) = &f.name
+                    && !seen.contains(fname)
+                {
+                    self.diagnostics.push(Diagnostic::error(
+                        "LST3008",
+                        format!("missing initializer for field '{}'", fname),
+                        Some(expression.span),
+                    ));
+                }
+            }
+            let mut substitutions = HashMap::new();
+            for (_, _, typed, field_ty) in &named_entries {
+                if let Some(fty) = field_ty {
+                    infer_type_arguments(fty, &typed.ty, &mut substitutions);
+                }
+            }
+            let enum_pattern = if enum_def.type_params.is_empty() {
+                Type::Struct(enum_key.clone())
+            } else {
+                Type::Generic {
+                    name: enum_key.clone(),
+                    args: enum_def
+                        .type_params
+                        .iter()
+                        .map(|param| Type::Param(param.name.clone()))
+                        .collect(),
+                }
+            };
+            if let Some(expected_type) = expected {
+                let before = substitutions.clone();
+                if !infer_type_arguments(&enum_pattern, expected_type, &mut substitutions) {
+                    substitutions = before;
+                }
+            }
+            for substitution in substitutions.values_mut() {
+                *substitution = default_type_inference(substitution);
+            }
+            let mut missing = Vec::new();
+            let type_args: Vec<Type> = enum_def
+                .type_params
+                .iter()
+                .map(|param| {
+                    substitutions.get(&param.name).cloned().unwrap_or_else(|| {
+                        missing.push(param.name.clone());
+                        Type::Error
+                    })
+                })
+                .collect();
+            if !missing.is_empty() {
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        "LST3039",
+                        format!(
+                            "cannot infer type parameter '{}' for variant constructor '{}'",
+                            missing.join("', '"),
+                            variant_name
+                        ),
+                        Some(expression.span),
+                    )
+                    .help("write (make (Enum Type ...) (Variant ...)) to specify type arguments explicitly"),
+                );
+            }
+            let instantiated: HashMap<String, Type> = enum_def
+                .type_params
+                .iter()
+                .map(|param| param.name.clone())
+                .zip(type_args.iter().cloned())
+                .collect();
+            let mut named_fields = Vec::new();
+            let mut values = Vec::new();
+            for (fname, val_expr, mut typed, field_ty) in named_entries {
+                if let Some(fty) = field_ty {
+                    let target = substitute_type(&fty, &instantiated);
+                    unify_or_report(
+                        &mut self.diagnostics,
+                        &typed.ty,
+                        &target,
+                        val_expr.span,
+                        "enum variant field",
+                    );
+                    force_type(&mut typed, &target);
+                    default_inference(&mut typed);
+                    box_coerce(
+                        &mut typed,
+                        env,
+                        &mut self.stored_fn_params,
+                        self.in_impl_method,
+                        &mut self.diagnostics,
+                    );
+                } else {
+                    default_inference(&mut typed);
+                }
+                named_fields.push(fname);
+                values.push(typed);
+            }
+            let enum_type = if type_args.is_empty() {
+                Type::Struct(enum_key.clone())
+            } else {
+                Type::Generic {
+                    name: enum_key.clone(),
+                    args: type_args.clone(),
+                }
+            };
+            return Some(TypedExpr {
+                kind: TypedExprKind::MakeEnum {
+                    enum_name: enum_key,
+                    type_args,
+                    variant: variant_name.to_owned(),
+                    named_fields,
+                    args: values,
+                },
+                ty: enum_type,
+                span: expression.span,
+            });
+        }
         if payload_exprs.len() != variant.fields.len() {
             self.diagnostics.push(
                 Diagnostic::error(
@@ -15056,6 +15416,7 @@ impl Checker {
                 enum_name: enum_key,
                 type_args,
                 variant: variant_name.to_owned(),
+                named_fields: Vec::new(),
                 args: values,
             },
             ty: enum_type,
@@ -15134,6 +15495,106 @@ impl Checker {
             span: constructor_items[0].span,
             module: self.current_module.clone(),
         });
+        if variant.is_struct_variant() {
+            let mut seen = HashSet::new();
+            let mut named_fields = Vec::new();
+            let mut values = Vec::new();
+            for entry in &constructor_items[1..] {
+                let Some(parts) = entry.as_list() else {
+                    self.diagnostics.push(Diagnostic::error(
+                        "LST3003",
+                        "struct variant initializer must be (field value)",
+                        Some(entry.span),
+                    ));
+                    continue;
+                };
+                if parts.len() != 2 {
+                    self.diagnostics.push(Diagnostic::error(
+                        "LST3003",
+                        "struct variant initializer must be (field value)",
+                        Some(entry.span),
+                    ));
+                    continue;
+                }
+                let Some(field_name) = parts[0].as_symbol().map(str::to_owned) else {
+                    self.diagnostics.push(Diagnostic::error(
+                        "LST3003",
+                        "struct variant field name must be a symbol",
+                        Some(parts[0].span),
+                    ));
+                    continue;
+                };
+                if !seen.insert(field_name.clone()) {
+                    self.diagnostics.push(Diagnostic::error(
+                        "LST3007",
+                        format!("duplicate initializer for field '{}'", field_name),
+                        Some(parts[0].span),
+                    ));
+                    continue;
+                }
+                let Some(field_def) = variant
+                    .fields
+                    .iter()
+                    .find(|f| f.name.as_deref() == Some(field_name.as_str()))
+                else {
+                    self.diagnostics.push(Diagnostic::error(
+                        "LST3006",
+                        format!("variant '{}' has no field '{}'", variant_name, field_name),
+                        Some(parts[0].span),
+                    ));
+                    continue;
+                };
+                self.member_references.push(MemberReference {
+                    kind: MemberReferenceKind::Field,
+                    name: field_name.clone(),
+                    owner_type: format!("{}::{}", enum_name, variant_name),
+                    span: parts[0].span,
+                    module: self.current_module.clone(),
+                });
+                let field_type = substitute_type(&field_def.ty, &substitutions);
+                let mut value = self.check_expr(&parts[1], env, Some(&field_type));
+                unify_or_report(
+                    &mut self.diagnostics,
+                    &value.ty,
+                    &field_type,
+                    parts[1].span,
+                    "enum variant field",
+                );
+                force_type(&mut value, &field_type);
+                default_inference(&mut value);
+                box_coerce(
+                    &mut value,
+                    env,
+                    &mut self.stored_fn_params,
+                    self.in_impl_method,
+                    &mut self.diagnostics,
+                );
+                named_fields.push(field_name);
+                values.push(value);
+            }
+            for f in &variant.fields {
+                if let Some(fname) = &f.name
+                    && !seen.contains(fname)
+                {
+                    self.diagnostics.push(Diagnostic::error(
+                        "LST3008",
+                        format!("missing initializer for field '{}'", fname),
+                        Some(args[1].span),
+                    ));
+                }
+            }
+            return TypedExpr {
+                kind: TypedExprKind::MakeEnum {
+                    enum_name,
+                    type_args,
+                    variant: variant_name,
+                    named_fields,
+                    args: values,
+                },
+                ty: enum_type.clone(),
+                span: expression.span,
+            };
+        }
         let value_count = constructor_items.len() - 1;
         if value_count != variant.fields.len() {
             self.diagnostics.push(
@@ -15184,6 +15645,7 @@ impl Checker {
                 enum_name,
                 type_args,
                 variant: variant_name,
+                named_fields: Vec::new(),
                 args: values,
             },
             ty: enum_type.clone(),
@@ -19706,9 +20168,31 @@ fn specialize_pattern_matrix(
                 enum_name: pattern_enum,
                 variant: pattern_variant,
                 fields,
+                named_fields,
+                rest,
                 ..
             } if pattern_enum == enum_name && pattern_variant == &variant.name => {
-                let mut next = fields.clone();
+                let mut next = if !named_fields.is_empty() || *rest {
+                    variant
+                        .fields
+                        .iter()
+                        .map(|vf| {
+                            vf.name
+                                .as_ref()
+                                .and_then(|fname| {
+                                    named_fields
+                                        .iter()
+                                        .position(|nf| nf == fname)
+                                        .and_then(|idx| fields.get(idx).cloned())
+                                })
+                                .unwrap_or(TypedPattern::Wildcard {
+                                    span: Span::default(),
+                                })
+                        })
+                        .collect()
+                } else {
+                    fields.clone()
+                };
                 next.extend(row[1..].iter().cloned());
                 Some(next)
             }

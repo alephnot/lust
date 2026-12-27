@@ -3186,6 +3186,24 @@ fn emit_enum(
         emitter.write_indent();
         if variant.fields.is_empty() {
             emitter.write(&format!("{},\n", rust_type_ident(&variant.name)));
+        } else if variant.is_struct_variant() {
+            let fields = variant
+                .fields
+                .iter()
+                .map(|field| {
+                    format!(
+                        "{}: {}",
+                        rust_value_ident(field.name.as_deref().unwrap_or("_")),
+                        field.ty.rust_name_with_lifetime(RustLifetimeMode::Static)
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            emitter.write(&format!(
+                "{} {{ {} }},\n",
+                rust_type_ident(&variant.name),
+                fields
+            ));
         } else {
             let fields = variant
                 .fields
@@ -3749,6 +3767,8 @@ fn render_pattern_string(pattern: &TypedPattern) -> String {
             enum_name,
             variant,
             fields,
+            named_fields,
+            rest,
             ..
         } => {
             let head = format!(
@@ -3756,7 +3776,17 @@ fn render_pattern_string(pattern: &TypedPattern) -> String {
                 rust_type_path(enum_name),
                 rust_type_ident(variant)
             );
-            if fields.is_empty() {
+            if !named_fields.is_empty() || *rest {
+                let mut parts: Vec<String> = named_fields
+                    .iter()
+                    .zip(fields.iter())
+                    .map(|(n, p)| format!("{}: {}", rust_value_ident(n), render_pattern_string(p)))
+                    .collect();
+                if *rest {
+                    parts.push("..".to_owned());
+                }
+                format!("{} {{ {} }}", head, parts.join(", "))
+            } else if fields.is_empty() {
                 head
             } else {
                 let inner: Vec<String> = fields.iter().map(render_pattern_string).collect();
@@ -6531,6 +6561,7 @@ impl Emitter {
                 enum_name,
                 type_args,
                 variant,
+                named_fields,
                 args,
             } => {
                 let path = match &expression.ty {
@@ -6546,7 +6577,19 @@ impl Emitter {
                     _ => constructor_path(enum_name, type_args),
                 };
                 self.write(&format!("{}::{}", path, rust_type_ident(variant)));
-                if !args.is_empty() {
+                if !named_fields.is_empty() {
+                    self.write(" { ");
+                    for (index, (field_name, argument)) in
+                        named_fields.iter().zip(args.iter()).enumerate()
+                    {
+                        if index > 0 {
+                            self.write(", ");
+                        }
+                        self.write(&format!("{}: ", rust_value_ident(field_name)));
+                        self.emit_expr(argument);
+                    }
+                    self.write(" }");
+                } else if !args.is_empty() {
                     self.write("(");
                     for (index, argument) in args.iter().enumerate() {
                         if index > 0 {
@@ -7032,6 +7075,8 @@ impl Emitter {
                 enum_name,
                 variant,
                 fields,
+                named_fields,
+                rest,
                 ..
             } => {
                 self.write(&format!(
@@ -7039,7 +7084,25 @@ impl Emitter {
                     rust_type_path(enum_name),
                     rust_type_ident(variant)
                 ));
-                if !fields.is_empty() {
+                if !named_fields.is_empty() || *rest {
+                    self.write(" { ");
+                    for (index, (field_name, field)) in
+                        named_fields.iter().zip(fields.iter()).enumerate()
+                    {
+                        if index > 0 {
+                            self.write(", ");
+                        }
+                        self.write(&format!("{}: ", rust_value_ident(field_name)));
+                        self.emit_pattern_with_renames(field, renames);
+                    }
+                    if *rest {
+                        if !named_fields.is_empty() {
+                            self.write(", ");
+                        }
+                        self.write("..");
+                    }
+                    self.write(" }");
+                } else if !fields.is_empty() {
                     self.write("(");
                     for (index, field) in fields.iter().enumerate() {
                         if index > 0 {

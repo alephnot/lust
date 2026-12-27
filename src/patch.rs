@@ -908,6 +908,7 @@ fn resolve_rename(
             | "enum"
             | "field"
             | "enum-variant"
+            | "variant-field"
             | "trait-method"
             | "trait-assoc-type"
             | "lifetime"
@@ -922,7 +923,7 @@ fn resolve_rename(
                     definition.kind
                 ),
             )
-            .help("rename supports functions, letrec functions, parameters, locals, match/for bindings, structs, enums, fields, enum variants, trait methods, trait associated types, and lifetimes"),
+            .help("rename supports functions, letrec functions, parameters, locals, match/for bindings, structs, enums, fields, enum variants, variant fields, trait methods, trait associated types, and lifetimes"),
         );
         return;
     }

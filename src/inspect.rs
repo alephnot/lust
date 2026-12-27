@@ -144,6 +144,20 @@ pub fn inspect_program(program: &CheckedProgram) -> Inspection {
                 name_span: Some(variant.name_span),
                 file: file_of(&enum_def.module),
             });
+            for field in &variant.fields {
+                if let Some(field_name) = &field.name {
+                    inspection.definitions.push(DefinitionInfo {
+                        id: format!("{}/variant/{}/field/{}", enum_id, variant.name, field_name),
+                        kind: "variant-field",
+                        name: field_name.clone(),
+                        owner: Some(format!("{}/variant/{}", enum_id, variant.name)),
+                        signature: Some(field.ty.to_string()),
+                        span: field.span,
+                        name_span: field.name_span,
+                        file: file_of(&enum_def.module),
+                    });
+                }
+            }
         }
     }
     let mut overload_base_map: HashMap<String, String> = HashMap::new();
@@ -696,10 +710,22 @@ pub fn inspect_program(program: &CheckedProgram) -> Inspection {
             continue;
         }
         let (kind, target) = match reference.kind {
-            MemberReferenceKind::Field => (
-                "field",
-                format!("struct/{}/field/{}", reference.owner_type, reference.name),
-            ),
+            MemberReferenceKind::Field => {
+                if let Some((enum_name, variant_name)) = reference.owner_type.split_once("::") {
+                    (
+                        "variant-field",
+                        format!(
+                            "enum/{}/variant/{}/field/{}",
+                            enum_name, variant_name, reference.name
+                        ),
+                    )
+                } else {
+                    (
+                        "field",
+                        format!("struct/{}/field/{}", reference.owner_type, reference.name),
+                    )
+                }
+            }
             MemberReferenceKind::Variant => (
                 "variant",
                 format!("enum/{}/variant/{}", reference.owner_type, reference.name),

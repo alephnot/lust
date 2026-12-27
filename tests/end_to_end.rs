@@ -15824,3 +15824,129 @@ fn v4_p1_generic_defgen_and_richer_defexport() {
         "{bad_cj}"
     );
 }
+
+#[test]
+fn v4_p1_enum_struct_variants() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+
+    let source = dir.join("p1_struct_variant.lust");
+    write(
+        &source,
+        r#"(defenum Shape
+  (Circle (radius f64))
+  (Rect (w f64) (h f64))
+  (Dot))
+
+(defenum (Boxed T)
+  (Wrap (item T))
+  (Empty))
+
+(defn area ((s (ref Shape))) f64
+  (match s
+    ((Circle (radius r)) (* (pi) (* r r)))
+    ((Rect (w width) (h height)) (* width height))
+    ((Dot) 0.0)))
+
+(defn has-radius ((s (ref Shape))) bool
+  (match s
+    ((Circle ..) true)
+    (_ false)))
+
+(defn main () unit
+  (let ((c Shape (Circle (radius 2.0)))
+        (r Shape (make Shape (Rect (w 3.0) (h 4.0))))
+        (d Shape (Dot)))
+    (assert (> (area (ref c)) 12.0))
+    (assert (= (area (ref r)) 12.0))
+    (assert (= (area (ref d)) 0.0))
+    (assert (has-radius (ref c)))
+    (assert (not (has-radius (ref r)))))
+  (let ((b (Boxed i64) (Wrap (item 99))))
+    (match b
+      ((Wrap item) (assert (= item 99)))
+      ((Empty) (panic "unreachable")))))
+"#,
+    );
+    let run = run_lust(&["run", source.to_str().unwrap()], dir);
+    assert!(
+        run.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr)
+    );
+
+    // Inspect records variant-field definitions and references for rename.
+    let insp = json_stdout(&run_lust(
+        &["inspect", source.to_str().unwrap(), "--json"],
+        dir,
+    ));
+    assert!(
+        insp["definitions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["id"] == "enum/Shape/variant/Circle/field/radius"
+                && d["kind"] == "variant-field"),
+        "{insp}"
+    );
+    assert!(
+        insp["references"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["target"] == "enum/Shape/variant/Circle/field/radius"
+                && r["kind"] == "variant-field"),
+        "{insp}"
+    );
+
+    // Type-directed rename of a struct-variant field rewrites declaration, construction, and match.
+    let patch_file = dir.join("rename.json");
+    write(
+        &patch_file,
+        r#"{"schemaVersion":1,"operations":[{"op":"rename","id":"enum/Shape/variant/Circle/field/radius","newName":"rad"}]}"#,
+    );
+    let patched = json_stdout(&run_lust(
+        &[
+            "patch",
+            source.to_str().unwrap(),
+            "--ops",
+            patch_file.to_str().unwrap(),
+            "--dry-run",
+            "--json",
+        ],
+        dir,
+    ));
+    assert!(
+        patched["ok"] == true && patched["verificationOk"] == true,
+        "{patched}"
+    );
+    let patched_src = patched["patchedSource"].as_str().unwrap();
+    assert!(patched_src.contains("(Circle (rad f64))"), "{patched_src}");
+    assert!(patched_src.contains("(Circle (rad 2.0))"), "{patched_src}");
+    assert!(patched_src.contains("(Circle (rad r))"), "{patched_src}");
+
+    // Mixing named and positional fields is rejected (LST2003).
+    let mixed = dir.join("mixed.lust");
+    write(
+        &mixed,
+        "(defenum Bad (V (a i64) i64))\n(defn main () unit pass)\n",
+    );
+    let mixed_j = json_stdout(&run_lust(
+        &[
+            "check",
+            mixed.to_str().unwrap(),
+            "--frontend-only",
+            "--json",
+        ],
+        dir,
+    ));
+    assert!(
+        mixed_j["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["code"] == "LST2003"),
+        "{mixed_j}"
+    );
+}

@@ -1105,6 +1105,8 @@ Macro expressiveness: `defproc` bodies may invoke themselves recursively or call
 
 `defgen` shares `defn`'s header parser, supporting optional lifetime parameters, generic type parameters, and trait bounds (lowered directly onto the emitted `LustGenN<...>` struct and `Iterator` impl). `defexport js` accepts numeric scalars, `bool`, `char`, `unit`, borrowed `str` parameters, owned `string`, and scalar `(vec T)` (rejecting borrowed `str` returns with `LST2050`); `defexport c` accepts numeric scalars, `bool`, `unit`, and concrete `(repr C)` / `(repr transparent)` structs (validated in a late pass after alias and layout resolution).
 
+Enums support struct variants `(Variant (field Type) ...)` alongside unit and tuple variants (mixing named and positional fields inside one variant is rejected with `LST2003`). Construct via `(make Enum (Variant (field val) ...))` or shorthand `(Variant (field val) ...)` (with generic inference), match via `(Variant field (field pat) ..)` with full nested exhaustiveness checking (`LST3029`), and inspect/rename variant fields via `enum/Enum/variant/Variant/field/field`.
+
 ### Browser build and serve pipeline
 
 `lust build --web [-o DIR]` implies `wasm32-unknown-unknown`, validates the wasm magic/version, and emits a self-contained bundle:
