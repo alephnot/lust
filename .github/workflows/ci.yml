@@ -34,9 +34,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
       - uses: Swatinem/rust-cache@v2
         with:
           key: ${{ matrix.os }}
+      - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test --lib
       - run: cargo test --test fuzz_and_mutation
       - run: cargo test --test end_to_end frozen_protocol_contract_and_diagnostic_registry_hold
@@ -50,6 +53,17 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: ./bench/run --check
+      - name: Publish benchmark summary
+        if: always() && hashFiles('bench/results.json') != ''
+        shell: bash
+        run: |
+          jq -r '
+            "### Runtime Parity\n| Kernel | Lust (ms) | Rust (ms) | Ratio |\n| --- | ---: | ---: | ---: |",
+            (.runtimeParity[] | "| \(.kernel) | \(.lustMs) | \(.rustMs) | \(.ratio)x |"),
+            "",
+            "### Check Latency\n| Functions | lust check (ms) | rustc baseline (ms) | Overhead (ms) |\n| --- | ---: | ---: | ---: |",
+            (.compileLatency[] | "| \(.functions) | \(.lustCheckMs) | \(.rustcBaselineMs) | \(.pipelineOverheadMs) |")
+          ' bench/results.json >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
         if: always()
         with:

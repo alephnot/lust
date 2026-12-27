@@ -1,7 +1,6 @@
 #![allow(clippy::result_large_err)]
-#![allow(clippy::large_unopt_stack_frames)]
 
-use clap::{Parser, Subcommand};
+use clap::{Args, Parser, Subcommand};
 use lust::guide::guide_human;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -15,6 +14,286 @@ mod mcp_server;
 struct Cli {
     #[command(subcommand)]
     command: Commands,
+}
+
+#[derive(Args)]
+struct CheckArgs {
+    file: PathBuf,
+    /// Target triple (for example wasm32-unknown-unknown)
+    #[arg(long)]
+    target: Option<String>,
+    /// Check only the named member when targeting a [workspace]
+    #[arg(long)]
+    member: Option<String>,
+    #[arg(long)]
+    json: bool,
+    /// Stop after Lust frontend checking (skip rustc validation)
+    #[arg(long)]
+    frontend_only: bool,
+    /// Omit warnings and notes from check diagnostics
+    #[arg(long)]
+    errors_only: bool,
+}
+
+#[derive(Args)]
+struct EmitArgs {
+    file: PathBuf,
+    #[arg(short, long)]
+    output: Option<PathBuf>,
+    /// Write a schemaVersion=1 .rs -> .lust source map JSON file
+    #[arg(long)]
+    source_map: Option<PathBuf>,
+    /// Target triple (for example wasm32-unknown-unknown)
+    #[arg(long)]
+    target: Option<String>,
+    /// Export pub Lust items as pub Rust items for library crates
+    #[arg(long)]
+    lib: bool,
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args)]
+struct BuildArgs {
+    file: PathBuf,
+    #[arg(short, long)]
+    output: Option<PathBuf>,
+    /// Write a schemaVersion=1 .rs -> .lust source map JSON file
+    #[arg(long)]
+    source_map: Option<PathBuf>,
+    /// Target triple (for example wasm32-unknown-unknown)
+    #[arg(long)]
+    target: Option<String>,
+    /// Build only the named member when targeting a [workspace]
+    #[arg(long)]
+    member: Option<String>,
+    #[arg(long)]
+    release: bool,
+    /// Build a linkable Rust library (.rlib) exporting pub items
+    #[arg(long)]
+    lib: bool,
+    /// Emit a self-contained browser bundle (index.html, loader.js, .lustmap.json, wasm)
+    #[arg(long)]
+    web: bool,
+    /// Require lust.lock and the Cargo.lock seed to match the resolved graph exactly
+    #[arg(long)]
+    locked: bool,
+    /// Link the root binary against cached lust_prelude, lust_runtime, and sibling .rlib artifacts
+    #[arg(long)]
+    separate: bool,
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args)]
+struct RunArgs {
+    file: PathBuf,
+    #[arg(long)]
+    release: bool,
+    #[arg(long)]
+    json: bool,
+    /// Arguments passed to the program, given after --
+    #[arg(last = true)]
+    program_args: Vec<String>,
+}
+
+#[derive(Args)]
+struct FmtArgs {
+    /// File, directory, or `-` for stdin (defaults to stdin when --stdin is set)
+    file: Option<PathBuf>,
+    #[arg(long)]
+    check: bool,
+    #[arg(long)]
+    write: bool,
+    /// Read Lust source from stdin and write formatted output to stdout
+    #[arg(long)]
+    stdin: bool,
+    /// Optional UTF-8 byte range `START:END` (or `START..END`) to format
+    #[arg(long)]
+    range: Option<String>,
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args)]
+struct FixArgs {
+    file: PathBuf,
+    #[arg(long)]
+    dry_run: bool,
+    /// Also apply manual-review backend suggestions (for example clone insertion)
+    #[arg(long)]
+    apply_reviewed: bool,
+    /// Apply only the named fix id, including a manual-review fix
+    #[arg(long)]
+    fix_id: Option<String>,
+    /// Apply an ownershipHints fixId directly through the transactional patch engine
+    #[arg(long)]
+    hint: Option<String>,
+    /// Optional owning function id (e.g. function/main) to disambiguate --hint
+    #[arg(long)]
+    function: Option<String>,
+    /// Apply all non-overlapping safe ownership hints transactionally
+    #[arg(long)]
+    all_hints: bool,
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args)]
+struct InspectArgs {
+    file: PathBuf,
+    /// Top-level definitions, signatures, effects, and hints (omits raw references)
+    #[arg(long)]
+    summary: bool,
+    /// Omit the references array
+    #[arg(long)]
+    no_refs: bool,
+    /// Filter definitions by kind (e.g. function, struct, enum, trait)
+    #[arg(long)]
+    kind: Option<String>,
+    /// Filter definitions and references by file path substring
+    #[arg(long)]
+    file_filter: Option<String>,
+    /// Filter to a single symbol by id, persistentId, or name
+    #[arg(long)]
+    symbol: Option<String>,
+    /// Return definitions that call the given id, persistentId, or name
+    #[arg(long)]
+    callers: Option<String>,
+    /// Return definitions called by the given id, persistentId, or name
+    #[arg(long)]
+    callees: Option<String>,
+    /// Return only inferred effects
+    #[arg(long)]
+    effects_only: bool,
+    /// Return only ownershipHints
+    #[arg(long)]
+    hints_only: bool,
+    /// Cap definitions/references arrays to N items (reports total/truncated)
+    #[arg(long)]
+    max_items: Option<usize>,
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args)]
+struct PatchArgs {
+    file: PathBuf,
+    /// Patch document path; omit or pass - to read from stdin
+    #[arg(long)]
+    ops: Option<PathBuf>,
+    /// Validate and report without writing the file
+    #[arg(long)]
+    dry_run: bool,
+    /// Refuse to write when the patched source has error diagnostics
+    #[arg(long)]
+    require_clean: bool,
+    /// Skip rustc validation of the patched source
+    #[arg(long)]
+    frontend_only: bool,
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args)]
+struct TestArgs {
+    /// File or directory to test (defaults to current directory)
+    #[arg(default_value = ".")]
+    path: PathBuf,
+    /// Only execute tests whose names contain this substring
+    #[arg(long)]
+    filter: Option<String>,
+    /// Deterministic base seed for property-based test helpers (LUST_PROP_SEED)
+    #[arg(long)]
+    seed: Option<u64>,
+    /// Skip fenced ```lust doc-tests extracted from comments
+    #[arg(long)]
+    no_doc: bool,
+    /// Target triple (for example wasm32-unknown-unknown)
+    #[arg(long)]
+    target: Option<String>,
+    /// Test only the named member when targeting a [workspace]
+    #[arg(long)]
+    member: Option<String>,
+    /// Run discovered test files in parallel (defaults to CPU count)
+    #[arg(long)]
+    parallel: bool,
+    /// Maximum parallel test worker threads
+    #[arg(long)]
+    jobs: Option<usize>,
+    /// Compile tests in release mode and measure best-of-N duration
+    #[arg(long)]
+    bench: bool,
+    /// Number of iterations per test file in --bench mode
+    #[arg(long, default_value_t = 5)]
+    bench_iters: usize,
+    /// Verify test stdout against snapshot files under __snapshots__/
+    #[arg(long)]
+    snapshot: bool,
+    /// Create or update snapshot files under __snapshots__/
+    #[arg(long)]
+    update_snapshots: bool,
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args)]
+struct RegistryArgs {
+    /// index | fetch
+    action: String,
+    /// Local registry directory (for `index`) or URL/path (for `fetch`)
+    dir: String,
+    /// Write generated/fetched index.json atomically to this path
+    #[arg(short, long)]
+    output: Option<PathBuf>,
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args)]
+struct CacheArgs {
+    /// status | prune | clear | export | import (defaults to status)
+    #[arg(default_value = "status")]
+    action: String,
+    /// Bundle file path for export or import
+    bundle: Option<PathBuf>,
+    /// Override the cache directory (defaults to LUST_CACHE_DIR or target/lust/.lust-cache)
+    #[arg(long)]
+    dir: Option<PathBuf>,
+    /// Maximum entries to retain when running prune
+    #[arg(long)]
+    max_entries: Option<usize>,
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args)]
+struct WatchArgs {
+    #[arg(default_value = ".")]
+    path: PathBuf,
+    /// Run `lust test` instead of `lust check` on each change
+    #[arg(long)]
+    test: bool,
+    /// Poll interval in milliseconds
+    #[arg(long, default_value_t = 300)]
+    interval_ms: u64,
+    /// Run a single check/test pass and exit (useful for CI/tests)
+    #[arg(long)]
+    once: bool,
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args)]
+struct GuideArgs {
+    /// Optional top-level section name (e.g. grammar, forms, types, patching, mcp)
+    #[arg(long)]
+    section: Option<String>,
+    /// Case-insensitive term lookup across grammar, forms, types, patching, and diagnostics
+    #[arg(long)]
+    lookup: Option<String>,
+    #[arg(long)]
+    json: bool,
 }
 
 #[derive(Subcommand)]
@@ -33,23 +312,7 @@ enum Commands {
         json: bool,
     },
     /// Parse, macro-expand, type-check, and rustc-check a program
-    Check {
-        file: PathBuf,
-        /// Target triple (for example wasm32-unknown-unknown)
-        #[arg(long)]
-        target: Option<String>,
-        /// Check only the named member when targeting a [workspace]
-        #[arg(long)]
-        member: Option<String>,
-        #[arg(long)]
-        json: bool,
-        /// Stop after Lust frontend checking (skip rustc validation)
-        #[arg(long)]
-        frontend_only: bool,
-        /// Omit warnings and notes from check diagnostics
-        #[arg(long)]
-        errors_only: bool,
-    },
+    Check(Box<CheckArgs>),
     /// Print macro-expanded Lust source
     Expand {
         file: PathBuf,
@@ -57,53 +320,9 @@ enum Commands {
         json: bool,
     },
     /// Emit generated Rust source
-    Emit {
-        file: PathBuf,
-        #[arg(short, long)]
-        output: Option<PathBuf>,
-        /// Write a schemaVersion=1 .rs -> .lust source map JSON file
-        #[arg(long)]
-        source_map: Option<PathBuf>,
-        /// Target triple (for example wasm32-unknown-unknown)
-        #[arg(long)]
-        target: Option<String>,
-        /// Export pub Lust items as pub Rust items for library crates
-        #[arg(long)]
-        lib: bool,
-        #[arg(long)]
-        json: bool,
-    },
+    Emit(Box<EmitArgs>),
     /// Build a native binary or Rust library through rustc
-    Build {
-        file: PathBuf,
-        #[arg(short, long)]
-        output: Option<PathBuf>,
-        /// Write a schemaVersion=1 .rs -> .lust source map JSON file
-        #[arg(long)]
-        source_map: Option<PathBuf>,
-        /// Target triple (for example wasm32-unknown-unknown)
-        #[arg(long)]
-        target: Option<String>,
-        /// Build only the named member when targeting a [workspace]
-        #[arg(long)]
-        member: Option<String>,
-        #[arg(long)]
-        release: bool,
-        /// Build a linkable Rust library (.rlib) exporting pub items
-        #[arg(long)]
-        lib: bool,
-        /// Emit a self-contained browser bundle (index.html, loader.js, .lustmap.json, wasm)
-        #[arg(long)]
-        web: bool,
-        /// Require lust.lock and the Cargo.lock seed to match the resolved graph exactly
-        #[arg(long)]
-        locked: bool,
-        /// Link the root binary against cached lust_prelude, lust_runtime, and sibling .rlib artifacts
-        #[arg(long)]
-        separate: bool,
-        #[arg(long)]
-        json: bool,
-    },
+    Build(Box<BuildArgs>),
     /// Serve a built web bundle locally with COOP/COEP, application/wasm, and live reload
     Serve {
         /// Directory containing index.html and .wasm assets
@@ -124,92 +343,13 @@ enum Commands {
         json: bool,
     },
     /// Build and run a program
-    Run {
-        file: PathBuf,
-        #[arg(long)]
-        release: bool,
-        #[arg(long)]
-        json: bool,
-        /// Arguments passed to the program, given after --
-        #[arg(last = true)]
-        program_args: Vec<String>,
-    },
+    Run(Box<RunArgs>),
     /// Check or apply canonical formatting (supports files, directories, and --stdin)
-    Fmt {
-        /// File, directory, or `-` for stdin (defaults to stdin when --stdin is set)
-        file: Option<PathBuf>,
-        #[arg(long)]
-        check: bool,
-        #[arg(long)]
-        write: bool,
-        /// Read Lust source from stdin and write formatted output to stdout
-        #[arg(long)]
-        stdin: bool,
-        /// Optional UTF-8 byte range `START:END` (or `START..END`) to format
-        #[arg(long)]
-        range: Option<String>,
-        #[arg(long)]
-        json: bool,
-    },
+    Fmt(Box<FmtArgs>),
     /// Apply mechanical parser repairs, then report remaining diagnostics
-    Fix {
-        file: PathBuf,
-        #[arg(long)]
-        dry_run: bool,
-        /// Also apply manual-review backend suggestions (for example clone insertion)
-        #[arg(long)]
-        apply_reviewed: bool,
-        /// Apply only the named fix id, including a manual-review fix
-        #[arg(long)]
-        fix_id: Option<String>,
-        /// Apply an ownershipHints fixId directly through the transactional patch engine
-        #[arg(long)]
-        hint: Option<String>,
-        /// Optional owning function id (e.g. function/main) to disambiguate --hint
-        #[arg(long)]
-        function: Option<String>,
-        /// Apply all non-overlapping safe ownership hints transactionally
-        #[arg(long)]
-        all_hints: bool,
-        #[arg(long)]
-        json: bool,
-    },
+    Fix(Box<FixArgs>),
     /// Emit the resolved symbol and reference graph (or a compact slice) as structured JSON
-    Inspect {
-        file: PathBuf,
-        /// Top-level definitions, signatures, effects, and hints (omits raw references)
-        #[arg(long)]
-        summary: bool,
-        /// Omit the references array
-        #[arg(long)]
-        no_refs: bool,
-        /// Filter definitions by kind (e.g. function, struct, enum, trait)
-        #[arg(long)]
-        kind: Option<String>,
-        /// Filter definitions and references by file path substring
-        #[arg(long)]
-        file_filter: Option<String>,
-        /// Filter to a single symbol by id, persistentId, or name
-        #[arg(long)]
-        symbol: Option<String>,
-        /// Return definitions that call the given id, persistentId, or name
-        #[arg(long)]
-        callers: Option<String>,
-        /// Return definitions called by the given id, persistentId, or name
-        #[arg(long)]
-        callees: Option<String>,
-        /// Return only inferred effects
-        #[arg(long)]
-        effects_only: bool,
-        /// Return only ownershipHints
-        #[arg(long)]
-        hints_only: bool,
-        /// Cap definitions/references arrays to N items (reports total/truncated)
-        #[arg(long)]
-        max_items: Option<usize>,
-        #[arg(long)]
-        json: bool,
-    },
+    Inspect(Box<InspectArgs>),
     /// Explain a Lust LSTxxxx diagnostic code or common remapped rustc E-code
     Explain {
         code: String,
@@ -217,23 +357,7 @@ enum Commands {
         json: bool,
     },
     /// Apply a transactional JSON patch document to a source file
-    Patch {
-        file: PathBuf,
-        /// Patch document path; omit or pass - to read from stdin
-        #[arg(long)]
-        ops: Option<PathBuf>,
-        /// Validate and report without writing the file
-        #[arg(long)]
-        dry_run: bool,
-        /// Refuse to write when the patched source has error diagnostics
-        #[arg(long)]
-        require_clean: bool,
-        /// Skip rustc validation of the patched source
-        #[arg(long)]
-        frontend_only: bool,
-        #[arg(long)]
-        json: bool,
-    },
+    Patch(Box<PatchArgs>),
     /// Start an interactive Lust REPL compiling forms against a warm session
     Repl {
         /// Optional .lust file to preload before prompting
@@ -244,58 +368,9 @@ enum Commands {
         json: bool,
     },
     /// Discover and execute (deftest ...) and fenced ```lust doc-test suites
-    Test {
-        /// File or directory to test (defaults to current directory)
-        #[arg(default_value = ".")]
-        path: PathBuf,
-        /// Only execute tests whose names contain this substring
-        #[arg(long)]
-        filter: Option<String>,
-        /// Deterministic base seed for property-based test helpers (LUST_PROP_SEED)
-        #[arg(long)]
-        seed: Option<u64>,
-        /// Skip fenced ```lust doc-tests extracted from comments
-        #[arg(long)]
-        no_doc: bool,
-        /// Target triple (for example wasm32-unknown-unknown)
-        #[arg(long)]
-        target: Option<String>,
-        /// Test only the named member when targeting a [workspace]
-        #[arg(long)]
-        member: Option<String>,
-        /// Run discovered test files in parallel (defaults to CPU count)
-        #[arg(long)]
-        parallel: bool,
-        /// Maximum parallel test worker threads
-        #[arg(long)]
-        jobs: Option<usize>,
-        /// Compile tests in release mode and measure best-of-N duration
-        #[arg(long)]
-        bench: bool,
-        /// Number of iterations per test file in --bench mode
-        #[arg(long, default_value_t = 5)]
-        bench_iters: usize,
-        /// Verify test stdout against snapshot files under __snapshots__/
-        #[arg(long)]
-        snapshot: bool,
-        /// Create or update snapshot files under __snapshots__/
-        #[arg(long)]
-        update_snapshots: bool,
-        #[arg(long)]
-        json: bool,
-    },
+    Test(Box<TestArgs>),
     /// Manage local/static package registry catalogs (`lust registry index|fetch ...`)
-    Registry {
-        /// index | fetch
-        action: String,
-        /// Local registry directory (for `index`) or URL/path (for `fetch`)
-        dir: String,
-        /// Write generated/fetched index.json atomically to this path
-        #[arg(short, long)]
-        output: Option<PathBuf>,
-        #[arg(long)]
-        json: bool,
-    },
+    Registry(Box<RegistryArgs>),
     /// Print the resolved dependency tree for a package or workspace
     Tree {
         #[arg(default_value = ".")]
@@ -318,21 +393,7 @@ enum Commands {
         json: bool,
     },
     /// Inspect, prune, clear, export, or import the compiler cache
-    Cache {
-        /// status | prune | clear | export | import (defaults to status)
-        #[arg(default_value = "status")]
-        action: String,
-        /// Bundle file path for export or import
-        bundle: Option<PathBuf>,
-        /// Override the cache directory (defaults to LUST_CACHE_DIR or target/lust/.lust-cache)
-        #[arg(long)]
-        dir: Option<PathBuf>,
-        /// Maximum entries to retain when running prune
-        #[arg(long)]
-        max_entries: Option<usize>,
-        #[arg(long)]
-        json: bool,
-    },
+    Cache(Box<CacheArgs>),
     /// Run a Language Server Protocol (LSP) server over stdio
     Lsp,
     /// Run a Model Context Protocol server over stdio
@@ -348,32 +409,9 @@ enum Commands {
         json: bool,
     },
     /// Watch .lust/.wgsl/lust.toml files and re-run check or test on change
-    Watch {
-        #[arg(default_value = ".")]
-        path: PathBuf,
-        /// Run `lust test` instead of `lust check` on each change
-        #[arg(long)]
-        test: bool,
-        /// Poll interval in milliseconds
-        #[arg(long, default_value_t = 300)]
-        interval_ms: u64,
-        /// Run a single check/test pass and exit (useful for CI/tests)
-        #[arg(long)]
-        once: bool,
-        #[arg(long)]
-        json: bool,
-    },
+    Watch(Box<WatchArgs>),
     /// Emit the versioned language guide (or a targeted section/lookup) for humans or agents
-    Guide {
-        /// Optional top-level section name (e.g. grammar, forms, types, patching, mcp)
-        #[arg(long)]
-        section: Option<String>,
-        /// Case-insensitive term lookup across grammar, forms, types, patching, and diagnostics
-        #[arg(long)]
-        lookup: Option<String>,
-        #[arg(long)]
-        json: bool,
-    },
+    Guide(Box<GuideArgs>),
     /// Emit shell completion scripts (bash, zsh, or fish)
     Completions {
         /// Target shell: bash | zsh | fish
@@ -390,168 +428,107 @@ fn main() -> ExitCode {
             webgpu,
             json,
         } => cli::new::new_command(&dir, lib, webgpu, json),
-        Commands::Check {
-            file,
-            target,
-            member,
-            json,
-            frontend_only,
-            errors_only,
-        } => cli::check_command(
-            &file,
-            target.as_deref(),
-            member.as_deref(),
-            json,
-            frontend_only,
-            errors_only,
+        Commands::Check(args) => cli::check_command(
+            &args.file,
+            args.target.as_deref(),
+            args.member.as_deref(),
+            args.json,
+            args.frontend_only,
+            args.errors_only,
         ),
         Commands::Expand { file, json } => cli::expand_command(&file, json),
-        Commands::Emit {
-            file,
-            output,
-            source_map,
-            target,
-            lib,
-            json,
-        } => cli::emit_command(
-            &file,
-            output.as_deref(),
-            source_map.as_deref(),
-            target.as_deref(),
-            lib,
-            json,
+        Commands::Emit(args) => cli::emit_command(
+            &args.file,
+            args.output.as_deref(),
+            args.source_map.as_deref(),
+            args.target.as_deref(),
+            args.lib,
+            args.json,
         ),
-        Commands::Build {
-            file,
-            output,
-            source_map,
-            target,
-            member,
-            release,
-            lib,
-            web,
-            locked,
-            separate,
-            json,
-        } => cli::build_command(
-            &file,
-            output.as_deref(),
-            source_map.as_deref(),
-            target.as_deref(),
-            member.as_deref(),
-            release,
-            lib,
-            web,
-            locked,
-            separate,
-            json,
+        Commands::Build(args) => cli::build_command(
+            &args.file,
+            args.output.as_deref(),
+            args.source_map.as_deref(),
+            args.target.as_deref(),
+            args.member.as_deref(),
+            args.release,
+            args.lib,
+            args.web,
+            args.locked,
+            args.separate,
+            args.json,
         ),
         Commands::Serve { dir, port } => cli::serve::serve_command(&dir, port),
         Commands::MapTrace { map, trace, json } => {
             cli::map_trace_command(&map, trace.as_deref(), json)
         }
-        Commands::Run {
-            file,
-            release,
-            json,
-            program_args,
-        } => cli::run_command(&file, release, json, &program_args),
-        Commands::Fmt {
-            file,
-            check,
-            write,
-            stdin,
-            range,
-            json,
-        } => {
-            if stdin || file.as_deref() == Some(std::path::Path::new("-")) {
-                cli::fmt_stdin_command(range.as_deref(), json)
+        Commands::Run(args) => {
+            cli::run_command(&args.file, args.release, args.json, &args.program_args)
+        }
+        Commands::Fmt(args) => {
+            if args.stdin || args.file.as_deref() == Some(std::path::Path::new("-")) {
+                cli::fmt_stdin_command(args.range.as_deref(), args.json)
             } else {
-                let target = file.unwrap_or_else(|| PathBuf::from("."));
-                cli::fmt_command(&target, check, write, range.as_deref(), json)
+                let target = args.file.unwrap_or_else(|| PathBuf::from("."));
+                cli::fmt_command(
+                    &target,
+                    args.check,
+                    args.write,
+                    args.range.as_deref(),
+                    args.json,
+                )
             }
         }
-        Commands::Fix {
-            file,
-            dry_run,
-            apply_reviewed,
-            fix_id,
-            hint,
-            function,
-            all_hints,
-            json,
-        } => {
-            if all_hints {
-                cli::fix::fix_all_hints_command(&file, dry_run, json)
-            } else if let Some(hint_id) = hint.as_deref() {
-                cli::fix::fix_hint_command(&file, hint_id, function.as_deref(), dry_run, json)
+        Commands::Fix(args) => {
+            if args.all_hints {
+                cli::fix::fix_all_hints_command(&args.file, args.dry_run, args.json)
+            } else if let Some(hint_id) = args.hint.as_deref() {
+                cli::fix::fix_hint_command(
+                    &args.file,
+                    hint_id,
+                    args.function.as_deref(),
+                    args.dry_run,
+                    args.json,
+                )
             } else {
-                cli::fix::fix_command(&file, dry_run, apply_reviewed, fix_id.as_deref(), json)
+                cli::fix::fix_command(
+                    &args.file,
+                    args.dry_run,
+                    args.apply_reviewed,
+                    args.fix_id.as_deref(),
+                    args.json,
+                )
             }
         }
-        Commands::Inspect {
-            file,
-            summary,
-            no_refs,
-            kind,
-            file_filter,
-            symbol,
-            callers,
-            callees,
-            effects_only,
-            hints_only,
-            max_items,
-            json,
-        } => cli::inspect_command(
-            &file,
+        Commands::Inspect(args) => cli::inspect_command(
+            &args.file,
             lust::inspect::InspectFilter {
-                summary,
-                no_refs,
-                kind,
-                file: file_filter,
-                symbol,
-                callers,
-                callees,
-                effects_only,
-                hints_only,
-                max_items,
+                summary: args.summary,
+                no_refs: args.no_refs,
+                kind: args.kind,
+                file: args.file_filter,
+                symbol: args.symbol,
+                callers: args.callers,
+                callees: args.callees,
+                effects_only: args.effects_only,
+                hints_only: args.hints_only,
+                max_items: args.max_items,
             },
-            json,
+            args.json,
         ),
         Commands::Explain { code, json } => cli::explain_command(&code, json),
-        Commands::Patch {
-            file,
-            ops,
-            dry_run,
-            require_clean,
-            frontend_only,
-            json,
-        } => cli::patch::patch_command(
-            &file,
-            ops.as_deref(),
-            dry_run,
-            require_clean,
-            frontend_only,
-            json,
+        Commands::Patch(args) => cli::patch::patch_command(
+            &args.file,
+            args.ops.as_deref(),
+            args.dry_run,
+            args.require_clean,
+            args.frontend_only,
+            args.json,
         ),
         Commands::Repl { load, json } => cli::repl::repl_command(load.as_deref(), json),
-        Commands::Test {
-            path,
-            filter,
-            seed,
-            no_doc,
-            target,
-            member,
-            parallel,
-            jobs,
-            bench,
-            bench_iters,
-            snapshot,
-            update_snapshots,
-            json,
-        } => {
-            let workers = jobs.unwrap_or_else(|| {
-                if parallel {
+        Commands::Test(args) => {
+            let workers = args.jobs.unwrap_or_else(|| {
+                if args.parallel {
                     std::thread::available_parallelism()
                         .map(|n| n.get())
                         .unwrap_or(2)
@@ -560,62 +537,49 @@ fn main() -> ExitCode {
                 }
             });
             cli::test::test_command(
-                &path,
+                &args.path,
                 cli::test::TestOptions {
-                    filter: filter.as_deref(),
-                    seed,
-                    no_doc,
-                    target_triple: target.as_deref(),
-                    member: member.as_deref(),
+                    filter: args.filter.as_deref(),
+                    seed: args.seed,
+                    no_doc: args.no_doc,
+                    target_triple: args.target.as_deref(),
+                    member: args.member.as_deref(),
                     jobs: workers.max(1),
-                    bench,
-                    bench_iters: bench_iters.max(1),
-                    snapshot: snapshot || update_snapshots,
-                    update_snapshots,
-                    json_output: json,
+                    bench: args.bench,
+                    bench_iters: args.bench_iters.max(1),
+                    snapshot: args.snapshot || args.update_snapshots,
+                    update_snapshots: args.update_snapshots,
+                    json_output: args.json,
                 },
             )
         }
-        Commands::Registry {
-            action,
-            dir,
-            output,
-            json,
-        } => cli::registry_command(&action, &dir, output.as_deref(), json),
+        Commands::Registry(args) => {
+            cli::registry_command(&args.action, &args.dir, args.output.as_deref(), args.json)
+        }
         Commands::Tree { path, json } => cli::tree_command(&path, json),
         Commands::Outdated { path, json } => cli::outdated_command(&path, json),
         Commands::Audit { path, json } => cli::audit_command(&path, json),
-        Commands::Cache {
-            action,
-            bundle,
-            dir,
-            max_entries,
-            json,
-        } => cli::cache_command(
-            &action,
-            bundle.as_deref(),
-            dir.as_deref(),
-            max_entries,
-            json,
+        Commands::Cache(args) => cli::cache_command(
+            &args.action,
+            args.bundle.as_deref(),
+            args.dir.as_deref(),
+            args.max_entries,
+            args.json,
         ),
         Commands::Doc { path, output, json } => cli::doc_command(&path, output.as_deref(), json),
-        Commands::Watch {
-            path,
-            test,
-            interval_ms,
-            once,
-            json,
-        } => cli::watch_command(&path, test, interval_ms.max(50), once, json),
+        Commands::Watch(args) => cli::watch_command(
+            &args.path,
+            args.test,
+            args.interval_ms.max(50),
+            args.once,
+            args.json,
+        ),
         Commands::Lsp => lsp_server::serve(),
         Commands::Mcp => mcp_server::serve(),
         Commands::Completions { shell } => cli::completions_command(&shell),
-        Commands::Guide {
-            section,
-            lookup,
-            json,
-        } => {
-            if json || section.is_some() || lookup.is_some() {
-                match lust::guide::guide_filtered(section.as_deref(), lookup.as_deref()) {
+        Commands::Guide(args) => {
+            if args.json || args.section.is_some() || args.lookup.is_some() {
+                match lust::guide::guide_filtered(args.section.as_deref(), args.lookup.as_deref()) {
                     Ok(value) => {
                         println!(
                             "{}",
