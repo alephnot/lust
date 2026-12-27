@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+set -euo pipefail
+repo="$(cd "$(dirname "$0")/.." && pwd)"
+cd "$repo"
+
+lust_bin="target/release/lust"
+cargo build --release --bin lust >/dev/null
+
+tool="target/lust/tools/bench"
+if [[ ! -x "$tool" || "scripts/bench.lust" -nt "$tool" || "scripts/json.lust" -nt "$tool" || "$lust_bin" -nt "$tool" ]]; then
+  mkdir -p target/lust/tools
+  "$lust_bin" build scripts/bench.lust --release -o "$tool" >/dev/null
+fi
+
+exec "$tool" "$@"

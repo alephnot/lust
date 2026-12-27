@@ -3,7 +3,21 @@ set -euo pipefail
 cd "$(dirname "$0")"
 verify_json="$(mktemp)"
 trap 'rm -f "$verify_json"' EXIT
-python3 scripts/generate_banner.py --check
+
+cargo build --bin lust >/dev/null
+lust_bin="target/debug/lust"
+mkdir -p target/lust/tools
+
+banner_bin="target/lust/tools/generate_banner"
+if [[ ! -x "$banner_bin" || scripts/generate_banner.lust -nt "$banner_bin" || "$lust_bin" -nt "$banner_bin" ]]; then
+  "$lust_bin" build scripts/generate_banner.lust -o "$banner_bin" >/dev/null
+fi
+verify_json_bin="target/lust/tools/verify_json"
+if [[ ! -x "$verify_json_bin" || scripts/verify_json.lust -nt "$verify_json_bin" || scripts/json.lust -nt "$verify_json_bin" || "$lust_bin" -nt "$verify_json_bin" ]]; then
+  "$lust_bin" build scripts/verify_json.lust -o "$verify_json_bin" >/dev/null
+fi
+
+"$banner_bin" --check
 for license_copy in std/LICENSE host/lust-wgpu/LICENSE host/lust-game/LICENSE; do
   cmp -s LICENSE "$license_copy" || {
     echo "license copy $license_copy is out of sync with LICENSE" >&2
@@ -24,23 +38,24 @@ cargo test
 scripts/browser_smoke_test.sh
 for f in examples/*.lust; do
   echo "checking $f"
-  cargo run --quiet -- check "$f" --json >"$verify_json"
-  python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); sys.exit(0 if d["ok"] and not d["diagnostics"] else 1)' "$verify_json"
+  "$lust_bin" check "$f" --json >"$verify_json"
+  "$verify_json_bin" "$verify_json"
   echo "format-checking $f"
-  cargo run --quiet -- fmt "$f" >/dev/null
+  "$lust_bin" fmt "$f" >/dev/null
+done
+for f in scripts/*.lust; do
+  echo "checking $f"
+  "$lust_bin" check "$f" --json >"$verify_json"
+  "$verify_json_bin" "$verify_json"
 done
 for f in bench/kernels/*.lust; do
   echo "checking $f"
-  cargo run --quiet -- check "$f" --json >"$verify_json"
-  python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); sys.exit(0 if d["ok"] and not d["diagnostics"] else 1)' "$verify_json"
+  "$lust_bin" check "$f" --json >"$verify_json"
+  "$verify_json_bin" "$verify_json"
 done
-echo "checking examples/logtool"
-cargo run --quiet -- check examples/logtool --json >"$verify_json"
-python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); sys.exit(0 if d["ok"] and not d["diagnostics"] else 1)' "$verify_json"
-echo "checking examples/webgpu_game"
-cargo run --quiet -- check examples/webgpu_game --json >"$verify_json"
-python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); sys.exit(0 if d["ok"] and not d["diagnostics"] else 1)' "$verify_json"
-echo "checking examples/webgpu_compute"
-cargo run --quiet -- check examples/webgpu_compute --json >"$verify_json"
-python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); sys.exit(0 if d["ok"] and not d["diagnostics"] else 1)' "$verify_json"
+for pkg in examples/logtool examples/webgpu_game examples/webgpu_compute; do
+  echo "checking $pkg"
+  "$lust_bin" check "$pkg" --json >"$verify_json"
+  "$verify_json_bin" "$verify_json"
+done
 echo "lust verification ok"

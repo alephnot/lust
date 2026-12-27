@@ -834,6 +834,7 @@ fn emit_rust_internal(
         rational_helper_used: false,
         complex_helper_used: false,
         mono_time_helper_used: false,
+        mono_time_ns_helper_used: false,
         stream_helpers_used: false,
         run_program_helper_used: false,
         block_on_helper_used: false,
@@ -1293,6 +1294,11 @@ fn emit_rust_internal(
         // anchor race-free when threads arrive.
         emitter.writeln(
             "#[allow(dead_code)]\nfn __lust_mono_ms() -> i64 {\n    use std::sync::OnceLock;\n    static START: OnceLock<std::time::Instant> = OnceLock::new();\n    START.get_or_init(std::time::Instant::now).elapsed().as_millis() as i64\n}\n",
+        );
+    }
+    if emitter.mono_time_ns_helper_used {
+        emitter.writeln(
+            "#[allow(dead_code)]\nfn __lust_mono_ns() -> i64 {\n    use std::sync::OnceLock;\n    static START: OnceLock<std::time::Instant> = OnceLock::new();\n    START.get_or_init(std::time::Instant::now).elapsed().as_nanos() as i64\n}\n",
         );
     }
     if emitter.stream_helpers_used {
@@ -2204,6 +2210,7 @@ impl GenBuilder {
             rational_helper_used: emitter.rational_helper_used,
             complex_helper_used: emitter.complex_helper_used,
             mono_time_helper_used: emitter.mono_time_helper_used,
+            mono_time_ns_helper_used: emitter.mono_time_ns_helper_used,
             stream_helpers_used: emitter.stream_helpers_used,
             run_program_helper_used: emitter.run_program_helper_used,
             block_on_helper_used: emitter.block_on_helper_used,
@@ -2232,6 +2239,7 @@ impl GenBuilder {
         emitter.rational_helper_used = sub.rational_helper_used;
         emitter.complex_helper_used = sub.complex_helper_used;
         emitter.mono_time_helper_used = sub.mono_time_helper_used;
+        emitter.mono_time_ns_helper_used = sub.mono_time_ns_helper_used;
         emitter.stream_helpers_used = sub.stream_helpers_used;
         emitter.run_program_helper_used = sub.run_program_helper_used;
         emitter.block_on_helper_used = sub.block_on_helper_used;
@@ -3830,6 +3838,7 @@ struct Emitter {
     rational_helper_used: bool,
     complex_helper_used: bool,
     mono_time_helper_used: bool,
+    mono_time_ns_helper_used: bool,
     stream_helpers_used: bool,
     run_program_helper_used: bool,
     block_on_helper_used: bool,
@@ -4113,7 +4122,7 @@ impl Emitter {
                 self.emit_string_operand(&args[0]);
                 self.write("; match std::fs::read_dir(__lust_path) { Ok(__lust_rd) => { let mut __lust_names = Vec::new(); let mut __lust_err: Option<std::io::Error> = None; for __lust_entry in __lust_rd { match __lust_entry { Ok(__lust_e) => __lust_names.push(__lust_e.file_name().to_string_lossy().into_owned()), Err(e) => { __lust_err = Some(e); break; } } } match __lust_err { Some(e) => crate::Result::Err(format!(\"read-dir '{}': {}\", __lust_path, e)), None => { __lust_names.sort(); crate::Result::Ok(__lust_names) } } }, Err(e) => crate::Result::Err(format!(\"read-dir '{}': {}\", __lust_path, e)) } }");
             }
-            ReadFile | WriteFile => {
+            ReadFile | ReadBytes | WriteFile => {
                 // Fallible I/O yields the shared lust Result rather than
                 // panicking: the std error is stringified into the Err
                 // payload and the caller decides — unwrap for scripts,
@@ -4121,17 +4130,19 @@ impl Emitter {
                 self.write("{ let __lust_path = ");
                 self.emit_string_operand(&args[0]);
                 self.write("; match ");
-                if op == ReadFile {
-                    self.write("std::fs::read_to_string(__lust_path)");
-                } else {
-                    self.write("std::fs::write(__lust_path, ");
-                    self.emit_string_operand(&args[1]);
-                    self.write(")");
+                match op {
+                    ReadFile => self.write("std::fs::read_to_string(__lust_path)"),
+                    ReadBytes => self.write("std::fs::read(__lust_path)"),
+                    _ => {
+                        self.write("std::fs::write(__lust_path, ");
+                        self.emit_string_operand(&args[1]);
+                        self.write(")");
+                    }
                 }
-                let form = if op == ReadFile {
-                    "read-file"
-                } else {
-                    "write-file"
+                let form = match op {
+                    ReadFile => "read-file",
+                    ReadBytes => "read-bytes",
+                    _ => "write-file",
                 };
                 self.write(&format!(
                     " {{ Ok(v) => crate::Result::Ok(v), Err(e) => crate::Result::Err(format!(\"{} '{{}}': {{}}\", __lust_path, e)) }} }}",
@@ -4205,6 +4216,15 @@ impl Emitter {
                 } else {
                     self.mono_time_helper_used = true;
                     self.write("crate::__lust_mono_ms()");
+                }
+            }
+            MonoTimeNs => {
+                if self.browser_abi.is_browser() {
+                    self.web_host_used = true;
+                    self.write("(crate::__lust_web::now(false) * 1_000_000.0) as i64");
+                } else {
+                    self.mono_time_ns_helper_used = true;
+                    self.write("crate::__lust_mono_ns()");
                 }
             }
             SleepMs => {

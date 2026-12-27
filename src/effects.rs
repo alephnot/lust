@@ -113,6 +113,7 @@ fn collect_direct_effects(expr: &TypedExpr, effects: &mut u8, callees: &mut Hash
         TypedExprKind::Builtin { op, args } => {
             match op {
                 BuiltinOp::ReadFile
+                | BuiltinOp::ReadBytes
                 | BuiltinOp::ReadDir
                 | BuiltinOp::WriteFile
                 | BuiltinOp::FileExists
@@ -128,7 +129,9 @@ fn collect_direct_effects(expr: &TypedExpr, effects: &mut u8, callees: &mut Hash
                     *effects |= EFFECT_IO
                 }
                 BuiltinOp::SleepMs => *effects |= EFFECT_THREAD,
-                BuiltinOp::UnixTimeMs | BuiltinOp::MonoTimeMs => *effects |= EFFECT_IO,
+                BuiltinOp::UnixTimeMs | BuiltinOp::MonoTimeMs | BuiltinOp::MonoTimeNs => {
+                    *effects |= EFFECT_IO
+                }
                 _ => {}
             }
             for arg in args {

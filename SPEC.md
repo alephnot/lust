@@ -443,6 +443,7 @@ Strings are UTF-8 byte sequences, so character access is always explicit — nev
 I/O failures are values rather than panics. Error payloads are owned strings carrying the operation, path, and OS error. `(file-exists? path)` remains useful as a predicate, but it is not a race-free substitute for handling the Result.
 
 - `(read-file path)` — `(Result string string)`; Ok is the file contents as an owned string
+- `(read-bytes path)` — `(Result (vec u8) string)`; Ok is the raw file bytes
 - `(read-dir path)` — `(Result (vec string) string)`; Ok is the sorted list of entry file names
 - `(write-file path contents)` — `(Result unit string)`; writes (creating or truncating) the file on success
 - `(file-exists? path)` — bool; true for anything present — compare `is-dir?`/`is-file?`
@@ -507,6 +508,7 @@ Path manipulation is textual — it never touches the filesystem, so decompositi
 - `(env-var name)` — `(Maybe string)`; `None` when absent or non-Unicode, always owned because process-global state cannot be borrowed. Mutation is deliberately absent: Rust 2024 marks `env::set_var` unsafe because mutating process-global environment is unsound once threads exist
 - `(unix-time-ms)` — `i64` wall-clock milliseconds since the unix epoch; a pre-epoch system clock panics rather than reporting silently wrong data
 - `(mono-time-ms)` — `i64` monotonic milliseconds since an arbitrary process-fixed epoch. Meaningful only as differences — subtract two samples to measure elapsed time immune to wall-clock adjustment
+- `(mono-time-ns)` — `i64` monotonic nanoseconds since an arbitrary process-fixed epoch. Meaningful only as differences
 - `(sleep-ms n)` — sleep the current thread for `n` milliseconds. Negative durations clamp to zero rather than panicking: the dominant dynamic input is remaining-time arithmetic (`(- deadline (mono-time-ms))`) where negative means already-overdue — Go's `time.Sleep` semantics exactly
 
 Binary operators — comparison and arithmetic alike — inspect and never consume, so reference/owned distinctions do not matter: one reference layer per side is peeled before the operand types unify, mirroring the reference transparency of field access. `(< (at-ref words i) pivot)` comparing a `(ref string)` against an owned `string` is the canonical use, and arithmetic operands are always copy types so dereference emission is a copy, never a move. The transparency is uniform: matching a reference and computing with the bindings needs no `deref` ceremony.
@@ -959,7 +961,7 @@ Code families:
 
 The JSON envelope `schemaVersion` (`1`), MCP protocol version (`2025-06-18`), required envelope fields (`schemaVersion`, `tool`, `command`, `ok`, `diagnostics`), and the diagnostic code registry (`DIAGNOSTIC_CODES` in `src/diagnostic.rs`, also served at `diagnosticRegistry` in `lust guide --json`) are **frozen** as of `v1.0.0`. Additive optional fields remain compatible within `schemaVersion: 1`; breaking changes require incrementing `SCHEMA_VERSION`. A unit test scans `src/` so every emitted `LSTxxxx` code is guaranteed to be registered.
 
-The `lust` package version in `Cargo.toml` follows SemVer 2.0.0 (`MAJOR.MINOR.PATCH`) independently of `SCHEMA_VERSION` and `MCP_PROTOCOL_VERSION`: breaking language/CLI/code changes require a major bump, backwards-compatible additions a minor bump, and fixes/docs a patch bump. `scripts/generate_banner.py` derives `assets/banner.svg`'s version pill from `Cargo.toml` and `ROADMAP.md` (currently `v3.0` after completion of the v3 milestone), validated by `./verify`.
+The `lust` package version in `Cargo.toml` follows SemVer 2.0.0 (`MAJOR.MINOR.PATCH`) independently of `SCHEMA_VERSION` and `MCP_PROTOCOL_VERSION`: breaking language/CLI/code changes require a major bump, backwards-compatible additions a minor bump, and fixes/docs a patch bump. `scripts/generate_banner.lust` derives `assets/banner.svg`'s version pill from `Cargo.toml` and `ROADMAP.md` (currently `v4.0` after completion of the v4 milestone), validated by `./verify`.
 
 ## Repair semantics
 

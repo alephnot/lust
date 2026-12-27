@@ -13,7 +13,7 @@
   <img alt="Roadmap" src="https://img.shields.io/badge/v4.0-complete-38bdf8?style=flat-square">
   <img alt="Backend" src="https://img.shields.io/badge/backend-rustc%20(native)-1e293b?style=flat-square">
   <img alt="Protocol" src="https://img.shields.io/badge/protocol-JSON%20%C2%B7%20MCP%20%C2%B7%20LSP-a855f7?style=flat-square">
-  <img alt="Tests" src="https://img.shields.io/badge/tests-133%20unit%20%2B%20274%20e2e-22c55e?style=flat-square">
+  <img alt="Tests" src="https://img.shields.io/badge/tests-133%20unit%20%2B%20275%20e2e-22c55e?style=flat-square">
 </p>
 
 ---
@@ -26,7 +26,7 @@ It is not merely parentheses around Rust syntax, and it does not reimplement a g
 2. Rust should own the hard parts of systems semantics — type checking, ownership, borrowing, drops, optimization, and native code generation;
 3. the compiler should expose a frozen machine protocol (JSON, MCP, LSP, source maps) rather than only human terminal text.
 
-**Status:** **`v1.0.0`** core contract frozen (`Cargo.toml` `1.0.0`, `schemaVersion: 1`, MCP stdio `2025-06-18`, locked `132`-code `LST0001`/`LST1xxx`–`LST8xxx` diagnostic registry, reproducible builds), with **all `v2.0`, `v3.0`, and `v4.0` P0–P3 milestones shipped on `master`**. The banner (`assets/banner.svg`) is auto-generated from `Cargo.toml` + `ROADMAP.md` by `scripts/generate_banner.py`.
+**Status:** **`v1.0.0`** core contract frozen (`Cargo.toml` `1.0.0`, `schemaVersion: 1`, MCP stdio `2025-06-18`, locked `132`-code `LST0001`/`LST1xxx`–`LST8xxx` diagnostic registry, reproducible builds), with **all `v2.0`, `v3.0`, and `v4.0` P0–P3 milestones shipped on `master`**. The banner (`assets/banner.svg`) is auto-generated from `Cargo.toml` + `ROADMAP.md` by `scripts/generate_banner.lust`.
 
 ## What works today
 
@@ -177,7 +177,7 @@ A key detail: backend suggestions are translated back to Lust rather than copied
 
 Lust does not implement a garbage collector or a bespoke optimizer. It emits Rust and lets `rustc`/LLVM optimize. Runtime performance should therefore be close to equivalent Rust for the current expression-oriented subset, aside from any explicit copies or clones written in the source.
 
-The benchmark suite in `bench/` (`python3 bench/run.py`, checked-in baseline in `bench/results.json`) measures two families reproducibly:
+The benchmark suite in `bench/` (`./bench/run`, implemented in pure Lust at `scripts/bench.lust`, checked-in baseline in `bench/results.json`) measures two families reproducibly:
 
 **Runtime parity** — four kernel pairs (recursion, vector iteration, string building, closure dispatch) compiled in release mode and timed best-of-five, process wall time, with output equality validated:
 
@@ -196,7 +196,7 @@ The benchmark suite in `bench/` (`python3 bench/run.py`, checked-in baseline in 
 | 100 | 51.2 ms | 41.5 ms | 9.7 ms |
 | 500 | 141.1 ms | 89.9 ms | 51.3 ms |
 
-rustc dominates cold end-to-end latency as expected; repeat checks hit a content-hash cache keyed on the program, flags, embedded assets, and `rustc --version` — skipping the rustc invocation entirely on cache hits (in a warm local `bench/run.py --check` run on this machine, runtime ratios measured 0.995×–1.039× and `lust check` beat uncached `rustc` at 12.4 ms / 15.7 ms / 27.9 ms for 10 / 100 / 500 functions).
+rustc dominates cold end-to-end latency as expected; repeat checks hit a content-hash cache keyed on the program, flags, embedded assets, and `rustc --version` — skipping the rustc invocation entirely on cache hits (in a warm local `./bench/run --check` run on this machine, runtime ratios measured 1.010×–1.066× and `lust check` beat uncached `rustc` at 18.3 ms / 18.6 ms / 42.0 ms for 10 / 100 / 500 functions).
 
 ## Advantages
 
@@ -243,9 +243,10 @@ rustc dominates cold end-to-end latency as expected; repeat checks hit a content
 - `host/` — `lust-wgpu` and `lust-game` Rust host crates implementing explicit GPU/browser capabilities behind typed Lust FFI
 - `tests/end_to_end.rs` — end-to-end compiler, interop, packaging, web, MCP, and repair tests (alongside unit tests in `src/` and `host/lust-wgpu/src/lib.rs`)
 - `examples/` — 21 standalone `.lust` examples plus multi-file `examples/logtool/`, `examples/webgpu_game/`, and `examples/webgpu_compute/`
-- `bench/` — runtime parity and compile-latency benchmark suite (`python3 bench/run.py --check`, baseline in `bench/results.json`)
-- `scripts/generate_banner.py` — auto-generates and XML-validates `assets/banner.svg` from `Cargo.toml` and `ROADMAP.md` (`--check` runs in `./verify`)
-- `scripts/browser_smoke.mjs`, `scripts/browser_smoke_test.sh` — zero-npm headless Chromium/Chrome CDP oracle for raw/bindgen WASM boot, WebGPU game/compute/compositor, panic mapping, FFI, and live reload
+- `bench/` — runtime parity and compile-latency benchmark suite (`./bench/run --check` running `scripts/bench.lust`, baseline in `bench/results.json`)
+- `scripts/json.lust`, `scripts/verify_json.lust`, `scripts/bench.lust`, `scripts/smoke_oracle.lust` — dogfooded pure-Lust RFC 8259 JSON parser, verification gate, benchmark suite, and browser/PNG compositor oracle (zero Python dependency)
+- `scripts/generate_banner.lust` — auto-generates and XML-validates `assets/banner.svg` from `Cargo.toml` and `ROADMAP.md` (`--check` runs in `./verify`)
+- `scripts/browser_smoke.mjs`, `scripts/browser_smoke_test.sh` — zero-npm headless Chromium/Chrome CDP oracle for raw/bindgen WASM boot, WebGPU game/compute/compositor, panic mapping, FFI, and live reload (verified in pure Lust via `scripts/smoke_oracle.lust`)
 - `verify` — full local verification gate (banner, license-copy sync, fmt, clippy for main + both host crates on native and `wasm32-unknown-unknown`, tests, browser smoke, examples, bench kernels, `examples/logtool`, WebGPU examples)
 
 ## Verification
@@ -264,10 +265,10 @@ Full local validation and benchmark regression check:
 
 ```sh
 ./verify
-python3 bench/run.py --check
+./bench/run --check
 ```
 
-`./verify` runs the full `cargo test` suite (128 lib + 5 bin + 274 e2e tests) and includes the browser smoke when `node`, a Chromium/Chrome executable, and the `wasm32-unknown-unknown` Rust target are installed; GitHub Actions installs the wasm target and uses the runner's Chrome. The smoke uses software WebGPU/WebGL flags (SwiftShader for ANGLE and Dawn/Vulkan) and a throwaway browser profile, so it requires no GPU or display server.
+`./verify` runs the full `cargo test` suite (128 lib + 5 bin + 275 e2e tests) and includes the browser smoke when `node`, a Chromium/Chrome executable, and the `wasm32-unknown-unknown` Rust target are installed; GitHub Actions installs the wasm target and uses the runner's Chrome. The smoke uses software WebGPU/WebGL flags (SwiftShader for ANGLE and Dawn/Vulkan) and a throwaway browser profile, so it requires no GPU or display server.
 
 ## Versioning (SemVer)
 
@@ -281,7 +282,7 @@ Protocol and roadmap versions are tracked separately:
 
 - **JSON envelope & source maps** use `schemaVersion` (`1`), which permits additive optional fields; breaking changes increment `SCHEMA_VERSION` in `src/diagnostic.rs`.
 - **MCP server** tracks `MCP_PROTOCOL_VERSION` (`2025-06-18`).
-- **Release banner** (`assets/banner.svg`) is auto-generated from `Cargo.toml` and `ROADMAP.md` by `scripts/generate_banner.py` (showing `v4.0` once all `v4.0` items are checked off, and checked by `./verify`).
+- **Release banner** (`assets/banner.svg`) is auto-generated from `Cargo.toml` and `ROADMAP.md` by `scripts/generate_banner.lust` (showing `v4.0` once all `v4.0` items are checked off, and checked by `./verify`).
 
 ## Roadmap
 

@@ -1,6 +1,6 @@
 # Lust Roadmap
 
-Grounded path from **`v0.1.0`** through **`v1.0.0`**, **`v2.0`**, **`v3.0`** (browser WebGPU games), and **`v4.0`** (language completeness, modular architecture, and production 3D/ecosystem scale). `Cargo.toml` follows SemVer 2.0.0 (currently `1.0.0` for the frozen `v1.0` contract); section headings below track milestone series, and `scripts/generate_banner.py` automatically derives the `assets/banner.svg` pill from `Cargo.toml` and these checklists. All `v0.2.x`–`v1.0.0` milestones, **all Scheme Nice-to-Haves**, **all Tooling & Ecosystem** items, and the complete **`v3.0` Browser WebGPU Games / library / WASM platform** milestone are implemented and browser-verified; the remaining `v2.0` compiler-architecture items are carried forward and sequenced inside **`v4.0`** below.
+Grounded path from **`v0.1.0`** through **`v1.0.0`**, **`v2.0`**, **`v3.0`** (browser WebGPU games), and **`v4.0`** (language completeness, modular architecture, and production 3D/ecosystem scale). `Cargo.toml` follows SemVer 2.0.0 (currently `1.0.0` for the frozen `v1.0` contract); section headings below track milestone series, and `scripts/generate_banner.lust` automatically derives the `assets/banner.svg` pill from `Cargo.toml` and these checklists. All `v0.2.x`–`v1.0.0` milestones, **all Scheme Nice-to-Haves**, **all Tooling & Ecosystem** items, and the complete **`v3.0` Browser WebGPU Games / library / WASM platform** milestone are implemented and browser-verified; the remaining `v2.0` compiler-architecture items are carried forward and sequenced inside **`v4.0`** below.
 
 ## `v0.2.x` — Compiler & Tooling Foundation
 
@@ -37,7 +37,7 @@ Grounded path from **`v0.1.0`** through **`v1.0.0`**, **`v2.0`**, **`v3.0`** (br
 - [x] Freeze `schemaVersion`, JSON/MCP protocol contract, and diagnostic code registry (`LST0001`, `LST1xxx`–`LST8xxx`, locked by unit test and exposed in `guide --json`)
 - [x] Documented Rust interop (calling Cargo/rlib crates via `[extern]` + `defextern` and exporting Lust libraries via `lust build --lib` / `lust emit --lib`)
 - [x] Hardened `run-program` (deadlock-free threaded stdin pipe, `BrokenPipe` handling), path handling (`[package].name`/`entry` validation), and reproducible build/cache guarantees (deterministic trait ordering, atomic cache writes, binary SHA-256 stamp verification, `LUST_CACHE_DIR`, extern crate hashing)
-- [x] Real-world multi-file dogfood CLI (`examples/logtool/`) with CI benchmark regression tracking (`bench/run.py --check` in GitHub Actions)
+- [x] Real-world multi-file dogfood CLI (`examples/logtool/`) with CI benchmark regression tracking (`./bench/run --check` in GitHub Actions)
 
 ## `v2.0` — Scale, Tooling & Scheme Nice-to-Haves
 
@@ -183,7 +183,7 @@ Grounded in a direct post-`v4.0` audit of the 80.6k-LOC repository (`src/check.r
   5. P1 LSP / formatter / higher-order effects / ownership / REPL / test runner tranches (one module per commit).
   6. P2 true `mod` submodule splits (after feature churn settles) + `src/patch.rs` rename/refactor gaps + static-HTTP registry/workspaces + fuzzing/CI.
   7. P3 `examples/webgpu_3d/`, opt-in `examples/desktop_game/`, `host/lust-game` polish, and `docs/` suite.
-- **Fast verification loop per tranche**: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, targeted `cargo test --lib` / `cargo test --test end_to_end <name>`, plus `host/lust-wgpu` native & `wasm32-unknown-unknown` clippy + `cargo test --manifest-path host/lust-wgpu/Cargo.toml` when touching host crates. Finish batches with `./verify` and `python3 bench/run.py --check`.
+- **Fast verification loop per tranche**: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, targeted `cargo test --lib` / `cargo test --test end_to_end <name>`, plus `host/lust-wgpu` native & `wasm32-unknown-unknown` clippy + `cargo test --manifest-path host/lust-wgpu/Cargo.toml` when touching host crates. Finish batches with `./verify` and `./bench/run --check`.
 - **Explicit non-goals**: no compiler-native WGSL translator (`naga` `LST6027` + `std/wgsl.lust` stays primary), no mandatory `winit` dependency in `host/lust-wgpu`, no proprietary hosted registry server inside this repo (static HTTPS `index.json` + local cache only), and no speculative `schemaVersion: 2` break.
 
 ### P0 — Separate Compilation, Correctness & 3D Host Completeness

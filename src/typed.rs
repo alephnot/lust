@@ -679,6 +679,9 @@ pub enum BuiltinOp {
     /// `(read-file path)` — `(Result string string)`; Ok is the file
     /// contents, Err carries path and OS error text.
     ReadFile,
+    /// `(read-bytes path)` — `(Result (vec u8) string)`; Ok is the raw file
+    /// bytes, Err carries path and OS error text.
+    ReadBytes,
     /// `(read-dir path)` — `(Result (vec string) string)`; Ok is the
     /// sorted list of entry file names, Err carries path and OS error text.
     ReadDir,
@@ -723,6 +726,9 @@ pub enum BuiltinOp {
     /// process-fixed epoch. Meaningful only as differences: subtract two
     /// samples to measure elapsed time immune to wall-clock adjustments.
     MonoTimeMs,
+    /// `(mono-time-ns)` — monotonic nanoseconds since an arbitrary
+    /// process-fixed epoch. Meaningful only as differences.
+    MonoTimeNs,
     /// `(sleep-ms n)` — sleep the current thread for n milliseconds.
     /// Negative durations clamp to zero rather than panicking, because the
     /// dominant dynamic input is remaining-time computation where negative

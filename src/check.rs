@@ -3058,6 +3058,9 @@ impl Checker {
                         Ok(ty) => {
                             let ty = qualify_type_params(&ty, &type_param_names);
                             self.canonicalize_refs(ref_start, &type_param_names);
+                            let root = self.root_module.clone();
+                            let module = self.current_module.clone();
+                            let ty = canonicalize_type(&ty, &root, &module);
                             self.validate_data_field_lifetimes(
                                 &ty,
                                 &lifetimes,
@@ -3081,6 +3084,9 @@ impl Checker {
                     Ok(ty) => {
                         let ty = qualify_type_params(&ty, &type_param_names);
                         self.canonicalize_refs(ref_start, &type_param_names);
+                        let root = self.root_module.clone();
+                        let module = self.current_module.clone();
+                        let ty = canonicalize_type(&ty, &root, &module);
                         self.validate_data_field_lifetimes(
                             &ty,
                             &lifetimes,
@@ -7501,6 +7507,7 @@ impl Checker {
                     | "args"
                     | "exit"
                     | "read-file"
+                    | "read-bytes"
                     | "read-dir"
                     | "write-file"
                     | "file-exists?"
@@ -7525,8 +7532,8 @@ impl Checker {
             )
         {
             let browser_help = match head {
-                "read-file" | "read-dir" | "write-file" | "file-exists?" | "is-dir?"
-                | "is-file?" | "create-dir-all" | "remove-file" => {
+                "read-file" | "read-bytes" | "read-dir" | "write-file" | "file-exists?"
+                | "is-dir?" | "is-file?" | "create-dir-all" | "remove-file" => {
                     "use include-str/include-bytes for static assets, game/fetch-bytes for async browser assets, or (cfg native ...) for filesystem access"
                 }
                 "open-reader" | "open-writer" | "open-appender" | "stdin-reader" | "read-line!"
@@ -7649,14 +7656,13 @@ impl Checker {
             "eprintln" => self.check_print(expression, args, env, true, true),
             "lines" | "split" | "split-whitespace" | "join" | "trim" | "replace" | "contains"
             | "slice" | "char-len" | "index-of" | "starts-with" | "ends-with" | "uppercase"
-            | "lowercase" | "read-file" | "read-dir" | "run-program" | "zip" | "enumerate"
-            | "write-file" | "file-exists?" | "args" | "exit" | "parse-int" | "int-parses?"
-            | "chars" | "digit?" | "alphabetic?" | "whitespace?" | "env-var" | "unix-time-ms"
-            | "mono-time-ms" | "sleep-ms" | "path-join" | "path-parent" | "path-file-name"
-            | "path-stem" | "path-extension" | "is-dir?" | "is-file?" | "create-dir-all"
-            | "remove-file" | "open-reader" | "open-writer" | "open-appender" | "stdin-reader" => {
-                self.check_builtin(expression, head, args, env)
-            }
+            | "lowercase" | "read-file" | "read-bytes" | "read-dir" | "run-program" | "zip"
+            | "enumerate" | "write-file" | "file-exists?" | "args" | "exit" | "parse-int"
+            | "int-parses?" | "chars" | "digit?" | "alphabetic?" | "whitespace?" | "env-var"
+            | "unix-time-ms" | "mono-time-ms" | "mono-time-ns" | "sleep-ms" | "path-join"
+            | "path-parent" | "path-file-name" | "path-stem" | "path-extension" | "is-dir?"
+            | "is-file?" | "create-dir-all" | "remove-file" | "open-reader" | "open-writer"
+            | "open-appender" | "stdin-reader" => self.check_builtin(expression, head, args, env),
             "read-line!" | "read-rest!" | "write-string!" | "write-line!" | "flush!" => {
                 self.check_stream_op(expression, head, args, env)
             }
@@ -17174,6 +17180,7 @@ impl Checker {
             "index-of" => (IndexOf, 2),
             "lowercase" => (Lowercase, 1),
             "read-file" => (ReadFile, 1),
+            "read-bytes" => (ReadBytes, 1),
             "read-dir" => (ReadDir, 1),
             "run-program" => (RunProgram, 2),
             "zip" => (Zip, 2),
@@ -17191,6 +17198,7 @@ impl Checker {
             "env-var" => (EnvVar, 1),
             "unix-time-ms" => (UnixTimeMs, 0),
             "mono-time-ms" => (MonoTimeMs, 0),
+            "mono-time-ns" => (MonoTimeNs, 0),
             "sleep-ms" => (SleepMs, 1),
             "path-join" => (PathJoin, 2),
             "path-parent" => (PathParent, 1),
@@ -17442,6 +17450,7 @@ impl Checker {
             // than panicking; scripts recover the old ergonomics through
             // unwrap/expect, real programs handle or propagate with try.
             ReadFile => result_type(Type::String, Type::String),
+            ReadBytes => result_type(Type::Vec(Box::new(Type::U8)), Type::String),
             ReadDir => result_type(Type::Vec(Box::new(Type::String)), Type::String),
             crate::typed::BuiltinOp::Zip => {
                 let element_types: Vec<Type> = checked
@@ -17483,7 +17492,7 @@ impl Checker {
                 name: "Maybe".to_owned(),
                 args: vec![Type::String],
             },
-            UnixTimeMs | MonoTimeMs => Type::I64,
+            UnixTimeMs | MonoTimeMs | MonoTimeNs => Type::I64,
             SleepMs => Type::Unit,
             PathJoin => Type::String,
             IsDir | IsFile => Type::Bool,

@@ -281,11 +281,13 @@ pub fn serve_command(dir: &Path, port: u16) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    let bound_addr = listener.local_addr().map(|a| a.to_string()).unwrap_or(addr);
     println!(
         "lust serve listening at http://{} (root: {}, COOP/COEP + application/wasm + live reload)",
-        addr,
+        bound_addr,
         dir.display()
     );
+    let _ = std::io::stdout().flush();
     let root = dir.to_path_buf();
     for stream in listener.incoming().flatten() {
         let root_clone = root.clone();

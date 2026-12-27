@@ -16618,3 +16618,33 @@ fn v4_registry_index_cli_and_incremental_db_multifile() {
         "{db}"
     );
 }
+
+#[test]
+fn read_bytes_mono_time_ns_and_cross_module_recursive_enum() {
+    let dir = tempfile::tempdir().unwrap();
+    let proj = dir.path();
+    fs::write(
+        proj.join("tree.lust"),
+        "(defenum pub Node\n  (Leaf u8)\n  (Branch (vec Node))\n  (Named (tag (vec Node))))\n\n\
+         (defn pub sum-node ((n (ref Node))) i64\n  (match n\n    ((Leaf v) (as (deref v) i64))\n    ((Branch items)\n      (let ((mut total i64 0) (mut i usize 0))\n        (while (< i (len (deref items)))\n          (set! total (+ total (sum-node (at-ref (deref items) i))))\n          (set! i (+ i 1)))\n        total))\n    ((Named (tag items))\n      (let ((mut total i64 0) (mut i usize 0))\n        (while (< i (len (deref items)))\n          (set! total (+ total (sum-node (at-ref (deref items) i))))\n          (set! i (+ i 1)))\n        total))))\n",
+    )
+    .unwrap();
+    let bin_path = proj.join("raw.bin");
+    fs::write(&bin_path, [0u8, 128u8, 255u8]).unwrap();
+    fs::write(
+        proj.join("main.lust"),
+        format!(
+            "(mod tree)\n\n\
+             (defn main () unit\n  (let ((bytes (vec u8) (unwrap (read-bytes \"{}\")))\n        (t0 i64 (mono-time-ns))\n        (mut kids (vec tree/Node) (vector tree/Node))\n        (mut named-kids (vec tree/Node) (vector tree/Node)))\n    (push! kids (make tree/Node (Leaf (at bytes 0))))\n    (push! kids (make tree/Node (Leaf (at bytes 1))))\n    (push! named-kids (make tree/Node (Leaf (at bytes 2))))\n    (let ((root tree/Node (make tree/Node (Branch (vector tree/Node (make tree/Node (Branch kids)) (make tree/Node (Named (tag named-kids)))))))\n          (t1 i64 (mono-time-ns)))\n      (assert (>= t1 t0))\n      (assert (= (len bytes) 3))\n      (println (tree/sum-node (ref root))))))\n",
+            bin_path.display().to_string().replace('\\', "\\\\")
+        ),
+    )
+    .unwrap();
+    let out = run_lust(&["run", proj.join("main.lust").to_str().unwrap()], proj);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "383");
+}
