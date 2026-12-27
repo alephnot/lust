@@ -377,7 +377,11 @@ pub fn inspect_program(program: &CheckedProgram) -> Inspection {
     }
 
     for impl_def in &program.impls {
-        let impl_id = format!("impl/{}/{}", impl_def.trait_name, impl_def.type_name);
+        let impl_id = if impl_def.trait_name.is_empty() {
+            format!("impl/{}", impl_def.type_name)
+        } else {
+            format!("impl/{}/{}", impl_def.trait_name, impl_def.type_name)
+        };
         for assoc in &impl_def.assoc_types {
             inspection.references.push(ReferenceInfo {
                 kind: "impl-assoc-type",
@@ -494,11 +498,12 @@ pub fn inspect_program(program: &CheckedProgram) -> Inspection {
             )
         }))
         .chain(program.impls.iter().map(|impl_def| {
-            (
-                format!("impl/{}/for/{}", impl_def.trait_name, impl_def.type_name),
-                impl_def.module.clone(),
-                impl_def.span,
-            )
+            let id = if impl_def.trait_name.is_empty() {
+                format!("impl/{}", impl_def.type_name)
+            } else {
+                format!("impl/{}/for/{}", impl_def.trait_name, impl_def.type_name)
+            };
+            (id, impl_def.module.clone(), impl_def.span)
         }))
         .collect();
     let owner_of = |module: &str, span: Span| {

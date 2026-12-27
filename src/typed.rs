@@ -218,6 +218,7 @@ pub struct CheckedVariantField {
 #[derive(Clone, Debug)]
 pub struct CheckedTraitAssocType {
     pub name: String,
+    pub default_type: Option<Type>,
     pub name_span: Span,
     pub span: Span,
 }
@@ -238,6 +239,7 @@ pub struct CheckedTrait {
     /// Simple name of the defining module; the root module uses its file stem.
     pub module: String,
     pub public: bool,
+    pub supertraits: Vec<String>,
     pub assoc_types: Vec<CheckedTraitAssocType>,
     pub methods: Vec<CheckedTraitMethod>,
     pub span: Span,

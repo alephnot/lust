@@ -481,6 +481,8 @@ struct VarInfo {
     fn_generic_param: Option<usize>,
     /// Populated when this lexical binding names a local `letrec` helper function.
     local_fn: Option<LocalFnInfo>,
+    /// True when a trait-impl closure parameter carries an explicit `+ 'static` bound.
+    fn_static: bool,
 }
 
 #[derive(Default)]
@@ -588,6 +590,7 @@ struct Checker {
     impl_assoc_types: HashMap<(String, String, String), Type>,
     /// Parsed impl forms awaiting body checking, in module order.
     pending_impls: Vec<PendingImpl>,
+    inherent_methods: HashMap<(String, String), FunctionSig>,
     /// Default trait method bodies awaiting body checking after registration.
     pending_trait_defaults: Vec<PendingTraitDefault>,
     /// Module re-exports (`(pub use mod/item [alias])`) awaiting resolution.
@@ -653,6 +656,7 @@ impl Checker {
             impl_registry: HashSet::new(),
             impl_assoc_types: HashMap::new(),
             pending_impls: Vec::new(),
+            inherent_methods: HashMap::new(),
             pending_trait_defaults: Vec::new(),
             pending_reexports: Vec::new(),
             reexports: HashMap::new(),
@@ -1275,6 +1279,7 @@ impl Checker {
         // layout checks and body checking so order never matters.
         self.resolve_reexports();
         self.resolve_type_aliases();
+        self.validate_trait_supertraits();
         // Impl validation pass: traits and types are fully registered now,
         // so impls validate in any definition order.
         self.validate_layout_attrs();
@@ -3725,10 +3730,84 @@ impl Checker {
         None
     }
 
-    /// Validate an `(impl Trait for Type (method ...) ...)` form after
-    /// registration: the trait and type must exist, the pair must be unique,
-    /// and every trait method must be implemented exactly once with a
-    /// matching signature.
+    fn validate_trait_supertraits(&mut self) {
+        let keys: Vec<String> = self.traits.keys().cloned().collect();
+        let mut updates: Vec<(String, Vec<String>)> = Vec::new();
+        for key in keys {
+            let Some(td) = self.traits.get(&key).cloned() else {
+                continue;
+            };
+            if td.supertraits.is_empty() {
+                continue;
+            }
+            let saved_module = std::mem::replace(&mut self.current_module, td.module.clone());
+            let saved_imports = std::mem::replace(
+                &mut self.current_imports,
+                self.module_imports
+                    .get(&td.module)
+                    .cloned()
+                    .unwrap_or_default(),
+            );
+            let mut resolved = Vec::with_capacity(td.supertraits.len());
+            for sup in &td.supertraits {
+                if let Some(sup_key) = self.resolve_trait_key(sup) {
+                    if sup_key == key {
+                        self.diagnostics.push(Diagnostic::error(
+                            "LST2033",
+                            format!("trait '{}' cannot be its own supertrait", td.name),
+                            Some(td.span),
+                        ));
+                    } else {
+                        resolved.push(sup_key);
+                    }
+                } else {
+                    self.diagnostics.push(Diagnostic::error(
+                        "LST2036",
+                        format!("unknown supertrait '{}' on trait '{}'", sup, td.name),
+                        Some(td.span),
+                    ));
+                }
+            }
+            self.current_module = saved_module;
+            self.current_imports = saved_imports;
+            updates.push((key, resolved));
+        }
+        for (key, resolved) in updates {
+            if let Some(td) = self.traits.get_mut(&key) {
+                td.supertraits = resolved;
+            }
+        }
+    }
+
+    fn has_trait_bound_or_super(&self, param_name: &str, trait_key: &str) -> bool {
+        let Some(direct) = self.current_type_bounds.get(param_name) else {
+            return false;
+        };
+        let simple = trait_key.rsplit('/').next().unwrap_or(trait_key);
+        let mut stack: Vec<String> = direct.clone();
+        let mut visited = HashSet::new();
+        while let Some(bound) = stack.pop() {
+            if !visited.insert(bound.clone()) {
+                continue;
+            }
+            if bound == trait_key || bound == simple || bound.rsplit('/').next() == Some(simple) {
+                return true;
+            }
+            if let Some(td) = self.traits.get(&bound) {
+                stack.extend(td.supertraits.iter().cloned());
+            } else if let Some(found) = self
+                .traits
+                .iter()
+                .find(|(k, _)| k.rsplit('/').next() == Some(bound.as_str()))
+            {
+                stack.extend(found.1.supertraits.iter().cloned());
+            }
+        }
+        false
+    }
+
+    /// Validate an `(impl Trait for Type (method ...) ...)` or inherent
+    /// `(impl Type (method ...) ...)` form after registration.
     fn validate_impl_form(&mut self, expression: &Expr) {
         let Some(items) = expression.as_list() else {
             return;
@@ -3736,38 +3815,42 @@ impl Checker {
         let malformed = |checker: &mut Self| {
             checker.diagnostics.push(
                 Diagnostic::error("LST2035", "malformed impl", Some(expression.span))
-                    .expected("(impl TraitName for TypeName (method-name ((param Type) ...) ReturnType body ...) ...)")
+                    .expected("(impl TraitName for TypeName (method ...) ...) or (impl TypeName (method ...) ...)")
             );
         };
-        if items.len() < 4 || items.get(2).and_then(Expr::as_symbol) != Some("for") {
-            malformed(self);
-            return;
-        }
-        let Some(trait_name) = items[1].as_symbol().map(str::to_owned) else {
-            malformed(self);
-            return;
+        let is_inherent = items.len() >= 3 && items.get(2).and_then(Expr::as_symbol) != Some("for");
+        let (trait_name, trait_key, type_expr_index, body_start) = if is_inherent {
+            (String::new(), String::new(), 1, 2)
+        } else {
+            if items.len() < 4 || items.get(2).and_then(Expr::as_symbol) != Some("for") {
+                malformed(self);
+                return;
+            }
+            let Some(trait_name) = items[1].as_symbol().map(str::to_owned) else {
+                malformed(self);
+                return;
+            };
+            let Some(trait_key) = self.resolve_trait_key(&trait_name) else {
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        "LST2036",
+                        format!("unknown trait '{}'", trait_name),
+                        Some(items[1].span),
+                    )
+                    .help("traits must be defined with deftrait before they can be implemented"),
+                );
+                return;
+            };
+            (trait_name, trait_key, 3, 4)
         };
-        let Some(trait_key) = self.resolve_trait_key(&trait_name) else {
-            self.diagnostics.push(
-                Diagnostic::error(
-                    "LST2036",
-                    format!("unknown trait '{}'", trait_name),
-                    Some(items[1].span),
-                )
-                .help("traits must be defined with deftrait before they can be implemented"),
-            );
-            return;
-        };
-        // The implementing type: a simple defined struct or enum. Generic
-        // instantiations are out of scope for now because they require
-        // coherence rules over type parameters.
-        let Some(type_name) = items[3].as_symbol().map(str::to_owned) else {
-            if items[3].as_list().is_some() {
+        // The implementing type: a simple defined struct or enum.
+        let Some(type_name) = items[type_expr_index].as_symbol().map(str::to_owned) else {
+            if items[type_expr_index].as_list().is_some() {
                 self.diagnostics.push(
                     Diagnostic::error(
                         "LST2037",
                         "impls for generic type instantiations are not yet supported",
-                        Some(items[3].span),
+                        Some(items[type_expr_index].span),
                     )
                     .help("implement traits for the concrete named type itself; generic implementations require coherence rules over type parameters that are not yet designed"),
                 );
@@ -3807,7 +3890,7 @@ impl Checker {
                         self.diagnostics.push(Diagnostic::error(
                             "LST2036",
                             format!("unknown type '{}' in impl", type_name),
-                            Some(items[3].span),
+                            Some(items[type_expr_index].span),
                         ));
                         return;
                     }
@@ -3818,36 +3901,38 @@ impl Checker {
                 self.diagnostics.push(Diagnostic::error(
                     "LST2036",
                     format!("unknown type '{}' in impl", type_name),
-                    Some(items[3].span),
+                    Some(items[type_expr_index].span),
                 ));
                 return;
             }
         };
-        let pair = (trait_key.clone(), type_key.clone());
-        if !self.impl_registry.insert(pair) {
-            self.diagnostics.push(
-                Diagnostic::error(
-                    "LST2038",
-                    format!(
-                        "duplicate impl of trait '{}' for type '{}'",
-                        trait_name, type_name
-                    ),
-                    Some(expression.span),
-                )
-                .help("each trait may be implemented at most once per type"),
-            );
-            return;
+        if !is_inherent {
+            let pair = (trait_key.clone(), type_key.clone());
+            if !self.impl_registry.insert(pair) {
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        "LST2038",
+                        format!(
+                            "duplicate impl of trait '{}' for type '{}'",
+                            trait_name, type_name
+                        ),
+                        Some(expression.span),
+                    )
+                    .help("each trait may be implemented at most once per type"),
+                );
+                return;
+            }
         }
-        // Method coverage and signature agreement are validated lazily in
-        // the body pass, where substitution machinery and default-method flags
-        // are available. Associated types are registered eagerly here so
-        // functions defined in any order normalize them during body checking.
         let mut assoc_types = Vec::new();
         let mut seen_assoc = HashSet::new();
         let mut method_exprs = Vec::new();
-        let trait_def = self.traits.get(&trait_key).cloned();
+        let trait_def = if is_inherent {
+            None
+        } else {
+            self.traits.get(&trait_key).cloned()
+        };
         let type_simple = type_key.rsplit('/').next().unwrap_or(&type_key).to_owned();
-        for item in &items[4..] {
+        for item in &items[body_start..] {
             if item
                 .as_list()
                 .and_then(|list| list.first())
@@ -3928,17 +4013,72 @@ impl Checker {
         if let Some(td) = &trait_def {
             for declared_assoc in &td.assoc_types {
                 if !seen_assoc.contains(&declared_assoc.name) {
-                    self.diagnostics.push(
-                        Diagnostic::error(
-                            "LST2039",
-                            format!(
-                                "impl of trait '{}' for type '{}' is missing associated type '{}'",
-                                td.name, type_key, declared_assoc.name
+                    if let Some(default_ty) = &declared_assoc.default_type {
+                        let resolved_default =
+                            substitute_self(default_ty, &Type::Struct(type_key.clone()));
+                        self.impl_assoc_types.insert(
+                            (
+                                trait_key.clone(),
+                                type_key.clone(),
+                                declared_assoc.name.clone(),
                             ),
-                            Some(expression.span),
-                        )
-                        .help("define it with (type Name ConcreteType)"),
-                    );
+                            resolved_default.clone(),
+                        );
+                        assoc_types.push(crate::typed::CheckedImplAssocType {
+                            name: declared_assoc.name.clone(),
+                            ty: resolved_default,
+                            name_span: declared_assoc.name_span,
+                            type_span: declared_assoc.span,
+                            span: declared_assoc.span,
+                        });
+                    } else {
+                        self.diagnostics.push(
+                            Diagnostic::error(
+                                "LST2039",
+                                format!(
+                                    "impl of trait '{}' for type '{}' is missing associated type '{}'",
+                                    td.name, type_key, declared_assoc.name
+                                ),
+                                Some(expression.span),
+                            )
+                            .help("define it with (type Name ConcreteType)"),
+                        );
+                    }
+                }
+            }
+        }
+        if is_inherent {
+            for method_expr in &method_exprs {
+                if let Some(method_items) = method_expr.as_list()
+                    && method_items.len() >= 4
+                    && let Some(method_name) = method_items[0].as_symbol().map(str::to_owned)
+                {
+                    let substituted_form = substitute_self_expr(method_expr, &type_simple);
+                    let substituted_items = substituted_form.as_list().expect("list preserved");
+                    let mut defn_items = vec![
+                        Expr::symbol("defn", method_expr.span),
+                        Expr::symbol(&method_name, method_items[0].span),
+                        substituted_items[1].clone(),
+                        substituted_items[2].clone(),
+                    ];
+                    defn_items.extend(substituted_items[3..].iter().cloned());
+                    let defn_expr =
+                        Expr::new(crate::ast::ExprKind::List(defn_items), method_expr.span);
+                    if let Some(sig) = self.parse_function_signature(&defn_expr)
+                        && self
+                            .inherent_methods
+                            .insert((type_key.clone(), method_name.clone()), sig)
+                            .is_some()
+                    {
+                        self.diagnostics.push(Diagnostic::error(
+                            "LST2040",
+                            format!(
+                                "duplicate inherent method '{}' on type '{}'",
+                                method_name, type_simple
+                            ),
+                            Some(method_items[0].span),
+                        ));
+                    }
                 }
             }
         }
@@ -3965,6 +4105,60 @@ impl Checker {
             pending.span,
         );
         let method_exprs = pending.method_exprs.clone();
+        let type_simple = type_key.rsplit('/').next().unwrap_or(&type_key).to_owned();
+        if trait_key.is_empty() {
+            let mut methods = Vec::new();
+            for method_expr in &method_exprs {
+                let Some(method_items) = method_expr.as_list() else {
+                    self.diagnostics.push(Diagnostic::error(
+                        "LST2035",
+                        "impl method must be a (name ((param Type) ...) ReturnType body ...) list",
+                        Some(method_expr.span),
+                    ));
+                    continue;
+                };
+                if method_items.len() < 4 {
+                    self.diagnostics.push(Diagnostic::error(
+                        "LST2035",
+                        "impl method must contain a name, parameter list, return type, and body",
+                        Some(method_expr.span),
+                    ));
+                    continue;
+                }
+                let Some(method_name) = method_items[0].as_symbol().map(str::to_owned) else {
+                    self.diagnostics.push(Diagnostic::error(
+                        "LST2035",
+                        "impl method name must be a symbol",
+                        Some(method_items[0].span),
+                    ));
+                    continue;
+                };
+                let substituted_form = substitute_self_expr(method_expr, &type_simple);
+                let substituted_items = substituted_form.as_list().expect("list preserved");
+                let mut defn_items = vec![
+                    Expr::symbol("defn", method_expr.span),
+                    Expr::symbol(&method_name, method_items[0].span),
+                    substituted_items[1].clone(),
+                    substituted_items[2].clone(),
+                ];
+                defn_items.extend(substituted_items[3..].iter().cloned());
+                let defn_expr = Expr::new(crate::ast::ExprKind::List(defn_items), method_expr.span);
+                let Some(signature) = self.parse_function_signature(&defn_expr) else {
+                    continue;
+                };
+                if let Some(checked) = self.check_function(&signature) {
+                    methods.push(checked);
+                }
+            }
+            return Some(CheckedImpl {
+                trait_name: String::new(),
+                type_name: type_key,
+                module,
+                assoc_types: Vec::new(),
+                methods,
+                span,
+            });
+        }
         let trait_def = self.traits.get(&trait_key).cloned()?;
         let concrete = Type::Struct(type_key.clone());
         let mut methods = Vec::new();
@@ -4082,6 +4276,13 @@ impl Checker {
                 );
                 continue;
             }
+            // Propagate explicit `+ 'static` closure parameter bounds from the
+            // trait declaration onto the impl method signature.
+            for (p, decl_p) in signature.params.iter_mut().zip(declared.params.iter()) {
+                if decl_p.static_fn {
+                    p.static_fn = true;
+                }
+            }
             self.in_impl_method = true;
             let checked = self.check_function(&signature);
             self.in_impl_method = false;
@@ -4136,6 +4337,7 @@ impl Checker {
                     fn_boxed: false,
                     fn_generic_param: None,
                     local_fn: None,
+                    fn_static: false,
                 },
             );
         }
@@ -4222,6 +4424,7 @@ impl Checker {
             return None;
         }
         let name_span = items[1 + base].span;
+        let mut supertraits = Vec::new();
         let mut assoc_types = Vec::new();
         let mut seen_assoc = HashSet::new();
         let mut methods = Vec::new();
@@ -4233,20 +4436,34 @@ impl Checker {
             let Some(method_items) = method_expr.as_list() else {
                 self.diagnostics.push(Diagnostic::error(
                     "LST2033",
-                    "trait item must be (type Name) or (name ((param Type) ...) ReturnType [body ...])",
+                    "trait item must be (super ...), (type Name [Default]), or (name ((param Type) ...) ReturnType [body ...])",
                     Some(method_expr.span),
                 ));
                 continue;
             };
+            if method_items.first().and_then(Expr::as_symbol) == Some("super") {
+                for sup in &method_items[1..] {
+                    if let Some(sup_name) = sup.as_symbol() {
+                        supertraits.push(sup_name.to_owned());
+                    } else {
+                        self.diagnostics.push(Diagnostic::error(
+                            "LST2033",
+                            "supertrait name must be a symbol",
+                            Some(sup.span),
+                        ));
+                    }
+                }
+                continue;
+            }
             if method_items.first().and_then(Expr::as_symbol) == Some("type") {
-                if method_items.len() != 2 {
+                if method_items.len() != 2 && method_items.len() != 3 {
                     self.diagnostics.push(
                         Diagnostic::error(
                             "LST2033",
-                            "trait associated type must be (type Name)",
+                            "trait associated type must be (type Name) or (type Name DefaultType)",
                             Some(method_expr.span),
                         )
-                        .expected("(type AssocName)"),
+                        .expected("(type AssocName [DefaultType])"),
                     );
                     continue;
                 }
@@ -4280,8 +4497,29 @@ impl Checker {
                     ));
                     continue;
                 }
+                let default_type = if let Some(def_expr) = method_items.get(2) {
+                    let ref_start = self.type_references.len();
+                    match parse_type_with_refs(def_expr, &mut self.type_references) {
+                        Ok(ty) => {
+                            self.canonicalize_refs(ref_start, &["Self".to_owned()]);
+                            let qualified = qualify_type_params(&ty, &["Self".to_owned()]);
+                            Some(canonicalize_type(
+                                &qualified,
+                                &self.root_module,
+                                &self.current_module,
+                            ))
+                        }
+                        Err(diag) => {
+                            self.diagnostics.push(diag);
+                            None
+                        }
+                    }
+                } else {
+                    None
+                };
                 assoc_types.push(crate::typed::CheckedTraitAssocType {
                     name: assoc_name,
+                    default_type,
                     name_span: method_items[1].span,
                     span: method_expr.span,
                 });
@@ -4374,6 +4612,7 @@ impl Checker {
                 name_span,
                 module: self.current_module.clone(),
                 public,
+                supertraits,
                 assoc_types,
                 methods,
                 span: expression.span,
@@ -4420,10 +4659,11 @@ impl Checker {
                 ));
                 continue;
             };
-            if parts.len() != 2 {
+            let is_static = parts.len() == 3 && parts[2].is_symbol("static");
+            if parts.len() != 2 && !is_static {
                 self.diagnostics.push(Diagnostic::error(
                     "LST2033",
-                    "parameter must contain exactly a name and a type",
+                    "parameter must contain a name and a type (optionally followed by static)",
                     Some(param_expr.span),
                 ));
                 continue;
@@ -4458,7 +4698,7 @@ impl Checker {
                         type_span: parts[1].span,
                         ty: canonicalize_type(&qualified, &root, &module),
                         span: param_expr.span,
-                        static_fn: false,
+                        static_fn: is_static,
                     });
                 }
                 Err(diagnostic) => self.diagnostics.push(diagnostic),
@@ -6545,6 +6785,7 @@ impl Checker {
                     fn_boxed: false,
                     fn_generic_param: matches!(param.ty, Type::Fn { .. }).then_some(index),
                     local_fn: None,
+                    fn_static: param.static_fn,
                 },
             );
         }
@@ -7343,6 +7584,7 @@ impl Checker {
                     fn_boxed: matches!(param.ty, Type::Fn { .. }),
                     fn_generic_param: None,
                     local_fn: None,
+                    fn_static: false,
                 },
             );
         }
@@ -7559,6 +7801,7 @@ impl Checker {
                     fn_boxed: false,
                     fn_generic_param: None,
                     local_fn: None,
+                    fn_static: false,
                 },
             );
             out.push(TypedBinding {
@@ -7634,6 +7877,7 @@ impl Checker {
                 fn_boxed,
                 fn_generic_param,
                 local_fn: None,
+                fn_static: false,
             },
         );
         out.push(TypedBinding {
@@ -7688,6 +7932,7 @@ impl Checker {
                     fn_boxed,
                     fn_generic_param: None,
                     local_fn: None,
+                    fn_static: false,
                 },
             );
             out.push(TypedBinding {
@@ -7776,6 +8021,7 @@ impl Checker {
                     fn_boxed,
                     fn_generic_param: None,
                     local_fn: None,
+                    fn_static: false,
                 },
             );
             out.push(TypedBinding {
@@ -10481,6 +10727,7 @@ impl Checker {
                         params: item.params.clone(),
                         return_type: item.return_type.clone(),
                     }),
+                    fn_static: false,
                 },
             );
         }
@@ -10499,6 +10746,7 @@ impl Checker {
                         fn_boxed: false,
                         fn_generic_param: None,
                         local_fn: None,
+                        fn_static: false,
                     },
                 );
             }
@@ -11284,6 +11532,7 @@ impl Checker {
                     fn_boxed: matches!(declared, Type::Fn { .. }),
                     fn_generic_param: None,
                     local_fn: None,
+                    fn_static: false,
                 },
             );
             let mut destr_bindings = Vec::new();
@@ -11384,6 +11633,7 @@ impl Checker {
                 fn_boxed: matches!(declared, Type::Fn { .. }),
                 fn_generic_param: None,
                 local_fn: None,
+                fn_static: false,
             },
         );
         self.loop_depth += 1;
@@ -14073,6 +14323,7 @@ impl Checker {
                     fn_boxed: matches!(ty, Type::Fn { .. }),
                     fn_generic_param: None,
                     local_fn: None,
+                    fn_static: false,
                 },
             );
             return Some(TypedPattern::Binding(TypedPatternBinding {
@@ -18420,16 +18671,7 @@ impl Checker {
         match &witness {
             Type::Param(param_name) => {
                 let simple = trait_key.rsplit('/').next().unwrap_or(trait_key);
-                let has_bound = self
-                    .current_type_bounds
-                    .get(param_name)
-                    .is_some_and(|bounds| {
-                        bounds.iter().any(|bound| {
-                            bound == trait_key
-                                || bound == simple
-                                || bound.rsplit('/').next() == Some(simple)
-                        })
-                    });
+                let has_bound = self.has_trait_bound_or_super(param_name, trait_key);
                 if !has_bound {
                     self.diagnostics.push(
                         Diagnostic::error(
@@ -18586,6 +18828,62 @@ impl Checker {
                     &(method_key, trait_key, method_index),
                     name_span,
                 );
+            }
+            if env.lookup(name).is_none()
+                && !args.is_empty()
+                && self.inherent_methods.keys().any(|(_, m)| m == name)
+            {
+                let mut typed_args = Vec::with_capacity(args.len());
+                for arg in args {
+                    let mut typed = self.check_expr(arg, env, None);
+                    default_inference(&mut typed);
+                    typed_args.push(typed);
+                }
+                let mut witness = typed_args[0].ty.clone();
+                while let Type::Ref { inner, .. } = witness.clone() {
+                    witness = *inner;
+                }
+                let recv_key = match &witness {
+                    Type::Struct(key) => Some(key.clone()),
+                    Type::Generic { name: g, .. } => Some(g.clone()),
+                    _ => None,
+                };
+                if let Some(recv_key) = recv_key
+                    && let Some(method_sig) = self
+                        .inherent_methods
+                        .get(&(recv_key.clone(), name.to_owned()))
+                        .cloned()
+                {
+                    if typed_args.len() != method_sig.params.len() {
+                        return self.arity_error(
+                            expression,
+                            name,
+                            method_sig.params.len(),
+                            typed_args.len(),
+                        );
+                    }
+                    for (idx, typed) in typed_args.iter_mut().enumerate() {
+                        let exp_ty = &method_sig.params[idx].ty;
+                        unify_or_report(
+                            &mut self.diagnostics,
+                            &typed.ty,
+                            exp_ty,
+                            args[idx].span,
+                            "method argument",
+                        );
+                        force_type(typed, exp_ty);
+                    }
+                    return TypedExpr {
+                        kind: TypedExprKind::Call {
+                            function: name.to_owned(),
+                            name_span,
+                            args: typed_args,
+                            through_trait: Some(recv_key),
+                        },
+                        ty: method_sig.return_type,
+                        span: expression.span,
+                    };
+                }
             }
             if let Some(info) = env.lookup(name) {
                 self.diagnostics.push(
@@ -19209,9 +19507,10 @@ fn box_coerce(
                 return;
             }
             if let TypedExprKind::Variable(name) = &expression.kind
-                && let Some(param_index) = env.lookup(name).and_then(|info| info.fn_generic_param)
+                && let Some(info) = env.lookup(name)
+                && let Some(param_index) = info.fn_generic_param
             {
-                if in_impl_method {
+                if in_impl_method && !info.fn_static {
                     diagnostics.push(
                         Diagnostic::error(
                             "LST2031",
@@ -19221,7 +19520,7 @@ fn box_coerce(
                             ),
                             Some(expression.span),
                         )
-                        .help("trait method signatures do not yet carry + 'static bounds"),
+                        .help("annotate the trait method parameter with static: (cb (fn ...) static)"),
                     );
                     return;
                 }

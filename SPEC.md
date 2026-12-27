@@ -1109,6 +1109,8 @@ Enums support struct variants `(Variant (field Type) ...)` alongside unit and tu
 
 Local `letrec` bindings are first-class function values: referencing a `letrec` name in value position lowers to a closure wrapper forwarding to the inner `letrec` call (preserving captures and recursion). Inside `defgen` bodies whose element type is `(Result T E)` or `(Maybe T)`, `try` (and optional `map-err-fn` on `Result`) transitions the generator state machine to its done state before yielding `Some(Err(e))` or terminating with `None`; non-yielding nested `letrec` blocks also lower directly inside generator steps.
 
+Trait expansion: `deftrait` supports supertraits `(super Trait1 Trait2 ...)` (resolved after registration, emitted as Rust trait bounds, and checked transitively for bounded generic calls), default associated types `(type Assoc DefaultType)` (automatically filled into `impl`s that omit them on stable Rust), and explicit `+ 'static` closure parameters `(cb (fn ...) static)` (lifting `LST2031` when storing trait-method closures). Inherent `(impl Type (method ...))` blocks emit `impl Type { ... }` and dispatch statically via `Type::method(...)`.
+
 ### Browser build and serve pipeline
 
 `lust build --web [-o DIR]` implies `wasm32-unknown-unknown`, validates the wasm magic/version, and emits a self-contained bundle:

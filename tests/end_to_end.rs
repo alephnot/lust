@@ -16002,3 +16002,64 @@ fn v4_p1_letrec_values_and_generator_try_letrec() {
         String::from_utf8_lossy(&run.stderr)
     );
 }
+
+#[test]
+fn v4_p1_traits_supertraits_defaults_inherent_and_static() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+
+    let source = dir.join("p1_traits.lust");
+    write(
+        &source,
+        r#"(deftrait Named
+  (label ((self (ref Self))) str))
+
+(deftrait Entity
+  (super Named)
+  (type Id i64)
+  (entity-id ((self (ref Self))) (assoc Self Id)))
+
+(deftrait CallbackHost
+  (store-cb ((self (mutref Self)) (cb (fn (i64) i64) static)) unit))
+
+(defstruct Player
+  (id i64)
+  (name string)
+  (cb (fn (i64) i64)))
+
+(impl Player
+  (score-plus ((p (ref Player)) (bonus i64)) i64
+    (+ (field p id) bonus)))
+
+(impl Named for Player
+  (label ((self (ref Self))) str
+    (ref (field self name))))
+
+(impl Entity for Player
+  (entity-id ((self (ref Self))) i64
+    (field self id)))
+
+(impl CallbackHost for Player
+  (store-cb ((self (mutref Self)) (cb (fn (i64) i64) static)) unit
+    (set! (field self cb) cb)))
+
+(defn show-entity ((T Entity)) ((x (ref T))) str
+  (label x))
+
+(defn main () unit
+  (let ((mut p Player (make Player (id 7) (name (string "nova")) (cb (fn ((x i64)) x)))))
+    (assert (= (show-entity (ref p)) "nova"))
+    (assert (= (entity-id (ref p)) 7))
+    (assert (= (score-plus (ref p) 3) 10))
+    (store-cb (mutref p) (fn ((x i64)) (* x 2)))
+    (assert (= ((field p cb) 21) 42))))
+"#,
+    );
+    let run = run_lust(&["run", source.to_str().unwrap()], dir);
+    assert!(
+        run.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr)
+    );
+}

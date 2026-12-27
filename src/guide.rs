@@ -64,8 +64,8 @@ pub fn guide_json() -> Value {
             "defsyntax": "(defsyntax pub? name (literal ...) ((name pattern ...) template) ...) — R7RS syntax-rules-style hygienic pattern macros with _, literal symbols/datums, optional fragment specifiers (x:ident, x:expr, x:ty), nested structural matching, ... ellipsis repetitions, recursion, and cross-module pub export",
             "defmacro": "(defmacro name (param rest-param ...) (quasiquote template)) or multi-clause (defmacro name ((param ...) template) ((param rest ...) template) ...) — clauses discriminate by arity, first match wins, enabling recursive variadic macros with base cases. (defmacro pub name ...) exports the macro for module-qualified invocation from importing files; templates are copied to the use site, so module-local references inside templates should be written self-qualified",
             "mod": "(mod name) — loads name.lust beside this file; reference its pub definitions as name/item, including in type positions; pub macros are invocable as (name/macro args...) and expand at the use site",
-            "deftrait": "(deftrait pub? Name (method ((receiver (ref Self)) (param Type) ...) ReturnType body?...) ...) — omit body for required methods, supply it for default methods; see the traits block",
-            "impl": "(impl Name for Type (method ((receiver (ref Type)) ...) ReturnType body ...) ...) — required methods exactly once, default methods optionally overridden",
+            "deftrait": "(deftrait pub? Name (super Super ...)? (type Assoc [Default])? (method ((receiver (ref Self)) (param Type static?) ...) ReturnType body?...) ...) — omit body for required methods, supply it for default methods; optional supertraits, default associated types, and static closure params",
+            "impl": "(impl Name for Type (type Assoc ConcreteType)? (method ((receiver (ref Type)) ...) ReturnType body ...) ...) or inherent (impl Type (method ((receiver (ref Type)) ...) ReturnType body ...) ...)",
             "expression": "literal | variable | (operator operand ...)",
             "pattern": "binding | _ | (Variant pattern ...)"
         },

@@ -3225,10 +3225,24 @@ fn emit_enum(
 }
 
 fn emit_trait(emitter: &mut Emitter, trait_def: &crate::typed::CheckedTrait) {
+    let super_clause = if trait_def.supertraits.is_empty() {
+        String::new()
+    } else {
+        format!(
+            ": {}",
+            trait_def
+                .supertraits
+                .iter()
+                .map(|s| rust_type_path(s))
+                .collect::<Vec<_>>()
+                .join(" + ")
+        )
+    };
     emitter.writeln(&format!(
-        "{}trait {} {{",
+        "{}trait {}{} {{",
         vis_prefix(trait_def.public, emitter.export_pub),
-        rust_type_ident(&trait_def.name)
+        rust_type_ident(&trait_def.name),
+        super_clause
     ));
     emitter.indent += 1;
     for assoc in &trait_def.assoc_types {
@@ -3252,11 +3266,11 @@ fn emit_trait(emitter: &mut Emitter, trait_def: &crate::typed::CheckedTrait) {
             if index > 0 {
                 emitter.write(", ");
             }
-            emitter.write(&format!(
-                "{}: {}",
-                rust_value_ident(&param.name),
-                param.ty.rust_impl_fn_name_with_lifetime(input_mode.clone())
-            ));
+            let mut rendered = param.ty.rust_impl_fn_name_with_lifetime(input_mode.clone());
+            if param.static_fn {
+                rendered.push_str(" + 'static");
+            }
+            emitter.write(&format!("{}: {}", rust_value_ident(&param.name), rendered));
         }
         if let Some(body) = &method.default_body {
             emitter.write(&format!(
@@ -3285,11 +3299,15 @@ fn emit_impl(
     impl_def: &crate::typed::CheckedImpl,
     trait_def: Option<&crate::typed::CheckedTrait>,
 ) {
-    emitter.writeln(&format!(
-        "impl {} for {} {{",
-        rust_type_path(&impl_def.trait_name),
-        rust_type_path(&impl_def.type_name)
-    ));
+    if impl_def.trait_name.is_empty() {
+        emitter.writeln(&format!("impl {} {{", rust_type_path(&impl_def.type_name)));
+    } else {
+        emitter.writeln(&format!(
+            "impl {} for {} {{",
+            rust_type_path(&impl_def.trait_name),
+            rust_type_path(&impl_def.type_name)
+        ));
+    }
     emitter.indent += 1;
     for assoc in &impl_def.assoc_types {
         emitter.write_indent();
@@ -3340,7 +3358,11 @@ fn emit_impl(
             }
             emitter.write_spanned(&rust_value_ident(&param.name), param.name_span);
             emitter.write(": ");
-            emitter.write(&param.ty.rust_impl_fn_name_with_lifetime(input_mode.clone()));
+            let mut rendered = param.ty.rust_impl_fn_name_with_lifetime(input_mode.clone());
+            if param.static_fn {
+                rendered.push_str(" + 'static");
+            }
+            emitter.write(&rendered);
         }
         emitter.write(") -> ");
         emitter.write(&method.return_type.rust_impl_fn_name_with_lifetime(lifetime));
