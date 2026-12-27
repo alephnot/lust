@@ -1,0 +1,61 @@
+(defstruct pub
+  CancelToken
+  (flag (arc-mut bool)))
+
+(defn pub cancel-token () CancelToken
+  (make CancelToken (flag (arc-mut false))))
+
+(defn pub clone-token ((tok (ref CancelToken))) CancelToken
+  (make CancelToken (flag (clone (field tok flag)))))
+
+(defn pub cancel! ((tok (ref CancelToken))) unit
+  (arc-set! (field tok flag) true))
+
+(defn pub cancelled? ((tok (ref CancelToken))) bool
+  (with-lock (field tok flag) (fn ((v (mutref bool))) (deref v))))
+
+(defn pub check-cancelled ((tok (ref CancelToken))) (Result unit string)
+  (if (cancelled? tok)
+    (make (Result unit string) (Err (string "cancelled")))
+    (make (Result unit string) (Ok pass))))
+
+(defn pub deadline-from-now ((timeout-ms i64)) i64
+  (+ (mono-time-ms) timeout-ms))
+
+(defn pub deadline-remaining ((deadline-ms i64)) i64
+  (let ((rem i64 (- deadline-ms (mono-time-ms))))
+    (if (< rem 0)
+      0
+      rem)))
+
+(defn pub deadline-exceeded? ((deadline-ms i64)) bool
+  (>= (mono-time-ms) deadline-ms))
+
+(defn pub check-deadline ((deadline-ms i64)) (Result unit string)
+  (if (deadline-exceeded? deadline-ms)
+    (make (Result unit string) (Err (string "deadline exceeded")))
+    (make (Result unit string) (Ok pass))))
+
+(defn pub join-all! (T) ((handles (vec (thread T)))) (Result (vec T) string)
+  (let
+    ((mut pending (vec (thread T)) handles) (mut results (vec T) (vector T))
+      (mut first-err (Maybe string) (None)))
+    (while (> (len pending) 0)
+      (let ((h (thread T) (pop! pending)))
+        (match (thread-join h)
+          ((Ok val) (push! results val))
+          ((Err msg)
+            (match first-err
+              ((None) (set! first-err (Some msg)))
+              ((Some _) pass))))))
+    (match first-err
+      ((Some msg) (make (Result (vec T) string) (Err msg)))
+      ((None) (do (vec-reverse! results) (make (Result (vec T) string) (Ok results)))))))
+
+(defn pub poll-until
+  ((tok (ref CancelToken)) (deadline-ms i64) (step-ms i64) (done-fn (fn () bool)))
+  (Result unit string)
+  (while (not (done-fn))
+    (try (check-cancelled tok))
+    (try (check-deadline deadline-ms))
+    (sleep-ms step-ms)) (make (Result unit string) (Ok pass)))

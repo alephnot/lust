@@ -156,7 +156,7 @@ Triaged from the post-v3.0 language audit. Every item preserves Lust's core cont
 - [ ] Separate/incremental compilation database (`src/db.rs` content-addressed per-module/per-definition fingerprint DB and diffing shipped; separate per-module `.rlib`/object artifact reuse remains)
 - [x] Effect and capability annotations (`pure` / `io` / `fs` / `net` / `thread` / `gpu`) inferred transitively in `src/effects.rs`, surfaced on `inspect --json`, and enforced at `(effects ...)` call boundaries (`LST3044`)
 - [x] Ownership inference hints and automated borrow/lifetime tightening suggestions above the `rustc` safety floor (`src/ownership.rs` borrow-param & redundant-clone hints on `inspect --json`, `LST3502` automated `remove-redundant-clone` `lust fix` repair, and `E0507` Lust-vocabulary guidance)
-- [ ] Structured concurrency and cancellation scopes (`task-scope`, cooperative cancellation tokens, timeout, and `select` over `defasync` futures)
+- [ ] Structured concurrency and cancellation scopes (`std/concurrency.lust` cooperative `CancelToken`, `join-all!` join barrier, monotonic deadlines, and `poll-until` shipped; `std::thread::scope` borrowing and `select` over arbitrary `defasync` futures remain)
 - [ ] Central published package registry index (`index.json` discovery catalog builder `packages::build_registry_index`, yank checks, and SHA-256 verification shipped; hosted network registry publishing and separate-compilation binary package caching remain)
 - [x] Expand `lust mcp` parity (`test`, `new`, `cache`, `map-trace` delegating to the exact CLI `--json` contract via `run_self_json`), plus persistent content-hashed `inspect` IDs (`persistentId` + `contentHash` alongside stable `id`)
 

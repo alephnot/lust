@@ -16384,3 +16384,50 @@ fn v4_p2_ownership_hints_and_clone_fix() {
         "expected redundant clone removed: {fixed_src}"
     );
 }
+
+#[test]
+fn v4_p2_structured_concurrency_stdlib() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+
+    fs::copy(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("std/concurrency.lust"),
+        dir.join("concurrency.lust"),
+    )
+    .unwrap();
+    let source = dir.join("main.lust");
+    write(
+        &source,
+        r#"(mod concurrency)
+
+(defn main () unit
+  (let ((tok concurrency/CancelToken (concurrency/cancel-token))
+        (tok2 concurrency/CancelToken (concurrency/clone-token (ref tok))))
+    (assert (not (concurrency/cancelled? (ref tok))))
+    (concurrency/cancel! (ref tok2))
+    (assert (concurrency/cancelled? (ref tok)))
+    (match (concurrency/check-cancelled (ref tok))
+      ((Ok _) (panic "expected cancelled"))
+      ((Err msg) (assert (= (ref msg) "cancelled")))))
+  (let ((dl i64 (concurrency/deadline-from-now 500)))
+    (assert (not (concurrency/deadline-exceeded? dl)))
+    (assert (> (concurrency/deadline-remaining dl) 0)))
+  (let ((mut handles (vec (thread i64)) (vector (thread i64))))
+    (push! handles (thread-spawn (fn move () 10)))
+    (push! handles (thread-spawn (fn move () 20)))
+    (push! handles (thread-spawn (fn move () 12)))
+    (match (concurrency/join-all! handles)
+      ((Ok vals)
+       (assert (= (len vals) 3))
+       (assert (= (+ (at vals 0) (+ (at vals 1) (at vals 2))) 42)))
+      ((Err msg) (panic msg)))))
+"#,
+    );
+    let run = run_lust(&["run", source.to_str().unwrap()], dir);
+    assert!(
+        run.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr)
+    );
+}

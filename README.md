@@ -13,7 +13,7 @@
   <img alt="Roadmap" src="https://img.shields.io/badge/v3.0-WebGPU%20browser%20games-38bdf8?style=flat-square">
   <img alt="Backend" src="https://img.shields.io/badge/backend-rustc%20(native)-1e293b?style=flat-square">
   <img alt="Protocol" src="https://img.shields.io/badge/protocol-JSON%20%C2%B7%20MCP%20%C2%B7%20LSP-a855f7?style=flat-square">
-  <img alt="Tests" src="https://img.shields.io/badge/tests-129%20unit%20%2B%20272%20e2e-22c55e?style=flat-square">
+  <img alt="Tests" src="https://img.shields.io/badge/tests-129%20unit%20%2B%20273%20e2e-22c55e?style=flat-square">
 </p>
 
 ---
@@ -236,7 +236,7 @@ rustc dominates cold end-to-end latency as expected; repeat checks hit a content
 - `src/mcp_server.rs` — MCP stdio server (`2025-06-18`) exposing the 14 core compiler tools
 - `src/target.rs`, `src/cargo_graph.rs`, `src/web.rs`, `src/web/`, `src/shader.rs` — target triples & `cfg`/`cfg-if`, Cargo `[crates]` graph generation, ABI-aware browser bundles (`loader.js`, `boot_raw.js`, `boot_bindgen.js`), panic source remapping, and naga WGSL validation
 - `src/main.rs`, `src/cli/` — `lust` CLI dispatch (`mod.rs`, `new.rs`, `serve.rs`, `test.rs`, `repl.rs`, `fix.rs`, `patch.rs`, `driver.rs`, `output.rs`)
-- `std/` — pure-Lust `std/math.lust`, `std/ecs.lust`, `std/wgsl.lust`, `std/wgpu.lust`, and `std/game.lust`
+- `std/` — pure-Lust `std/math.lust`, `std/ecs.lust`, `std/wgsl.lust`, `std/wgpu.lust`, `std/game.lust`, and `std/concurrency.lust`
 - `host/` — `lust-wgpu` and `lust-game` Rust host crates implementing explicit GPU/browser capabilities behind typed Lust FFI
 - `tests/end_to_end.rs` — end-to-end compiler, interop, packaging, web, MCP, and repair tests (alongside unit tests in `src/` and `host/lust-wgpu/src/lib.rs`)
 - `examples/` — 21 standalone `.lust` examples plus multi-file `examples/logtool/`, `examples/webgpu_game/`, and `examples/webgpu_compute/`
@@ -264,7 +264,7 @@ Full local validation and benchmark regression check:
 python3 bench/run.py --check
 ```
 
-`./verify` runs the full `cargo test` suite (126 lib + 3 bin + 272 e2e tests) and includes the browser smoke when `node`, a Chromium/Chrome executable, and the `wasm32-unknown-unknown` Rust target are installed; GitHub Actions installs the wasm target and uses the runner's Chrome. The smoke uses software WebGPU/WebGL flags (SwiftShader for ANGLE and Dawn/Vulkan) and a throwaway browser profile, so it requires no GPU or display server.
+`./verify` runs the full `cargo test` suite (126 lib + 3 bin + 273 e2e tests) and includes the browser smoke when `node`, a Chromium/Chrome executable, and the `wasm32-unknown-unknown` Rust target are installed; GitHub Actions installs the wasm target and uses the runner's Chrome. The smoke uses software WebGPU/WebGL flags (SwiftShader for ANGLE and Dawn/Vulkan) and a throwaway browser profile, so it requires no GPU or display server.
 
 ## Versioning (SemVer)
 

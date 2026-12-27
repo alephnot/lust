@@ -1123,6 +1123,8 @@ Ownership hints (`src/ownership.rs`): `inspect --json` exposes additive `ownersh
 
 Incremental fingerprint database (`src/db.rs`): content-addressed per-module and per-definition SHA-256 records persisted atomically in `incremental-db.json` inside the cache directory, with diffing over unchanged, changed, and removed modules. Local registries accept an optional `index.json` discovery catalog (built via `packages::build_registry_index`): `resolve_registry` enforces yank flags and SHA-256 integrity recorded in `index.json` (`LST6025`).
 
+Cooperative concurrency (`std/concurrency.lust`): provides `CancelToken` (`cancel-token`, `clone-token`, `cancel!`, `cancelled?`, `check-cancelled` over `(arc-mut bool)`), `join-all!` (joins every handle in `(vec (thread T))` in order, returning the first panic message if any thread panicked), monotonic deadline helpers (`deadline-from-now`, `deadline-remaining`, `deadline-exceeded?`, `check-deadline`), and `poll-until`.
+
 ### Browser build and serve pipeline
 
 `lust build --web [-o DIR]` implies `wasm32-unknown-unknown`, validates the wasm magic/version, and emits a self-contained bundle:
