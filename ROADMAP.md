@@ -134,7 +134,7 @@ Triaged from the post-v3.0 language audit. Every item preserves Lust's core cont
 
 - [x] Bitwise and explicit-overflow integer primitives: `bit-and`, `bit-or`, `bit-xor`, `bit-not`, `shl`, `shr`, `popcount`, `leading-zeros`, `trailing-zeros`, `div-euclid`, `rem-euclid`, and `wrapping-*`/`saturating-*`/`checked-*` arithmetic (unblocking codecs, ECS bitsets, RNGs, and binary protocols)
 - [x] Float predicates and constants: `is-nan?`, `is-finite?`, `is-infinite?`, `inf`, and `neg-inf`
-- [ ] Module-level constants (`(defconst pub? name Type expr)`) and type aliases (`(deftype pub? Name [(T ...)] Type)`), replacing zero-argument constant functions and repeated composite type annotations
+- [x] Module-level constants (`(defconst pub? name Type expr)`) and type aliases (`(deftype pub? Name [(T ...)] Type)`), replacing zero-argument constant functions and repeated composite type annotations
 - [x] Standard-library collection, buffer, and UTF-8 ergonomics: `vec-with-capacity`, `vec-clear!`, `vec-truncate!`, `vec-insert!`, `vec-remove!`, `vec-reverse!`, `vec-contains?`, `vec-extend!`, `at-mut`, `map-keys`, `map-values`, `str-as-bytes`, `from-utf8` (returning `(Result string string)`), and `bytes-slice`
 - [ ] First-class tuple types `(tuple A B ...)` beyond binary `(Pair A B)`, plus `defstruct` update syntax (`(make Point (.. prev) (x 2))`)
 - [ ] `match` destructuring over structs, fixed-size arrays, and ranges, plus relaxed reference-match depth beyond one enum layer (`LST3025`)

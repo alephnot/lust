@@ -2846,6 +2846,8 @@ fn is_reserved_form(name: &str) -> bool {
             | "defsyntax"
             | "defproc"
             | "defgen"
+            | "defconst"
+            | "deftype"
             | "yield"
             | "gen-next!"
             | "with-restarts"

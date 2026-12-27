@@ -524,9 +524,20 @@ struct PendingTraitDefault {
     span: Span,
 }
 
+struct PendingConst {
+    key: String,
+    module: String,
+    imports: Vec<String>,
+    path: String,
+    value_expr: Expr,
+}
+
 struct Checker {
     structs: HashMap<String, CheckedStruct>,
     enums: HashMap<String, CheckedEnum>,
+    type_aliases: HashMap<String, crate::typed::CheckedTypeAlias>,
+    consts: HashMap<String, crate::typed::CheckedConst>,
+    pending_consts: Vec<PendingConst>,
     functions: HashMap<String, FunctionSig>,
     multi_arity_fns: HashMap<String, Vec<(usize, String)>>,
     multi_arity_public: HashMap<String, bool>,
@@ -593,6 +604,9 @@ impl Checker {
         Self {
             structs: HashMap::new(),
             enums: HashMap::new(),
+            type_aliases: HashMap::new(),
+            consts: HashMap::new(),
+            pending_consts: Vec::new(),
             functions: HashMap::new(),
             multi_arity_fns: HashMap::new(),
             multi_arity_public: HashMap::new(),
@@ -792,6 +806,8 @@ impl Checker {
         let root = self.root_module.clone();
         let mut struct_order = Vec::new();
         let mut enum_order = Vec::new();
+        let mut alias_order = Vec::new();
+        let mut const_order = Vec::new();
         let mut function_order = Vec::new();
         let mut value_names = HashSet::new();
 
@@ -1063,6 +1079,57 @@ impl Checker {
                             }
                         }
                     }
+                    Some("deftype") => {
+                        if let Some(alias_def) = self.parse_deftype(expression) {
+                            if PRELUDE_TYPE_NAMES.contains(&alias_def.name.as_str()) {
+                                self.diagnostics.push(
+                                    Diagnostic::error(
+                                        "LST2045",
+                                        format!(
+                                            "'{}' is a prelude type and cannot be redefined",
+                                            alias_def.name
+                                        ),
+                                        Some(alias_def.name_span),
+                                    )
+                                    .help("choose a different alias name"),
+                                );
+                                continue;
+                            }
+                            let key = canonical_key(&root, &module.name, &alias_def.name);
+                            if !value_names.insert(key.clone()) {
+                                self.diagnostics.push(Diagnostic::error(
+                                    "LST2006",
+                                    format!("duplicate top-level value/type name '{}'", key),
+                                    Some(alias_def.span),
+                                ));
+                            } else {
+                                self.type_aliases.insert(key.clone(), alias_def);
+                                alias_order.push(key);
+                            }
+                        }
+                    }
+                    Some("defconst") => {
+                        if let Some((const_def, value_expr)) = self.parse_defconst(expression) {
+                            let key = canonical_key(&root, &module.name, &const_def.name);
+                            if !value_names.insert(key.clone()) {
+                                self.diagnostics.push(Diagnostic::error(
+                                    "LST2006",
+                                    format!("duplicate top-level value/type name '{}'", key),
+                                    Some(const_def.span),
+                                ));
+                            } else {
+                                self.consts.insert(key.clone(), const_def);
+                                self.pending_consts.push(PendingConst {
+                                    key: key.clone(),
+                                    module: module.name.clone(),
+                                    imports: module.imports.clone(),
+                                    path: module.path.clone(),
+                                    value_expr,
+                                });
+                                const_order.push(key);
+                            }
+                        }
+                    }
                     Some("defopaque") => {
                         if let Some(struct_def) = self.parse_opaque(expression) {
                             let key = canonical_key(&root, &module.name, &struct_def.name);
@@ -1161,6 +1228,7 @@ impl Checker {
         // Resolve cross-module `(pub use mod/item [alias])` re-exports before
         // layout checks and body checking so order never matters.
         self.resolve_reexports();
+        self.resolve_type_aliases();
         // Impl validation pass: traits and types are fully registered now,
         // so impls validate in any definition order.
         self.validate_layout_attrs();
@@ -1194,6 +1262,53 @@ impl Checker {
         for key in enum_order {
             if let Some(enum_def) = self.enums.get(&key) {
                 checked_enums.push(enum_def.clone());
+            }
+        }
+
+        let mut checked_aliases = Vec::new();
+        for key in alias_order {
+            if let Some(alias_def) = self.type_aliases.get(&key) {
+                checked_aliases.push(alias_def.clone());
+            }
+        }
+
+        let pending_consts = std::mem::take(&mut self.pending_consts);
+        for pending in pending_consts {
+            let batch = self.diagnostics.len();
+            self.current_module = pending.module;
+            self.current_imports = pending.imports;
+            self.current_path = pending.path;
+            self.current_type_params.clear();
+            self.current_type_bounds.clear();
+            self.current_lifetimes.clear();
+            self.current_return = None;
+            self.current_yield_type = None;
+            self.current_async = false;
+            self.closure_depth = 0;
+            self.loop_depth = 0;
+            if let Some(expected_ty) = self.consts.get(&pending.key).map(|c| c.ty.clone()) {
+                let mut empty_env = Env::default();
+                let mut value =
+                    self.check_expr(&pending.value_expr, &mut empty_env, Some(&expected_ty));
+                unify_or_report(
+                    &mut self.diagnostics,
+                    &value.ty,
+                    &expected_ty,
+                    pending.value_expr.span,
+                    "defconst initializer",
+                );
+                force_type(&mut value, &expected_ty);
+                default_inference(&mut value);
+                if let Some(entry) = self.consts.get_mut(&pending.key) {
+                    entry.value = value;
+                }
+            }
+            self.stamp_file(batch, multi_file);
+        }
+        let mut checked_consts = Vec::new();
+        for key in const_order {
+            if let Some(const_def) = self.consts.get(&key) {
+                checked_consts.push(const_def.clone());
             }
         }
 
@@ -1289,6 +1404,8 @@ impl Checker {
                 expansion_indices,
                 structs: checked_structs,
                 enums: checked_enums,
+                type_aliases: checked_aliases,
+                consts: checked_consts,
                 functions: checked_functions,
                 traits: sorted_traits,
                 impls: checked_impls,
@@ -1314,6 +1431,13 @@ impl Checker {
                 reexported_ok = self.check_reexport_type_imports(&ty, expression.span);
             }
             rewritten
+        });
+        let parsed = parsed.map(|ty| {
+            let (expanded, alias_expanded) = self.expand_type_aliases_in(&ty, expression.span);
+            if alias_expanded {
+                reexported_ok = true;
+            }
+            expanded
         });
         let parsed = parsed.map(|ty| self.resolve_assoc_type(&ty, expression.span));
         if let Ok(ty) = &parsed
@@ -5327,6 +5451,565 @@ impl Checker {
         Some(signature)
     }
 
+    fn parse_deftype(&mut self, expression: &Expr) -> Option<crate::typed::CheckedTypeAlias> {
+        let items = expression.as_list()?;
+        if items.len() < 3 {
+            self.diagnostics.push(
+                Diagnostic::error("LST2003", "malformed deftype", Some(expression.span))
+                    .expected("(deftype pub? Name target) or (deftype pub? (Name T ...) target)"),
+            );
+            return None;
+        }
+        let public = items[1].is_symbol("pub");
+        let head_index = if public { 2 } else { 1 };
+        if items.len() != head_index + 2 {
+            self.diagnostics.push(
+                Diagnostic::error("LST2003", "malformed deftype", Some(expression.span))
+                    .expected("(deftype pub? Name target) or (deftype pub? (Name T ...) target)"),
+            );
+            return None;
+        }
+        let (name, name_span, type_params) = if let Some(head_items) = items[head_index].as_list() {
+            if head_items.len() < 2 {
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        "LST2003",
+                        "parameterized deftype requires a name and at least one type parameter",
+                        Some(items[head_index].span),
+                    )
+                    .expected("(deftype (Name T ...) target)"),
+                );
+                return None;
+            }
+            let Some(name) = head_items[0].as_symbol().map(str::to_owned) else {
+                self.diagnostics.push(Diagnostic::error(
+                    "LST2007",
+                    "deftype name must be a symbol",
+                    Some(head_items[0].span),
+                ));
+                return None;
+            };
+            let mut params = Vec::new();
+            let mut seen = HashSet::new();
+            for p in &head_items[1..] {
+                let Some(sym) = p.as_symbol().map(str::to_owned) else {
+                    self.diagnostics.push(Diagnostic::error(
+                        "LST2019",
+                        "deftype type parameter must be a symbol",
+                        Some(p.span),
+                    ));
+                    continue;
+                };
+                if !is_type_name(&sym) {
+                    self.diagnostics.push(Diagnostic::error(
+                        "LST2019",
+                        format!("invalid type parameter '{}'", sym),
+                        Some(p.span),
+                    ));
+                    continue;
+                }
+                if !seen.insert(sym.clone()) {
+                    self.diagnostics.push(Diagnostic::error(
+                        "LST2020",
+                        format!("duplicate type parameter '{}'", sym),
+                        Some(p.span),
+                    ));
+                    continue;
+                }
+                params.push(sym);
+            }
+            (name, head_items[0].span, params)
+        } else if let Some(name) = items[head_index].as_symbol().map(str::to_owned) {
+            (name, items[head_index].span, Vec::new())
+        } else {
+            self.diagnostics.push(Diagnostic::error(
+                "LST2007",
+                "deftype name must be a symbol or (Name T ...)",
+                Some(items[head_index].span),
+            ));
+            return None;
+        };
+        if !is_type_name(&name) {
+            self.diagnostics.push(Diagnostic::error(
+                "LST2007",
+                format!("type alias name '{}' must be UpperCamelCase", name),
+                Some(name_span),
+            ));
+            return None;
+        }
+        let ref_start = self.type_references.len();
+        let raw_target =
+            match parse_type_with_refs(&items[head_index + 1], &mut self.type_references) {
+                Ok(ty) => ty,
+                Err(diag) => {
+                    self.diagnostics.push(diag);
+                    return None;
+                }
+            };
+        self.canonicalize_refs(ref_start, &type_params);
+        let target = canonicalize_type(
+            &qualify_type_params(&raw_target, &type_params),
+            &self.root_module,
+            &self.current_module,
+        );
+        Some(crate::typed::CheckedTypeAlias {
+            name,
+            module: self.current_module.clone(),
+            public,
+            type_params,
+            target,
+            span: expression.span,
+            name_span,
+        })
+    }
+
+    fn parse_defconst(&mut self, expression: &Expr) -> Option<(crate::typed::CheckedConst, Expr)> {
+        let items = expression.as_list()?;
+        if items.len() < 4 {
+            self.diagnostics.push(
+                Diagnostic::error("LST2003", "malformed defconst", Some(expression.span))
+                    .expected("(defconst pub? name Type expr)"),
+            );
+            return None;
+        }
+        let public = items[1].is_symbol("pub");
+        let name_index = if public { 2 } else { 1 };
+        if items.len() != name_index + 3 {
+            self.diagnostics.push(
+                Diagnostic::error("LST2003", "malformed defconst", Some(expression.span))
+                    .expected("(defconst pub? name Type expr)"),
+            );
+            return None;
+        }
+        let Some(name) = items[name_index].as_symbol().map(str::to_owned) else {
+            self.diagnostics.push(Diagnostic::error(
+                "LST2008",
+                "defconst name must be a symbol",
+                Some(items[name_index].span),
+            ));
+            return None;
+        };
+        if !is_value_ident(&name) {
+            self.diagnostics.push(Diagnostic::error(
+                "LST2008",
+                format!("invalid constant name '{}'", name),
+                Some(items[name_index].span),
+            ));
+            return None;
+        }
+        let ref_start = self.type_references.len();
+        let raw_ty = match parse_type_with_refs(&items[name_index + 1], &mut self.type_references) {
+            Ok(ty) => ty,
+            Err(diag) => {
+                self.diagnostics.push(diag);
+                return None;
+            }
+        };
+        self.canonicalize_refs(ref_start, &[]);
+        let ty = canonicalize_type(&raw_ty, &self.root_module, &self.current_module);
+        let const_def = crate::typed::CheckedConst {
+            name,
+            module: self.current_module.clone(),
+            public,
+            ty,
+            value: TypedExpr::error(items[name_index + 2].span),
+            span: expression.span,
+            name_span: items[name_index].span,
+        };
+        Some((const_def, items[name_index + 2].clone()))
+    }
+
+    fn resolve_type_aliases(&mut self) {
+        if self.type_aliases.is_empty() {
+            return;
+        }
+        let keys: Vec<String> = {
+            let mut k: Vec<String> = self.type_aliases.keys().cloned().collect();
+            k.sort();
+            k
+        };
+        for key in &keys {
+            let (target, span) = {
+                let alias = &self.type_aliases[key];
+                (alias.target.clone(), alias.span)
+            };
+            let mut visiting = HashSet::new();
+            visiting.insert(key.clone());
+            let (expanded, _) = self.expand_alias_type_rec(&target, span, &mut visiting, false);
+            if let Some(alias) = self.type_aliases.get_mut(key) {
+                alias.target = expanded;
+            }
+        }
+        let expand_quiet = |this: &mut Self, ty: &Type, span: Span| -> Type {
+            let mut visiting = HashSet::new();
+            this.expand_alias_type_rec(ty, span, &mut visiting, false).0
+        };
+        let struct_keys: Vec<String> = self.structs.keys().cloned().collect();
+        for key in struct_keys {
+            let fields: Vec<(usize, Type, Span)> = self.structs[&key]
+                .fields
+                .iter()
+                .enumerate()
+                .map(|(i, f)| (i, f.ty.clone(), f.name_span))
+                .collect();
+            let updates: Vec<(usize, Type)> = fields
+                .into_iter()
+                .map(|(i, ty, span)| (i, expand_quiet(self, &ty, span)))
+                .collect();
+            if let Some(s) = self.structs.get_mut(&key) {
+                for (i, ty) in updates {
+                    s.fields[i].ty = ty;
+                }
+            }
+        }
+        let enum_keys: Vec<String> = self.enums.keys().cloned().collect();
+        for key in enum_keys {
+            let fields: Vec<(usize, usize, Type, Span)> = self.enums[&key]
+                .variants
+                .iter()
+                .enumerate()
+                .flat_map(|(vi, v)| {
+                    v.fields
+                        .iter()
+                        .enumerate()
+                        .map(move |(fi, f)| (vi, fi, f.ty.clone(), f.span))
+                })
+                .collect();
+            let updates: Vec<(usize, usize, Type)> = fields
+                .into_iter()
+                .map(|(vi, fi, ty, span)| (vi, fi, expand_quiet(self, &ty, span)))
+                .collect();
+            if let Some(e) = self.enums.get_mut(&key) {
+                for (vi, fi, ty) in updates {
+                    e.variants[vi].fields[fi].ty = ty;
+                }
+            }
+        }
+        let fn_keys: Vec<String> = self.functions.keys().cloned().collect();
+        for key in fn_keys {
+            let (params, ret, ret_span, gen_elem) = {
+                let f = &self.functions[&key];
+                (
+                    f.params
+                        .iter()
+                        .map(|p| (p.ty.clone(), p.type_span))
+                        .collect::<Vec<_>>(),
+                    f.return_type.clone(),
+                    f.span,
+                    f.gen_elem_type.clone(),
+                )
+            };
+            let new_params: Vec<Type> = params
+                .into_iter()
+                .map(|(ty, span)| expand_quiet(self, &ty, span))
+                .collect();
+            let new_ret = expand_quiet(self, &ret, ret_span);
+            let new_gen = gen_elem.map(|ty| expand_quiet(self, &ty, ret_span));
+            if let Some(f) = self.functions.get_mut(&key) {
+                for (i, ty) in new_params.into_iter().enumerate() {
+                    f.params[i].ty = ty;
+                }
+                f.return_type = new_ret;
+                f.gen_elem_type = new_gen;
+            }
+        }
+        let const_keys: Vec<String> = self.consts.keys().cloned().collect();
+        for key in const_keys {
+            let (ty, span) = {
+                let c = &self.consts[&key];
+                (c.ty.clone(), c.span)
+            };
+            let new_ty = expand_quiet(self, &ty, span);
+            if let Some(c) = self.consts.get_mut(&key) {
+                c.ty = new_ty;
+            }
+        }
+    }
+
+    fn expand_type_aliases_in(&mut self, ty: &Type, span: Span) -> (Type, bool) {
+        if self.type_aliases.is_empty() {
+            return (ty.clone(), false);
+        }
+        let mut visiting = HashSet::new();
+        self.expand_alias_type_rec(ty, span, &mut visiting, true)
+    }
+
+    fn expand_alias_type_rec(
+        &mut self,
+        ty: &Type,
+        span: Span,
+        visiting: &mut HashSet<String>,
+        check_visibility: bool,
+    ) -> (Type, bool) {
+        match ty {
+            Type::Struct(name) => {
+                if let Some(alias) = self.type_aliases.get(name).cloned() {
+                    if check_visibility {
+                        self.check_alias_visibility(&alias, name, span);
+                    }
+                    if !alias.type_params.is_empty() {
+                        self.diagnostics.push(Diagnostic::error(
+                            "LST2022",
+                            format!(
+                                "generic type alias '{}' requires {} type argument(s)",
+                                alias.name,
+                                alias.type_params.len()
+                            ),
+                            Some(span),
+                        ));
+                        return (Type::Error, true);
+                    }
+                    if !visiting.insert(name.clone()) {
+                        self.diagnostics.push(Diagnostic::error(
+                            "LST2018",
+                            format!("cyclic type alias '{}'", alias.name),
+                            Some(span),
+                        ));
+                        return (Type::Error, true);
+                    }
+                    let (expanded, _) =
+                        self.expand_alias_type_rec(&alias.target, span, visiting, false);
+                    visiting.remove(name);
+                    return (expanded, true);
+                }
+                (ty.clone(), false)
+            }
+            Type::Generic { name, args } => {
+                let mut changed = false;
+                let expanded_args: Vec<Type> = args
+                    .iter()
+                    .map(|a| {
+                        let (ea, c) =
+                            self.expand_alias_type_rec(a, span, visiting, check_visibility);
+                        changed |= c;
+                        ea
+                    })
+                    .collect();
+                if let Some(alias) = self.type_aliases.get(name).cloned() {
+                    if check_visibility {
+                        self.check_alias_visibility(&alias, name, span);
+                    }
+                    if expanded_args.len() != alias.type_params.len() {
+                        self.diagnostics.push(Diagnostic::error(
+                            "LST2021",
+                            format!(
+                                "type alias '{}' expects {} type argument(s), found {}",
+                                alias.name,
+                                alias.type_params.len(),
+                                expanded_args.len()
+                            ),
+                            Some(span),
+                        ));
+                        return (Type::Error, true);
+                    }
+                    if !visiting.insert(name.clone()) {
+                        self.diagnostics.push(Diagnostic::error(
+                            "LST2018",
+                            format!("cyclic type alias '{}'", alias.name),
+                            Some(span),
+                        ));
+                        return (Type::Error, true);
+                    }
+                    let mut subs = HashMap::new();
+                    for (param, arg) in alias.type_params.iter().zip(expanded_args.iter()) {
+                        subs.insert(param.clone(), arg.clone());
+                    }
+                    let substituted = substitute_type(&alias.target, &subs);
+                    let (expanded, _) =
+                        self.expand_alias_type_rec(&substituted, span, visiting, false);
+                    visiting.remove(name);
+                    return (expanded, true);
+                }
+                (
+                    Type::Generic {
+                        name: name.clone(),
+                        args: expanded_args,
+                    },
+                    changed,
+                )
+            }
+            Type::Vec(inner) => {
+                let (i, c) = self.expand_alias_type_rec(inner, span, visiting, check_visibility);
+                (Type::Vec(Box::new(i)), c)
+            }
+            Type::Array(inner, len) => {
+                let (i, c) = self.expand_alias_type_rec(inner, span, visiting, check_visibility);
+                (Type::Array(Box::new(i), *len), c)
+            }
+            Type::Rc(inner) => {
+                let (i, c) = self.expand_alias_type_rec(inner, span, visiting, check_visibility);
+                (Type::Rc(Box::new(i)), c)
+            }
+            Type::RcMut(inner) => {
+                let (i, c) = self.expand_alias_type_rec(inner, span, visiting, check_visibility);
+                (Type::RcMut(Box::new(i)), c)
+            }
+            Type::Arc(inner) => {
+                let (i, c) = self.expand_alias_type_rec(inner, span, visiting, check_visibility);
+                (Type::Arc(Box::new(i)), c)
+            }
+            Type::ArcMut(inner) => {
+                let (i, c) = self.expand_alias_type_rec(inner, span, visiting, check_visibility);
+                (Type::ArcMut(Box::new(i)), c)
+            }
+            Type::Thread(inner) => {
+                let (i, c) = self.expand_alias_type_rec(inner, span, visiting, check_visibility);
+                (Type::Thread(Box::new(i)), c)
+            }
+            Type::HashSet(inner) => {
+                let (i, c) = self.expand_alias_type_rec(inner, span, visiting, check_visibility);
+                (Type::HashSet(Box::new(i)), c)
+            }
+            Type::PList(inner) => {
+                let (i, c) = self.expand_alias_type_rec(inner, span, visiting, check_visibility);
+                (Type::PList(Box::new(i)), c)
+            }
+            Type::PVec(inner) => {
+                let (i, c) = self.expand_alias_type_rec(inner, span, visiting, check_visibility);
+                (Type::PVec(Box::new(i)), c)
+            }
+            Type::PSet(inner) => {
+                let (i, c) = self.expand_alias_type_rec(inner, span, visiting, check_visibility);
+                (Type::PSet(Box::new(i)), c)
+            }
+            Type::Iter(inner) => {
+                let (i, c) = self.expand_alias_type_rec(inner, span, visiting, check_visibility);
+                (Type::Iter(Box::new(i)), c)
+            }
+            Type::Future(inner) => {
+                let (i, c) = self.expand_alias_type_rec(inner, span, visiting, check_visibility);
+                (Type::Future(Box::new(i)), c)
+            }
+            Type::HashMap(k, v) => {
+                let (nk, c1) = self.expand_alias_type_rec(k, span, visiting, check_visibility);
+                let (nv, c2) = self.expand_alias_type_rec(v, span, visiting, check_visibility);
+                (Type::HashMap(Box::new(nk), Box::new(nv)), c1 || c2)
+            }
+            Type::PMap(k, v) => {
+                let (nk, c1) = self.expand_alias_type_rec(k, span, visiting, check_visibility);
+                let (nv, c2) = self.expand_alias_type_rec(v, span, visiting, check_visibility);
+                (Type::PMap(Box::new(nk), Box::new(nv)), c1 || c2)
+            }
+            Type::Ref { mutable, inner } => {
+                let (i, c) = self.expand_alias_type_rec(inner, span, visiting, check_visibility);
+                (
+                    Type::Ref {
+                        mutable: *mutable,
+                        inner: Box::new(i),
+                    },
+                    c,
+                )
+            }
+            Type::Lifetime { lifetime, inner } => {
+                let (i, c) = self.expand_alias_type_rec(inner, span, visiting, check_visibility);
+                (
+                    Type::Lifetime {
+                        lifetime: lifetime.clone(),
+                        inner: Box::new(i),
+                    },
+                    c,
+                )
+            }
+            Type::Fn { params, ret } => {
+                let mut changed = false;
+                let np: Vec<Type> = params
+                    .iter()
+                    .map(|p| {
+                        let (ep, c) =
+                            self.expand_alias_type_rec(p, span, visiting, check_visibility);
+                        changed |= c;
+                        ep
+                    })
+                    .collect();
+                let (nr, c) = self.expand_alias_type_rec(ret, span, visiting, check_visibility);
+                (
+                    Type::Fn {
+                        params: np,
+                        ret: Box::new(nr),
+                    },
+                    changed || c,
+                )
+            }
+            _ => (ty.clone(), false),
+        }
+    }
+
+    fn check_alias_visibility(
+        &mut self,
+        alias: &crate::typed::CheckedTypeAlias,
+        key: &str,
+        span: Span,
+    ) {
+        if alias.module == self.current_module || self.current_module.is_empty() {
+            return;
+        }
+        if !self.current_imports.iter().any(|imp| imp == &alias.module) {
+            self.diagnostics.push(
+                Diagnostic::error(
+                    "LST6007",
+                    format!("module '{}' is not declared in this file", alias.module),
+                    Some(span),
+                )
+                .help(format!(
+                    "add (mod {}) at top level to reference '{}'",
+                    alias.module, key
+                )),
+            );
+        } else if !alias.public {
+            self.diagnostics.push(
+                Diagnostic::error(
+                    "LST6008",
+                    format!(
+                        "type alias '{}' is private to module '{}'",
+                        key, alias.module
+                    ),
+                    Some(span),
+                )
+                .help("mark the alias pub: (deftype pub Name ...)"),
+            );
+        }
+    }
+
+    fn try_resolve_const_value(&mut self, name: &str, span: Span) -> Option<TypedExpr> {
+        let key = if let Some((module, simple)) = name.rsplit_once('/') {
+            if !crate::types::is_module_name(module) || !is_value_ident(simple) {
+                return None;
+            }
+            if module == self.current_module {
+                canonical_key(&self.root_module, &self.current_module, simple)
+            } else if self.current_imports.iter().any(|imp| imp == module) {
+                canonical_key(&self.root_module, module, simple)
+            } else {
+                return None;
+            }
+        } else {
+            canonical_key(&self.root_module, &self.current_module, name)
+        };
+        let const_def = self.consts.get(&key)?.clone();
+        if const_def.module != self.current_module
+            && !self.current_module.is_empty()
+            && !const_def.public
+        {
+            self.diagnostics.push(
+                Diagnostic::error(
+                    "LST6008",
+                    format!(
+                        "constant '{}' is private to module '{}'",
+                        name, const_def.module
+                    ),
+                    Some(span),
+                )
+                .help("mark the constant pub: (defconst pub name Type expr)"),
+            );
+            return Some(TypedExpr::error(span));
+        }
+        Some(TypedExpr {
+            kind: TypedExprKind::Const(key),
+            ty: const_def.ty,
+            span,
+        })
+    }
+
     /// `(defopaque [pub] Name "rust::path")` registers `Name` as an opaque
     /// alias for an externally-defined Rust type: no fields, generics,
     /// derives, or constructors — just a non-constructible `type` alias that
@@ -5982,6 +6665,9 @@ impl Checker {
                         ty: info.ty,
                         span: expression.span,
                     };
+                }
+                if let Some(const_value) = self.try_resolve_const_value(name, expression.span) {
+                    return const_value;
                 }
                 if let Some(fn_value) = self.try_resolve_fn_value(name, expression.span, expected) {
                     return fn_value;
@@ -18706,6 +19392,7 @@ fn default_inference(expression: &mut TypedExpr) {
         | TypedExprKind::AlignOf(_)
         | TypedExprKind::Pass
         | TypedExprKind::Variable(_)
+        | TypedExprKind::Const(_)
         | TypedExprKind::FnValue { .. }
         | TypedExprKind::Break
         | TypedExprKind::Continue => {}
@@ -19111,6 +19798,7 @@ fn walk_expr_captures(expr: &TypedExpr, local_scope: &HashSet<String>, ctx: &mut
         | TypedExprKind::Continue
         | TypedExprKind::HashMapNew
         | TypedExprKind::HashSetNew
+        | TypedExprKind::Const(_)
         | TypedExprKind::FnValue { .. } => {}
         TypedExprKind::Yield(inner)
         | TypedExprKind::GenNext(inner)
@@ -19500,6 +20188,7 @@ fn collect_expr_type_and_lifetime_refs(
         | TypedExprKind::String(_)
         | TypedExprKind::Pass
         | TypedExprKind::Variable(_)
+        | TypedExprKind::Const(_)
         | TypedExprKind::Break
         | TypedExprKind::Continue
         | TypedExprKind::HashMapNew

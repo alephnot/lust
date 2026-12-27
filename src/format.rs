@@ -459,6 +459,11 @@ fn special_shape(items: &[Expr]) -> Option<usize> {
             let body_index = if public { 4 } else { 3 };
             (items.len() == body_index + 1).then_some(body_index)
         }
+        "defconst" if items.len() == 4 || items.len() == 5 => {
+            let public = items[1].is_symbol("pub");
+            let body_index = if public { 4 } else { 3 };
+            (items.len() == body_index + 1).then_some(body_index)
+        }
         "if" if items.len() == 4 => Some(2),
         "match" | "case" | "while" | "for" | "let" | "let*" | "letrec" | "unwind-protect"
             if items.len() >= 3 =>
@@ -613,7 +618,9 @@ fn format_special(items: &[Expr], indent: usize) -> Option<String> {
             output.push(')');
             Some(output)
         }
-        "defmacro" | "defsyntax" | "defproc" if items.len() == 4 || items.len() == 5 => {
+        "defmacro" | "defsyntax" | "defproc" | "defconst"
+            if items.len() == 4 || items.len() == 5 =>
+        {
             let public = items[1].is_symbol("pub");
             let body_index = if public { 4 } else { 3 };
             if items.len() != body_index + 1 {
@@ -623,6 +630,12 @@ fn format_special(items: &[Expr], indent: usize) -> Option<String> {
             for item in &items[2..body_index] {
                 prefix.push(' ');
                 prefix.push_str(&item.flat());
+            }
+            if head == "defconst" {
+                let body = format_expr(&items[body_index], indent + 1);
+                if !body.contains('\n') && prefix.len() + 1 + body.len() + 1 + indent * 2 <= WIDTH {
+                    return Some(format!("{} {})", prefix, body));
+                }
             }
             if prefix.len() + indent * 2 <= WIDTH {
                 let mut output = prefix;

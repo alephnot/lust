@@ -33,12 +33,36 @@ pub struct CheckedReexport {
 }
 
 #[derive(Clone, Debug)]
+pub struct CheckedConst {
+    pub name: String,
+    pub module: String,
+    pub public: bool,
+    pub ty: Type,
+    pub value: TypedExpr,
+    pub span: Span,
+    pub name_span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub struct CheckedTypeAlias {
+    pub name: String,
+    pub module: String,
+    pub public: bool,
+    pub type_params: Vec<String>,
+    pub target: Type,
+    pub span: Span,
+    pub name_span: Span,
+}
+
+#[derive(Clone, Debug)]
 pub struct CheckedProgram {
     /// Name of the crate-root module; its definitions use bare keys.
     pub root_module: String,
     pub modules: Vec<ModuleInfo>,
     pub structs: Vec<CheckedStruct>,
     pub enums: Vec<CheckedEnum>,
+    pub type_aliases: Vec<CheckedTypeAlias>,
+    pub consts: Vec<CheckedConst>,
     pub functions: Vec<CheckedFunction>,
     pub traits: Vec<CheckedTrait>,
     pub impls: Vec<CheckedImpl>,
@@ -869,6 +893,7 @@ pub enum TypedExprKind {
     String(String),
     Pass,
     Variable(String),
+    Const(String),
     /// Opt-in numeric tower operations (`bigint`, `rational`, `complex`).
     NumericTower {
         op: NumericTowerOp,

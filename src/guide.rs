@@ -49,7 +49,9 @@ pub fn guide_json() -> Value {
         },
         "grammar": {
             "program": "topLevelForm*",
-            "topLevelForm": "mod | defstruct | defenum | defn | defgen | defextern | defopaque | defasync | defexport | defmacro | defsyntax | defproc | deftrait | impl | cfg-gated forms",
+            "topLevelForm": "mod | defstruct | defenum | deftype | defconst | defn | defgen | defextern | defopaque | defasync | defexport | defmacro | defsyntax | defproc | deftrait | impl | cfg-gated forms",
+            "deftype": "(deftype pub? Name TargetType) or (deftype pub? (Name T ...) TargetType) — transparent type alias expanded across signatures, struct/enum fields, and expressions (cycles rejected with LST2018)",
+            "defconst": "(defconst pub? name Type expr) — module-level Rust const item; rustc enforces const evaluation",
             "defextern": "(defextern pub? name [target-spec] ((param Type) ...) ReturnType) — bind an external implementation. target-spec is a bare \"crate::path\", or (callback \"path\") marking function params 'static, (method \"name\") emitting (receiver).name(rest), (async \"path\") wrapping an async Rust future, (js \"name\") importing a JS global on the wasm-bindgen browser ABI, or (c \"name\") declaring a trusted C import restricted to i32/u32/f32/f64/unit",
             "defopaque": "(defopaque pub? name \"crate::path\") — declare a foreign type as a non-constructible alias usable in signatures and impls of local traits; fields and generics are rejected",
             "defasync": "(defasync pub? name [(T ...)] ((param Type) ...) ReturnType body ...) — an async function: callers observe (future ReturnType); use (await future) inside, (spawn-local future) on the wasm-bindgen browser ABI, or (block-on future) natively",

@@ -255,6 +255,31 @@ pub fn inspect_program(program: &CheckedProgram) -> Inspection {
         scopes.pop();
     }
 
+    for const_def in &program.consts {
+        let const_id = format!(
+            "const/{}",
+            qualified(root, &const_def.module, &const_def.name)
+        );
+        inspection.definitions.push(DefinitionInfo {
+            id: const_id.clone(),
+            kind: "const",
+            name: const_def.name.clone(),
+            owner: None,
+            signature: Some(const_def.ty.to_string()),
+            span: const_def.span,
+            name_span: Some(const_def.name_span),
+            file: file_of(&const_def.module),
+        });
+        let mut const_scopes = ScopeStack::default();
+        inspect_expr(
+            &const_def.value,
+            &const_id,
+            &file_of(&const_def.module),
+            &mut const_scopes,
+            &mut inspection,
+        );
+    }
+
     for trait_def in &program.traits {
         let trait_id = format!(
             "trait/{}",
@@ -906,6 +931,15 @@ fn inspect_expr(
             kind: "fn-value",
             name: function.rsplit('/').next().unwrap_or(function).to_owned(),
             target: Some(format!("function/{}", function)),
+            owner: owner.to_owned(),
+            ty: expression.ty.to_string(),
+            span: expression.span,
+            file: file.to_owned(),
+        }),
+        TypedExprKind::Const(key) => inspection.references.push(ReferenceInfo {
+            kind: "const",
+            name: key.rsplit('/').next().unwrap_or(key).to_owned(),
+            target: Some(format!("const/{}", key)),
             owner: owner.to_owned(),
             ty: expression.ty.to_string(),
             span: expression.span,

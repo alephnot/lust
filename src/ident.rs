@@ -121,6 +121,24 @@ pub fn rust_type_path(name: &str) -> String {
 }
 
 /// Same conversion for value-level references (functions).
+pub fn rust_const_ident(name: &str) -> String {
+    let base = rust_value_ident(name);
+    base.strip_prefix("r#")
+        .unwrap_or(&base)
+        .to_ascii_uppercase()
+}
+
+pub fn rust_const_path(name: &str) -> String {
+    match name.rsplit_once('/') {
+        Some((module, simple)) => format!(
+            "crate::{}::{}",
+            rust_module_ident(module),
+            rust_const_ident(simple)
+        ),
+        None => format!("crate::{}", rust_const_ident(name)),
+    }
+}
+
 pub fn rust_value_path(name: &str) -> String {
     match name.rsplit_once('/') {
         Some((module, simple)) => format!(

@@ -756,6 +756,14 @@ fn scan_program_tower_usage(program: &CheckedProgram) -> (bool, bool, bool, bool
             _ => {}
         }
     }
+    for c in &program.consts {
+        scan_ty(
+            &c.ty, &mut big, &mut rat, &mut cx, &mut sx, &mut plist, &mut pmap,
+        );
+        scan_expr(
+            &c.value, &mut big, &mut rat, &mut cx, &mut sx, &mut plist, &mut pmap,
+        );
+    }
     for f in &program.functions {
         for p in &f.params {
             scan_ty(
@@ -2247,6 +2255,13 @@ fn emit_rust_internal(
         .iter()
         .map(|definition| &definition.module)
         .chain(program.enums.iter().map(|definition| &definition.module))
+        .chain(
+            program
+                .type_aliases
+                .iter()
+                .map(|definition| &definition.module),
+        )
+        .chain(program.consts.iter().map(|definition| &definition.module))
         .chain(program.traits.iter().map(|definition| &definition.module))
         .chain(
             program
@@ -2468,6 +2483,21 @@ fn emit_rust_internal(
             } else {
                 emitter.writeln(&format!("{}use {} as {};", vis, target_path, alias));
             }
+        }
+        for const_def in program
+            .consts
+            .iter()
+            .filter(|definition| &definition.module == module_name)
+        {
+            let vis = vis_prefix(const_def.public, emitter.export_pub);
+            emitter.write(&format!(
+                "#[allow(dead_code)]\n{}const {}: {} = ",
+                vis,
+                crate::ident::rust_const_ident(&const_def.name),
+                const_def.ty.rust_name()
+            ));
+            emitter.emit_expr(&const_def.value);
+            emitter.writeln(";\n");
         }
         for trait_def in program
             .traits
@@ -5485,6 +5515,7 @@ impl Emitter {
             TypedExprKind::String(value) => self.write(&escape_string(value)),
             TypedExprKind::Pass => self.write("()"),
             TypedExprKind::Variable(name) => self.emit_variable(name),
+            TypedExprKind::Const(key) => self.write(&crate::ident::rust_const_path(key)),
             TypedExprKind::NumericTower { op, args } => self.emit_numeric_tower(*op, args),
             TypedExprKind::SExprQuote(tmpl) => self.emit_sexpr_template(tmpl),
             TypedExprKind::SExprOp { op, args } => self.emit_sexpr_op(*op, args),

@@ -15200,3 +15200,172 @@ fn v4_p0_collections_at_mut_and_utf8_bytes() {
         "{shadow_j}"
     );
 }
+
+#[test]
+fn v4_p0_defconst_and_deftype() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+
+    write(
+        &dir.join("defs.lust"),
+        r#"(defstruct pub Point (x i64) (y i64))
+(deftype pub Pt Point)
+(deftype pub (Res T) (Result T string))
+(deftype PrivateAlias i64)
+(defconst pub base-val i64 40)
+(defconst secret-val i64 99)
+(defconst pub banner-label str "lust-const")
+(defn pub make-pt ((x Pt)) Pt x)
+"#,
+    );
+    write(
+        &dir.join("main.lust"),
+        r#"(mod defs)
+(deftype Quad (array f32 4))
+(defconst total i64 (+ later-val defs/base-val))
+(defconst later-val i64 2)
+(defconst zero-quad Quad (array f32 0.0 0.0 0.0 1.0))
+
+(defn unwrap-res ((r (defs/Res i64))) i64
+  (unwrap r))
+
+(defn shadow-check ((total i64)) i64
+  total)
+
+(defn main () unit
+  (assert (= total 42))
+  (assert (= (shadow-check 7) 7))
+  (assert (= defs/banner-label "lust-const"))
+  (assert (= (array-len zero-quad) 4))
+  (let ((p defs/Pt (defs/make-pt (make defs/Pt (x total) (y 8)))))
+    (assert (= (+ (field p x) (field p y)) 50)))
+  (assert (= (unwrap-res (make (Result i64 string) (Ok total))) 42)))
+"#,
+    );
+    let run = run_lust(&["run", dir.join("main.lust").to_str().unwrap()], dir);
+    assert!(
+        run.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr)
+    );
+
+    // Inspect surfaces const definitions and references.
+    let insp = json_stdout(&run_lust(
+        &["inspect", dir.join("main.lust").to_str().unwrap(), "--json"],
+        dir,
+    ));
+    assert!(
+        insp["definitions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["id"] == "const/total" && d["kind"] == "const"),
+        "{insp}"
+    );
+    assert!(
+        insp["references"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["kind"] == "const" && r["target"] == "const/total"),
+        "{insp}"
+    );
+
+    // Privacy, cycles, prelude collision, and alias arity diagnostics.
+    let priv_file = dir.join("priv.lust");
+    write(
+        &priv_file,
+        "(mod defs)\n(defn main () unit\n  (let ((_x defs/PrivateAlias 1)) (println defs/secret-val)))\n",
+    );
+    let priv_j = json_stdout(&run_lust(
+        &[
+            "check",
+            priv_file.to_str().unwrap(),
+            "--frontend-only",
+            "--json",
+        ],
+        dir,
+    ));
+    let priv_codes: Vec<_> = priv_j["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| d["code"].as_str().unwrap())
+        .collect();
+    assert!(
+        priv_codes.iter().filter(|c| **c == "LST6008").count() >= 2,
+        "{priv_j}"
+    );
+
+    let cyc = dir.join("cyc.lust");
+    write(
+        &cyc,
+        "(deftype A B)\n(deftype B A)\n(defn main () unit pass)\n",
+    );
+    let cyc_j = json_stdout(&run_lust(
+        &["check", cyc.to_str().unwrap(), "--frontend-only", "--json"],
+        dir,
+    ));
+    assert!(
+        cyc_j["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["code"] == "LST2018"),
+        "{cyc_j}"
+    );
+
+    let prelude = dir.join("prelude_alias.lust");
+    write(&prelude, "(deftype Result i64)\n(defn main () unit pass)\n");
+    let pre_j = json_stdout(&run_lust(
+        &[
+            "check",
+            prelude.to_str().unwrap(),
+            "--frontend-only",
+            "--json",
+        ],
+        dir,
+    ));
+    assert!(
+        pre_j["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["code"] == "LST2045"),
+        "{pre_j}"
+    );
+
+    let bad_arity = dir.join("alias_arity.lust");
+    write(
+        &bad_arity,
+        "(deftype (Wrap T) (vec T))\n(defn f ((x Wrap) (y (Wrap i64 i64))) unit pass)\n(defn main () unit pass)\n",
+    );
+    let ar_j = json_stdout(&run_lust(
+        &[
+            "check",
+            bad_arity.to_str().unwrap(),
+            "--frontend-only",
+            "--json",
+        ],
+        dir,
+    ));
+    let ar_codes: Vec<_> = ar_j["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| d["code"].as_str().unwrap())
+        .collect();
+    assert!(
+        ar_codes.contains(&"LST2022") && ar_codes.contains(&"LST2021"),
+        "{ar_j}"
+    );
+
+    let fmt_file = dir.join("fmt_const.lust");
+    write(&fmt_file, "(defconst pub limit usize 64)\n");
+    assert!(
+        run_lust(&["fmt", fmt_file.to_str().unwrap(), "--check"], dir)
+            .status
+            .success()
+    );
+}
