@@ -47,6 +47,16 @@ jobs:
       - run: cargo test --test end_to_end frozen_protocol_contract_and_diagnostic_registry_hold
       - run: cargo test --manifest-path host/lust-wgpu/Cargo.toml
 
+  msrv:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.89
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: msrv-1.89
+      - run: cargo check --all-targets
+
   benchmark:
     needs: verify
     runs-on: ubuntu-latest

@@ -10,6 +10,8 @@
 
 <p align="center">
   <a href="Cargo.toml"><img alt="Version" src="https://img.shields.io/badge/version-v1.0.0-f97316?style=flat-square"></a>
+  <a href="https://github.com/alephnot/lust/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/alephnot/lust/actions/workflows/ci.yml/badge.svg"></a>
+  <img alt="MSRV" src="https://img.shields.io/badge/rustc-1.89%2B-dea584?style=flat-square">
   <img alt="Roadmap" src="https://img.shields.io/badge/v9.0-shipped-38bdf8?style=flat-square">
   <img alt="Backend" src="https://img.shields.io/badge/backend-rustc%20%2B%20wasm32-1e293b?style=flat-square">
   <img alt="Protocol" src="https://img.shields.io/badge/protocol-JSON%20%C2%B7%20MCP%20%C2%B7%20LSP-a855f7?style=flat-square">

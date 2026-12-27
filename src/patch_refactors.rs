@@ -639,10 +639,48 @@ pub(super) fn resolve_change_signature(
             .join(" ");
         let insert_pos = if let Some(last) = existing_params.last() {
             last.span.end
-        } else if let Some(name_span) = def.name_span
-            && let Some(open_rel) = src_text[name_span.end..def.span.end].find('(')
-        {
-            name_span.end + open_rel + 1
+        } else if let Some(def_slice) = src_text.get(def.span.start..def.span.end) {
+            let parsed = parse_source(&SourceFile::new(def_file.clone(), def_slice.to_owned()));
+            let located = if !has_errors(&parsed.diagnostics)
+                && parsed.expressions.len() == 1
+                && let Some(def_items) = parsed.expressions[0].as_list()
+                && def_items.first().and_then(crate::ast::Expr::as_symbol) == Some("defn")
+            {
+                let pub_off = usize::from(def_items.get(1).is_some_and(|e| e.is_symbol("pub")));
+                let name_idx = 1 + pub_off;
+                let params_idx = if def_items.len() >= name_idx + 5
+                    && let Some(maybe_tp) = def_items.get(name_idx + 1).and_then(|e| e.as_list())
+                    && maybe_tp.iter().all(|item| {
+                        item.as_symbol().is_some_and(|s| {
+                            s.starts_with('\'')
+                                || s.bytes().next().is_some_and(|b| b.is_ascii_uppercase())
+                        }) || item.as_list().is_some()
+                    })
+                    && def_items
+                        .get(name_idx + 2)
+                        .and_then(|e| e.as_list())
+                        .is_some_and(|l| l.is_empty())
+                {
+                    name_idx + 2
+                } else {
+                    name_idx + 1
+                };
+                def_items
+                    .get(params_idx)
+                    .filter(|e| e.as_list().is_some())
+                    .map(|e| def.span.start + e.span.start + 1)
+            } else {
+                None
+            };
+            let Some(pos) = located else {
+                diagnostics.push(op_error(
+                    index,
+                    "LST8007",
+                    format!("could not locate parameter list for '{}'", id),
+                ));
+                return;
+            };
+            pos
         } else {
             diagnostics.push(op_error(
                 index,
