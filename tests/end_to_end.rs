@@ -16247,15 +16247,87 @@ fn v4_p2_mcp_parity_and_persistent_inspect_ids() {
         .iter()
         .map(|t| t["name"].as_str().unwrap())
         .collect();
-    for expected in ["test", "new", "cache", "map-trace"] {
+    for expected in ["test", "new", "cache", "registry", "map-trace"] {
         assert!(
             tool_names.contains(&expected),
             "missing {expected} in {tool_names:?}"
         );
     }
+    assert_eq!(tool_names.len(), 15, "{tool_names:?}");
     assert_eq!(lines[1]["result"]["isError"], false, "{:?}", lines[1]);
     assert_eq!(lines[2]["result"]["isError"], false, "{:?}", lines[2]);
     assert_eq!(lines[3]["result"]["isError"], false, "{:?}", lines[3]);
+
+    // Exercise MCP registry index, cache dir override, and live map-trace.
+    let reg = dir.join("mcp_reg");
+    fs::create_dir_all(reg.join("m/1.0.0/src")).unwrap();
+    write(
+        &reg.join("m/1.0.0/lust.toml"),
+        "[package]\nname = \"m\"\nversion = \"1.0.0\"\nentry = \"src/lib.lust\"\n",
+    );
+    write(&reg.join("m/1.0.0/src/lib.lust"), "(defn pub x () i64 1)\n");
+    let map_file = dir.join("fake.lustmap.json");
+    write(
+        &map_file,
+        &serde_json::to_string(&json!({
+            "schemaVersion": 1,
+            "generatedFile": "target/lust/fake.rs",
+            "segments": [{
+                "rustStartLine": 1, "rustEndLine": 1,
+                "rustStartCol": 1, "rustEndCol": 10,
+                "sourceFile": src_a.display().to_string(),
+                "startLine": 1, "startCol": 1, "endLine": 1, "endCol": 10
+            }]
+        }))
+        .unwrap(),
+    );
+    let mut child2 = Command::new(env!("CARGO_BIN_EXE_lust"))
+        .arg("mcp")
+        .current_dir(dir)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let session2 = format!(
+        "{}\n{}\n{}\n",
+        format_args!(
+            r#"{{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{{"name":"registry","arguments":{{"action":"index","dir":"{}"}}}}}}"#,
+            reg.display()
+        ),
+        format_args!(
+            r#"{{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{{"name":"cache","arguments":{{"action":"status","dir":"{}"}}}}}}"#,
+            dir.join("custom_cache").display()
+        ),
+        format_args!(
+            r#"{{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{{"name":"map-trace","arguments":{{"map":"{}","trace":"panic at target/lust/fake.rs:1:5"}}}}}}"#,
+            map_file.display()
+        ),
+    );
+    {
+        use std::io::Write;
+        child2
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(session2.as_bytes())
+            .unwrap();
+    }
+    let out2 = child2.wait_with_output().unwrap();
+    assert!(out2.status.success());
+    let lines2: Vec<Value> = String::from_utf8(out2.stdout)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(lines2.len(), 3, "{lines2:?}");
+    assert_eq!(lines2[0]["result"]["isError"], false, "{:?}", lines2[0]);
+    assert_eq!(
+        lines2[0]["result"]["structuredContent"]["index"]["schemaVersion"],
+        1
+    );
+    assert_eq!(lines2[1]["result"]["isError"], false, "{:?}", lines2[1]);
+    assert!(lines2[1]["result"]["structuredContent"]["incrementalDb"].is_object());
+    assert_eq!(lines2[2]["result"]["isError"], false, "{:?}", lines2[2]);
 }
 
 #[test]

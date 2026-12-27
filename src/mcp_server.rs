@@ -9,22 +9,25 @@
 //! `structuredContent`.
 
 use crate::cli::driver::{
-    apply_library_emit, attach_backend_diagnostics, build_internal, build_internal_with_options,
-    compile_file,
+    apply_library_emit, attach_backend_diagnostics_for_target, build_internal,
+    build_internal_for_target, compile_file_with_options,
 };
 use crate::cli::fix::fix_execute;
 use crate::cli::output::{command_json_value, command_json_value_in, read_source};
 use crate::cli::patch::patch_execute;
 use lust::diagnostic::{MCP_PROTOCOL_VERSION, SCHEMA_VERSION, Severity};
 use lust::format::{format_program, format_program_with_comments};
+use lust::fsutil::write_file_atomic;
 use lust::guide::guide_json;
 use lust::inspect::{inspect_program, inspection_json_in};
+use lust::manifest::resolve_entry;
 use lust::parser::parse_source;
 use lust::pipeline::CompileResult;
+use lust::target::TargetSpec;
 use serde_json::{Map, Value, json};
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode, Stdio};
+use std::process::{Command, ExitCode, Output, Stdio};
 
 const PROTOCOL_VERSION: &str = MCP_PROTOCOL_VERSION;
 
@@ -111,10 +114,13 @@ fn initialize_result() -> Value {
             "version": env!("CARGO_PKG_VERSION"),
         },
         "instructions": concat!(
-            "Lust compiler tools (v1.0.0, frozen schemaVersion=1). Spans are UTF-8 byte offsets. ",
-            "Typical loop: inspect or check a file/project, apply mechanical/behavior-preserving ",
-            "fixes with fix or exact edits with patch (include baseSha256 for optimistic concurrency), ",
-            "then read diagnostics and verificationOk. Use guide before writing unfamiliar Lust syntax."
+            "Lust compiler tools (contract v1.0.0, frozen schemaVersion=1, 15 tools). ",
+            "Spans are UTF-8 byte offsets. Typical loop: inspect (includes persistentId, ",
+            "contentHash, effects, and ownershipHints) or check a file/project, apply ",
+            "mechanical/behavior-preserving repairs with fix or exact transactional edits ",
+            "with patch (include baseSha256 for optimistic concurrency), verify with test ",
+            "or run, and manage artifacts with cache and registry. Use guide before writing ",
+            "unfamiliar Lust syntax."
         ),
     })
 }
@@ -129,6 +135,7 @@ fn tool_definitions() -> Value {
                 "type": "object",
                 "properties": {
                     "path": { "type": "string", "description": "path to the .lust source file, lust.toml, or project directory" },
+                    "target": { "type": "string", "description": "optional Rust target triple (e.g. wasm32-unknown-unknown)" },
                     "frontendOnly": { "type": "boolean", "description": "skip rustc validation for lower latency" }
                 },
                 "required": ["path"],
@@ -136,7 +143,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "inspect",
-            "description": "Emit the resolved multi-file definition/reference graph: stable ids, signatures, types, and byte-precise spans. Definition ids target patch rename and definition operations.",
+            "description": "Emit the resolved multi-file definition/reference graph: path-based ids, content-hashed persistentId/contentHash, inferred effects, ownershipHints, signatures, types, and byte-precise spans.",
             "annotations": { "readOnlyHint": true, "destructiveHint": false },
             "inputSchema": {
                 "type": "object",
@@ -148,7 +155,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "expand",
-            "description": "Print macro-expanded Lust source, resolving cross-module pub macros through the project loader (matching CLI lust expand).",
+            "description": "Print macro-expanded Lust source, resolving package directories and cross-module pub macros through the project loader (matching CLI lust expand).",
             "annotations": { "readOnlyHint": true, "destructiveHint": false },
             "inputSchema": {
                 "type": "object",
@@ -166,6 +173,7 @@ fn tool_definitions() -> Value {
                 "type": "object",
                 "properties": {
                     "path": { "type": "string", "description": "path to the .lust source file, lust.toml, or project directory" },
+                    "target": { "type": "string", "description": "optional Rust target triple" },
                     "lib": { "type": "boolean", "description": "export pub Lust items as pub Rust items" }
                 },
                 "required": ["path"],
@@ -173,22 +181,25 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "build",
-            "description": "Build a native binary or linkable Rust library (.rlib when lib=true) through rustc.",
+            "description": "Build a native binary, linkable Rust library (.rlib when lib=true), or self-contained browser bundle (web=true) through rustc/Cargo.",
             "annotations": { "readOnlyHint": false, "destructiveHint": false },
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "path": { "type": "string", "description": "path to the .lust source file, lust.toml, or project directory" },
-                    "output": { "type": "string", "description": "optional output artifact path" },
+                    "output": { "type": "string", "description": "optional output artifact path (bundle directory when web=true)" },
+                    "target": { "type": "string", "description": "optional Rust target triple" },
                     "release": { "type": "boolean", "description": "build with optimizations" },
-                    "lib": { "type": "boolean", "description": "build a linkable Rust .rlib exporting pub items" }
+                    "lib": { "type": "boolean", "description": "build a linkable Rust .rlib exporting pub items" },
+                    "web": { "type": "boolean", "description": "build a wasm32 browser bundle (implies wasm32-unknown-unknown)" },
+                    "locked": { "type": "boolean", "description": "require lust.lock to match exactly without modifying it" }
                 },
                 "required": ["path"],
             },
         },
         {
             "name": "fix",
-            "description": "Apply mechanical and behavior-preserving repairs (or a selected fixId / manual-review fixes) and re-verify the repaired source.",
+            "description": "Apply mechanical and behavior-preserving repairs (including LST3502 redundant-clone removal, or a selected fixId / manual-review fixes) and re-verify the repaired source.",
             "annotations": { "readOnlyHint": false, "destructiveHint": false },
             "inputSchema": {
                 "type": "object",
@@ -225,9 +236,9 @@ fn tool_definitions() -> Value {
             "description": concat!(
                 "Apply a transactional patch to a source file. Operations address the original document: ",
                 "span edits (replace/insert/delete with byte positions), definition edits ",
-                "(insert-definition/replace-definition/delete-definition using inspect ids), and graph-aware rename. ",
-                "Edits are validated for overlap and applied atomically across every file they touch: ",
-                "rename follows references into imported modules and rewrites all of them in one transaction ",
+                "(insert-definition/replace-definition/delete-definition using inspect ids), and graph-aware rename ",
+                "(including variant fields, assoc projections, defextern, and lifetimes). ",
+                "Edits are validated for overlap and applied atomically across every file they touch ",
                 "(rolled back exactly if any write fails). The patched project is recompiled and diagnostics ",
                 "are returned. Include baseSha256 from a prior response for optimistic concurrency."
             ),
@@ -251,24 +262,15 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "fmt",
-            "description": "Check or apply canonical Lust formatting (preserving comments in every position).",
+            "description": "Check or atomically apply canonical Lust formatting (preserving comments in every position).",
             "annotations": { "readOnlyHint": false, "destructiveHint": false },
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "path": { "type": "string", "description": "path to the .lust source file" },
-                    "write": { "type": "boolean", "description": "write the formatted source instead of only checking" }
+                    "write": { "type": "boolean", "description": "write the formatted source atomically instead of only checking" }
                 },
                 "required": ["path"],
-            },
-        },
-        {
-            "name": "guide",
-            "description": "Return the versioned machine-readable Lust language guide, grammar, frozen contract, and diagnostic code registry.",
-            "annotations": { "readOnlyHint": true, "destructiveHint": false },
-            "inputSchema": {
-                "type": "object",
-                "properties": {},
             },
         },
         {
@@ -301,15 +303,31 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "cache",
-            "description": "Inspect, export, or import Lust's content-addressed build cache.",
-            "annotations": { "readOnlyHint": false, "destructiveHint": false },
+            "description": "Inspect (including incrementalDb counts), prune, clear, export, or import Lust's content-addressed build cache.",
+            "annotations": { "readOnlyHint": false, "destructiveHint": true },
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "action": { "type": "string", "enum": ["status", "prune", "clear", "export", "import"], "description": "cache operation" },
-                    "bundle": { "type": "string", "description": "bundle path for export or import" }
+                    "bundle": { "type": "string", "description": "bundle path for export or import" },
+                    "dir": { "type": "string", "description": "optional override for the cache directory" },
+                    "maxEntries": { "type": "integer", "minimum": 0, "description": "maximum entries to retain when action is prune" }
                 },
                 "required": ["action"],
+            },
+        },
+        {
+            "name": "registry",
+            "description": "Generate a deterministic local package registry index.json catalog with SHA-256 digests and yank flags.",
+            "annotations": { "readOnlyHint": false, "destructiveHint": false },
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["index"], "description": "registry operation" },
+                    "dir": { "type": "string", "description": "local registry root directory" },
+                    "output": { "type": "string", "description": "optional path to write index.json atomically" }
+                },
+                "required": ["action", "dir"],
             },
         },
         {
@@ -325,6 +343,15 @@ fn tool_definitions() -> Value {
                 "required": ["map", "trace"],
             },
         },
+        {
+            "name": "guide",
+            "description": "Return the versioned machine-readable Lust language guide, grammar, frozen contract, and diagnostic code registry.",
+            "annotations": { "readOnlyHint": true, "destructiveHint": false },
+            "inputSchema": {
+                "type": "object",
+                "properties": {},
+            },
+        },
     ])
 }
 
@@ -336,10 +363,16 @@ fn call_tool(params: &Value) -> Result<Value, (i64, String)> {
         .and_then(Value::as_str)
         .ok_or((-32602, "tools/call requires a tool name".to_owned()))?;
     let empty = Map::new();
-    let arguments = params
-        .get("arguments")
-        .and_then(Value::as_object)
-        .unwrap_or(&empty);
+    let arguments = match params.get("arguments") {
+        None | Some(Value::Null) => &empty,
+        Some(Value::Object(map)) => map,
+        Some(_) => {
+            return Err((
+                -32602,
+                "tools/call \"arguments\" must be an object".to_owned(),
+            ));
+        }
+    };
 
     let (envelope, ok) = match name {
         "check" => check_tool(arguments)?,
@@ -354,6 +387,7 @@ fn call_tool(params: &Value) -> Result<Value, (i64, String)> {
         "test" => test_tool(arguments)?,
         "new" => new_tool(arguments)?,
         "cache" => cache_tool(arguments)?,
+        "registry" => registry_tool(arguments)?,
         "map-trace" => map_trace_tool(arguments)?,
         "guide" => (json!({ "ok": true, "guide": guide_json() }), true),
         other => return Err((-32602, format!("unknown tool: {}", other))),
@@ -367,23 +401,124 @@ fn call_tool(params: &Value) -> Result<Value, (i64, String)> {
     }))
 }
 
-fn required_path(arguments: &Map<String, Value>) -> Result<PathBuf, (i64, String)> {
+fn required_str<'a>(
+    arguments: &'a Map<String, Value>,
+    name: &str,
+    tool: &str,
+) -> Result<&'a str, (i64, String)> {
     arguments
-        .get("path")
+        .get(name)
         .and_then(Value::as_str)
-        .filter(|path| !path.is_empty())
-        .map(PathBuf::from)
+        .filter(|value| !value.is_empty())
         .ok_or((
             -32602,
-            "tool requires a non-empty string \"path\" argument".to_owned(),
+            format!("{} requires a non-empty string \"{}\" argument", tool, name),
         ))
 }
 
-fn bool_arg(arguments: &Map<String, Value>, name: &str) -> bool {
-    arguments
-        .get(name)
-        .and_then(Value::as_bool)
-        .unwrap_or(false)
+fn optional_str<'a>(
+    arguments: &'a Map<String, Value>,
+    name: &str,
+    tool: &str,
+) -> Result<Option<&'a str>, (i64, String)> {
+    match arguments.get(name) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(value)) if !value.is_empty() => Ok(Some(value.as_str())),
+        Some(Value::String(_)) => Err((
+            -32602,
+            format!("{} \"{}\" must be a non-empty string", tool, name),
+        )),
+        Some(_) => Err((-32602, format!("{} \"{}\" must be a string", tool, name))),
+    }
+}
+
+fn optional_str_allow_empty<'a>(
+    arguments: &'a Map<String, Value>,
+    name: &str,
+    tool: &str,
+) -> Result<Option<&'a str>, (i64, String)> {
+    match arguments.get(name) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(value)) => Ok(Some(value.as_str())),
+        Some(_) => Err((-32602, format!("{} \"{}\" must be a string", tool, name))),
+    }
+}
+
+fn required_path(arguments: &Map<String, Value>) -> Result<PathBuf, (i64, String)> {
+    required_str(arguments, "path", "tool").map(PathBuf::from)
+}
+
+fn optional_bool(
+    arguments: &Map<String, Value>,
+    name: &str,
+    tool: &str,
+) -> Result<bool, (i64, String)> {
+    match arguments.get(name) {
+        None | Some(Value::Null) => Ok(false),
+        Some(Value::Bool(value)) => Ok(*value),
+        Some(_) => Err((-32602, format!("{} \"{}\" must be a boolean", tool, name))),
+    }
+}
+
+fn optional_target(
+    arguments: &Map<String, Value>,
+    tool: &str,
+) -> Result<Option<TargetSpec>, (i64, String)> {
+    let Some(triple) = optional_str(arguments, "target", tool)? else {
+        return Ok(None);
+    };
+    TargetSpec::from_triple(triple)
+        .map(Some)
+        .map_err(|diag| (-32602, format!("{}: {}", diag.code, diag.message)))
+}
+
+fn run_command_with_stdin(
+    command: &mut Command,
+    stdin_text: Option<&str>,
+    label: &str,
+) -> Result<Output, (i64, String)> {
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    if let Some(input) = stdin_text {
+        command.stdin(Stdio::piped());
+        let mut child = command
+            .spawn()
+            .map_err(|error| (-32603, format!("failed to execute {}: {}", label, error)))?;
+        let writer = if input.is_empty() {
+            drop(child.stdin.take());
+            None
+        } else {
+            let owned = input.as_bytes().to_vec();
+            child
+                .stdin
+                .take()
+                .map(|mut pipe| std::thread::spawn(move || pipe.write_all(&owned)))
+        };
+        let waited = child.wait_with_output();
+        if let Some(handle) = writer {
+            match handle.join() {
+                Ok(Err(error)) if error.kind() != std::io::ErrorKind::BrokenPipe => {
+                    return Err((
+                        -32603,
+                        format!("failed writing stdin to {}: {}", label, error),
+                    ));
+                }
+                Err(_) => {
+                    return Err((
+                        -32603,
+                        format!("stdin writer thread panicked for {}", label),
+                    ));
+                }
+                _ => {}
+            }
+        }
+        waited.map_err(|error| (-32603, format!("failed to wait for {}: {}", label, error)))
+    } else {
+        // Never inherit the MCP stdio transport's own stdin into subprocesses.
+        command.stdin(Stdio::null());
+        command
+            .output()
+            .map_err(|error| (-32603, format!("failed to execute {}: {}", label, error)))
+    }
 }
 
 fn result_envelope(
@@ -409,10 +544,11 @@ fn result_envelope(
 
 fn check_tool(arguments: &Map<String, Value>) -> ToolResult {
     let file = required_path(arguments)?;
-    let frontend_only = bool_arg(arguments, "frontendOnly");
+    let frontend_only = optional_bool(arguments, "frontendOnly", "check")?;
+    let target = optional_target(arguments, "check")?;
     // Match CLI `lust check`: skip entrypoint validation so module and library
     // files typecheck cleanly without a main function.
-    let mut result = compile_file(&file);
+    let mut result = compile_file_with_options(&file, target.as_ref(), false);
     let mut extra = Map::new();
     extra.insert(
         "mode".to_owned(),
@@ -422,15 +558,20 @@ fn check_tool(arguments: &Map<String, Value>) -> ToolResult {
             "frontend+rustc"
         }),
     );
+    if let Some(spec) = &target
+        && let Some(triple) = spec.effective_triple()
+    {
+        extra.insert("target".to_owned(), json!(triple));
+    }
     if !frontend_only {
-        attach_backend_diagnostics(&mut result);
+        attach_backend_diagnostics_for_target(&mut result, target.as_ref());
     }
     Ok(result_envelope("check", &file, &result, extra))
 }
 
 fn inspect_tool(arguments: &Map<String, Value>) -> ToolResult {
     let file = required_path(arguments)?;
-    let result = compile_file(&file);
+    let result = compile_file_with_options(&file, None, false);
     let mut extra = Map::new();
     if !result.has_errors()
         && let Some(checked) = &result.checked
@@ -446,21 +587,26 @@ fn inspect_tool(arguments: &Map<String, Value>) -> ToolResult {
 
 fn expand_tool(arguments: &Map<String, Value>) -> ToolResult {
     let file = required_path(arguments)?;
-    let (source, mut diagnostics) = match read_source(&file) {
-        Ok(source) => {
-            let parsed = parse_source(&source);
-            (source, parsed.diagnostics)
-        }
-        Err((source, diagnostic)) => (source, vec![diagnostic]),
-    };
-    let mut expanded_source = String::new();
-    if !diagnostics
+    let (entry, _manifest, mut diagnostics) = resolve_entry(&file);
+    let source = if diagnostics
         .iter()
         .any(|diagnostic| diagnostic.severity == Severity::Error)
     {
+        lust::source::SourceFile::new(file.display().to_string(), String::new())
+    } else {
+        match read_source(&entry) {
+            Ok(source) => source,
+            Err((source, diagnostic)) => {
+                diagnostics.push(diagnostic);
+                source
+            }
+        }
+    };
+    let mut expanded_source = String::new();
+    if diagnostics.is_empty() {
         // Use the project loader so cross-module pub macros expand identically
-        // to CLI `lust expand` and compilation.
-        let project = lust::project::load_project(&file);
+        // to CLI `lust expand` and compilation (parsing once).
+        let project = lust::project::load_project(&entry);
         let root = &project.modules[project.root];
         diagnostics.extend(root.diagnostics.iter().cloned());
         if !diagnostics
@@ -476,15 +622,16 @@ fn expand_tool(arguments: &Map<String, Value>) -> ToolResult {
     let mut extra = Map::new();
     extra.insert("expanded".to_owned(), json!(expanded_source));
     Ok((
-        command_json_value("expand", &file, &source, &diagnostics, ok, extra),
+        command_json_value("expand", &entry, &source, &diagnostics, ok, extra),
         ok,
     ))
 }
 
 fn emit_tool(arguments: &Map<String, Value>) -> ToolResult {
     let file = required_path(arguments)?;
-    let library = bool_arg(arguments, "lib");
-    let mut result = compile_file(&file);
+    let library = optional_bool(arguments, "lib", "emit")?;
+    let target = optional_target(arguments, "emit")?;
+    let mut result = compile_file_with_options(&file, target.as_ref(), false);
     if library {
         apply_library_emit(&mut result);
     }
@@ -515,14 +662,44 @@ fn emit_tool(arguments: &Map<String, Value>) -> ToolResult {
 
 fn build_tool(arguments: &Map<String, Value>) -> ToolResult {
     let file = required_path(arguments)?;
-    let output = arguments
-        .get("output")
-        .and_then(Value::as_str)
-        .map(PathBuf::from);
-    let release = bool_arg(arguments, "release");
-    let library = bool_arg(arguments, "lib");
-    let (result, binary, generated) =
-        build_internal_with_options(&file, output.as_deref(), release, library);
+    let output = optional_str(arguments, "output", "build")?.map(PathBuf::from);
+    let release = optional_bool(arguments, "release", "build")?;
+    let library = optional_bool(arguments, "lib", "build")?;
+    let web = optional_bool(arguments, "web", "build")?;
+    let locked = optional_bool(arguments, "locked", "build")?;
+    let target_str = optional_str(arguments, "target", "build")?;
+    if web {
+        let mut args = vec![
+            "build".to_owned(),
+            file.display().to_string(),
+            "--web".to_owned(),
+        ];
+        if let Some(out) = &output {
+            args.push("-o".to_owned());
+            args.push(out.display().to_string());
+        }
+        if let Some(triple) = target_str {
+            args.push("--target".to_owned());
+            args.push(triple.to_owned());
+        }
+        if release {
+            args.push("--release".to_owned());
+        }
+        if locked {
+            args.push("--locked".to_owned());
+        }
+        args.push("--json".to_owned());
+        return run_self_json(&args, None);
+    }
+    let target = optional_target(arguments, "build")?;
+    let (result, binary, generated) = build_internal_for_target(
+        &file,
+        output.as_deref(),
+        release,
+        library,
+        target.as_ref(),
+        locked,
+    );
     let mut extra = Map::new();
     extra.insert("binary".to_owned(), json!(binary.display().to_string()));
     extra.insert(
@@ -531,21 +708,22 @@ fn build_tool(arguments: &Map<String, Value>) -> ToolResult {
     );
     extra.insert("release".to_owned(), json!(release));
     extra.insert("library".to_owned(), json!(library));
+    extra.insert("locked".to_owned(), json!(locked));
     Ok(result_envelope("build", &file, &result, extra))
 }
 
 fn fix_tool(arguments: &Map<String, Value>) -> ToolResult {
     let file = required_path(arguments)?;
-    let dry_run = bool_arg(arguments, "dryRun");
-    let apply_reviewed = bool_arg(arguments, "applyReviewed");
-    let fix_id = arguments.get("fixId").and_then(Value::as_str);
+    let dry_run = optional_bool(arguments, "dryRun", "fix")?;
+    let apply_reviewed = optional_bool(arguments, "applyReviewed", "fix")?;
+    let fix_id = optional_str(arguments, "fixId", "fix")?;
     let (envelope, ok, _, _, _) = fix_execute(&file, dry_run, apply_reviewed, fix_id);
     Ok((envelope, ok))
 }
 
 fn run_tool(arguments: &Map<String, Value>) -> ToolResult {
     let file = required_path(arguments)?;
-    let release = bool_arg(arguments, "release");
+    let release = optional_bool(arguments, "release", "run")?;
     let program_args: Vec<String> = match arguments.get("args") {
         None | Some(Value::Null) => Vec::new(),
         Some(Value::Array(items)) => items
@@ -563,11 +741,7 @@ fn run_tool(arguments: &Map<String, Value>) -> ToolResult {
             ));
         }
     };
-    let stdin_text = match arguments.get("stdin") {
-        None | Some(Value::Null) => None,
-        Some(Value::String(text)) => Some(text.clone()),
-        Some(_) => return Err((-32602, "run \"stdin\" must be a string".to_owned())),
-    };
+    let stdin_text = optional_str_allow_empty(arguments, "stdin", "run")?;
     let (result, binary, generated) = build_internal(&file, None, release);
     let mut extra = Map::new();
     extra.insert("binary".to_owned(), json!(binary.display().to_string()));
@@ -579,126 +753,78 @@ fn run_tool(arguments: &Map<String, Value>) -> ToolResult {
         return Ok(result_envelope("run", &file, &result, extra));
     }
     let mut command = Command::new(&binary);
-    command
-        .args(&program_args)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let output_result = if let Some(input) = stdin_text {
-        command.stdin(Stdio::piped());
-        let mut child = command.spawn().map_err(|error| {
-            (
-                -32603,
-                format!("failed to execute {}: {}", binary.display(), error),
-            )
-        })?;
-        let writer = if input.is_empty() {
-            drop(child.stdin.take());
-            None
-        } else {
-            let owned = input.into_bytes();
-            child
-                .stdin
-                .take()
-                .map(|mut pipe| std::thread::spawn(move || pipe.write_all(&owned)))
-        };
-        let waited = child.wait_with_output();
-        if let Some(handle) = writer {
-            match handle.join() {
-                Ok(Err(error)) if error.kind() != std::io::ErrorKind::BrokenPipe => {
-                    return Err((
-                        -32603,
-                        format!("failed writing stdin to {}: {}", binary.display(), error),
-                    ));
-                }
-                Err(_) => {
-                    return Err((
-                        -32603,
-                        format!("stdin writer thread panicked for {}", binary.display()),
-                    ));
-                }
-                _ => {}
-            }
-        }
-        waited
-    } else {
-        // Never inherit the MCP stdio transport's own stdin into user code.
-        command.stdin(Stdio::null());
-        command.output()
-    };
-    match output_result {
-        Ok(output) => {
-            extra.insert("exitCode".to_owned(), json!(output.status.code()));
-            extra.insert(
-                "stdout".to_owned(),
-                json!(String::from_utf8_lossy(&output.stdout).to_string()),
-            );
-            extra.insert(
-                "stderr".to_owned(),
-                json!(String::from_utf8_lossy(&output.stderr).to_string()),
-            );
-            let ok = output.status.success();
-            Ok((
-                command_json_value_in(
-                    "run",
-                    &file,
-                    &result.files,
-                    &result.source,
-                    &result.diagnostics,
-                    ok,
-                    extra,
-                ),
-                ok,
-            ))
-        }
-        Err(error) => Err((
-            -32603,
-            format!("failed to execute {}: {}", binary.display(), error),
-        )),
-    }
+    command.args(&program_args);
+    let output = run_command_with_stdin(&mut command, stdin_text, &binary.display().to_string())?;
+    extra.insert("exitCode".to_owned(), json!(output.status.code()));
+    extra.insert(
+        "stdout".to_owned(),
+        json!(String::from_utf8_lossy(&output.stdout).to_string()),
+    );
+    extra.insert(
+        "stderr".to_owned(),
+        json!(String::from_utf8_lossy(&output.stderr).to_string()),
+    );
+    let ok = output.status.success();
+    Ok((
+        command_json_value_in(
+            "run",
+            &file,
+            &result.files,
+            &result.source,
+            &result.diagnostics,
+            ok,
+            extra,
+        ),
+        ok,
+    ))
 }
 
 fn patch_tool(arguments: &Map<String, Value>) -> ToolResult {
     let file = required_path(arguments)?;
-    let Some(operations) = arguments.get("operations").cloned() else {
+    let Some(operations) = arguments.get("operations") else {
         return Err((-32602, "patch requires an operations array".to_owned()));
     };
+    if !operations.is_array() {
+        return Err((-32602, "patch \"operations\" must be an array".to_owned()));
+    }
     let mut document = Map::new();
     document.insert("schemaVersion".to_owned(), json!(SCHEMA_VERSION));
-    document.insert("operations".to_owned(), operations);
-    if let Some(hash) = arguments.get("baseSha256").and_then(Value::as_str) {
+    document.insert("operations".to_owned(), operations.clone());
+    if let Some(hash) = optional_str(arguments, "baseSha256", "patch")? {
         document.insert("baseSha256".to_owned(), json!(hash));
     }
     let (envelope, execution) = patch_execute(
         &file,
         &Value::Object(document),
-        bool_arg(arguments, "dryRun"),
-        bool_arg(arguments, "requireClean"),
-        bool_arg(arguments, "frontendOnly"),
+        optional_bool(arguments, "dryRun", "patch")?,
+        optional_bool(arguments, "requireClean", "patch")?,
+        optional_bool(arguments, "frontendOnly", "patch")?,
     );
     Ok((envelope, execution.envelope_ok))
 }
 
 fn fmt_tool(arguments: &Map<String, Value>) -> ToolResult {
     let file: &Path = &required_path(arguments)?;
-    let write = bool_arg(arguments, "write");
-    let (source, mut diagnostics) = match read_source(file) {
+    let write = optional_bool(arguments, "write", "fmt")?;
+    let (source, parsed, mut diagnostics) = match read_source(file) {
         Ok(source) => {
             let parsed = parse_source(&source);
-            (source, parsed.diagnostics)
+            let diags = parsed.diagnostics.clone();
+            (source, Some(parsed), diags)
         }
-        Err((source, diagnostic)) => (source, vec![diagnostic]),
+        Err((source, diagnostic)) => (source, None, vec![diagnostic]),
     };
     let mut formatted = String::new();
     let mut changed = false;
     if !diagnostics
         .iter()
         .any(|diagnostic| diagnostic.severity == Severity::Error)
+        && let Some(parsed) = parsed
     {
-        let parsed = parse_source(&source);
         formatted = format_program_with_comments(&parsed.expressions, &parsed.comments, &source);
         changed = formatted != source.text;
         if write {
-            if let Err(error) = std::fs::write(file, &formatted) {
+            if let Err(error) = write_file_atomic(file, formatted.as_bytes()) {
                 diagnostics.push(lust::diagnostic::Diagnostic::error(
                     "LST0001",
                     format!("failed to write formatted source: {}", error),
@@ -737,28 +863,8 @@ fn run_self_json(args: &[String], stdin_text: Option<&str>) -> ToolResult {
         )
     })?;
     let mut cmd = Command::new(exe);
-    cmd.args(args)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .stdin(if stdin_text.is_some() {
-            Stdio::piped()
-        } else {
-            Stdio::null()
-        });
-    let mut child = cmd
-        .spawn()
-        .map_err(|error| (-32603, format!("failed to run lust command: {}", error)))?;
-    if let Some(text) = stdin_text
-        && let Some(mut stdin) = child.stdin.take()
-    {
-        let _ = stdin.write_all(text.as_bytes());
-    }
-    let output = child.wait_with_output().map_err(|error| {
-        (
-            -32603,
-            format!("failed to wait for lust command: {}", error),
-        )
-    })?;
+    cmd.args(args);
+    let output = run_command_with_stdin(&mut cmd, stdin_text, "lust subprocess")?;
     let parsed: Value = serde_json::from_slice(&output.stdout).map_err(|error| {
         (
             -32603,
@@ -779,11 +885,11 @@ fn run_self_json(args: &[String], stdin_text: Option<&str>) -> ToolResult {
 fn test_tool(arguments: &Map<String, Value>) -> ToolResult {
     let path = required_path(arguments)?;
     let mut args = vec!["test".to_owned(), path.display().to_string()];
-    if let Some(filter) = arguments.get("filter").and_then(Value::as_str) {
+    if let Some(filter) = optional_str(arguments, "filter", "test")? {
         args.push("--filter".to_owned());
         args.push(filter.to_owned());
     }
-    if let Some(target) = arguments.get("target").and_then(Value::as_str) {
+    if let Some(target) = optional_str(arguments, "target", "test")? {
         args.push("--target".to_owned());
         args.push(target.to_owned());
     }
@@ -794,18 +900,10 @@ fn test_tool(arguments: &Map<String, Value>) -> ToolResult {
 fn new_tool(arguments: &Map<String, Value>) -> ToolResult {
     let path = required_path(arguments)?;
     let mut args = vec!["new".to_owned(), path.display().to_string()];
-    if arguments
-        .get("lib")
-        .and_then(Value::as_bool)
-        .unwrap_or(false)
-    {
+    if optional_bool(arguments, "lib", "new")? {
         args.push("--lib".to_owned());
     }
-    if arguments
-        .get("webgpu")
-        .and_then(Value::as_bool)
-        .unwrap_or(false)
-    {
+    if optional_bool(arguments, "webgpu", "new")? {
         args.push("--webgpu".to_owned());
     }
     args.push("--json".to_owned());
@@ -813,35 +911,143 @@ fn new_tool(arguments: &Map<String, Value>) -> ToolResult {
 }
 
 fn cache_tool(arguments: &Map<String, Value>) -> ToolResult {
-    let action = arguments
-        .get("action")
-        .and_then(Value::as_str)
-        .ok_or((-32602, "cache requires an \"action\" string".to_owned()))?;
+    let action = required_str(arguments, "action", "cache")?;
     let mut args = vec!["cache".to_owned(), action.to_owned()];
     match action {
         "status" | "prune" | "clear" => {}
         "export" | "import" => {
-            let bundle = arguments.get("bundle").and_then(Value::as_str).ok_or((
-                -32602,
-                format!("cache {} requires a \"bundle\" path", action),
-            ))?;
+            let bundle = required_str(arguments, "bundle", "cache")?;
             args.push(bundle.to_owned());
         }
         other => return Err((-32602, format!("unknown cache action: {}", other))),
+    }
+    if let Some(dir) = optional_str(arguments, "dir", "cache")? {
+        args.push("--dir".to_owned());
+        args.push(dir.to_owned());
+    }
+    if let Some(raw_max) = arguments.get("maxEntries")
+        && !raw_max.is_null()
+    {
+        let max_entries = raw_max.as_u64().ok_or((
+            -32602,
+            "cache \"maxEntries\" must be a non-negative integer".to_owned(),
+        ))?;
+        args.push("--max-entries".to_owned());
+        args.push(max_entries.to_string());
+    }
+    args.push("--json".to_owned());
+    run_self_json(&args, None)
+}
+
+fn registry_tool(arguments: &Map<String, Value>) -> ToolResult {
+    let action = required_str(arguments, "action", "registry")?;
+    if action != "index" {
+        return Err((-32602, format!("unknown registry action: {}", action)));
+    }
+    let dir = required_str(arguments, "dir", "registry")?;
+    let mut args = vec!["registry".to_owned(), action.to_owned(), dir.to_owned()];
+    if let Some(output) = optional_str(arguments, "output", "registry")? {
+        args.push("-o".to_owned());
+        args.push(output.to_owned());
     }
     args.push("--json".to_owned());
     run_self_json(&args, None)
 }
 
 fn map_trace_tool(arguments: &Map<String, Value>) -> ToolResult {
-    let map = arguments
-        .get("map")
-        .and_then(Value::as_str)
-        .ok_or((-32602, "map-trace requires a \"map\" path".to_owned()))?;
+    let map = required_str(arguments, "map", "map-trace")?;
     let trace = arguments
         .get("trace")
         .and_then(Value::as_str)
         .ok_or((-32602, "map-trace requires a \"trace\" string".to_owned()))?;
-    let args = vec!["map-trace".to_owned(), map.to_owned(), "--json".to_owned()];
+    let args = vec![
+        "map-trace".to_owned(),
+        "--map".to_owned(),
+        map.to_owned(),
+        "--json".to_owned(),
+    ];
     run_self_json(&args, Some(trace))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mcp_protocol_error_codes_and_arg_validation() {
+        assert!(handle_line(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#).is_none());
+
+        let parse_err = handle_line("{bad").unwrap();
+        assert_eq!(parse_err["error"]["code"], -32700);
+
+        let method_err =
+            handle_line(r#"{"jsonrpc":"2.0","id":1,"method":"unknown/op","params":{}}"#).unwrap();
+        assert_eq!(method_err["error"]["code"], -32601);
+
+        let bad_args = handle_line(
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"check","arguments":"nope"}}"#,
+        )
+        .unwrap();
+        assert_eq!(bad_args["error"]["code"], -32602);
+
+        let bad_bool = handle_line(
+            r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"fmt","arguments":{"path":"a.lust","write":"yes"}}}"#,
+        )
+        .unwrap();
+        assert_eq!(bad_bool["error"]["code"], -32602);
+
+        let bad_ops = handle_line(
+            r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"patch","arguments":{"path":"a.lust","operations":{}}}}"#,
+        )
+        .unwrap();
+        assert_eq!(bad_ops["error"]["code"], -32602);
+
+        let bad_max = handle_line(
+            r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"cache","arguments":{"action":"prune","maxEntries":-1}}}"#,
+        )
+        .unwrap();
+        assert_eq!(bad_max["error"]["code"], -32602);
+
+        let bad_reg = handle_line(
+            r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"registry","arguments":{"action":"publish","dir":"."}}}"#,
+        )
+        .unwrap();
+        assert_eq!(bad_reg["error"]["code"], -32602);
+
+        let tools = tool_definitions();
+        assert_eq!(tools.as_array().unwrap().len(), 15);
+    }
+
+    #[test]
+    fn mcp_fmt_writes_atomically_and_expand_accepts_package_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        std::fs::write(
+            dir.path().join("lust.toml"),
+            "[package]\nname = \"mcp_pkg\"\nentry = \"src/main.lust\"\n",
+        )
+        .unwrap();
+        let entry = dir.path().join("src/main.lust");
+        std::fs::write(&entry, "(defn   main () unit   (println  \"hi\"))\n").unwrap();
+
+        let exp = expand_tool(
+            json!({ "path": dir.path().display().to_string() })
+                .as_object()
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(exp.1, "{exp:?}");
+        assert!(exp.0["expanded"].as_str().unwrap().contains("println"));
+
+        let fmt_res = fmt_tool(
+            json!({ "path": entry.display().to_string(), "write": true })
+                .as_object()
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(fmt_res.1, "{fmt_res:?}");
+        assert_eq!(fmt_res.0["written"], true);
+        let written = std::fs::read_to_string(&entry).unwrap();
+        assert_eq!(written, fmt_res.0["formatted"].as_str().unwrap());
+    }
 }
