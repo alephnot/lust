@@ -1548,6 +1548,244 @@ pub fn inspection_json_in(
     })
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct InspectFilter {
+    pub summary: bool,
+    pub no_refs: bool,
+    pub kind: Option<String>,
+    pub file: Option<String>,
+    pub symbol: Option<String>,
+    pub callers: Option<String>,
+    pub callees: Option<String>,
+    pub effects_only: bool,
+    pub hints_only: bool,
+    pub max_items: Option<usize>,
+}
+
+impl InspectFilter {
+    pub fn is_empty(&self) -> bool {
+        !self.summary
+            && !self.no_refs
+            && self.kind.is_none()
+            && self.file.is_none()
+            && self.symbol.is_none()
+            && self.callers.is_none()
+            && self.callees.is_none()
+            && !self.effects_only
+            && !self.hints_only
+            && self.max_items.is_none()
+    }
+}
+
+pub fn filter_inspection_json(raw: Value, filter: &InspectFilter) -> Value {
+    if filter.is_empty() {
+        return raw;
+    }
+    let defs = raw
+        .get("definitions")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let refs = raw
+        .get("references")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let hints = raw
+        .get("ownershipHints")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let total_defs = defs.len();
+    let total_refs = refs.len();
+
+    if filter.hints_only {
+        let mut kept = hints;
+        let truncated = filter.max_items.is_some_and(|n| kept.len() > n);
+        if let Some(n) = filter.max_items {
+            kept.truncate(n);
+        }
+        return json!({
+            "ownershipHints": kept,
+            "totalDefinitions": total_defs,
+            "totalReferences": total_refs,
+            "truncated": truncated,
+        });
+    }
+
+    if filter.effects_only {
+        let mut items: Vec<Value> = defs
+            .into_iter()
+            .filter(|d| d.get("effects").is_some())
+            .filter(|d| {
+                filter
+                    .file
+                    .as_deref()
+                    .is_none_or(|f| d["span"]["path"].as_str().is_some_and(|p| p.contains(f)))
+            })
+            .filter(|d| {
+                filter
+                    .symbol
+                    .as_deref()
+                    .is_none_or(|s| d["id"] == s || d["persistentId"] == s || d["name"] == s)
+            })
+            .map(|d| {
+                json!({
+                    "id": d["id"],
+                    "persistentId": d["persistentId"],
+                    "name": d["name"],
+                    "effects": d["effects"],
+                })
+            })
+            .collect();
+        let truncated = filter.max_items.is_some_and(|n| items.len() > n);
+        if let Some(n) = filter.max_items {
+            items.truncate(n);
+        }
+        return json!({
+            "effects": items,
+            "totalDefinitions": total_defs,
+            "truncated": truncated,
+        });
+    }
+
+    let matches_symbol = |d: &Value, q: &str| {
+        d["id"].as_str() == Some(q)
+            || d["persistentId"].as_str() == Some(q)
+            || d["name"].as_str() == Some(q)
+    };
+
+    let target_ids_for = |q: &str| -> std::collections::HashSet<String> {
+        defs.iter()
+            .filter(|d| matches_symbol(d, q))
+            .filter_map(|d| d["id"].as_str().map(str::to_owned))
+            .collect()
+    };
+
+    let mut out_defs: Vec<Value> = if let Some(q) = filter.callers.as_deref() {
+        let targets = target_ids_for(q);
+        let caller_ids: std::collections::HashSet<String> = refs
+            .iter()
+            .filter(|r| r["target"].as_str().is_some_and(|t| targets.contains(t)))
+            .filter_map(|r| r["owner"].as_str().map(str::to_owned))
+            .collect();
+        defs.iter()
+            .filter(|d| d["id"].as_str().is_some_and(|id| caller_ids.contains(id)))
+            .cloned()
+            .collect()
+    } else if let Some(q) = filter.callees.as_deref() {
+        let owners = target_ids_for(q);
+        let callee_ids: std::collections::HashSet<String> = refs
+            .iter()
+            .filter(|r| r["owner"].as_str().is_some_and(|o| owners.contains(o)))
+            .filter_map(|r| r["target"].as_str().map(str::to_owned))
+            .collect();
+        defs.iter()
+            .filter(|d| d["id"].as_str().is_some_and(|id| callee_ids.contains(id)))
+            .cloned()
+            .collect()
+    } else {
+        defs.iter()
+            .filter(|d| {
+                if filter.summary && !d["owner"].is_null() {
+                    return false;
+                }
+                if let Some(k) = filter.kind.as_deref()
+                    && d["kind"].as_str() != Some(k)
+                {
+                    return false;
+                }
+                if let Some(f) = filter.file.as_deref()
+                    && !d["span"]["path"].as_str().is_some_and(|p| p.contains(f))
+                {
+                    return false;
+                }
+                if let Some(s) = filter.symbol.as_deref()
+                    && !matches_symbol(d, s)
+                {
+                    return false;
+                }
+                true
+            })
+            .cloned()
+            .collect()
+    };
+
+    let omit_refs =
+        filter.summary || filter.no_refs || filter.callers.is_some() || filter.callees.is_some();
+    let mut out_refs: Vec<Value> = if omit_refs {
+        Vec::new()
+    } else if let Some(s) = filter.symbol.as_deref() {
+        let ids = target_ids_for(s);
+        refs.into_iter()
+            .filter(|r| r["target"].as_str().is_some_and(|t| ids.contains(t)))
+            .filter(|r| {
+                filter
+                    .file
+                    .as_deref()
+                    .is_none_or(|f| r["span"]["path"].as_str().is_some_and(|p| p.contains(f)))
+            })
+            .collect()
+    } else {
+        refs.into_iter()
+            .filter(|r| {
+                filter
+                    .file
+                    .as_deref()
+                    .is_none_or(|f| r["span"]["path"].as_str().is_some_and(|p| p.contains(f)))
+            })
+            .collect()
+    };
+
+    let mut truncated = false;
+    if let Some(n) = filter.max_items {
+        if out_defs.len() > n {
+            out_defs.truncate(n);
+            truncated = true;
+        }
+        if out_refs.len() > n {
+            out_refs.truncate(n);
+            truncated = true;
+        }
+    }
+
+    let mut obj = serde_json::Map::new();
+    if filter.summary {
+        let compact_defs: Vec<Value> = out_defs
+            .into_iter()
+            .map(|d| {
+                let mut item = serde_json::Map::new();
+                item.insert("id".to_owned(), d["id"].clone());
+                item.insert("persistentId".to_owned(), d["persistentId"].clone());
+                item.insert("kind".to_owned(), d["kind"].clone());
+                if !d["signature"].is_null() {
+                    item.insert("signature".to_owned(), d["signature"].clone());
+                }
+                if let Some(eff) = d.get("effects") {
+                    item.insert("effects".to_owned(), eff.clone());
+                }
+                if let (Some(p), Some(l)) = (d["span"]["path"].as_str(), d["span"]["line"].as_u64())
+                {
+                    item.insert("loc".to_owned(), json!(format!("{}:{}", p, l)));
+                }
+                Value::Object(item)
+            })
+            .collect();
+        obj.insert("definitions".to_owned(), Value::Array(compact_defs));
+        obj.insert("hintCount".to_owned(), json!(hints.len()));
+    } else {
+        obj.insert("definitions".to_owned(), Value::Array(out_defs));
+        if !omit_refs {
+            obj.insert("references".to_owned(), Value::Array(out_refs));
+        }
+        obj.insert("ownershipHints".to_owned(), Value::Array(hints));
+    }
+    obj.insert("totalDefinitions".to_owned(), json!(total_defs));
+    obj.insert("totalReferences".to_owned(), json!(total_refs));
+    obj.insert("truncated".to_owned(), json!(truncated));
+    Value::Object(obj)
+}
+
 fn span_json(source: &SourceFile, span: Span) -> Value {
     let (line, column) = source.line_col(span.start);
     let (end_line, end_column) = source.line_col(span.end);

@@ -1339,24 +1339,68 @@ pub fn fmt_command(
     )
 }
 
-pub fn inspect_command(file: &Path, json_output: bool) -> ExitCode {
+pub fn inspect_command(
+    file: &Path,
+    filter: lust::inspect::InspectFilter,
+    json_output: bool,
+) -> ExitCode {
     let result = compile_file(file);
     let mut extra = Map::new();
     if !result.has_errors()
         && let Some(checked) = &result.checked
     {
         let inspection = inspect_program(&checked.program);
-        if let Value::Object(graph) = inspection_json_in(&result.files, &result.source, &inspection)
-        {
+        let raw = inspection_json_in(&result.files, &result.source, &inspection);
+        let filtered = lust::inspect::filter_inspection_json(raw, &filter);
+        if let Value::Object(graph) = filtered {
             extra.extend(graph);
         }
     }
-    if json_output {
-        finish("inspect", file, &result, true, extra)
-    } else {
-        // Inspection is primarily a compiler-protocol surface, so even the
-        // default output is compact JSON. Human-oriented source rendering is
-        // deliberately left to editors and future LSP tooling.
-        finish("inspect", file, &result, true, extra)
+    let _ = json_output;
+    finish("inspect", file, &result, true, extra)
+}
+
+pub fn explain_command(code: &str, json_output: bool) -> ExitCode {
+    match lust::diagnostic::explain_code(code) {
+        Some(info) => {
+            if json_output {
+                let payload = json!({
+                    "schemaVersion": lust::diagnostic::SCHEMA_VERSION,
+                    "tool": { "name": "lust", "version": env!("CARGO_PKG_VERSION") },
+                    "command": "explain",
+                    "ok": true,
+                    "diagnostics": [],
+                    "explanation": info,
+                });
+                println!("{}", serde_json::to_string_pretty(&payload).expect("json"));
+            } else {
+                println!(
+                    "{} ({}, {}): {}",
+                    info["code"].as_str().unwrap_or(""),
+                    info["kind"].as_str().unwrap_or(""),
+                    info["category"].as_str().unwrap_or(""),
+                    info["summary"].as_str().unwrap_or("")
+                );
+                println!("advice: {}", info["advice"].as_str().unwrap_or(""));
+                println!("example: {}", info["example"].as_str().unwrap_or(""));
+            }
+            ExitCode::SUCCESS
+        }
+        None => {
+            let msg = format!("unknown diagnostic code '{}'", code);
+            if json_output {
+                let payload = json!({
+                    "schemaVersion": lust::diagnostic::SCHEMA_VERSION,
+                    "tool": { "name": "lust", "version": env!("CARGO_PKG_VERSION") },
+                    "command": "explain",
+                    "ok": false,
+                    "diagnostics": [{ "severity": "error", "code": "LST0001", "message": msg }],
+                });
+                println!("{}", serde_json::to_string_pretty(&payload).expect("json"));
+            } else {
+                eprintln!("error: {}", msg);
+            }
+            ExitCode::FAILURE
+        }
     }
 }

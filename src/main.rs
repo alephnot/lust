@@ -2,7 +2,7 @@
 #![allow(clippy::large_unopt_stack_frames)]
 
 use clap::{Parser, Subcommand};
-use lust::guide::{guide_human, guide_json};
+use lust::guide::guide_human;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -148,9 +148,45 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// Emit the resolved symbol and reference graph as structured JSON
+    /// Emit the resolved symbol and reference graph (or a compact slice) as structured JSON
     Inspect {
         file: PathBuf,
+        /// Top-level definitions, signatures, effects, and hints (omits raw references)
+        #[arg(long)]
+        summary: bool,
+        /// Omit the references array
+        #[arg(long)]
+        no_refs: bool,
+        /// Filter definitions by kind (e.g. function, struct, enum, trait)
+        #[arg(long)]
+        kind: Option<String>,
+        /// Filter definitions and references by file path substring
+        #[arg(long)]
+        file_filter: Option<String>,
+        /// Filter to a single symbol by id, persistentId, or name
+        #[arg(long)]
+        symbol: Option<String>,
+        /// Return definitions that call the given id, persistentId, or name
+        #[arg(long)]
+        callers: Option<String>,
+        /// Return definitions called by the given id, persistentId, or name
+        #[arg(long)]
+        callees: Option<String>,
+        /// Return only inferred effects
+        #[arg(long)]
+        effects_only: bool,
+        /// Return only ownershipHints
+        #[arg(long)]
+        hints_only: bool,
+        /// Cap definitions/references arrays to N items (reports total/truncated)
+        #[arg(long)]
+        max_items: Option<usize>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Explain a Lust LSTxxxx diagnostic code or common remapped rustc E-code
+    Explain {
+        code: String,
         #[arg(long)]
         json: bool,
     },
@@ -272,8 +308,14 @@ enum Commands {
     Lsp,
     /// Run a Model Context Protocol server over stdio
     Mcp,
-    /// Emit the versioned language guide for humans or agents
+    /// Emit the versioned language guide (or a targeted section/lookup) for humans or agents
     Guide {
+        /// Optional top-level section name (e.g. grammar, forms, types, patching, mcp)
+        #[arg(long)]
+        section: Option<String>,
+        /// Case-insensitive term lookup across grammar, forms, types, patching, and diagnostics
+        #[arg(long)]
+        lookup: Option<String>,
         #[arg(long)]
         json: bool,
     },
@@ -355,7 +397,36 @@ fn main() -> ExitCode {
             fix_id,
             json,
         } => cli::fix::fix_command(&file, dry_run, apply_reviewed, fix_id.as_deref(), json),
-        Commands::Inspect { file, json } => cli::inspect_command(&file, json),
+        Commands::Inspect {
+            file,
+            summary,
+            no_refs,
+            kind,
+            file_filter,
+            symbol,
+            callers,
+            callees,
+            effects_only,
+            hints_only,
+            max_items,
+            json,
+        } => cli::inspect_command(
+            &file,
+            lust::inspect::InspectFilter {
+                summary,
+                no_refs,
+                kind,
+                file: file_filter,
+                symbol,
+                callers,
+                callees,
+                effects_only,
+                hints_only,
+                max_items,
+            },
+            json,
+        ),
+        Commands::Explain { code, json } => cli::explain_command(&code, json),
         Commands::Patch {
             file,
             ops,
@@ -435,16 +506,39 @@ fn main() -> ExitCode {
         ),
         Commands::Lsp => lsp_server::serve(),
         Commands::Mcp => mcp_server::serve(),
-        Commands::Guide { json } => {
-            if json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&guide_json()).expect("guide serializes")
-                );
+        Commands::Guide {
+            section,
+            lookup,
+            json,
+        } => {
+            if json || section.is_some() || lookup.is_some() {
+                match lust::guide::guide_filtered(section.as_deref(), lookup.as_deref()) {
+                    Ok(value) => {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&value).expect("guide serializes")
+                        );
+                        ExitCode::SUCCESS
+                    }
+                    Err(msg) => {
+                        let payload = serde_json::json!({
+                            "schemaVersion": lust::diagnostic::SCHEMA_VERSION,
+                            "tool": { "name": "lust", "version": env!("CARGO_PKG_VERSION") },
+                            "command": "guide",
+                            "ok": false,
+                            "diagnostics": [{ "severity": "error", "code": "LST0001", "message": msg }],
+                        });
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&payload).expect("guide error serializes")
+                        );
+                        ExitCode::FAILURE
+                    }
+                }
             } else {
                 print!("{}", guide_human());
+                ExitCode::SUCCESS
             }
-            ExitCode::SUCCESS
         }
     }
 }

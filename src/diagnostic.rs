@@ -497,6 +497,119 @@ pub fn render_human(source: &SourceFile, diagnostic: &Diagnostic) -> String {
     output
 }
 
+pub fn explain_code(raw: &str) -> Option<serde_json::Value> {
+    let code = raw.trim().to_ascii_uppercase();
+    if let Some((_, desc)) = DIAGNOSTIC_CODES.iter().find(|(c, _)| *c == code) {
+        let prefix = code.get(..4).unwrap_or("");
+        let (category, advice, example) = match prefix {
+            "LST1" => (
+                "lex/parse",
+                "Run `lust fix FILE --dry-run --json` for mechanical delimiter repairs, or `lust fmt` after fixing syntax.",
+                "Broken: (defn main () unit (println 1)   Fixed: (defn main () unit (println 1))",
+            ),
+            "LST2" => (
+                "declaration/layout/lifetime",
+                "Check top-level signatures, explicit lifetime parameters ('a), (repr C) derives, and type parameter bounds.",
+                "Borrowed struct field: (defstruct (View 'a) (s (str 'a)))",
+            ),
+            "LST3" => (
+                "type/effect/pattern",
+                "Check explicit types, no implicit numeric casts (use `as`), exhaustive match arms, (effects ...) clauses, and LST3502 clone fixes.",
+                "Explicit cast: (+ (as x i64) y); redundant Copy clone: `lust fix` removes it automatically",
+            ),
+            "LST4" => (
+                "macro/expansion",
+                "Run `lust expand FILE` and inspect `expansionStack` to trace the offending macro invocation.",
+                "Keep helper references module-qualified inside pub macro templates",
+            ),
+            "LST5" => (
+                "backend/rustc",
+                "Inspect `backendCode` and `lust explain <E-code>` for Lust-vocabulary ownership guidance; backend fixes stay manual-review.",
+                "Use `(ref x)` to borrow, `(clone x)` to duplicate explicitly, or `(fn move ...)` for escaping closures",
+            ),
+            "LST6" => (
+                "cli/package/shader/target",
+                "Check lust.toml/lust.lock, target availability (`rustup target add wasm32-unknown-unknown`), WGSL validity, and browser-safe builtins.",
+                "Gate OS-only calls with `(cfg native ...)` and validate shaders via `naga`",
+            ),
+            "LST8" => (
+                "patch/rename",
+                "Check baseSha256 freshness, valid UTF-8 byte spans, non-overlapping edits, and valid target identifiers.",
+                "Fetch fresh ids via `lust inspect FILE --summary --json` and retry the atomic patch",
+            ),
+            _ => (
+                "io/general",
+                "Verify the path exists, is readable, and matches the expected CLI contract.",
+                "Use `lust check FILE --json` for structured path diagnostics",
+            ),
+        };
+        return Some(serde_json::json!({
+            "code": code,
+            "kind": "lust",
+            "category": category,
+            "summary": desc,
+            "advice": advice,
+            "example": example,
+        }));
+    }
+    let (summary, advice, example) = match code.as_str() {
+        "E0382" => (
+            "use of moved value",
+            "Borrow with `(ref x)` when the callee only reads, reorder uses before the move, or add an explicit `(clone x)` when an owned copy is intended.",
+            "(let ((s string (string \"hi\"))) (println (len (ref s))) (println s))",
+        ),
+        "E0499" => (
+            "cannot borrow value as mutable more than once at a time",
+            "End the first `(mutref ...)` borrow before taking the next one (scope with `let`/`do` or pass separate struct fields).",
+            "(let ((a (mutref i64) (mutref (field p x)))) (set! (deref a) 1)) (set! (field p y) 2)",
+        ),
+        "E0502" => (
+            "cannot borrow value as mutable because it is also borrowed as immutable",
+            "Finish reading `(ref ...)` values (or clone a small `Copy`/scalar value) before mutating via `set!`, `push!`, or `(mutref ...)`.",
+            "(let ((n usize (len xs))) (push! xs (as n i64)))",
+        ),
+        "E0505" => (
+            "cannot move out of value because it is borrowed",
+            "Drop or finish using the `(ref ...)`/`(mutref ...)` borrow before moving the owner, or pass `(ref x)` downstream.",
+            "(let ((k usize (len (ref s)))) (consume s))",
+        ),
+        "E0506" => (
+            "cannot assign to value because it is borrowed",
+            "Complete the read borrow before calling `(set! place ...)` on the same binding or field.",
+            "(let ((v i64 (deref r))) (set! x (+ v 1)))",
+        ),
+        "E0507" => (
+            "cannot move out of a borrowed value",
+            "Match through `(ref ...)` and borrow fields, or add an explicit `(clone ...)` when moving an owned field out of a reference is intended.",
+            "(match r ((Some v) (clone (deref v))) ((None) (string \"\")))",
+        ),
+        "E0597" | "E0373" => (
+            "borrowed value does not live long enough / closure outlives capture",
+            "Return an owned value (`string`, `(vec T)`) instead of a borrow of a local, tie input/output lifetimes with `'a`, or use `(fn move ...)` for escaping closures.",
+            "(fn move ((x i64)) (+ x 1))",
+        ),
+        "E0716" => (
+            "temporary value dropped while borrowed",
+            "Bind the expression producing the temporary to a `let` local before taking `(ref ...)` or `(mutref ...)` of it.",
+            "(let ((tmp string (fmt \"{}\" x))) (use-str (ref tmp)))",
+        ),
+        "E0277" => (
+            "trait bound not satisfied (Copy, Clone, Send, Pod, Zeroable, Display, Hash, or user trait)",
+            "Add the missing bound on the generic function parameter (e.g. `((T Clone))`), add `(derive Copy Pod Zeroable)` for GPU structs, or avoid capturing `rc`/`rc-mut` in `thread-spawn`/`thread-scope`.",
+            "(defn dup ((T Clone)) ((x (ref T))) T (clone (deref x)))",
+        ),
+        _ => return None,
+    };
+    Some(serde_json::json!({
+        "code": code,
+        "kind": "rustc",
+        "category": "ownership/trait",
+        "summary": summary,
+        "advice": advice,
+        "example": example,
+    }))
+}
+
 pub fn fix(id: &str, summary: &str, safety: FixSafety, edits: Vec<TextEdit>) -> Fix {
     Fix {
         id: id.to_owned(),

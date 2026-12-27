@@ -685,11 +685,266 @@ fn collect_called_functions(expr: &TypedExpr, out: &mut HashSet<String>) {
     }
 }
 
+fn sexpr_template_references_var(tmpl: &crate::typed::SExprTemplate, target: &str) -> bool {
+    match tmpl {
+        crate::typed::SExprTemplate::List(items) => items.iter().any(|item| match item {
+            crate::typed::SExprTemplateItem::Item(inner) => {
+                sexpr_template_references_var(inner, target)
+            }
+            crate::typed::SExprTemplateItem::Unquote(expr)
+            | crate::typed::SExprTemplateItem::Splice(expr) => expr_references_var(expr, target),
+        }),
+        _ => false,
+    }
+}
+
 fn expr_references_var(expr: &TypedExpr, target: &str) -> bool {
-    let mut moved = false;
-    let mut borrowed = false;
-    scan_param_uses(expr, target, false, &mut moved, &mut borrowed);
-    moved || borrowed
+    let f = |e: &TypedExpr| expr_references_var(e, target);
+    let f_opt = |e: &Option<Box<TypedExpr>>| e.as_deref().is_some_and(f);
+    let f_all = |items: &[TypedExpr]| items.iter().any(f);
+    match &expr.kind {
+        TypedExprKind::Variable(name) => name == target,
+        TypedExprKind::Integer(_)
+        | TypedExprKind::Float(_)
+        | TypedExprKind::Bool(_)
+        | TypedExprKind::Char(_)
+        | TypedExprKind::String(_)
+        | TypedExprKind::Pass
+        | TypedExprKind::Const(_)
+        | TypedExprKind::Break
+        | TypedExprKind::Continue
+        | TypedExprKind::FnValue { .. }
+        | TypedExprKind::SizeOf(_)
+        | TypedExprKind::AlignOf(_)
+        | TypedExprKind::IncludeBytes { .. }
+        | TypedExprKind::IncludeStr(_)
+        | TypedExprKind::Return(None) => false,
+        TypedExprKind::SExprQuote(tmpl) => sexpr_template_references_var(tmpl, target),
+        TypedExprKind::Return(Some(inner))
+        | TypedExprKind::UnaryMinus(inner)
+        | TypedExprKind::Not(inner)
+        | TypedExprKind::Sqrt(inner)
+        | TypedExprKind::Deref(inner)
+        | TypedExprKind::Clone(inner)
+        | TypedExprKind::Len(inner)
+        | TypedExprKind::Assert(inner)
+        | TypedExprKind::Panic(inner)
+        | TypedExprKind::Cast { base: inner, .. }
+        | TypedExprKind::Ref { base: inner, .. }
+        | TypedExprKind::Field { base: inner, .. }
+        | TypedExprKind::TupleGet { tuple: inner, .. }
+        | TypedExprKind::Pop { vector: inner }
+        | TypedExprKind::Sort { vector: inner }
+        | TypedExprKind::ArrayLen(inner)
+        | TypedExprKind::ArrayToVec(inner)
+        | TypedExprKind::ArrayRepeat { value: inner, .. }
+        | TypedExprKind::ToLeBytes(inner)
+        | TypedExprKind::ToString(inner)
+        | TypedExprKind::StringCoerce { expr: inner }
+        | TypedExprKind::StrBorrowCoerce { expr: inner }
+        | TypedExprKind::IndexCoerce { expr: inner }
+        | TypedExprKind::Print { expr: inner, .. }
+        | TypedExprKind::RcNew(inner)
+        | TypedExprKind::RcMutNew(inner)
+        | TypedExprKind::ArcNew(inner)
+        | TypedExprKind::ArcMutNew(inner)
+        | TypedExprKind::ThreadSpawn(inner)
+        | TypedExprKind::ThreadJoin(inner)
+        | TypedExprKind::ThreadFinished(inner)
+        | TypedExprKind::BoxClosure(inner)
+        | TypedExprKind::Yield(inner)
+        | TypedExprKind::GenNext(inner)
+        | TypedExprKind::Await(inner)
+        | TypedExprKind::SpawnLocal(inner)
+        | TypedExprKind::BlockOn(inner) => f(inner),
+        TypedExprKind::Closure { params, body, .. } => {
+            !params.iter().any(|p| p.name == target) && f(body)
+        }
+        TypedExprKind::Binary { left, right, .. }
+        | TypedExprKind::Cmp { left, right }
+        | TypedExprKind::Index {
+            vector: left,
+            index: right,
+        }
+        | TypedExprKind::IndexRef {
+            vector: left,
+            index: right,
+        }
+        | TypedExprKind::IndexMut {
+            vector: left,
+            index: right,
+        }
+        | TypedExprKind::UnwindProtect {
+            body: left,
+            cleanup: right,
+        }
+        | TypedExprKind::ArrayGet {
+            array: left,
+            index: right,
+        }
+        | TypedExprKind::Push {
+            vector: left,
+            value: right,
+        }
+        | TypedExprKind::SortBy {
+            vector: left,
+            comparator: right,
+        }
+        | TypedExprKind::Range {
+            lo: left,
+            hi: right,
+        }
+        | TypedExprKind::Assign {
+            target: left,
+            value: right,
+        }
+        | TypedExprKind::While {
+            condition: left,
+            body: right,
+        }
+        | TypedExprKind::RcMutSet {
+            cell: left,
+            value: right,
+        }
+        | TypedExprKind::ArcMutSet {
+            cell: left,
+            value: right,
+        }
+        | TypedExprKind::RcMutWith {
+            cell: left,
+            callback: right,
+            ..
+        }
+        | TypedExprKind::ArcMutWith {
+            cell: left,
+            callback: right,
+        }
+        | TypedExprKind::MapGet {
+            map: left,
+            key: right,
+            ..
+        }
+        | TypedExprKind::MapContains {
+            map: left,
+            key: right,
+        }
+        | TypedExprKind::MapRemove {
+            map: left,
+            key: right,
+        }
+        | TypedExprKind::SetInsert {
+            set: left,
+            element: right,
+        }
+        | TypedExprKind::SetRemove {
+            set: left,
+            element: right,
+        }
+        | TypedExprKind::OrRecover {
+            result: left,
+            handler: right,
+        }
+        | TypedExprKind::CondErr {
+            kind: left,
+            message: right,
+        }
+        | TypedExprKind::AsyncSelect {
+            first: left,
+            second: right,
+        }
+        | TypedExprKind::AsyncTimeout {
+            future: left,
+            timeout_ms: right,
+        } => f(left) || f(right),
+        TypedExprKind::Swap {
+            vector,
+            first,
+            second,
+        } => f(vector) || f(first) || f(second),
+        TypedExprKind::ArraySet {
+            array,
+            index,
+            value,
+        } => f(array) || f(index) || f(value),
+        TypedExprKind::MapInsert { map, key, value } => f(map) || f(key) || f(value),
+        TypedExprKind::If {
+            condition,
+            then_branch,
+            else_branch,
+        } => f(condition) || f(then_branch) || f(else_branch),
+        TypedExprKind::DynamicWind {
+            before,
+            thunk,
+            after,
+        } => f(before) || f(thunk) || f(after),
+        TypedExprKind::WithRestarts {
+            max_retries,
+            action,
+            handler,
+        } => f(max_retries) || f(action) || f(handler),
+        TypedExprKind::Try {
+            operand, map_err, ..
+        } => f(operand) || f_opt(map_err),
+        TypedExprKind::ResultCombinator {
+            result, operand, ..
+        } => f(result) || f_opt(operand),
+        TypedExprKind::Stream {
+            handle, operand, ..
+        } => f(handle) || f_opt(operand),
+        TypedExprKind::ClosureCall { callee, args } => f(callee) || f_all(args),
+        TypedExprKind::Do(items)
+        | TypedExprKind::TupleLiteral(items)
+        | TypedExprKind::Vector {
+            elements: items, ..
+        }
+        | TypedExprKind::ArrayLiteral {
+            elements: items, ..
+        }
+        | TypedExprKind::Format { args: items, .. }
+        | TypedExprKind::Math { args: items, .. }
+        | TypedExprKind::CollOp { args: items, .. }
+        | TypedExprKind::Builtin { args: items, .. }
+        | TypedExprKind::Call { args: items, .. }
+        | TypedExprKind::LetrecCall { args: items, .. }
+        | TypedExprKind::MakeEnum { args: items, .. }
+        | TypedExprKind::NumericTower { args: items, .. }
+        | TypedExprKind::SExprOp { args: items, .. }
+        | TypedExprKind::Persistent { args: items, .. }
+        | TypedExprKind::Prop { args: items, .. }
+        | TypedExprKind::ThreadScope(items) => f_all(items),
+        TypedExprKind::Make { fields, base, .. } => f_opt(base) || fields.iter().any(|(_, v)| f(v)),
+        TypedExprKind::Let { bindings, body } => {
+            let mut shadowed = false;
+            for b in bindings {
+                if !shadowed && f(&b.value) {
+                    return true;
+                }
+                if b.name == target {
+                    shadowed = true;
+                }
+            }
+            !shadowed && f(body)
+        }
+        TypedExprKind::Letrec { bindings, body, .. } => {
+            bindings
+                .iter()
+                .any(|b| !b.params.iter().any(|p| p.name == target) && f(&b.body))
+                || f(body)
+        }
+        TypedExprKind::For {
+            binding,
+            iterable,
+            body,
+            ..
+        } => f(iterable) || (binding != target && f(body)),
+        TypedExprKind::Match { scrutinee, arms } => {
+            f(scrutinee)
+                || arms
+                    .iter()
+                    .any(|arm| arm.guard.as_ref().is_some_and(f) || f(&arm.body))
+        }
+        TypedExprKind::HashMapNew | TypedExprKind::HashSetNew => false,
+    }
 }
 
 fn collect_unused_lets(expr: &TypedExpr, file: &str, fn_key: &str, hints: &mut Vec<OwnershipHint>) {

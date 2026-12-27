@@ -17669,3 +17669,175 @@ fn v5_p2_workspace_tree_outdated_audit_and_registry_fetch() {
     ));
     assert_eq!(audit["ok"], true, "{audit}");
 }
+
+#[test]
+fn v6_p0_inspect_slices_guide_filter_and_explain() {
+    let dir = tempfile::tempdir().unwrap();
+    let proj = dir.path();
+    let file = proj.join("app.lust");
+    fs::write(
+        &file,
+        "(defn helper ((x i64)) i64 (+ x 1))\n(defn main () unit (println (helper 41)))\n",
+    )
+    .unwrap();
+
+    let summary = json_stdout(&run_lust(
+        &["inspect", file.to_str().unwrap(), "--summary", "--json"],
+        proj,
+    ));
+    assert_eq!(summary["ok"], true, "{summary}");
+    assert!(summary.get("references").is_none(), "{summary}");
+    assert!(
+        summary["totalReferences"].as_u64().unwrap() > 0,
+        "{summary}"
+    );
+    assert!(
+        summary["definitions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|d| d["owner"].is_null()),
+        "{summary}"
+    );
+
+    let callers = json_stdout(&run_lust(
+        &[
+            "inspect",
+            file.to_str().unwrap(),
+            "--callers",
+            "helper",
+            "--json",
+        ],
+        proj,
+    ));
+    assert!(
+        callers["definitions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["name"] == "main"),
+        "{callers}"
+    );
+
+    let callees = json_stdout(&run_lust(
+        &[
+            "inspect",
+            file.to_str().unwrap(),
+            "--callees",
+            "main",
+            "--json",
+        ],
+        proj,
+    ));
+    assert!(
+        callees["definitions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["name"] == "helper"),
+        "{callees}"
+    );
+
+    let eff = json_stdout(&run_lust(
+        &[
+            "inspect",
+            file.to_str().unwrap(),
+            "--effects-only",
+            "--json",
+        ],
+        proj,
+    ));
+    assert!(
+        eff["effects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["name"] == "helper"),
+        "{eff}"
+    );
+
+    let capped = json_stdout(&run_lust(
+        &[
+            "inspect",
+            file.to_str().unwrap(),
+            "--summary",
+            "--max-items",
+            "1",
+            "--json",
+        ],
+        proj,
+    ));
+    assert_eq!(capped["definitions"].as_array().unwrap().len(), 1);
+    assert_eq!(capped["truncated"], true, "{capped}");
+
+    let guide_sec = json_stdout(&run_lust(&["guide", "--section", "mcp", "--json"], proj));
+    assert_eq!(guide_sec["section"], "mcp", "{guide_sec}");
+    assert!(guide_sec.to_string().len() < 4096, "{guide_sec}");
+
+    let guide_lookup = json_stdout(&run_lust(
+        &["guide", "--lookup", "thread-scope", "--json"],
+        proj,
+    ));
+    assert!(
+        guide_lookup["matches"].to_string().contains("thread-scope"),
+        "{guide_lookup}"
+    );
+    assert!(guide_lookup.to_string().len() < 4096, "{guide_lookup}");
+
+    let exp_lst = json_stdout(&run_lust(&["explain", "LST3044", "--json"], proj));
+    assert_eq!(exp_lst["ok"], true, "{exp_lst}");
+    assert_eq!(exp_lst["explanation"]["kind"], "lust");
+
+    let exp_e = json_stdout(&run_lust(&["explain", "E0382", "--json"], proj));
+    assert_eq!(exp_e["ok"], true, "{exp_e}");
+    assert_eq!(exp_e["explanation"]["kind"], "rustc");
+
+    let bad = run_lust(&["explain", "LST9999", "--json"], proj);
+    assert!(!bad.status.success());
+    let bad_json: Value = serde_json::from_slice(&bad.stdout).unwrap();
+    assert_eq!(bad_json["ok"], false, "{bad_json}");
+
+    let full_game = run_lust(
+        &["inspect", "examples/webgpu_game", "--json"],
+        Path::new(env!("CARGO_MANIFEST_DIR")),
+    );
+    let sum_game = run_lust(
+        &["inspect", "examples/webgpu_game", "--summary", "--json"],
+        Path::new(env!("CARGO_MANIFEST_DIR")),
+    );
+    let sum_root = run_lust(
+        &[
+            "inspect",
+            "examples/webgpu_game",
+            "--summary",
+            "--file-filter",
+            "webgpu_game",
+            "--json",
+        ],
+        Path::new(env!("CARGO_MANIFEST_DIR")),
+    );
+    let hints_game = json_stdout(&run_lust(
+        &["inspect", "examples/webgpu_game", "--hints-only", "--json"],
+        Path::new(env!("CARGO_MANIFEST_DIR")),
+    ));
+    assert!(full_game.status.success() && sum_game.status.success() && sum_root.status.success());
+    assert!(
+        sum_game.stdout.len() < 120_000,
+        "all-module summary should be <120KB, got {} bytes (full was {} bytes)",
+        sum_game.stdout.len(),
+        full_game.stdout.len()
+    );
+    assert!(
+        sum_root.stdout.len() < 15_000,
+        "root-file summary should be <15KB, got {} bytes",
+        sum_root.stdout.len()
+    );
+    assert!(
+        hints_game["ownershipHints"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|h| h["kind"] != "unused-let"),
+        "expected zero false-positive unused-let hints on webgpu_game: {hints_game}"
+    );
+}

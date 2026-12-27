@@ -312,6 +312,60 @@ pub fn guide_json() -> Value {
     })
 }
 
+pub fn guide_filtered(section: Option<&str>, lookup: Option<&str>) -> Result<Value, String> {
+    let full = guide_json();
+    if let Some(sec) = section {
+        let Some(val) = full.get(sec) else {
+            let valid: Vec<&str> = full
+                .as_object()
+                .map(|m| m.keys().map(String::as_str).collect())
+                .unwrap_or_default();
+            return Err(format!(
+                "unknown guide section '{}'; expected one of: {}",
+                sec,
+                valid.join(", ")
+            ));
+        };
+        return Ok(json!({
+            "schemaVersion": crate::diagnostic::SCHEMA_VERSION,
+            "section": sec,
+            "data": val,
+        }));
+    }
+    if let Some(term) = lookup {
+        let needle = term.to_ascii_lowercase();
+        let mut matches = serde_json::Map::new();
+        for sec in [
+            "grammar",
+            "forms",
+            "types",
+            "diagnosticRegistry",
+            "patching",
+        ] {
+            let Some(map) = full.get(sec).and_then(Value::as_object) else {
+                continue;
+            };
+            let mut sub = serde_json::Map::new();
+            for (k, v) in map {
+                if k.to_ascii_lowercase().contains(&needle)
+                    || v.to_string().to_ascii_lowercase().contains(&needle)
+                {
+                    sub.insert(k.clone(), v.clone());
+                }
+            }
+            if !sub.is_empty() {
+                matches.insert(sec.to_owned(), Value::Object(sub));
+            }
+        }
+        return Ok(json!({
+            "schemaVersion": crate::diagnostic::SCHEMA_VERSION,
+            "lookup": term,
+            "matches": matches,
+        }));
+    }
+    Ok(full)
+}
+
 pub fn guide_human() -> String {
     format!(
         "Lust v{} — Rust-native agentic Lisp\n\
