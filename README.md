@@ -123,12 +123,12 @@ Compile latency overhead vs bare `rustc --emit=metadata` on synthetic programs m
 
 ## Design trade-offs
 
-- Inherits `rustc` toolchain requirements and cold compile times; ownership errors crossing macro boundaries can still be subtle.
-- Not a full R7RS Scheme (`call/cc` is absent; numeric tower, persistent collections, `defsyntax`, `defproc`, `defgen`, `dynamic-wind`, and TCO are opt-in).
-- Explicit annotations and explicit `clone` trade brevity for cost visibility; generic inference stays local.
-- `defproc` is intentionally sandboxed and step-capped (no compile-time I/O).
-- Standalone leaf modules cache isolated `.rlib` artifacts, while root binary linking remains single-crate when modules share prelude references; hosted central registry servers remain out-of-repo infrastructure.
-- Reading via `at` requires `Copy` elements; non-`Copy` reads use `at-ref` plus explicit `clone`.
+- Inherits `rustc` toolchain requirements and cold compile times; `lust check` appends Lust-syntax help on common ownership/trait errors (`E0382`/`E0499`/`E0502`/`E0505`/`E0506`/`E0507`/`E0597`/`E0373`/`E0716`/`E0277`), though errors crossing macro boundaries can still be subtle.
+- Not a full R7RS Scheme: `call/cc` is intentionally absent (Rust lacks first-class continuations). The **numeric tower (`bigint`, `rational`, `complex`)**, persistent collections (`plist`/`pvec`/`pmap`/`pset`), `sexpr`, `defsyntax`, `defproc`, `defgen`, and `dynamic-wind`/`unwind-protect` are **fully implemented** and demand-emitted (zero runtime bloat when unused); self/mutual tail-call optimization (TCO) runs automatically on eligible functions (extern, async, and foreign-ABI export functions are excluded).
+- Explicit annotations, explicit `as` casts, and explicit `clone` trade brevity for cost visibility; generic inference is 2-pass local bidirectional (no whole-program Hindley-Milner).
+- `defproc` is intentionally sandboxed and step-capped (`10,000` steps, no compile-time I/O).
+- Leaf modules cache isolated `.rlib` artifacts and `src/backend.rs` provides a content-addressed shared `lust_prelude` `.rlib` (`compile_cached_prelude_rlib` / `compile_cached_rlib_with_externs`) for non-leaf modules, while root binary linking still emits a single crate; hosted central registry servers remain out-of-repo infrastructure.
+- Reading via `at` requires `Copy` elements; non-`Copy` elements use `at-ref` (plus explicit `clone`) or `at-mut`.
 
 ## Repository layout
 

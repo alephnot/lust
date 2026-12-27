@@ -18,30 +18,38 @@ Exposes **23** tools over stdio JSON-RPC (lockstep-verified against
 
 ## LSP Server (`lust lsp`)
 
-Zero-dependency Content-Length stdio server supporting incremental ranged
-`didChange` (`textDocumentSync: 2`), `hover`, `definition`, `references`,
-`documentSymbol`, `workspace/symbol`, `completion`, `signatureHelp`,
-`codeAction` (surfacing `LST3502` and actionable `ownershipHints`
-`WorkspaceEdit`s), `inlayHint` (inferred `effects` and ownership hints),
-`semanticTokens/full`, `formatting`, and graph-aware `rename`.
+Zero-dependency Content-Length stdio server with per-revision `CompileResult` +
+`Inspection` caching (`didOpen`/`didChange`/`didSave`/`didClose`,
+`workspace/didChangeWatchedFiles`, and non-open disk mtime invalidation),
+supporting incremental ranged `didChange` (`textDocumentSync: 2`), `hover`,
+`definition`, `references`, `documentHighlight`, `documentSymbol`,
+`workspace/symbol`, `foldingRange`, `selectionRange`, `prepareCallHierarchy` +
+`callHierarchy/incomingCalls` + `outgoingCalls`, `completion`,
+`signatureHelp`, `codeAction` (surfacing `LST3502` and actionable
+`ownershipHints` incl. `redundant-lifetime` and `dead-defn` `WorkspaceEdit`s),
+`inlayHint` (inferred `effects` and ownership hints), `semanticTokens/full`,
+`formatting`, and graph-aware `rename`.
 
 ## Context-Efficient Agent Loop
 
 1. **Discover cheaply**: use `lust guide --section <sec>` / `--lookup <term>`
-   (`< 4 KB`) instead of dumping the full ~54 KB guide.
+   (`< 4 KB`) instead of dumping the full ~58 KB guide.
 2. **Inspect cheaply**: use `lust inspect FILE --summary --file-filter <pkg>`
    (roughly `11 KB` vs `~2.3 MB` full on `examples/webgpu_game`; exact sizes drift with the example), or `--symbol`,
    `--callers`, `--callees`, `--effects-only`, `--hints-only`, `--max-items N`.
 3. **Explain failures**: run `lust explain LSTxxxx` or `lust explain E0382` for
-   Lust-vocabulary repair examples; `lust check` also appends Lust syntax help
-   directly on `E0382`/`E0499`/`E0502`/`E0505`/`E0506`/`E0507`/`E0597`/`E0373`/
-   `E0716`/`E0277`.
+   Lust-vocabulary repair examples; `lust check [--errors-only]` also appends
+   Lust syntax help directly on `E0382`/`E0499`/`E0502`/`E0505`/`E0506`/`E0507`/
+   `E0597`/`E0373`/`E0716`/`E0277` (`--errors-only` omits warnings/notes).
 4. **Patch atomically**: apply `replace`/`insert`/`delete`/`*-definition`,
    `rename` (by `id` or `persistentId`, incl. macros, `deftype`, `const`,
    `trait`, `impl-method`, and shorthand pattern expansion), `convert-to-ref`,
-   `extract-function`, `apply-hint`, `change-signature`, or `inline-function`;
+   `extract-function` (auto-infers omitted `params`/`returnType` from the
+   typed AST), `apply-hint`, `change-signature`, or `inline-function`;
    chain `patchedSha256` as the next `baseSha256`.
-5. **Fix & verify**: run `lust fix`, `lust fmt [DIR|--stdin]`, `lust check
-   [WORKSPACE --member NAME]`, `lust test --parallel --json`, or `lust watch
-   --test`. Repeat checks hit per-project `IncrementalDb` records and the
-   content-addressed `.rlib`/check cache automatically.
+5. **Fix & verify**: run `lust fix [--hint ID [--function F]]`, `lust fmt
+   [DIR|--stdin]`, `lust check [WORKSPACE --member NAME] [--errors-only]`,
+   `lust test --parallel --json`, or `lust watch --test`. Repeat checks hit
+   per-project `IncrementalDb` records and the content-addressed `.rlib`/check
+   cache automatically (including the shared `lust_prelude` `.rlib` API in
+   `src/backend.rs`).
