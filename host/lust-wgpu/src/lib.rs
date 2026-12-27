@@ -81,9 +81,25 @@ fn clear_error() {
     set_error("");
 }
 
+fn handle_in_use(tables: &Tables, handle: u32) -> bool {
+    tables.devices.contains_key(&handle)
+        || tables.shaders.contains_key(&handle)
+        || tables.buffers.contains_key(&handle)
+        || tables.pipelines.contains_key(&handle)
+        || tables.compute_pipelines.contains_key(&handle)
+        || tables.textures.contains_key(&handle)
+        || tables.samplers.contains_key(&handle)
+        || tables.bind_groups.contains_key(&handle)
+        || tables.frames.contains_key(&handle)
+        || tables.compute_passes.contains_key(&handle)
+}
+
 fn next_handle(tables: &mut Tables) -> u32 {
-    let handle = tables.next.max(1);
-    tables.next = handle.saturating_add(1);
+    let mut handle = tables.next.max(1);
+    while handle_in_use(tables, handle) {
+        handle = handle.wrapping_add(1).max(1);
+    }
+    tables.next = handle.wrapping_add(1).max(1);
     handle
 }
 
@@ -998,45 +1014,43 @@ fn create_bind_group_with_layout(
     let mut textures = Vec::new();
     let mut samplers = Vec::new();
     let mut resource_specs = Vec::with_capacity(entries.len() / 3);
-    for triple in entries.as_chunks::<3>().0 {
-        let [kind, binding, handle] = *triple;
-        match kind {
-            0 => {
-                let Some(buffer) = with_tables(|tables| tables.buffers.get(&handle).cloned())
-                else {
-                    set_error(format!("invalid buffer handle {handle} in bind group"));
-                    return 0;
-                };
-                buffers.push(buffer);
-                resource_specs.push((kind, binding, buffers.len() - 1));
-            }
-            1 => {
-                let Some(texture) = with_tables(|tables| {
-                    tables
+    let resolved = with_tables(|tables| -> Result<(), String> {
+        for triple in entries.as_chunks::<3>().0 {
+            let [kind, binding, handle] = *triple;
+            match kind {
+                0 => {
+                    let Some(buffer) = tables.buffers.get(&handle).cloned() else {
+                        return Err(format!("invalid buffer handle {handle} in bind group"));
+                    };
+                    buffers.push(buffer);
+                    resource_specs.push((kind, binding, buffers.len() - 1));
+                }
+                1 => {
+                    let Some(texture) = tables
                         .textures
                         .get(&handle)
                         .map(|texture| texture.view.clone())
-                }) else {
-                    set_error(format!("invalid texture handle {handle} in bind group"));
-                    return 0;
-                };
-                textures.push(texture);
-                resource_specs.push((kind, binding, textures.len() - 1));
-            }
-            2 => {
-                let Some(sampler) = with_tables(|tables| tables.samplers.get(&handle).cloned())
-                else {
-                    set_error(format!("invalid sampler handle {handle} in bind group"));
-                    return 0;
-                };
-                samplers.push(sampler);
-                resource_specs.push((kind, binding, samplers.len() - 1));
-            }
-            other => {
-                set_error(format!("unknown bind group entry kind {other}"));
-                return 0;
+                    else {
+                        return Err(format!("invalid texture handle {handle} in bind group"));
+                    };
+                    textures.push(texture);
+                    resource_specs.push((kind, binding, textures.len() - 1));
+                }
+                2 => {
+                    let Some(sampler) = tables.samplers.get(&handle).cloned() else {
+                        return Err(format!("invalid sampler handle {handle} in bind group"));
+                    };
+                    samplers.push(sampler);
+                    resource_specs.push((kind, binding, samplers.len() - 1));
+                }
+                other => return Err(format!("unknown bind group entry kind {other}")),
             }
         }
+        Ok(())
+    });
+    if let Err(error) = resolved {
+        set_error(error);
+        return 0;
     }
     let mut bind_entries = Vec::with_capacity(resource_specs.len());
     for (kind, binding, index) in resource_specs {
@@ -1293,19 +1307,13 @@ pub fn frame_end(frame_id: u32) -> bool {
         set_error(format!("invalid or closed frame handle {frame_id}"));
         return false;
     };
-    let device = with_tables(|tables| {
+    let device_queue = with_tables(|tables| {
         tables
             .devices
             .get(&frame.device_id)
-            .map(|state| state.device.clone())
+            .map(|state| (state.device.clone(), state.queue.clone()))
     });
-    let queue = with_tables(|tables| {
-        tables
-            .devices
-            .get(&frame.device_id)
-            .map(|state| state.queue.clone())
-    });
-    let (Some(device), Some(queue)) = (device, queue) else {
+    let Some((device, queue)) = device_queue else {
         set_error(format!("invalid device handle {}", frame.device_id));
         return false;
     };
@@ -1445,7 +1453,36 @@ struct ReadbackCopy {
     padded_bytes_per_row: u32,
 }
 
-fn encode_readback_copy(device_id: u32) -> Result<ReadbackCopy, String> {
+fn validate_readback_window(
+    target_width: u32,
+    target_height: u32,
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+) -> Result<(), String> {
+    if width == 0 || height == 0 {
+        return Err("readback checksum windows require nonzero width and height".to_owned());
+    }
+    if x >= target_width
+        || y >= target_height
+        || width > target_width - x
+        || height > target_height - y
+    {
+        return Err(format!(
+            "readback window {x},{y} {width}x{height} exceeds target {target_width}x{target_height}"
+        ));
+    }
+    Ok(())
+}
+
+fn encode_readback_copy(
+    device_id: u32,
+    x: u32,
+    y: u32,
+    req_width: u32,
+    req_height: u32,
+) -> Result<ReadbackCopy, String> {
     let Some((device, queue, texture, width, height)) = with_tables(|tables| {
         tables.devices.get(&device_id).and_then(|state| {
             state.target_texture.clone().map(|texture| {
@@ -1463,6 +1500,8 @@ fn encode_readback_copy(device_id: u32) -> Result<ReadbackCopy, String> {
             "device {device_id} has no headless readback target"
         ));
     };
+    // Validate bounds before allocating a staging buffer or submitting a copy.
+    validate_readback_window(width, height, x, y, req_width, req_height)?;
     let bytes_per_row64 = u64::from(width) * 4;
     let Some(padded64) = align_up_u64(
         bytes_per_row64,
@@ -1525,15 +1564,7 @@ fn checksum_mapped_copy_window(
     width: u32,
     height: u32,
 ) -> Result<u64, String> {
-    if width == 0 || height == 0 {
-        return Err("readback checksum windows require nonzero width and height".to_owned());
-    }
-    if x >= copy.width || y >= copy.height || width > copy.width - x || height > copy.height - y {
-        return Err(format!(
-            "readback window {x},{y} {width}x{height} exceeds target {}x{}",
-            copy.width, copy.height
-        ));
-    }
+    validate_readback_window(copy.width, copy.height, x, y, width, height)?;
     let bytes_per_row = copy.width as usize * 4;
     let padded = copy.padded_bytes_per_row as usize;
     let mut hash = 0xcbf29ce484222325u64;
@@ -1588,10 +1619,23 @@ async fn wait_for_buffer_map(buffer: &wgpu::Buffer, device: &wgpu::Device) -> Re
             }
             guard.waker = Some(cx.waker().clone());
         }
-        // Native wgpu makes progress through explicit polls. The WebGPU
-        // backend makes this a no-op and invokes the callback from the
-        // browser event loop instead.
-        let _ = device.poll(wgpu::PollType::Poll);
+        // On native targets, block until the GPU submission finishes and then
+        // re-check the callback result immediately: returning Pending after a
+        // non-blocking Poll could otherwise park `block-on` forever. On wasm
+        // the browser event loop owns callbacks and Wait is a no-op.
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if let Err(error) = device.poll(wgpu::PollType::Wait) {
+                return std::task::Poll::Ready(Err(format!("device poll failed: {error}")));
+            }
+            if let Some(result) = lock_map_callback_state(&state).result.take() {
+                return std::task::Poll::Ready(result);
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = device.poll(wgpu::PollType::Poll);
+        }
         std::task::Poll::Pending
     })
     .await
@@ -1672,10 +1716,8 @@ pub async fn read_buffer<T: bytemuck::Pod>(
         let view = staging.get_mapped_range(..);
         let bytes = &view[..byte_size as usize];
         let mut values = Vec::with_capacity(count as usize);
-        for index in 0..count as usize {
-            let start = index * element_size as usize;
-            let end = start + element_size as usize;
-            values.push(bytemuck::pod_read_unaligned(&bytes[start..end]));
+        for chunk in bytes.chunks_exact(element_size as usize) {
+            values.push(bytemuck::pod_read_unaligned(chunk));
         }
         values
     };
@@ -1691,7 +1733,7 @@ async fn readback_window_async_impl(
     width: u32,
     height: u32,
 ) -> u64 {
-    let copy = match encode_readback_copy(device_id) {
+    let copy = match encode_readback_copy(device_id, x, y, width, height) {
         Ok(copy) => copy,
         Err(error) => {
             set_error(error);
@@ -1754,7 +1796,7 @@ pub async fn readback_checksum_window_async(
 
 #[cfg(not(target_arch = "wasm32"))]
 fn readback_window_sync_impl(device_id: u32, x: u32, y: u32, width: u32, height: u32) -> u64 {
-    let copy = match encode_readback_copy(device_id) {
+    let copy = match encode_readback_copy(device_id, x, y, width, height) {
         Ok(copy) => copy,
         Err(error) => {
             set_error(error);
@@ -1767,13 +1809,21 @@ fn readback_window_sync_impl(device_id: u32, x: u32, y: u32, width: u32, height:
             let _ = sender.send(result);
         });
     loop {
-        let _ = copy.device.poll(wgpu::PollType::Wait);
-        if let Ok(result) = receiver.try_recv() {
-            if let Err(error) = result {
+        if let Err(error) = copy.device.poll(wgpu::PollType::Wait) {
+            set_error(format!("device poll failed: {error}"));
+            return 0;
+        }
+        match receiver.try_recv() {
+            Ok(Ok(())) => break,
+            Ok(Err(error)) => {
                 set_error(format!("readback map failed: {error}"));
                 return 0;
             }
-            break;
+            Err(std::sync::mpsc::TryRecvError::Empty) => continue,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                set_error("readback map callback disconnected before completion");
+                return 0;
+            }
         }
     }
     let hash = {
@@ -1816,4 +1866,30 @@ pub fn readback_checksum(device_id: u32) -> u64 {
         return 0;
     };
     readback_checksum_window(device_id, 0, 0, width, height)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_readback_window_rejects_empty_and_out_of_bounds() {
+        assert!(validate_readback_window(10, 10, 0, 0, 10, 10).is_ok());
+        assert!(validate_readback_window(10, 10, 2, 3, 8, 7).is_ok());
+        assert!(validate_readback_window(10, 10, 0, 0, 0, 1).is_err());
+        assert!(validate_readback_window(10, 10, 0, 0, 1, 0).is_err());
+        assert!(validate_readback_window(10, 10, 10, 0, 1, 1).is_err());
+        assert!(validate_readback_window(10, 10, 5, 0, 6, 1).is_err());
+    }
+
+    #[test]
+    fn next_handle_wraps_without_returning_zero() {
+        let mut tables = Tables {
+            next: u32::MAX,
+            ..Tables::default()
+        };
+        assert_eq!(next_handle(&mut tables), u32::MAX);
+        assert_eq!(next_handle(&mut tables), 1);
+        assert_eq!(next_handle(&mut tables), 2);
+    }
 }

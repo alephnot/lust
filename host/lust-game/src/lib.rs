@@ -280,14 +280,22 @@ mod browser {
         }) as Box<dyn FnMut(web_sys::MouseEvent)>);
         let mousedown = Closure::wrap(Box::new(|event: web_sys::MouseEvent| {
             resume_audio_from_gesture();
-            INPUT.with(|input| {
-                input.borrow_mut().mouse_buttons |= 1u32 << event.button().clamp(0, 31);
-            });
+            if let Ok(bit) = u32::try_from(event.button())
+                && bit < 32
+            {
+                INPUT.with(|input| {
+                    input.borrow_mut().mouse_buttons |= 1u32 << bit;
+                });
+            }
         }) as Box<dyn FnMut(web_sys::MouseEvent)>);
         let mouseup = Closure::wrap(Box::new(|event: web_sys::MouseEvent| {
-            INPUT.with(|input| {
-                input.borrow_mut().mouse_buttons &= !(1u32 << event.button().clamp(0, 31));
-            });
+            if let Ok(bit) = u32::try_from(event.button())
+                && bit < 32
+            {
+                INPUT.with(|input| {
+                    input.borrow_mut().mouse_buttons &= !(1u32 << bit);
+                });
+            }
         }) as Box<dyn FnMut(web_sys::MouseEvent)>);
         let pointerdown = Closure::wrap(Box::new(|event: web_sys::PointerEvent| {
             resume_audio_from_gesture();
@@ -497,6 +505,7 @@ mod browser {
             clear_error();
             true
         } else {
+            RAF_CALLBACK.with(|cell| *cell.borrow_mut() = None);
             false
         }
     }
