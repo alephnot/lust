@@ -198,6 +198,24 @@ enum Commands {
         /// Target triple (for example wasm32-unknown-unknown)
         #[arg(long)]
         target: Option<String>,
+        /// Run discovered test files in parallel (defaults to CPU count)
+        #[arg(long)]
+        parallel: bool,
+        /// Maximum parallel test worker threads
+        #[arg(long)]
+        jobs: Option<usize>,
+        /// Compile tests in release mode and measure best-of-N duration
+        #[arg(long)]
+        bench: bool,
+        /// Number of iterations per test file in --bench mode
+        #[arg(long, default_value_t = 5)]
+        bench_iters: usize,
+        /// Verify test stdout against snapshot files under __snapshots__/
+        #[arg(long)]
+        snapshot: bool,
+        /// Create or update snapshot files under __snapshots__/
+        #[arg(long)]
+        update_snapshots: bool,
         #[arg(long)]
         json: bool,
     },
@@ -339,15 +357,39 @@ fn main() -> ExitCode {
             seed,
             no_doc,
             target,
+            parallel,
+            jobs,
+            bench,
+            bench_iters,
+            snapshot,
+            update_snapshots,
             json,
-        } => cli::test::test_command(
-            &path,
-            filter.as_deref(),
-            seed,
-            no_doc,
-            target.as_deref(),
-            json,
-        ),
+        } => {
+            let workers = jobs.unwrap_or_else(|| {
+                if parallel {
+                    std::thread::available_parallelism()
+                        .map(|n| n.get())
+                        .unwrap_or(2)
+                } else {
+                    1
+                }
+            });
+            cli::test::test_command(
+                &path,
+                cli::test::TestOptions {
+                    filter: filter.as_deref(),
+                    seed,
+                    no_doc,
+                    target_triple: target.as_deref(),
+                    jobs: workers.max(1),
+                    bench,
+                    bench_iters: bench_iters.max(1),
+                    snapshot: snapshot || update_snapshots,
+                    update_snapshots,
+                    json_output: json,
+                },
+            )
+        }
         Commands::Registry {
             action,
             dir,

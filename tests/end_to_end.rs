@@ -17341,3 +17341,150 @@ fn v5_p1_thread_scope_channels_and_async_combinators() {
         "{wasm_json}"
     );
 }
+
+#[test]
+fn v5_p1_repl_commands_history_and_test_parallel_snapshot_bench() {
+    use std::io::Write;
+    let dir = tempfile::tempdir().unwrap();
+    let proj = dir.path();
+    let hist = proj.join("repl_history");
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_lust"))
+        .current_dir(proj)
+        .env("LUST_REPL_HISTORY", &hist)
+        .args(["repl", "--json"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let stdin = child.stdin.as_mut().unwrap();
+        writeln!(stdin, "(defn add1 ((x i64)) i64 (+ x 1))").unwrap();
+        writeln!(stdin, ":effects").unwrap();
+        writeln!(stdin, ":effects (println \"hi\")").unwrap();
+        writeln!(stdin, ":hints").unwrap();
+        writeln!(stdin, ":doc add1").unwrap();
+        writeln!(stdin, ":doc defn").unwrap();
+        writeln!(stdin, ":history").unwrap();
+        writeln!(stdin, ":quit").unwrap();
+    }
+    let repl_out = child.wait_with_output().unwrap();
+    assert!(repl_out.status.success());
+    let stdout = String::from_utf8_lossy(&repl_out.stdout);
+    let lines: Vec<Value> = stdout
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert!(
+        lines.iter().any(|v| v["kind"] == "effects"
+            && v["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("add1: [pure]"))),
+        "{lines:?}"
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|v| v["kind"] == "effects" && v["message"] == "[io]"),
+        "{lines:?}"
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|v| v["kind"] == "hints" && v["ok"] == true),
+        "{lines:?}"
+    );
+    assert!(
+        lines.iter().any(
+            |v| v["kind"] == "doc" && v["message"].as_str().is_some_and(|m| m.contains("add1"))
+        ),
+        "{lines:?}"
+    );
+    assert!(
+        lines.iter().any(
+            |v| v["kind"] == "doc" && v["message"].as_str().is_some_and(|m| m.contains("defn"))
+        ),
+        "{lines:?}"
+    );
+    assert!(
+        lines.iter().any(|v| v["kind"] == "history"
+            && v["message"]
+                .as_str()
+                .is_some_and(|m| m.contains(":doc add1"))),
+        "{lines:?}"
+    );
+    assert!(hist.is_file(), "expected persistent REPL history file");
+
+    let tdir = proj.join("suite");
+    fs::create_dir_all(&tdir).unwrap();
+    let t1 = tdir.join("a_test.lust");
+    let t2 = tdir.join("b_test.lust");
+    fs::write(
+        &t1,
+        "(deftest a-ok (println \"snap-a\") (assert (= 1 1)))\n",
+    )
+    .unwrap();
+    fs::write(&t2, "(deftest b-ok (assert (= 2 2)))\n").unwrap();
+
+    let upd = json_stdout(&run_lust(
+        &[
+            "test",
+            tdir.to_str().unwrap(),
+            "--parallel",
+            "--update-snapshots",
+            "--json",
+        ],
+        proj,
+    ));
+    assert_eq!(upd["schemaVersion"], 1);
+    assert_eq!(upd["ok"], true, "{upd}");
+    assert_eq!(upd["passed"], 2, "{upd}");
+
+    let snap_ok = json_stdout(&run_lust(
+        &[
+            "test",
+            tdir.to_str().unwrap(),
+            "--jobs",
+            "2",
+            "--snapshot",
+            "--bench",
+            "--bench-iters",
+            "2",
+            "--json",
+        ],
+        proj,
+    ));
+    assert_eq!(snap_ok["ok"], true, "{snap_ok}");
+    assert_eq!(snap_ok["bench"]["iterations"], 2, "{snap_ok}");
+    assert_eq!(snap_ok["bench"]["release"], true, "{snap_ok}");
+    assert!(
+        snap_ok["tests"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|t| t["suiteBestMs"].as_f64().is_some()),
+        "{snap_ok}"
+    );
+
+    fs::write(
+        &t1,
+        "(deftest a-ok (println \"changed\") (assert (= 1 1)))\n",
+    )
+    .unwrap();
+    let snap_fail = json_stdout(&run_lust(
+        &["test", t1.to_str().unwrap(), "--snapshot", "--json"],
+        proj,
+    ));
+    assert_eq!(snap_fail["ok"], false, "{snap_fail}");
+    assert!(
+        snap_fail["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("snapshot mismatch"))),
+        "{snap_fail}"
+    );
+}

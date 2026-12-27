@@ -16,16 +16,78 @@ struct ReplSession {
     base_dir: Option<PathBuf>,
     tempdir: tempfile::TempDir,
     json_mode: bool,
+    history: Vec<String>,
+    history_path: Option<PathBuf>,
+}
+
+fn default_history_path() -> Option<PathBuf> {
+    if let Ok(explicit) = std::env::var("LUST_REPL_HISTORY")
+        && !explicit.is_empty()
+    {
+        return Some(PathBuf::from(explicit));
+    }
+    if let Ok(xdg) = std::env::var("XDG_STATE_HOME")
+        && !xdg.is_empty()
+    {
+        return Some(PathBuf::from(xdg).join("lust").join("repl_history"));
+    }
+    std::env::var("HOME")
+        .ok()
+        .filter(|h| !h.is_empty())
+        .map(|h| PathBuf::from(h).join(".lust_history"))
 }
 
 impl ReplSession {
     fn new(json_mode: bool) -> io::Result<Self> {
+        let history_path = default_history_path();
+        let history = history_path
+            .as_deref()
+            .and_then(|p| std::fs::read_to_string(p).ok())
+            .map(|raw| {
+                raw.lines()
+                    .filter(|l| !l.trim().is_empty())
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
         Ok(Self {
             defs: Vec::new(),
             base_dir: None,
             tempdir: tempfile::tempdir()?,
             json_mode,
+            history,
+            history_path,
         })
+    }
+
+    fn record_history(&mut self, entry: &str) {
+        let trimmed = entry.trim();
+        if trimmed.is_empty() || matches!(trimmed, ":quit" | ":q") {
+            return;
+        }
+        if self.history.last().map(String::as_str) != Some(trimmed) {
+            self.history.push(trimmed.to_owned());
+            if self.history.len() > 1000 {
+                let drop_count = self.history.len() - 1000;
+                self.history.drain(..drop_count);
+            }
+        }
+    }
+
+    fn save_history(&self) {
+        let Some(path) = &self.history_path else {
+            return;
+        };
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let mut payload = self.history.join("\n");
+        if !payload.is_empty() {
+            payload.push('\n');
+        }
+        let _ = lust::fsutil::write_file_atomic(path, payload.as_bytes());
     }
 
     fn source_with(&self, extra: &[&str]) -> String {
@@ -489,8 +551,136 @@ impl ReplSession {
                     None,
                     None,
                     &[],
-                    Some("commands: :load FILE, :type EXPR, :expand FORM, :rust EXPR, :defs, :clear, :help, :quit"),
+                    Some("commands: :load FILE, :type EXPR, :expand FORM, :rust EXPR, :effects [EXPR], :hints, :doc NAME, :history, :defs, :clear, :help, :quit"),
                 );
+            }
+            ":history" => {
+                let msg = if self.history.is_empty() {
+                    "(empty history)".to_owned()
+                } else {
+                    self.history
+                        .iter()
+                        .enumerate()
+                        .map(|(i, h)| format!("{}: {}", i + 1, h))
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                };
+                self.emit_result("history", true, None, None, None, &[], Some(&msg));
+            }
+            ":effects" => {
+                let candidate = if arg.is_empty() {
+                    self.source_with(&[])
+                } else {
+                    let probe = format!("(defn __lust_repl_eff () unit (do {} pass))", arg);
+                    self.source_with(&[&probe])
+                };
+                let res = self.compile_candidate(&candidate);
+                if res.has_errors() {
+                    self.emit_result("effects", false, None, None, None, &res.diagnostics, None);
+                } else if let Some(checked) = &res.checked {
+                    let effs = lust::effects::infer_program_effects(&checked.program);
+                    let msg = if !arg.is_empty() {
+                        let bits = effs.get("__lust_repl_eff").copied().unwrap_or(0);
+                        format!("[{}]", lust::effects::effect_labels(bits).join(", "))
+                    } else {
+                        let mut lines: Vec<String> = effs
+                            .iter()
+                            .filter(|(k, _)| !k.starts_with("trait:") && !k.starts_with("__lust_"))
+                            .map(|(k, b)| {
+                                format!("{}: [{}]", k, lust::effects::effect_labels(*b).join(", "))
+                            })
+                            .collect();
+                        lines.sort();
+                        if lines.is_empty() {
+                            "(no functions)".to_owned()
+                        } else {
+                            lines.join("\n")
+                        }
+                    };
+                    self.emit_result("effects", true, None, None, None, &[], Some(&msg));
+                }
+            }
+            ":hints" => {
+                let res = self.compile_candidate(&self.source_with(&[]));
+                if res.has_errors() {
+                    self.emit_result("hints", false, None, None, None, &res.diagnostics, None);
+                } else if let Some(checked) = &res.checked {
+                    let (hints, _) = lust::ownership::analyze_ownership(&checked.program);
+                    let msg = if hints.is_empty() {
+                        "(no ownership hints)".to_owned()
+                    } else {
+                        hints
+                            .iter()
+                            .map(|h| format!("[{}] {}: {}", h.kind, h.target, h.suggestion))
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    };
+                    self.emit_result("hints", true, None, None, None, &[], Some(&msg));
+                }
+            }
+            ":doc" => {
+                if arg.is_empty() {
+                    self.emit_result(
+                        "doc",
+                        false,
+                        None,
+                        None,
+                        None,
+                        &[],
+                        Some("usage: :doc NAME"),
+                    );
+                } else {
+                    let res = self.compile_candidate(&self.source_with(&[]));
+                    let user_doc = res.checked.as_ref().and_then(|checked| {
+                        let insp = lust::inspect::inspect_program(&checked.program);
+                        let effs = lust::effects::infer_program_effects(&checked.program);
+                        insp.definitions.iter().find(|d| d.name == arg).map(|d| {
+                            let sig = d.signature.as_deref().unwrap_or("");
+                            let eff = if d.kind == "function" {
+                                let k = d.id.strip_prefix("function/").unwrap_or(&d.name);
+                                effs.get(k)
+                                    .map(|b| {
+                                        format!(
+                                            " [{}]",
+                                            lust::effects::effect_labels(*b).join(", ")
+                                        )
+                                    })
+                                    .unwrap_or_default()
+                            } else {
+                                String::new()
+                            };
+                            format!("({} {} {}){}", d.kind, d.name, sig, eff)
+                        })
+                    });
+                    let guide = lust::guide::guide_json();
+                    let guide_doc = user_doc.or_else(|| {
+                        for section in ["grammar", "forms"] {
+                            if let Some(val) = guide.get(section).and_then(|s| s.get(arg)) {
+                                return Some(match val {
+                                    serde_json::Value::String(s) => s.clone(),
+                                    other => other.to_string(),
+                                });
+                            }
+                        }
+                        None
+                    });
+                    match guide_doc {
+                        Some(msg) => {
+                            self.emit_result("doc", true, None, None, None, &[], Some(&msg));
+                        }
+                        None => {
+                            self.emit_result(
+                                "doc",
+                                false,
+                                None,
+                                None,
+                                None,
+                                &[],
+                                Some(&format!("no documentation found for '{}'", arg)),
+                            );
+                        }
+                    }
+                }
             }
             ":defs" => {
                 let list: Vec<String> = self
@@ -750,6 +940,7 @@ pub fn repl_command(load: Option<&Path>, json_mode: bool) -> ExitCode {
             break;
         }
         if buffer.is_empty() && line.trim_start().starts_with(':') {
+            session.record_history(&line);
             if !session.handle_command(&line) {
                 break;
             }
@@ -762,8 +953,10 @@ pub fn repl_command(load: Option<&Path>, json_mode: bool) -> ExitCode {
         }
         if form_delimiter_depth(&buffer) <= 0 {
             let input = std::mem::take(&mut buffer);
+            session.record_history(&input);
             session.eval_input(&input);
         }
     }
+    session.save_history();
     ExitCode::SUCCESS
 }

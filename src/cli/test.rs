@@ -11,6 +11,30 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::time::Instant;
 
+#[derive(Clone, Copy)]
+pub struct TestOptions<'a> {
+    pub filter: Option<&'a str>,
+    pub seed: Option<u64>,
+    pub no_doc: bool,
+    pub target_triple: Option<&'a str>,
+    pub jobs: usize,
+    pub bench: bool,
+    pub bench_iters: usize,
+    pub snapshot: bool,
+    pub update_snapshots: bool,
+    pub json_output: bool,
+}
+
+#[derive(Default)]
+struct FileTestOutcome {
+    tests: Vec<Value>,
+    diagnostics: Vec<Diagnostic>,
+    diag_values: Vec<Value>,
+    passed: usize,
+    failed: usize,
+    skipped: usize,
+}
+
 fn discover_test_files(target: &Path, out: &mut Vec<PathBuf>) -> std::io::Result<()> {
     if target.is_file() {
         out.push(target.to_path_buf());
@@ -126,14 +150,325 @@ fn extract_doc_tests(text: &str) -> String {
     generated
 }
 
-pub fn test_command(
-    target: &Path,
-    filter: Option<&str>,
-    seed: Option<u64>,
-    no_doc: bool,
-    target_triple: Option<&str>,
-    json_output: bool,
-) -> ExitCode {
+fn check_snapshot(file: &Path, actual: &str, update: bool) -> Result<(), String> {
+    let parent = file.parent().unwrap_or_else(|| Path::new("."));
+    let stem = file.file_stem().and_then(|s| s.to_str()).unwrap_or("test");
+    let snap_dir = parent.join("__snapshots__");
+    let snap_path = snap_dir.join(format!("{}.snap", stem));
+    if update {
+        fs::create_dir_all(&snap_dir).map_err(|e| {
+            format!(
+                "failed to create snapshot dir '{}': {}",
+                snap_dir.display(),
+                e
+            )
+        })?;
+        lust::fsutil::write_file_atomic(&snap_path, actual.as_bytes())
+            .map_err(|e| format!("failed to write snapshot '{}': {}", snap_path.display(), e))?;
+        return Ok(());
+    }
+    let expected = fs::read_to_string(&snap_path).map_err(|_| {
+        format!(
+            "missing snapshot '{}' (re-run with --update-snapshots)",
+            snap_path.display()
+        )
+    })?;
+    if expected != actual {
+        return Err(format!(
+            "snapshot mismatch at '{}' (expected {} bytes, got {} bytes)",
+            snap_path.display(),
+            expected.len(),
+            actual.len()
+        ));
+    }
+    Ok(())
+}
+
+fn run_single_file(
+    file: &Path,
+    parsed_target: Option<&TargetSpec>,
+    opts: TestOptions<'_>,
+) -> FileTestOutcome {
+    let mut out = FileTestOutcome::default();
+    let doc_suffix = if opts.no_doc {
+        String::new()
+    } else {
+        fs::read_to_string(file)
+            .map(|t| extract_doc_tests(&t))
+            .unwrap_or_default()
+    };
+    let overlay_map: HashMap<String, String> = if doc_suffix.is_empty() {
+        HashMap::new()
+    } else {
+        let base = fs::read_to_string(file).unwrap_or_default();
+        let augmented = format!("{}\n{}", base, doc_suffix);
+        HashMap::from([(file.display().to_string(), augmented)])
+    };
+    let mut result = compile_project_with_options(file, overlay_map, parsed_target, opts.bench);
+    if result.has_errors() {
+        for diag in &result.diagnostics {
+            let diag_file = diag
+                .file
+                .clone()
+                .unwrap_or_else(|| file.display().to_string());
+            let text = result
+                .files
+                .get(&diag_file)
+                .map(|sf| sf.text.as_str())
+                .unwrap_or(result.source.text.as_str());
+            out.diag_values.push(diag_to_json(diag, &diag_file, text));
+            out.diagnostics.push(diag.clone());
+        }
+        return out;
+    }
+    let Some(checked) = &result.checked else {
+        return out;
+    };
+    let module_sources: HashMap<String, String> = result
+        .files
+        .iter()
+        .map(|(k, sf)| (k.clone(), sf.text.clone()))
+        .collect();
+    let (rust, skipped_items, selected_count) = emit_test_runner_rust(
+        &checked.program,
+        &result.source.text,
+        &module_sources,
+        opts.filter,
+    );
+    for (name, test_file) in skipped_items {
+        out.skipped += 1;
+        out.tests.push(json!({
+            "name": name,
+            "file": test_file,
+            "ok": true,
+            "skipped": true,
+            "durationMs": 0.0,
+        }));
+    }
+    if selected_count == 0 {
+        return out;
+    }
+    let externs: Vec<(String, PathBuf)> = result
+        .manifest
+        .as_ref()
+        .map(|m| {
+            m.extern_crates
+                .iter()
+                .map(|c| (c.name.clone(), c.path.clone()))
+                .collect()
+        })
+        .unwrap_or_default();
+    let effective_target = match parsed_target.cloned() {
+        Some(spec) => Some(spec),
+        None => match super::driver::resolve_target(None, &result) {
+            Ok(spec) => spec,
+            Err(diag) => {
+                out.diag_values.push(diag_to_json(
+                    &diag,
+                    &file.display().to_string(),
+                    &result.source.text,
+                ));
+                out.diagnostics.push(diag);
+                return out;
+            }
+        },
+    };
+    let tempdir = match tempfile::tempdir() {
+        Ok(dir) => dir,
+        Err(error) => {
+            let diag = io_diagnostic(file, "create test temp dir", &error);
+            out.diag_values.push(diag_to_json(
+                &diag,
+                &file.display().to_string(),
+                &result.source.text,
+            ));
+            out.diagnostics.push(diag);
+            return out;
+        }
+    };
+    let generated = tempdir
+        .path()
+        .join(rust.safe_root_file_name("test_main.rs"));
+    if let Err(error) = rust.write_to_root(&generated) {
+        let diag = io_diagnostic(&generated, "write test harness", &error);
+        out.diag_values
+            .push(diag_to_json(&diag, &file.display().to_string(), ""));
+        out.diagnostics.push(diag);
+        return out;
+    }
+    let binary = tempdir.path().join("lust_test_bin");
+    let results_file = tempdir.path().join("results.jsonl");
+    let has_crates = result
+        .manifest
+        .as_ref()
+        .is_some_and(|manifest| !manifest.crates.is_empty());
+    let build_failed_diags: Option<Vec<Diagnostic>> = if has_crates {
+        let outcome = {
+            let manifest = result.manifest.as_ref().expect("checked above");
+            lust::cargo_graph::run(lust::cargo_graph::CargoRequest {
+                manifest,
+                rust: &rust,
+                target: effective_target.as_ref(),
+                release: opts.bench,
+                library: false,
+                output: Some(&binary),
+                locked: false,
+            })
+        };
+        match outcome {
+            Ok(cargo_outcome) => {
+                if cargo_outcome
+                    .diagnostics
+                    .iter()
+                    .any(|diag| diag.severity == Severity::Error)
+                {
+                    Some(cargo_outcome.diagnostics)
+                } else {
+                    None
+                }
+            }
+            Err(diag) => Some(vec![diag]),
+        }
+    } else {
+        match rustc_check_or_build_with_target(
+            &generated,
+            &rust,
+            Some(&binary),
+            tempdir.path(),
+            opts.bench,
+            false,
+            &externs,
+            effective_target.as_ref(),
+        ) {
+            Ok(r) => {
+                if r.success {
+                    None
+                } else {
+                    Some(r.diagnostics)
+                }
+            }
+            Err(error) => {
+                let diag = io_diagnostic(&generated, "invoke rustc for tests", &error);
+                out.diag_values
+                    .push(diag_to_json(&diag, &file.display().to_string(), ""));
+                out.diagnostics.push(diag);
+                return out;
+            }
+        }
+    };
+    if let Some(failed_diags) = build_failed_diags {
+        result.diagnostics.extend(failed_diags);
+        for diag in &result.diagnostics {
+            let diag_file = diag
+                .file
+                .clone()
+                .unwrap_or_else(|| file.display().to_string());
+            let text = result
+                .files
+                .get(&diag_file)
+                .map(|sf| sf.text.as_str())
+                .unwrap_or(result.source.text.as_str());
+            out.diag_values.push(diag_to_json(diag, &diag_file, text));
+            out.diagnostics.push(diag.clone());
+        }
+        return out;
+    }
+    if effective_target
+        .as_ref()
+        .is_some_and(TargetSpec::is_wasm_target)
+    {
+        let triple = effective_target
+            .as_ref()
+            .and_then(|spec| spec.effective_triple())
+            .unwrap_or("wasm");
+        let diag = Diagnostic::error(
+            "LST6022",
+            format!("cannot execute {} test binaries natively", triple),
+            None,
+        )
+        .help("run `lust test` without --target, or configure a wasm runner externally");
+        out.diag_values.push(diag_to_json(
+            &diag,
+            &file.display().to_string(),
+            &result.source.text,
+        ));
+        out.diagnostics.push(diag);
+        return out;
+    }
+
+    let iters = if opts.bench { opts.bench_iters } else { 1 };
+    let mut best_ms: Option<f64> = None;
+    let mut captured_stdout = String::new();
+    for iter in 0..iters {
+        let mut run_cmd = Command::new(&binary);
+        run_cmd
+            .env("LUST_TEST_RESULTS", &results_file)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        if let Some(seed_val) = opts.seed {
+            run_cmd.env("LUST_PROP_SEED", seed_val.to_string());
+        }
+        if let Some(parent) = file.parent() {
+            run_cmd.env("LUST_SNAPSHOT_DIR", parent.join("__snapshots__"));
+        }
+        if opts.update_snapshots {
+            run_cmd.env("LUST_UPDATE_SNAPSHOTS", "1");
+        }
+        let t0 = Instant::now();
+        let run_out = run_cmd.output();
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        match run_out {
+            Ok(output) => {
+                best_ms = Some(best_ms.map_or(elapsed_ms, |prev| prev.min(elapsed_ms)));
+                if iter == 0 {
+                    captured_stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+                    let raw = fs::read_to_string(&results_file).unwrap_or_default();
+                    for line in raw.lines() {
+                        if line.trim().is_empty() {
+                            continue;
+                        }
+                        if let Ok(entry) = serde_json::from_str::<Value>(line) {
+                            if entry["ok"].as_bool() == Some(true) {
+                                out.passed += 1;
+                            } else {
+                                out.failed += 1;
+                            }
+                            out.tests.push(entry);
+                        }
+                    }
+                }
+            }
+            Err(error) => {
+                let diag = io_diagnostic(&binary, "run test harness", &error);
+                out.diag_values
+                    .push(diag_to_json(&diag, &file.display().to_string(), ""));
+                out.diagnostics.push(diag);
+                return out;
+            }
+        }
+    }
+    if opts.bench
+        && let Some(ms) = best_ms
+    {
+        let rounded = (ms * 1000.0).round() / 1000.0;
+        for entry in &mut out.tests {
+            if entry["skipped"].as_bool() != Some(true) {
+                entry["suiteBestMs"] = json!(rounded);
+            }
+        }
+    }
+    if opts.snapshot
+        && let Err(msg) = check_snapshot(file, &captured_stdout, opts.update_snapshots)
+    {
+        let diag = Diagnostic::error("LST6022", msg, None);
+        out.diag_values
+            .push(diag_to_json(&diag, &file.display().to_string(), ""));
+        out.diagnostics.push(diag);
+    }
+    out
+}
+
+pub fn test_command(target: &Path, opts: TestOptions<'_>) -> ExitCode {
     let start = Instant::now();
     let mut files = Vec::new();
     let mut diagnostics: Vec<Diagnostic> = Vec::new();
@@ -142,7 +477,7 @@ pub fn test_command(
     let mut passed = 0usize;
     let mut failed = 0usize;
     let mut skipped = 0usize;
-    let parsed_target = match target_triple {
+    let parsed_target = match opts.target_triple {
         Some(raw) => match TargetSpec::from_triple(raw) {
             Ok(spec) => Some(spec),
             Err(diag) => {
@@ -154,7 +489,7 @@ pub fn test_command(
         None => None,
     };
 
-    if target_triple.is_some() && parsed_target.is_none() {
+    if opts.target_triple.is_some() && parsed_target.is_none() {
         // Invalid --target triple already recorded.
     } else if !target.exists() {
         let diag = Diagnostic::error(
@@ -170,258 +505,53 @@ pub fn test_command(
         diagnostics.push(diag);
     }
 
-    for file in &files {
-        let doc_suffix = if no_doc {
-            String::new()
-        } else {
-            fs::read_to_string(file)
-                .map(|t| extract_doc_tests(&t))
-                .unwrap_or_default()
-        };
-        let overlay_map: HashMap<String, String> = if doc_suffix.is_empty() {
-            HashMap::new()
-        } else {
-            let base = fs::read_to_string(file).unwrap_or_default();
-            let augmented = format!("{}\n{}", base, doc_suffix);
-            HashMap::from([(file.display().to_string(), augmented)])
-        };
-        let mut result =
-            compile_project_with_options(file, overlay_map, parsed_target.as_ref(), false);
-        if result.has_errors() {
-            for diag in &result.diagnostics {
-                let diag_file = diag
-                    .file
-                    .clone()
-                    .unwrap_or_else(|| file.display().to_string());
-                let text = result
-                    .files
-                    .get(&diag_file)
-                    .map(|sf| sf.text.as_str())
-                    .unwrap_or(result.source.text.as_str());
-                diag_values.push(diag_to_json(diag, &diag_file, text));
-                diagnostics.push(diag.clone());
-            }
-            continue;
-        }
-        let Some(checked) = &result.checked else {
-            continue;
-        };
-        let module_sources: HashMap<String, String> = result
-            .files
-            .iter()
-            .map(|(k, sf)| (k.clone(), sf.text.clone()))
+    let outcomes: Vec<FileTestOutcome> = if opts.jobs > 1 && files.len() > 1 {
+        let worker_count = opts.jobs.min(files.len());
+        let slots: Vec<std::sync::Mutex<Option<FileTestOutcome>>> = (0..files.len())
+            .map(|_| std::sync::Mutex::new(None))
             .collect();
-        let (rust, skipped_items, selected_count) = emit_test_runner_rust(
-            &checked.program,
-            &result.source.text,
-            &module_sources,
-            filter,
-        );
-        for (name, test_file) in skipped_items {
-            skipped += 1;
-            tests.push(json!({
-                "name": name,
-                "file": test_file,
-                "ok": true,
-                "skipped": true,
-                "durationMs": 0.0,
-            }));
-        }
-        if selected_count == 0 {
-            continue;
-        }
-        let externs: Vec<(String, PathBuf)> = result
-            .manifest
-            .as_ref()
-            .map(|m| {
-                m.extern_crates
-                    .iter()
-                    .map(|c| (c.name.clone(), c.path.clone()))
-                    .collect()
-            })
-            .unwrap_or_default();
-        // The build target is the explicit --target when given, else the
-        // manifest's build.target — same resolution as `lust build`.
-        let effective_target = match parsed_target.clone() {
-            Some(spec) => Some(spec),
-            None => match super::driver::resolve_target(None, &result) {
-                Ok(spec) => spec,
-                Err(diag) => {
-                    diag_values.push(diag_to_json(
-                        &diag,
-                        &file.display().to_string(),
-                        &result.source.text,
-                    ));
-                    diagnostics.push(diag);
-                    continue;
-                }
-            },
-        };
-        let tempdir = match tempfile::tempdir() {
-            Ok(dir) => dir,
-            Err(error) => {
-                let diag = io_diagnostic(file, "create test temp dir", &error);
-                diag_values.push(diag_to_json(
-                    &diag,
-                    &file.display().to_string(),
-                    &result.source.text,
-                ));
-                diagnostics.push(diag);
-                continue;
-            }
-        };
-        let generated = tempdir
-            .path()
-            .join(rust.safe_root_file_name("test_main.rs"));
-        if let Err(error) = rust.write_to_root(&generated) {
-            let diag = io_diagnostic(&generated, "write test harness", &error);
-            diag_values.push(diag_to_json(&diag, &file.display().to_string(), ""));
-            diagnostics.push(diag);
-            continue;
-        }
-        let binary = tempdir.path().join("lust_test_bin");
-        let results_file = tempdir.path().join("results.jsonl");
-        let has_crates = result
-            .manifest
-            .as_ref()
-            .is_some_and(|manifest| !manifest.crates.is_empty());
-        let build_failed_diags: Option<Vec<Diagnostic>> = if has_crates {
-            // `[crates]` deps build through Cargo; the test-runner Rust output
-            // is the crate root, same as `lust build`.
-            let outcome = {
-                let manifest = result.manifest.as_ref().expect("checked above");
-                lust::cargo_graph::run(lust::cargo_graph::CargoRequest {
-                    manifest,
-                    rust: &rust,
-                    target: effective_target.as_ref(),
-                    release: false,
-                    library: false,
-                    output: Some(&binary),
-                    locked: false,
-                })
-            };
-            match outcome {
-                Ok(cargo_outcome) => {
-                    if cargo_outcome
-                        .diagnostics
-                        .iter()
-                        .any(|diag| diag.severity == Severity::Error)
-                    {
-                        Some(cargo_outcome.diagnostics)
-                    } else {
-                        None
-                    }
-                }
-                Err(diag) => Some(vec![diag]),
-            }
-        } else {
-            match rustc_check_or_build_with_target(
-                &generated,
-                &rust,
-                Some(&binary),
-                tempdir.path(),
-                false,
-                false,
-                &externs,
-                effective_target.as_ref(),
-            ) {
-                Ok(r) => {
-                    if r.success {
-                        None
-                    } else {
-                        Some(r.diagnostics)
-                    }
-                }
-                Err(error) => {
-                    let diag = io_diagnostic(&generated, "invoke rustc for tests", &error);
-                    diag_values.push(diag_to_json(&diag, &file.display().to_string(), ""));
-                    diagnostics.push(diag);
-                    continue;
-                }
-            }
-        };
-        if let Some(failed_diags) = build_failed_diags {
-            result.diagnostics.extend(failed_diags);
-            for diag in &result.diagnostics {
-                let diag_file = diag
-                    .file
-                    .clone()
-                    .unwrap_or_else(|| file.display().to_string());
-                let text = result
-                    .files
-                    .get(&diag_file)
-                    .map(|sf| sf.text.as_str())
-                    .unwrap_or(result.source.text.as_str());
-                diag_values.push(diag_to_json(diag, &diag_file, text));
-                diagnostics.push(diag.clone());
-            }
-            continue;
-        }
-        if effective_target
-            .as_ref()
-            .is_some_and(TargetSpec::is_wasm_target)
-        {
-            // Wasm artifacts cannot execute natively; compiling them is still
-            // verified above, execution needs an external runner we do not
-            // configure.
-            let triple = effective_target
-                .as_ref()
-                .and_then(|spec| spec.effective_triple())
-                .unwrap_or("wasm");
-            let diag = Diagnostic::error(
-                "LST6022",
-                format!("cannot execute {} test binaries natively", triple),
-                None,
-            )
-            .help("run `lust test` without --target, or configure a wasm runner externally");
-            diag_values.push(diag_to_json(
-                &diag,
-                &file.display().to_string(),
-                &result.source.text,
-            ));
-            diagnostics.push(diag);
-            continue;
-        }
-        let mut run_cmd = Command::new(&binary);
-        run_cmd
-            .env("LUST_TEST_RESULTS", &results_file)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        if let Some(seed_val) = seed {
-            run_cmd.env("LUST_PROP_SEED", seed_val.to_string());
-        }
-        let run_out = run_cmd.output();
-        match run_out {
-            Ok(_) => {
-                let raw = fs::read_to_string(&results_file).unwrap_or_default();
-                for line in raw.lines() {
-                    if line.trim().is_empty() {
-                        continue;
-                    }
-                    if let Ok(entry) = serde_json::from_str::<Value>(line) {
-                        if entry["ok"].as_bool() == Some(true) {
-                            passed += 1;
-                        } else {
-                            failed += 1;
+        let next_idx = std::sync::atomic::AtomicUsize::new(0);
+        let target_ref = parsed_target.as_ref();
+        std::thread::scope(|scope| {
+            for _ in 0..worker_count {
+                scope.spawn(|| {
+                    loop {
+                        let idx = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if idx >= files.len() {
+                            break;
                         }
-                        tests.push(entry);
+                        let outcome = run_single_file(&files[idx], target_ref, opts);
+                        *slots[idx].lock().expect("slot poisoned") = Some(outcome);
                     }
-                }
+                });
             }
-            Err(error) => {
-                let diag = io_diagnostic(&binary, "run test harness", &error);
-                diag_values.push(diag_to_json(&diag, &file.display().to_string(), ""));
-                diagnostics.push(diag);
-            }
-        }
+        });
+        slots
+            .into_iter()
+            .filter_map(|slot| slot.into_inner().expect("slot poisoned"))
+            .collect()
+    } else {
+        files
+            .iter()
+            .map(|file| run_single_file(file, parsed_target.as_ref(), opts))
+            .collect()
+    };
+
+    for outcome in outcomes {
+        passed += outcome.passed;
+        failed += outcome.failed;
+        skipped += outcome.skipped;
+        tests.extend(outcome.tests);
+        diagnostics.extend(outcome.diagnostics);
+        diag_values.extend(outcome.diag_values);
     }
 
     let has_errors = diagnostics.iter().any(|d| d.severity == Severity::Error);
     let ok = !has_errors && failed == 0;
     let duration_ms = start.elapsed().as_secs_f64() * 1000.0;
 
-    if json_output {
-        let payload = json!({
+    if opts.json_output {
+        let mut payload = json!({
             "schemaVersion": SCHEMA_VERSION,
             "tool": { "name": "lust", "version": env!("CARGO_PKG_VERSION") },
             "command": "test",
@@ -434,6 +564,12 @@ pub fn test_command(
             "tests": tests,
             "diagnostics": diag_values,
         });
+        if opts.bench {
+            payload["bench"] = json!({
+                "iterations": opts.bench_iters,
+                "release": true,
+            });
+        }
         println!(
             "{}",
             serde_json::to_string_pretty(&payload).expect("test json serializes")
@@ -446,7 +582,13 @@ pub fn test_command(
             }
             let name = entry["name"].as_str().unwrap_or("");
             if entry["ok"].as_bool() == Some(true) {
-                println!("test {} ... ok", name);
+                if opts.bench
+                    && let Some(ms) = entry["suiteBestMs"].as_f64()
+                {
+                    println!("test {} ... ok (best suite {:.3}ms)", name, ms);
+                } else {
+                    println!("test {} ... ok", name);
+                }
             } else {
                 let err = entry["error"].as_str().unwrap_or("panic");
                 println!("test {} ... FAILED ({})", name, err);
