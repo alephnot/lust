@@ -851,18 +851,21 @@ fn handle_rename(state: &LspState, params: &Value) -> Result<Value, (i64, String
         return Err((-32000, msg));
     }
     let mut changes: Map<String, Value> = Map::new();
+    let mut indices: HashMap<String, LineIndex<'_>> = HashMap::new();
     for edit in &outcome.resolved_edits {
         let edit_file = if edit.file.is_empty() {
             path_str.clone()
         } else {
             edit.file.clone()
         };
-        let file_text = text_for(state, &result, &edit_file);
+        let index = indices
+            .entry(edit_file.clone())
+            .or_insert_with(|| LineIndex::new(text_for(state, &result, &edit_file)));
         let uri = path_to_uri(Path::new(&edit_file));
         let entry = changes.entry(uri).or_insert_with(|| json!([]));
         if let Some(list) = entry.as_array_mut() {
             list.push(json!({
-                "range": span_to_range(file_text, Span::new(edit.edit.start, edit.edit.end)),
+                "range": index.range_json(Span::new(edit.edit.start, edit.edit.end)),
                 "newText": edit.edit.replacement,
             }));
         }
@@ -1505,6 +1508,7 @@ fn handle_workspace_symbols(state: &LspState, params: &Value) -> Value {
             continue;
         };
         let inspection = inspect_program(&checked.program);
+        let mut indices: HashMap<String, LineIndex<'_>> = HashMap::new();
         for def in &inspection.definitions {
             if def.owner.is_some() {
                 continue;
@@ -1520,7 +1524,9 @@ fn handle_workspace_symbols(state: &LspState, params: &Value) -> Value {
             if !seen.insert((file.clone(), def.id.clone())) {
                 continue;
             }
-            let file_text = text_for(state, &result, &file);
+            let index = indices
+                .entry(file.clone())
+                .or_insert_with(|| LineIndex::new(text_for(state, &result, &file)));
             let kind = match def.kind {
                 "function" | "test" => 12,
                 "struct" => 23,
@@ -1533,7 +1539,7 @@ fn handle_workspace_symbols(state: &LspState, params: &Value) -> Value {
                 "kind": kind,
                 "location": {
                     "uri": path_to_uri(Path::new(&file)),
-                    "range": span_to_range(file_text, def.name_span.unwrap_or(def.span)),
+                    "range": index.range_json(def.name_span.unwrap_or(def.span)),
                 },
             }));
         }

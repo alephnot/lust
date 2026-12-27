@@ -1338,7 +1338,7 @@ fn collect_lust_files(dir: &Path, out: &mut Vec<PathBuf>) -> std::io::Result<()>
     Ok(())
 }
 
-fn format_parsed_source(
+pub(crate) fn format_parsed_source(
     source: &SourceFile,
     parsed: &lust::parser::Parsed,
     range: Option<&str>,

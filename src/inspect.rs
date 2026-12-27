@@ -504,71 +504,99 @@ pub fn inspect_program(program: &CheckedProgram) -> Inspection {
     // exact token spans; classification against the struct/enum registries
     // happens here, and owners are derived by span containment because type
     // syntax also appears inside type definitions themselves.
-    let top_level: Vec<(String, String, Span)> = program
-        .structs
-        .iter()
-        .filter(|struct_def| !is_prelude_type(&struct_def.name))
-        .map(|struct_def| {
-            (
+    let mut top_level_by_module: HashMap<&str, Vec<(String, Span)>> = HashMap::new();
+    for struct_def in &program.structs {
+        if !is_prelude_type(&struct_def.name) {
+            top_level_by_module
+                .entry(struct_def.module.as_str())
+                .or_default()
+                .push((
+                    format!(
+                        "struct/{}",
+                        qualified(root, &struct_def.module, &struct_def.name)
+                    ),
+                    struct_def.span,
+                ));
+        }
+    }
+    for enum_def in &program.enums {
+        if !is_prelude_type(&enum_def.name) {
+            top_level_by_module
+                .entry(enum_def.module.as_str())
+                .or_default()
+                .push((
+                    format!("enum/{}", qualified(root, &enum_def.module, &enum_def.name)),
+                    enum_def.span,
+                ));
+        }
+    }
+    for alias_def in &program.type_aliases {
+        top_level_by_module
+            .entry(alias_def.module.as_str())
+            .or_default()
+            .push((
                 format!(
-                    "struct/{}",
-                    qualified(root, &struct_def.module, &struct_def.name)
+                    "type-alias/{}",
+                    qualified(root, &alias_def.module, &alias_def.name)
                 ),
-                struct_def.module.clone(),
-                struct_def.span,
-            )
-        })
-        .chain(
-            program
-                .enums
-                .iter()
-                .filter(|enum_def| !is_prelude_type(&enum_def.name))
-                .map(|enum_def| {
-                    (
-                        format!("enum/{}", qualified(root, &enum_def.module, &enum_def.name)),
-                        enum_def.module.clone(),
-                        enum_def.span,
-                    )
-                }),
-        )
-        .chain(program.functions.iter().map(|function| {
-            (
+                alias_def.span,
+            ));
+    }
+    for macro_def in &program.macro_defs {
+        let mod_name = if macro_def.module.is_empty() {
+            root.as_str()
+        } else {
+            macro_def.module.as_str()
+        };
+        top_level_by_module.entry(mod_name).or_default().push((
+            format!("macro/{}", qualified(root, mod_name, &macro_def.name)),
+            macro_def.span,
+        ));
+    }
+    for function in &program.functions {
+        top_level_by_module
+            .entry(function.module.as_str())
+            .or_default()
+            .push((
                 format!(
                     "function/{}",
                     qualified(root, &function.module, &function.name)
                 ),
-                function.module.clone(),
                 function.span,
-            )
-        }))
-        .chain(program.traits.iter().map(|trait_def| {
-            (
+            ));
+    }
+    for trait_def in &program.traits {
+        top_level_by_module
+            .entry(trait_def.module.as_str())
+            .or_default()
+            .push((
                 format!(
                     "trait/{}",
                     qualified(root, &trait_def.module, &trait_def.name)
                 ),
-                trait_def.module.clone(),
                 trait_def.span,
-            )
-        }))
-        .chain(program.impls.iter().map(|impl_def| {
-            let id = if impl_def.trait_name.is_empty() {
-                format!("impl/{}", impl_def.type_name)
-            } else {
-                format!("impl/{}/for/{}", impl_def.trait_name, impl_def.type_name)
-            };
-            (id, impl_def.module.clone(), impl_def.span)
-        }))
-        .collect();
+            ));
+    }
+    for impl_def in &program.impls {
+        let id = if impl_def.trait_name.is_empty() {
+            format!("impl/{}", impl_def.type_name)
+        } else {
+            format!("impl/{}/for/{}", impl_def.trait_name, impl_def.type_name)
+        };
+        top_level_by_module
+            .entry(impl_def.module.as_str())
+            .or_default()
+            .push((id, impl_def.span));
+    }
     let owner_of = |module: &str, span: Span| {
-        top_level
-            .iter()
-            .find(|(_, def_module, definition_span)| {
-                def_module == module
-                    && definition_span.start <= span.start
-                    && span.end <= definition_span.end
+        top_level_by_module
+            .get(module)
+            .and_then(|defs| {
+                defs.iter().find(|(_, definition_span)| {
+                    definition_span.start <= span.start && span.end <= definition_span.end
+                })
             })
-            .map(|(id, _, _)| id.clone())
+            .map(|(id, _)| id.clone())
             .unwrap_or_else(|| "<toplevel>".to_owned())
     };
     let struct_names: std::collections::HashSet<String> = program
@@ -1646,25 +1674,22 @@ impl InspectFilter {
     }
 }
 
-pub fn filter_inspection_json(raw: Value, filter: &InspectFilter) -> Value {
+pub fn filter_inspection_json(mut raw: Value, filter: &InspectFilter) -> Value {
     if filter.is_empty() {
         return raw;
     }
-    let defs = raw
-        .get("definitions")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    let refs = raw
-        .get("references")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    let hints = raw
-        .get("ownershipHints")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
+    let take_array = |v: &mut Value, key: &str| -> Vec<Value> {
+        v.as_object_mut()
+            .and_then(|m| m.remove(key))
+            .and_then(|val| match val {
+                Value::Array(items) => Some(items),
+                _ => None,
+            })
+            .unwrap_or_default()
+    };
+    let defs = take_array(&mut raw, "definitions");
+    let refs = take_array(&mut raw, "references");
+    let hints = take_array(&mut raw, "ownershipHints");
     let total_defs = defs.len();
     let total_refs = refs.len();
 
@@ -1733,28 +1758,26 @@ pub fn filter_inspection_json(raw: Value, filter: &InspectFilter) -> Value {
 
     let mut out_defs: Vec<Value> = if let Some(q) = filter.callers.as_deref() {
         let targets = target_ids_for(q);
-        let caller_ids: std::collections::HashSet<String> = refs
+        let caller_ids: std::collections::HashSet<&str> = refs
             .iter()
             .filter(|r| r["target"].as_str().is_some_and(|t| targets.contains(t)))
-            .filter_map(|r| r["owner"].as_str().map(str::to_owned))
+            .filter_map(|r| r["owner"].as_str())
             .collect();
-        defs.iter()
+        defs.into_iter()
             .filter(|d| d["id"].as_str().is_some_and(|id| caller_ids.contains(id)))
-            .cloned()
             .collect()
     } else if let Some(q) = filter.callees.as_deref() {
         let owners = target_ids_for(q);
-        let callee_ids: std::collections::HashSet<String> = refs
+        let callee_ids: std::collections::HashSet<&str> = refs
             .iter()
             .filter(|r| r["owner"].as_str().is_some_and(|o| owners.contains(o)))
-            .filter_map(|r| r["target"].as_str().map(str::to_owned))
+            .filter_map(|r| r["target"].as_str())
             .collect();
-        defs.iter()
+        defs.into_iter()
             .filter(|d| d["id"].as_str().is_some_and(|id| callee_ids.contains(id)))
-            .cloned()
             .collect()
     } else {
-        defs.iter()
+        defs.into_iter()
             .filter(|d| {
                 if filter.summary && !d["owner"].is_null() {
                     return false;
@@ -1776,7 +1799,6 @@ pub fn filter_inspection_json(raw: Value, filter: &InspectFilter) -> Value {
                 }
                 true
             })
-            .cloned()
             .collect()
     };
 
@@ -1784,8 +1806,9 @@ pub fn filter_inspection_json(raw: Value, filter: &InspectFilter) -> Value {
         filter.summary || filter.no_refs || filter.callers.is_some() || filter.callees.is_some();
     let mut out_refs: Vec<Value> = if omit_refs {
         Vec::new()
-    } else if let Some(s) = filter.symbol.as_deref() {
-        let ids = target_ids_for(s);
+    } else if filter.symbol.is_some() {
+        let ids: std::collections::HashSet<&str> =
+            out_defs.iter().filter_map(|d| d["id"].as_str()).collect();
         let file_filter = filter.file.as_deref();
         refs.into_iter()
             .filter(|r| {
@@ -1820,20 +1843,27 @@ pub fn filter_inspection_json(raw: Value, filter: &InspectFilter) -> Value {
     if filter.summary {
         let compact_defs: Vec<Value> = out_defs
             .into_iter()
-            .map(|d| {
+            .map(|mut d| {
                 let mut item = serde_json::Map::new();
-                item.insert("id".to_owned(), d["id"].clone());
-                item.insert("persistentId".to_owned(), d["persistentId"].clone());
-                item.insert("kind".to_owned(), d["kind"].clone());
-                if !d["signature"].is_null() {
-                    item.insert("signature".to_owned(), d["signature"].clone());
-                }
-                if let Some(eff) = d.get("effects") {
-                    item.insert("effects".to_owned(), eff.clone());
-                }
-                if let (Some(p), Some(l)) = (d["span"]["path"].as_str(), d["span"]["line"].as_u64())
-                {
-                    item.insert("loc".to_owned(), json!(format!("{}:{}", p, l)));
+                if let Some(obj) = d.as_object_mut() {
+                    for key in ["id", "persistentId", "kind"] {
+                        if let Some(val) = obj.remove(key) {
+                            item.insert(key.to_owned(), val);
+                        }
+                    }
+                    if let Some(sig) = obj.remove("signature")
+                        && !sig.is_null()
+                    {
+                        item.insert("signature".to_owned(), sig);
+                    }
+                    if let Some(eff) = obj.remove("effects") {
+                        item.insert("effects".to_owned(), eff);
+                    }
+                    if let Some(span) = obj.get("span")
+                        && let (Some(p), Some(l)) = (span["path"].as_str(), span["line"].as_u64())
+                    {
+                        item.insert("loc".to_owned(), json!(format!("{}:{}", p, l)));
+                    }
                 }
                 Value::Object(item)
             })

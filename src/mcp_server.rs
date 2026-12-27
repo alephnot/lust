@@ -16,7 +16,7 @@ use crate::cli::fix::fix_execute;
 use crate::cli::output::{command_json_value, command_json_value_in, read_source};
 use crate::cli::patch::patch_execute;
 use lust::diagnostic::{MCP_PROTOCOL_VERSION, SCHEMA_VERSION, Severity};
-use lust::format::{format_program, format_program_with_comments};
+use lust::format::format_program;
 use lust::fsutil::write_file_atomic;
 #[cfg(test)]
 use lust::guide::guide_json;
@@ -1102,48 +1102,30 @@ fn fmt_tool(arguments: &Map<String, Value>) -> ToolResult {
         .any(|diagnostic| diagnostic.severity == Severity::Error)
         && let Some(parsed) = parsed
     {
-        if let Some(raw_range) = range {
-            match lust::format::parse_byte_range(raw_range) {
-                Ok((start, end)) => {
-                    formatted = lust::format::format_range_with_comments(
-                        &parsed.expressions,
-                        &parsed.comments,
-                        &source,
-                        start,
-                        end,
+        match crate::cli::format_parsed_source(&source, &parsed, range) {
+            Ok(out) => {
+                formatted = out;
+                changed = formatted != source.text;
+                if write {
+                    if let Err(error) = write_file_atomic(file, formatted.as_bytes()) {
+                        diagnostics.push(lust::diagnostic::Diagnostic::error(
+                            "LST0001",
+                            format!("failed to write formatted source: {}", error),
+                            None,
+                        ));
+                    }
+                } else if changed {
+                    diagnostics.push(
+                        lust::diagnostic::Diagnostic::error(
+                            "LST6001",
+                            "file is not in canonical format",
+                            None,
+                        )
+                        .help("run lust fmt --write"),
                     );
                 }
-                Err(msg) => {
-                    diagnostics.push(lust::diagnostic::Diagnostic::error("LST6001", msg, None));
-                }
             }
-        } else {
-            formatted =
-                format_program_with_comments(&parsed.expressions, &parsed.comments, &source);
-        }
-        if !diagnostics
-            .iter()
-            .any(|diagnostic| diagnostic.severity == Severity::Error)
-        {
-            changed = formatted != source.text;
-            if write {
-                if let Err(error) = write_file_atomic(file, formatted.as_bytes()) {
-                    diagnostics.push(lust::diagnostic::Diagnostic::error(
-                        "LST0001",
-                        format!("failed to write formatted source: {}", error),
-                        None,
-                    ));
-                }
-            } else if changed {
-                diagnostics.push(
-                    lust::diagnostic::Diagnostic::error(
-                        "LST6001",
-                        "file is not in canonical format",
-                        None,
-                    )
-                    .help("run lust fmt --write"),
-                );
-            }
+            Err(diag) => diagnostics.push(diag),
         }
     }
     let ok = !diagnostics
