@@ -417,28 +417,14 @@ fn set_canvas_backing_size(canvas_id: Option<&str>, width: u32, height: u32) {
 #[cfg(not(target_arch = "wasm32"))]
 fn set_canvas_backing_size(_canvas_id: Option<&str>, _width: u32, _height: u32) {}
 
-/// Initialize a GPU device bound to any owned native window handle implementing
-/// `Into<wgpu::SurfaceTarget<'static>>` (such as `Arc<winit::window::Window>`),
-/// sharing the same `DeviceState`, render pipelines, and `std/wgpu.lust` API as
-/// browser canvas surfaces without forcing a windowing dependency on headless builds.
-pub async fn init_surface(
-    target: impl Into<wgpu::SurfaceTarget<'static>>,
+async fn configure_and_insert_surface(
+    instance: &wgpu::Instance,
+    surface: wgpu::Surface<'static>,
+    canvas_id: Option<String>,
     width: u32,
     height: u32,
 ) -> u32 {
-    if width == 0 || height == 0 {
-        set_error("init_surface requires nonzero width and height");
-        return 0;
-    }
-    let instance = create_instance().await;
-    let surface = match instance.create_surface(target) {
-        Ok(surface) => surface,
-        Err(error) => {
-            set_error(format!("create_surface failed: {error}"));
-            return 0;
-        }
-    };
-    let (adapter, device, queue) = match request_device(&instance, Some(&surface), false).await {
+    let (adapter, device, queue) = match request_device(instance, Some(&surface), false).await {
         Ok(parts) => parts,
         Err(error) => {
             set_error(error);
@@ -472,7 +458,7 @@ pub async fn init_surface(
     insert_device(DeviceState {
         device,
         queue,
-        canvas_id: None,
+        canvas_id,
         surface: Some(surface),
         surface_config: Some(config),
         target_texture: Some(target_texture),
@@ -481,6 +467,30 @@ pub async fn init_surface(
         width,
         height,
     })
+}
+
+/// Initialize a GPU device bound to any owned native window handle implementing
+/// `Into<wgpu::SurfaceTarget<'static>>` (such as `Arc<winit::window::Window>`),
+/// sharing the same `DeviceState`, render pipelines, and `std/wgpu.lust` API as
+/// browser canvas surfaces without forcing a windowing dependency on headless builds.
+pub async fn init_surface(
+    target: impl Into<wgpu::SurfaceTarget<'static>>,
+    width: u32,
+    height: u32,
+) -> u32 {
+    if width == 0 || height == 0 {
+        set_error("init_surface requires nonzero width and height");
+        return 0;
+    }
+    let instance = create_instance().await;
+    let surface = match instance.create_surface(target) {
+        Ok(surface) => surface,
+        Err(error) => {
+            set_error(format!("create_surface failed: {error}"));
+            return 0;
+        }
+    };
+    configure_and_insert_surface(&instance, surface, None, width, height).await
 }
 
 /// Initialize a device and configured surface for the named canvas. Width or
@@ -512,54 +522,14 @@ pub async fn init_canvas(canvas_id: &str, width: u32, height: u32) -> u32 {
                 return 0;
             }
         };
-        let (adapter, device, queue) = match request_device(&instance, Some(&surface), false).await
-        {
-            Ok(parts) => parts,
-            Err(error) => {
-                set_error(error);
-                return 0;
-            }
-        };
-        let capabilities = surface.get_capabilities(&adapter);
-        let format = capabilities
-            .formats
-            .iter()
-            .copied()
-            .find(wgpu::TextureFormat::is_srgb)
-            .or_else(|| capabilities.formats.first().copied())
-            .unwrap_or(wgpu::TextureFormat::Rgba8UnormSrgb);
-        let config = wgpu::SurfaceConfiguration {
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-            format,
+        configure_and_insert_surface(
+            &instance,
+            surface,
+            Some(canvas_id.to_owned()),
             width,
             height,
-            present_mode: wgpu::PresentMode::Fifo,
-            desired_maximum_frame_latency: 2,
-            alpha_mode: capabilities
-                .alpha_modes
-                .first()
-                .copied()
-                .unwrap_or(wgpu::CompositeAlphaMode::Auto),
-            view_formats: Vec::new(),
-        };
-        surface.configure(&device, &config);
-        // Keep an offscreen target in the exact surface format. Games render
-        // normally to the surface, while tests can replay the same pipeline
-        // into this target and checksum it even in headless browsers whose
-        // compositor does not expose WebGPU canvas pixels.
-        let (target_texture, target_view) = create_headless_target(&device, width, height, format);
-        insert_device(DeviceState {
-            device,
-            queue,
-            surface: Some(surface),
-            canvas_id: Some(canvas_id.to_owned()),
-            surface_config: Some(config),
-            target_texture: Some(target_texture),
-            target_view: Some(target_view),
-            format,
-            width,
-            height,
-        })
+        )
+        .await
     }
 }
 

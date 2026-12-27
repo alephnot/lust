@@ -13,7 +13,7 @@
   <img alt="Roadmap" src="https://img.shields.io/badge/v4.0-complete-38bdf8?style=flat-square">
   <img alt="Backend" src="https://img.shields.io/badge/backend-rustc%20(native)-1e293b?style=flat-square">
   <img alt="Protocol" src="https://img.shields.io/badge/protocol-JSON%20%C2%B7%20MCP%20%C2%B7%20LSP-a855f7?style=flat-square">
-  <img alt="Tests" src="https://img.shields.io/badge/tests-131%20unit%20%2B%20273%20e2e-22c55e?style=flat-square">
+  <img alt="Tests" src="https://img.shields.io/badge/tests-131%20unit%20%2B%20274%20e2e-22c55e?style=flat-square">
 </p>
 
 ---
@@ -222,9 +222,9 @@ rustc dominates cold end-to-end latency as expected; repeat checks hit a content
 ## Repository layout
 
 - `src/lexer.rs`, `src/parser.rs` — tokenization and homoiconic AST parsing
-- `src/expand.rs` — hygienic `defmacro`, `defsyntax` (`syntax-rules`), and sandboxed `defproc` procedural macros with multi-span provenance stacks
-- `src/check.rs`, `src/types.rs`, `src/typed.rs` — semantic checking, explicit lifetimes, trait associated types, bidirectional closure and async return inference, generators, restarts, and typed AST
-- `src/codegen.rs` — Rust emission (binary, `--lib`, and test harness), TCO lowering, zero-alloc generator state machines, demand-emitted tower/`sexpr`/persistent/prop runtimes, and `--source-map` / `map-trace` remapping
+- `src/expand.rs`, `src/expand_proc.rs`, `src/expand_tests.rs` — hygienic `defmacro`, `defsyntax` (`syntax-rules` with fragment specifiers), and sandboxed recursive `defproc` procedural macros with multi-span provenance stacks
+- `src/check.rs`, `src/check_analysis.rs`, `src/check_tests.rs`, `src/types.rs`, `src/typed.rs` — semantic checking, explicit lifetimes, generic traits/impls/supertraits/`dyn Trait`, bidirectional closure and async return inference, generators, restarts, and typed AST
+- `src/codegen.rs`, `src/codegen_runtime.rs`, `src/codegen_tests.rs` — Rust emission (binary, `--lib`, and test harness), TCO lowering, zero-alloc generator state machines, demand-emitted tower/`sexpr`/persistent/prop runtimes, and `--source-map` / `map-trace` remapping
 - `src/backend.rs` — rustc JSON ingestion, diagnostic normalization, streaming SHA-256 atomic cache with pruning and `LUSTCACHE1` offline bundles, fix translation
 - `src/fsutil.rs` — shared atomic temp-file (`create_new`) write/copy and cross-platform replacing-rename primitives
 - `src/diagnostic.rs` — frozen `SCHEMA_VERSION`, `MCP_PROTOCOL_VERSION`, and `DIAGNOSTIC_CODES` registry (132 codes)
@@ -266,7 +266,7 @@ Full local validation and benchmark regression check:
 python3 bench/run.py --check
 ```
 
-`./verify` runs the full `cargo test` suite (128 lib + 3 bin + 273 e2e tests) and includes the browser smoke when `node`, a Chromium/Chrome executable, and the `wasm32-unknown-unknown` Rust target are installed; GitHub Actions installs the wasm target and uses the runner's Chrome. The smoke uses software WebGPU/WebGL flags (SwiftShader for ANGLE and Dawn/Vulkan) and a throwaway browser profile, so it requires no GPU or display server.
+`./verify` runs the full `cargo test` suite (128 lib + 3 bin + 274 e2e tests) and includes the browser smoke when `node`, a Chromium/Chrome executable, and the `wasm32-unknown-unknown` Rust target are installed; GitHub Actions installs the wasm target and uses the runner's Chrome. The smoke uses software WebGPU/WebGL flags (SwiftShader for ANGLE and Dawn/Vulkan) and a throwaway browser profile, so it requires no GPU or display server.
 
 ## Versioning (SemVer)
 
@@ -280,13 +280,13 @@ Protocol and roadmap versions are tracked separately:
 
 - **JSON envelope & source maps** use `schemaVersion` (`1`), which permits additive optional fields; breaking changes increment `SCHEMA_VERSION` in `src/diagnostic.rs`.
 - **MCP server** tracks `MCP_PROTOCOL_VERSION` (`2025-06-18`).
-- **Pre-release banner** (`assets/banner.svg`) is auto-generated from `Cargo.toml` and `ROADMAP.md` by `scripts/generate_banner.py` (showing `v4.0-dev` while `v4.0` P0 milestones are in progress, and checked by `./verify`).
+- **Release banner** (`assets/banner.svg`) is auto-generated from `Cargo.toml` and `ROADMAP.md` by `scripts/generate_banner.py` (showing `v4.0` once all `v4.0` items are checked off, and checked by `./verify`).
 
 ## Roadmap
 
-All **`v0.2.x`–`v1.0.0`** milestones, **100% of `v2.0` Scheme Nice-to-Haves**, **100% of `v2.0` Tooling & Ecosystem**, **100% of `v3.0` Browser WebGPU Games / Library System / WASM Platform**, and **100% of `v4.0` P0 Core Primitives & Ergonomics** are implemented and verified on `master`. Remaining `v4.0` tracks are P1 (type system/generics/closures/FFI depth), P2 (modular compiler architecture, incremental DB, effects, structured concurrency, central package index), and P3 (3D WebGPU & native windowing).
+All **`v0.2.x`–`v1.0.0`** milestones, **100% of `v2.0`**, **100% of `v3.0` Browser WebGPU Games / Library System / WASM Platform**, and **100% of `v4.0` P0–P3** (core primitives, tuples/struct updates/match patterns, bidirectional inference, generic/super/`dyn` traits, enum struct variants, richer `defexport`, recursive `defproc`/`defsyntax` fragments, effect inference & enforcement, ownership hints/`lust fix`, `std/concurrency.lust`, `lust mcp` 14-tool parity, incremental fingerprint DB & `.rlib` cache, `lust registry index` & package artifact cache, compiler modularization, and 3D/multi-pass/surface WebGPU host) are implemented and verified on `master`. External hosted network registry servers remain out-of-repo infrastructure.
 
-See `ROADMAP.md` for the full checklist and `SPEC.md` for the frozen `v1.0.0` contract plus shipped `v2.0` and `v3.0` extensions.
+See `ROADMAP.md` for the full checklist and `SPEC.md` for the frozen `v1.0.0` contract plus shipped `v2.0`–`v4.0` extensions.
 
 ## License
 

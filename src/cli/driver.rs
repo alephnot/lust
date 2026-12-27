@@ -59,7 +59,9 @@ pub fn attach_backend_diagnostics_for_target(
         }
         let cache_dir = lust::backend::resolve_cache_dir(None);
         let db = lust::db::IncrementalDb::snapshot(&checked.program, &module_sources);
-        let _ = db.save(&cache_dir);
+        if lust::db::IncrementalDb::load(&cache_dir) != db {
+            let _ = db.save(&cache_dir);
+        }
     }
     let Some(rust) = &result.rust else {
         return;

@@ -16450,3 +16450,99 @@ fn v4_p2_structured_concurrency_stdlib() {
         "{cache_j}"
     );
 }
+
+#[test]
+fn v4_registry_index_cli_and_incremental_db_multifile() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+
+    // 1. lust registry index generates deterministic index.json with sha256 + yanked flags.
+    let reg = dir.join("registry");
+    let pkg_a = reg.join("alpha/1.0.0");
+    let pkg_y = reg.join("alpha/0.9.0");
+    fs::create_dir_all(pkg_a.join("src")).unwrap();
+    fs::create_dir_all(pkg_y.join("src")).unwrap();
+    write(
+        &pkg_a.join("lust.toml"),
+        "[package]\nname = \"alpha\"\nversion = \"1.0.0\"\nentry = \"src/lib.lust\"\n",
+    );
+    write(&pkg_a.join("src/lib.lust"), "(defn pub v () i64 1)\n");
+    write(
+        &pkg_y.join("lust.toml"),
+        "[package]\nname = \"alpha\"\nversion = \"0.9.0\"\nentry = \"src/lib.lust\"\n",
+    );
+    write(&pkg_y.join("src/lib.lust"), "(defn pub v () i64 0)\n");
+    write(&pkg_y.join("yanked"), "superseded\n");
+
+    let idx_out = reg.join("index.json");
+    let idx_j = json_stdout(&run_lust(
+        &[
+            "registry",
+            "index",
+            reg.to_str().unwrap(),
+            "-o",
+            idx_out.to_str().unwrap(),
+            "--json",
+        ],
+        dir,
+    ));
+    assert_eq!(idx_j["ok"], true, "{idx_j}");
+    assert!(idx_out.is_file());
+    let disk_idx: Value = serde_json::from_str(&fs::read_to_string(&idx_out).unwrap()).unwrap();
+    assert_eq!(disk_idx["schemaVersion"], 1);
+    assert_eq!(
+        disk_idx["packages"]["alpha"]["versions"]["1.0.0"]["yanked"],
+        false
+    );
+    assert_eq!(
+        disk_idx["packages"]["alpha"]["versions"]["0.9.0"]["yanked"],
+        true
+    );
+
+    // 2. Multi-file check writes exact per-module hashes & defs into incremental-db.json.
+    let proj = dir.join("mf");
+    fs::create_dir_all(&proj).unwrap();
+    write(
+        &proj.join("math.lust"),
+        "(defn pub sq ((x i64)) i64 (* x x))\n",
+    );
+    write(
+        &proj.join("main.lust"),
+        "(mod math)\n(defn main () unit (assert (= (math/sq 6) 36)))\n",
+    );
+    let chk = json_stdout(&run_lust(
+        &["check", proj.join("main.lust").to_str().unwrap(), "--json"],
+        &proj,
+    ));
+    assert_eq!(chk["ok"], true, "{chk}");
+    let db_path = proj.join("target/lust/.lust-cache/incremental-db.json");
+    let db: Value = serde_json::from_str(&fs::read_to_string(&db_path).unwrap()).unwrap();
+    assert!(
+        db["modules"]["math"]["content_hash"]
+            .as_str()
+            .is_some_and(|h| h.len() == 64),
+        "{db}"
+    );
+    assert!(
+        db["modules"]["main"]["content_hash"]
+            .as_str()
+            .is_some_and(|h| h.len() == 64),
+        "{db}"
+    );
+    assert!(
+        db["modules"]["math"]["defs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["id"] == "function/math/sq"),
+        "{db}"
+    );
+    assert!(
+        db["modules"]["main"]["defs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["id"] == "function/main"),
+        "{db}"
+    );
+}

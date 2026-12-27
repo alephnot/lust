@@ -91,7 +91,8 @@ pub fn guide_json() -> Value {
                 "(rc-mut T)": "shared interior-mutable Rc<RefCell<T>>",
                 "(arc T)": "thread-safe shared immutable Arc<T>",
                 "(arc-mut T)": "thread-safe shared mutable Arc<Mutex<T>>",
-                "(thread T)": "move-only JoinHandle<T>",
+                "(thread T)": "move-only JoinHandle<T>; poll non-destructively with (thread-finished? (ref h))",
+                "(dyn Trait)": "dyn-compatible trait object (used behind (ref (dyn Trait)) / (mutref (dyn Trait)))",
                 "reader": "move-only buffered input stream",
                 "writer": "move-only buffered output stream",
                 "(ref T)": "shared reference &T",
@@ -295,10 +296,10 @@ pub fn guide_json() -> Value {
         },
         "diagnosticRegistry": registry,
         "roadmap": [
-            "remaining compiler architecture: separate/incremental compilation database, ownership inference hints, effect/capability annotations, generic traits/supertraits/trait objects, broader bidirectional inference, central package index + binary artifacts, structured concurrency",
             "v2.0 Scheme nice-to-haves: all shipped (letrec, proper tail-call lowering, let*, case, internal define, first-class defn values, destructuring, multi-arity defn, optional/default/rest params, dynamic-wind/unwind-protect, numeric tower, lust repl, value-level quasiquote/sexpr, plist/pvec/pmap/pset, defsyntax syntax-rules, defgen/yield generators, condition/restart conventions, defproc procedural macros)",
             "v2.0 tooling: all shipped (header-comment special-form formatting, lust cache CLI + offline bundle export/import, assoc-type projection / defextern / lifetime rename, lust test runner + property-based/doc-test helpers, lust lsp server, --source-map + lust map-trace)",
-            "v3.0 WebGPU browser games: all shipped and browser-verified (versioned packages + lust.lock, Cargo-backed [crates], conditional target compilation, wasm32-unknown-unknown + lust build --web / lust serve, expanded defextern + #[repr(C)] + (array T N) + async/await, f32 math & vector/matrix stdlib, naga-validated WGSL + std/wgsl.lust fragment builders, std/wgpu.lust, std/game.lust, examples/webgpu_game and examples/webgpu_compute, headless-Chromium render/compute/input/panic/reload/compositor oracles)"
+            "v3.0 WebGPU browser games: all shipped and browser-verified (versioned packages + lust.lock, Cargo-backed [crates], conditional target compilation, wasm32-unknown-unknown + lust build --web / lust serve, expanded defextern + #[repr(C)] + (array T N) + async/await, f32 math & vector/matrix stdlib, naga-validated WGSL + std/wgsl.lust fragment builders, std/wgpu.lust, std/game.lust, examples/webgpu_game and examples/webgpu_compute, headless-Chromium render/compute/input/panic/reload/compositor oracles)",
+            "v4.0 P0-P3: all shipped (bitwise/overflow/euclid/float ops, collections/at-mut/UTF-8, defconst/deftype, tuples/struct updates, rich match patterns & deep ref matching, bidirectional inference, generic/super/dyn traits & inherent impls, closure return/try & with-context, first-class letrec, generic/lifetime defgen + try/letrec, enum struct variants, richer defexport, recursive defproc & defsyntax fragments, effect inference & (effects ...) LST3044, ownership hints & LST3502 clone repair, std/concurrency.lust + thread-finished?, 14-tool lust mcp & persistent inspect IDs, IncrementalDb + compile_cached_rlib, lust registry index + cache_verified_package, compiler submodule extraction, 3D/multi-pass WebGPU host + init_surface); hosted external registry servers remain out-of-repo infrastructure"
         ]
     })
 }
