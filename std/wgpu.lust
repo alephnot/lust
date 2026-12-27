@@ -50,6 +50,14 @@
 (defextern raw-frame-begin-target "lust_wgpu_host::frame_begin_target" ((device u32) (color-tex u32) (depth-tex u32) (r f32) (g f32) (b f32) (a f32) (clear-depth f32) (load-existing bool)) u32)
 (defextern raw-frame-draw-indirect "lust_wgpu_host::frame_draw_indirect" ((frame u32) (buffer u32) (offset u64)) bool)
 (defextern raw-frame-draw-indexed-indirect "lust_wgpu_host::frame_draw_indexed_indirect" ((frame u32) (buffer u32) (offset u64)) bool)
+(defextern raw-create-depth-stencil-texture "lust_wgpu_host::create_depth_stencil_texture" ((device u32) (width u32) (height u32) (sample-count u32)) u32)
+(defextern raw-create-texture-rgba8-mipmapped "lust_wgpu_host::create_texture_rgba8_mipmapped" ((device u32) (width u32) (height u32) (mip-levels u32) (data (ref (vec u8)))) u32)
+(defextern raw-create-bind-group-layout "lust_wgpu_host::create_bind_group_layout" ((device u32) (entries (ref (vec u32)))) u32)
+(defextern raw-create-bind-group-explicit "lust_wgpu_host::create_bind_group_explicit" ((device u32) (layout u32) (entries (ref (vec u32)))) u32)
+(defextern raw-destroy-bind-group-layout "lust_wgpu_host::destroy_bind_group_layout" ((handle u32)) bool)
+(defextern raw-create-timestamp-query-set "lust_wgpu_host::create_timestamp_query_set" ((device u32) (count u32)) u32)
+(defextern raw-frame-write-timestamp "lust_wgpu_host::frame_write_timestamp" ((frame u32) (query-set u32) (index u32)) bool)
+(defextern raw-destroy-query-set "lust_wgpu_host::destroy_query_set" ((handle u32)) bool)
 (defextern raw-compute-begin "lust_wgpu_host::compute_begin" ((device u32)) u32)
 (defextern raw-compute-set-pipeline "lust_wgpu_host::compute_set_pipeline" ((pass u32) (pipeline u32)) bool)
 (defextern raw-compute-set-bind-group "lust_wgpu_host::compute_set_bind_group" ((pass u32) (index u32) (group u32)) bool)
@@ -304,6 +312,33 @@
 
 (defn pub draw-indexed-indirect ((frame (mutref Frame)) (buffer Buffer) (offset u64)) bool
   (raw-frame-draw-indexed-indirect (field (deref frame) id) (field buffer id) offset))
+
+(defn pub create-depth-stencil-texture ((device Device) (width u32) (height u32) (sample-count u32)) Texture
+  (let ((id u32 (raw-create-depth-stencil-texture (field device id) width height sample-count)))
+    (if (= id 0) (panic (raw-last-error)) (make Texture (id id)))))
+
+(defn pub create-texture-rgba8-mipmapped ((device Device) (width u32) (height u32) (mip-levels u32) (data (ref (vec u8)))) Texture
+  (let ((id u32 (raw-create-texture-rgba8-mipmapped (field device id) width height mip-levels data)))
+    (if (= id 0) (panic (raw-last-error)) (make Texture (id id)))))
+
+(defn pub create-bind-group-layout ((device Device) (entries (ref (vec u32)))) u32
+  (raw-create-bind-group-layout (field device id) entries))
+
+(defn pub create-bind-group-explicit ((device Device) (layout u32) (entries (ref (vec u32)))) BindGroup
+  (let ((id u32 (raw-create-bind-group-explicit (field device id) layout entries)))
+    (if (= id 0) (panic (raw-last-error)) (make BindGroup (id id)))))
+
+(defn pub destroy-bind-group-layout ((handle u32)) bool
+  (raw-destroy-bind-group-layout handle))
+
+(defn pub create-timestamp-query-set ((device Device) (count u32)) u32
+  (raw-create-timestamp-query-set (field device id) count))
+
+(defn pub write-timestamp ((frame (mutref Frame)) (query-set u32) (index u32)) bool
+  (raw-frame-write-timestamp (field (deref frame) id) query-set index))
+
+(defn pub destroy-query-set ((handle u32)) bool
+  (raw-destroy-query-set handle))
 
 (cfg native
   (defn pub readback-checksum ((device Device)) u64

@@ -33,6 +33,7 @@ struct DeviceState {
 struct TextureState {
     texture: wgpu::Texture,
     view: wgpu::TextureView,
+    has_stencil: bool,
 }
 
 struct FrameState {
@@ -60,6 +61,8 @@ struct Tables {
     textures: HashMap<u32, TextureState>,
     samplers: HashMap<u32, wgpu::Sampler>,
     bind_groups: HashMap<u32, wgpu::BindGroup>,
+    bind_group_layouts: HashMap<u32, wgpu::BindGroupLayout>,
+    query_sets: HashMap<u32, wgpu::QuerySet>,
     frames: HashMap<u32, FrameState>,
     compute_passes: HashMap<u32, ComputeState>,
     error: String,
@@ -90,6 +93,8 @@ fn handle_in_use(tables: &Tables, handle: u32) -> bool {
         || tables.textures.contains_key(&handle)
         || tables.samplers.contains_key(&handle)
         || tables.bind_groups.contains_key(&handle)
+        || tables.bind_group_layouts.contains_key(&handle)
+        || tables.query_sets.contains_key(&handle)
         || tables.frames.contains_key(&handle)
         || tables.compute_passes.contains_key(&handle)
 }
@@ -184,6 +189,18 @@ pub fn destroy_compute_pipeline(handle: u32) -> bool {
 pub fn destroy_bind_group(handle: u32) -> bool {
     destroy_resource(handle, "bind group", |tables| {
         tables.bind_groups.remove(&handle).is_some()
+    })
+}
+
+pub fn destroy_bind_group_layout(handle: u32) -> bool {
+    destroy_resource(handle, "bind group layout", |tables| {
+        tables.bind_group_layouts.remove(&handle).is_some()
+    })
+}
+
+pub fn destroy_query_set(handle: u32) -> bool {
+    destroy_resource(handle, "query set", |tables| {
+        tables.query_sets.remove(&handle).is_some()
     })
 }
 
@@ -723,9 +740,14 @@ pub fn create_texture_rgba8(device_id: u32, width: u32, height: u32, data: &[u8]
     clear_error();
     with_tables(|tables| {
         let handle = next_handle(tables);
-        tables
-            .textures
-            .insert(handle, TextureState { texture, view });
+        tables.textures.insert(
+            handle,
+            TextureState {
+                texture,
+                view,
+                has_stencil: false,
+            },
+        );
         handle
     })
 }
@@ -787,6 +809,291 @@ fn vertex_format(value: u32) -> Option<wgpu::VertexFormat> {
 /// flat u32 encoding: buffer count, then per buffer
 /// `[stride, step_mode, attribute_count, (location, offset, format)...]`.
 /// Formats are small stable integers (1..16), not wgpu bitflags. `topology`:
+/// Create a `Depth24PlusStencil8` depth-stencil attachment texture.
+pub fn create_depth_stencil_texture(
+    device_id: u32,
+    width: u32,
+    height: u32,
+    sample_count: u32,
+) -> u32 {
+    let Some((device, _, _)) = device_parts(device_id) else {
+        set_error(format!("invalid device handle {device_id}"));
+        return 0;
+    };
+    let samples = if sample_count == 4 { 4 } else { 1 };
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("lust-depth-stencil-texture"),
+        size: wgpu::Extent3d {
+            width: width.max(1),
+            height: height.max(1),
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: samples,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Depth24PlusStencil8,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+    });
+    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+    clear_error();
+    with_tables(|tables| {
+        let handle = next_handle(tables);
+        tables.textures.insert(
+            handle,
+            TextureState {
+                texture,
+                view,
+                has_stencil: true,
+            },
+        );
+        handle
+    })
+}
+
+/// Create a mipmapped RGBA8 texture from concatenated tightly-packed mip levels
+/// (starting at level 0 with `width x height` down through `mip_levels` levels).
+pub fn create_texture_rgba8_mipmapped(
+    device_id: u32,
+    width: u32,
+    height: u32,
+    mip_levels: u32,
+    data: &[u8],
+) -> u32 {
+    let Some((device, queue, _)) = device_parts(device_id) else {
+        set_error(format!("invalid device handle {device_id}"));
+        return 0;
+    };
+    if width == 0 || height == 0 || mip_levels == 0 {
+        set_error("mipmapped texture dimensions and mip_levels must be positive".to_owned());
+        return 0;
+    }
+    let max_mips = 32 - width.max(height).leading_zeros();
+    if mip_levels > max_mips {
+        set_error(format!(
+            "mip_levels {mip_levels} exceeds maximum {max_mips} for {width}x{height}"
+        ));
+        return 0;
+    }
+    let mut expected_total = 0usize;
+    let mut w = width;
+    let mut h = height;
+    for _ in 0..mip_levels {
+        let Some(level_bytes) = (w as usize)
+            .checked_mul(h as usize)
+            .and_then(|px| px.checked_mul(4))
+        else {
+            set_error("mipmapped texture byte size overflow".to_owned());
+            return 0;
+        };
+        let Some(next_total) = expected_total.checked_add(level_bytes) else {
+            set_error("mipmapped texture byte size overflow".to_owned());
+            return 0;
+        };
+        expected_total = next_total;
+        w = (w / 2).max(1);
+        h = (h / 2).max(1);
+    }
+    if data.len() != expected_total {
+        set_error(format!(
+            "mipmapped texture byte length mismatch: expected {expected_total}, got {}",
+            data.len()
+        ));
+        return 0;
+    }
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("lust-mipmapped-texture"),
+        size: wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: mip_levels,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8UnormSrgb,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    let mut offset = 0usize;
+    let mut mw = width;
+    let mut mh = height;
+    for level in 0..mip_levels {
+        let bytes = (mw as usize) * (mh as usize) * 4;
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &texture,
+                mip_level: level,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &data[offset..offset + bytes],
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(mw * 4),
+                rows_per_image: Some(mh),
+            },
+            wgpu::Extent3d {
+                width: mw,
+                height: mh,
+                depth_or_array_layers: 1,
+            },
+        );
+        offset += bytes;
+        mw = (mw / 2).max(1);
+        mh = (mh / 2).max(1);
+    }
+    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+    clear_error();
+    with_tables(|tables| {
+        let handle = next_handle(tables);
+        tables.textures.insert(
+            handle,
+            TextureState {
+                texture,
+                view,
+                has_stencil: false,
+            },
+        );
+        handle
+    })
+}
+
+/// Create an explicit bind-group layout from flat triples `[binding, visibility_bits, kind]`.
+/// `visibility_bits`: 1 = vertex, 2 = fragment, 4 = compute.
+/// `kind`: 0 = uniform buffer, 1 = storage buffer (rw), 2 = storage buffer (ro),
+/// 3 = sampled texture 2d, 4 = filtering sampler, 5 = write-only storage texture rgba8.
+pub fn create_bind_group_layout(device_id: u32, entries: &[u32]) -> u32 {
+    let Some((device, _, _)) = device_parts(device_id) else {
+        set_error(format!("invalid device handle {device_id}"));
+        return 0;
+    };
+    if !entries.len().is_multiple_of(3) {
+        set_error("bind group layout entries must be [binding, visibility, kind] triples");
+        return 0;
+    }
+    let mut bgl_entries = Vec::with_capacity(entries.len() / 3);
+    for triple in entries.as_chunks::<3>().0 {
+        let binding = triple[0];
+        let vis_bits = triple[1];
+        let kind = triple[2];
+        let mut visibility = wgpu::ShaderStages::empty();
+        if vis_bits & 1 != 0 {
+            visibility |= wgpu::ShaderStages::VERTEX;
+        }
+        if vis_bits & 2 != 0 {
+            visibility |= wgpu::ShaderStages::FRAGMENT;
+        }
+        if vis_bits & 4 != 0 {
+            visibility |= wgpu::ShaderStages::COMPUTE;
+        }
+        let ty = match kind {
+            0 => wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Uniform,
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            1 => wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Storage { read_only: false },
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            2 => wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Storage { read_only: true },
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            3 => wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+            },
+            4 => wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+            5 => wgpu::BindingType::StorageTexture {
+                access: wgpu::StorageTextureAccess::WriteOnly,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                view_dimension: wgpu::TextureViewDimension::D2,
+            },
+            other => {
+                set_error(format!("unknown bind group layout entry kind {other}"));
+                return 0;
+            }
+        };
+        bgl_entries.push(wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility,
+            ty,
+            count: None,
+        });
+    }
+    let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("lust-explicit-bind-group-layout"),
+        entries: &bgl_entries,
+    });
+    clear_error();
+    with_tables(|tables| {
+        let handle = next_handle(tables);
+        tables.bind_group_layouts.insert(handle, layout);
+        handle
+    })
+}
+
+/// Create a bind group against an explicit layout handle.
+pub fn create_bind_group_explicit(device_id: u32, layout_id: u32, entries: &[u32]) -> u32 {
+    let Some(layout) = with_tables(|tables| tables.bind_group_layouts.get(&layout_id).cloned())
+    else {
+        set_error(format!("invalid bind group layout handle {layout_id}"));
+        return 0;
+    };
+    create_bind_group_with_layout(device_id, layout, entries)
+}
+
+/// Create a timestamp query set if the active device supports `TIMESTAMP_QUERY`.
+pub fn create_timestamp_query_set(device_id: u32, count: u32) -> u32 {
+    let Some((device, _, _)) = device_parts(device_id) else {
+        set_error(format!("invalid device handle {device_id}"));
+        return 0;
+    };
+    if !device.features().contains(wgpu::Features::TIMESTAMP_QUERY) {
+        set_error("active GPU device does not support TIMESTAMP_QUERY");
+        return 0;
+    }
+    if count == 0 || count > 4096 {
+        set_error(format!(
+            "timestamp query count {count} out of range 1..=4096"
+        ));
+        return 0;
+    }
+    let query_set = device.create_query_set(&wgpu::QuerySetDescriptor {
+        label: Some("lust-timestamp-query-set"),
+        ty: wgpu::QueryType::Timestamp,
+        count,
+    });
+    clear_error();
+    with_tables(|tables| {
+        let handle = next_handle(tables);
+        tables.query_sets.insert(handle, query_set);
+        handle
+    })
+}
+
+/// Write a timestamp into `query_set_id[index]` during an active render pass.
+pub fn frame_write_timestamp(frame_id: u32, query_set_id: u32, index: u32) -> bool {
+    let Some(query_set) = with_tables(|tables| tables.query_sets.get(&query_set_id).cloned())
+    else {
+        set_error(format!("invalid query set handle {query_set_id}"));
+        return false;
+    };
+    let ok = with_frame_pass(frame_id, |pass| {
+        pass.write_timestamp(&query_set, index);
+    })
+    .is_some();
+    if !ok {
+        set_error(format!("invalid frame handle {frame_id}"));
+    }
+    ok
+}
+
 /// Create a depth attachment texture (`depth_format`: 1 = Depth32Float, 2 = Depth24Plus).
 pub fn create_depth_texture(
     device_id: u32,
@@ -826,9 +1133,14 @@ pub fn create_depth_texture(
     clear_error();
     with_tables(|tables| {
         let handle = next_handle(tables);
-        tables
-            .textures
-            .insert(handle, TextureState { texture, view });
+        tables.textures.insert(
+            handle,
+            TextureState {
+                texture,
+                view,
+                has_stencil: false,
+            },
+        );
         handle
     })
 }
@@ -865,9 +1177,14 @@ pub fn create_render_target_rgba8(
     clear_error();
     with_tables(|tables| {
         let handle = next_handle(tables);
-        tables
-            .textures
-            .insert(handle, TextureState { texture, view });
+        tables.textures.insert(
+            handle,
+            TextureState {
+                texture,
+                view,
+                has_stencil: false,
+            },
+        );
         handle
     })
 }
@@ -898,9 +1215,14 @@ pub fn create_storage_texture_rgba8(device_id: u32, width: u32, height: u32) -> 
     clear_error();
     with_tables(|tables| {
         let handle = next_handle(tables);
-        tables
-            .textures
-            .insert(handle, TextureState { texture, view });
+        tables.textures.insert(
+            handle,
+            TextureState {
+                texture,
+                view,
+                has_stencil: false,
+            },
+        );
         handle
     })
 }
@@ -1448,14 +1770,15 @@ pub fn frame_begin_target(
     let parts = with_tables(|tables| {
         let device = tables.devices.get(&device_id)?.device.clone();
         let color_view = tables.textures.get(&color_texture_id)?.view.clone();
-        let depth_view = if depth_texture_id == 0 {
+        let depth = if depth_texture_id == 0 {
             None
         } else {
-            Some(tables.textures.get(&depth_texture_id)?.view.clone())
+            let tex = tables.textures.get(&depth_texture_id)?;
+            Some((tex.view.clone(), tex.has_stencil))
         };
-        Some((device, color_view, depth_view))
+        Some((device, color_view, depth))
     });
-    let Some((device, color_view, depth_view)) = parts else {
+    let Some((device, color_view, depth)) = parts else {
         set_error(format!(
             "invalid device/target/depth handles ({device_id}, {color_texture_id}, {depth_texture_id})"
         ));
@@ -1478,9 +1801,9 @@ pub fn frame_begin_target(
         store: wgpu::StoreOp::Store,
     };
     let depth_stencil_attachment =
-        depth_view
+        depth
             .as_ref()
-            .map(|dv| wgpu::RenderPassDepthStencilAttachment {
+            .map(|(dv, has_stencil)| wgpu::RenderPassDepthStencilAttachment {
                 view: dv,
                 depth_ops: Some(wgpu::Operations {
                     load: if load_existing {
@@ -1490,7 +1813,14 @@ pub fn frame_begin_target(
                     },
                     store: wgpu::StoreOp::Store,
                 }),
-                stencil_ops: None,
+                stencil_ops: (*has_stencil).then_some(wgpu::Operations {
+                    load: if load_existing {
+                        wgpu::LoadOp::Load
+                    } else {
+                        wgpu::LoadOp::Clear(0)
+                    },
+                    store: wgpu::StoreOp::Store,
+                }),
             });
     let pass = encoder
         .begin_render_pass(&wgpu::RenderPassDescriptor {
