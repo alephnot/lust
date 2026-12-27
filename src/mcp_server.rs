@@ -271,6 +271,60 @@ fn tool_definitions() -> Value {
                 "properties": {},
             },
         },
+        {
+            "name": "test",
+            "description": "Discover and execute Lust deftest, property-based, and doctest suites in a file or project directory.",
+            "annotations": { "readOnlyHint": true, "destructiveHint": false },
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "path to the .lust file or project directory" },
+                    "filter": { "type": "string", "description": "optional substring filter for test names" },
+                    "target": { "type": "string", "description": "optional Rust target triple" }
+                },
+                "required": ["path"],
+            },
+        },
+        {
+            "name": "new",
+            "description": "Scaffold a new Lust project directory (binary, library, or WebGPU browser game template).",
+            "annotations": { "readOnlyHint": false, "destructiveHint": false },
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "destination directory for the new project" },
+                    "lib": { "type": "boolean", "description": "scaffold a library package instead of a binary" },
+                    "webgpu": { "type": "boolean", "description": "scaffold a WebGPU browser game template" }
+                },
+                "required": ["path"],
+            },
+        },
+        {
+            "name": "cache",
+            "description": "Inspect, export, or import Lust's content-addressed build cache.",
+            "annotations": { "readOnlyHint": false, "destructiveHint": false },
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["status", "prune", "clear", "export", "import"], "description": "cache operation" },
+                    "bundle": { "type": "string", "description": "bundle path for export or import" }
+                },
+                "required": ["action"],
+            },
+        },
+        {
+            "name": "map-trace",
+            "description": "Remap a runtime panic/stack trace through a generated .lustmap.json source map.",
+            "annotations": { "readOnlyHint": true, "destructiveHint": false },
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "map": { "type": "string", "description": "path to the .lustmap.json source map" },
+                    "trace": { "type": "string", "description": "trace text to remap" }
+                },
+                "required": ["map", "trace"],
+            },
+        },
     ])
 }
 
@@ -297,6 +351,10 @@ fn call_tool(params: &Value) -> Result<Value, (i64, String)> {
         "run" => run_tool(arguments)?,
         "patch" => patch_tool(arguments)?,
         "fmt" => fmt_tool(arguments)?,
+        "test" => test_tool(arguments)?,
+        "new" => new_tool(arguments)?,
+        "cache" => cache_tool(arguments)?,
+        "map-trace" => map_trace_tool(arguments)?,
         "guide" => (json!({ "ok": true, "guide": guide_json() }), true),
         other => return Err((-32602, format!("unknown tool: {}", other))),
     };
@@ -669,4 +727,121 @@ fn fmt_tool(arguments: &Map<String, Value>) -> ToolResult {
         command_json_value("fmt", file, &source, &diagnostics, ok, extra),
         ok,
     ))
+}
+
+fn run_self_json(args: &[String], stdin_text: Option<&str>) -> ToolResult {
+    let exe = std::env::current_exe().map_err(|error| {
+        (
+            -32603,
+            format!("failed to locate lust executable: {}", error),
+        )
+    })?;
+    let mut cmd = Command::new(exe);
+    cmd.args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .stdin(if stdin_text.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        });
+    let mut child = cmd
+        .spawn()
+        .map_err(|error| (-32603, format!("failed to run lust command: {}", error)))?;
+    if let Some(text) = stdin_text
+        && let Some(mut stdin) = child.stdin.take()
+    {
+        let _ = stdin.write_all(text.as_bytes());
+    }
+    let output = child.wait_with_output().map_err(|error| {
+        (
+            -32603,
+            format!("failed to wait for lust command: {}", error),
+        )
+    })?;
+    let parsed: Value = serde_json::from_slice(&output.stdout).map_err(|error| {
+        (
+            -32603,
+            format!(
+                "invalid JSON from lust subprocess: {} (stderr: {})",
+                error,
+                String::from_utf8_lossy(&output.stderr).trim()
+            ),
+        )
+    })?;
+    let ok = parsed
+        .get("ok")
+        .and_then(Value::as_bool)
+        .unwrap_or(output.status.success());
+    Ok((parsed, ok))
+}
+
+fn test_tool(arguments: &Map<String, Value>) -> ToolResult {
+    let path = required_path(arguments)?;
+    let mut args = vec!["test".to_owned(), path.display().to_string()];
+    if let Some(filter) = arguments.get("filter").and_then(Value::as_str) {
+        args.push("--filter".to_owned());
+        args.push(filter.to_owned());
+    }
+    if let Some(target) = arguments.get("target").and_then(Value::as_str) {
+        args.push("--target".to_owned());
+        args.push(target.to_owned());
+    }
+    args.push("--json".to_owned());
+    run_self_json(&args, None)
+}
+
+fn new_tool(arguments: &Map<String, Value>) -> ToolResult {
+    let path = required_path(arguments)?;
+    let mut args = vec!["new".to_owned(), path.display().to_string()];
+    if arguments
+        .get("lib")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        args.push("--lib".to_owned());
+    }
+    if arguments
+        .get("webgpu")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        args.push("--webgpu".to_owned());
+    }
+    args.push("--json".to_owned());
+    run_self_json(&args, None)
+}
+
+fn cache_tool(arguments: &Map<String, Value>) -> ToolResult {
+    let action = arguments
+        .get("action")
+        .and_then(Value::as_str)
+        .ok_or((-32602, "cache requires an \"action\" string".to_owned()))?;
+    let mut args = vec!["cache".to_owned(), action.to_owned()];
+    match action {
+        "status" | "prune" | "clear" => {}
+        "export" | "import" => {
+            let bundle = arguments.get("bundle").and_then(Value::as_str).ok_or((
+                -32602,
+                format!("cache {} requires a \"bundle\" path", action),
+            ))?;
+            args.push(bundle.to_owned());
+        }
+        other => return Err((-32602, format!("unknown cache action: {}", other))),
+    }
+    args.push("--json".to_owned());
+    run_self_json(&args, None)
+}
+
+fn map_trace_tool(arguments: &Map<String, Value>) -> ToolResult {
+    let map = arguments
+        .get("map")
+        .and_then(Value::as_str)
+        .ok_or((-32602, "map-trace requires a \"map\" path".to_owned()))?;
+    let trace = arguments
+        .get("trace")
+        .and_then(Value::as_str)
+        .ok_or((-32602, "map-trace requires a \"trace\" string".to_owned()))?;
+    let args = vec!["map-trace".to_owned(), map.to_owned(), "--json".to_owned()];
+    run_self_json(&args, Some(trace))
 }

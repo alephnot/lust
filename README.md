@@ -13,7 +13,7 @@
   <img alt="Roadmap" src="https://img.shields.io/badge/v3.0-WebGPU%20browser%20games-38bdf8?style=flat-square">
   <img alt="Backend" src="https://img.shields.io/badge/backend-rustc%20(native)-1e293b?style=flat-square">
   <img alt="Protocol" src="https://img.shields.io/badge/protocol-JSON%20%C2%B7%20MCP%20%C2%B7%20LSP-a855f7?style=flat-square">
-  <img alt="Tests" src="https://img.shields.io/badge/tests-127%20unit%20%2B%20269%20e2e-22c55e?style=flat-square">
+  <img alt="Tests" src="https://img.shields.io/badge/tests-127%20unit%20%2B%20270%20e2e-22c55e?style=flat-square">
 </p>
 
 ---
@@ -78,7 +78,7 @@ It is not merely parentheses around Rust syntax, and it does not reimplement a g
 
 ### Tooling and verification
 
-- canonical comment-preserving formatting (`lust fmt`, including special-form header comments), structured repair (`lust fix` translating rustc suggestions back into `.lust`), transactional multi-file `lust patch` (byte-exact spans, whole-definition ops, graph-aware rename), `--source-map` + `lust map-trace`, `lust test` (`deftest`, SplitMix64 property tests, fenced ```` ```lust ```` doc-tests), `lust repl`, `lust cache` (including `LUSTCACHE1` offline bundles), `lust lsp`, and `lust mcp` (10 core tools over stdio)
+- canonical comment-preserving formatting (`lust fmt`, including special-form header comments), structured repair (`lust fix` translating rustc suggestions back into `.lust`), transactional multi-file `lust patch` (byte-exact spans, whole-definition ops, graph-aware rename), `--source-map` + `lust map-trace`, `lust test` (`deftest`, SplitMix64 property tests, fenced ```` ```lust ```` doc-tests), `lust repl`, `lust cache` (including `LUSTCACHE1` offline bundles), `lust lsp`, and `lust mcp` (14 core tools over stdio)
 - dogfood examples: `examples/logtool/` (multi-file native CLI), `examples/webgpu_game/` (playable "Lust Starfall" browser WebGPU game), and `examples/webgpu_compute/` (storage-buffer compute + typed readback)
 - live browser oracle (`scripts/browser_smoke_test.sh`): headless Chromium/Chrome over CDP verifying raw and wasm-bindgen boot, JS import/export FFI, WebGPU adapter, sprite-game render/input/asset/audio checksums plus canvas-compositor screenshot validation, compute readback, panic source/macro mapping, fresh `lust new --webgpu` scaffold, and recursive live reload
 
@@ -140,7 +140,7 @@ The agent loop is deliberately explicit:
 1. `lust check file.lust --json` obtains normalized frontend and rustc diagnostics.
 2. `lust inspect file.lust --json` obtains resolved definitions and references with token-exact spans.
 3. `lust patch` applies transactional edits — byte-exact span operations, whole-definition operations, and graph-aware rename — against original-document coordinates, then recompiles and reports `verificationOk`. Optional `baseSha256` chaining prevents silently clobbering concurrent edits.
-4. `lust mcp` serves the 10 core compiler tools (`check`, `inspect`, `expand`, `emit`, `build`, `fix`, `run`, `patch`, `fmt`, `guide`) over stdio for direct agent-harness integration.
+4. `lust mcp` serves the 14 core compiler tools (`check`, `inspect`, `expand`, `emit`, `build`, `fix`, `run`, `patch`, `fmt`, `test`, `new`, `cache`, `map-trace`, `guide`) over stdio for direct agent-harness integration.
 5. `lust expand file.lust` (or a package directory) inspects macro expansion without guessing what a macro did.
 6. `lust fix file.lust --dry-run --json` previews mechanical repairs; `fix` re-verifies the repaired virtual source and reports `verificationOk`.
 
@@ -166,7 +166,7 @@ A key detail: backend suggestions are translated back to Lust rather than copied
 | `lust inspect FILE [--json]` | resolved symbol/reference graph |
 | `lust patch FILE [--ops PATCH.json\|-] [--dry-run] [--require-clean] [--frontend-only] [--json]` | transactional exact edits: spans, definitions, graph-aware rename (including `assoc`, `defextern`, lifetimes) |
 | `lust lsp` | zero-dependency Content-Length stdio LSP server (diagnostics, hover, definition, references, symbols, rename, fmt) |
-| `lust mcp` | serve the 10 core compiler tools over Model Context Protocol stdio |
+| `lust mcp` | serve the 14 core compiler tools over Model Context Protocol stdio |
 | `lust guide [--json]` | embedded versioned language guide |
 
 `lust guide --json` is the most compact way for an agent to discover the implemented grammar without reading the compiler.
@@ -233,7 +233,7 @@ rustc dominates cold end-to-end latency as expected; repeat checks hit a content
 - `src/project.rs`, `src/manifest.rs`, `src/packages.rs` — module-graph loading, `lust.toml` manifests, versioned path/registry/git dependencies, transitive crate merging, and authoritative `lust.lock` resolution
 - `src/patch.rs` — transactional patch engine (byte-exact spans, definition operations, graph-aware rename)
 - `src/lsp_server.rs` — zero-dependency Content-Length stdio LSP server
-- `src/mcp_server.rs` — MCP stdio server (`2025-06-18`) exposing the 10 core compiler tools
+- `src/mcp_server.rs` — MCP stdio server (`2025-06-18`) exposing the 14 core compiler tools
 - `src/target.rs`, `src/cargo_graph.rs`, `src/web.rs`, `src/web/`, `src/shader.rs` — target triples & `cfg`/`cfg-if`, Cargo `[crates]` graph generation, ABI-aware browser bundles (`loader.js`, `boot_raw.js`, `boot_bindgen.js`), panic source remapping, and naga WGSL validation
 - `src/main.rs`, `src/cli/` — `lust` CLI dispatch (`mod.rs`, `new.rs`, `serve.rs`, `test.rs`, `repl.rs`, `fix.rs`, `patch.rs`, `driver.rs`, `output.rs`)
 - `std/` — pure-Lust `std/math.lust`, `std/ecs.lust`, `std/wgsl.lust`, `std/wgpu.lust`, and `std/game.lust`
@@ -264,7 +264,7 @@ Full local validation and benchmark regression check:
 python3 bench/run.py --check
 ```
 
-`./verify` runs the full `cargo test` suite (124 lib + 3 bin + 269 e2e tests) and includes the browser smoke when `node`, a Chromium/Chrome executable, and the `wasm32-unknown-unknown` Rust target are installed; GitHub Actions installs the wasm target and uses the runner's Chrome. The smoke uses software WebGPU/WebGL flags (SwiftShader for ANGLE and Dawn/Vulkan) and a throwaway browser profile, so it requires no GPU or display server.
+`./verify` runs the full `cargo test` suite (124 lib + 3 bin + 270 e2e tests) and includes the browser smoke when `node`, a Chromium/Chrome executable, and the `wasm32-unknown-unknown` Rust target are installed; GitHub Actions installs the wasm target and uses the runner's Chrome. The smoke uses software WebGPU/WebGL flags (SwiftShader for ANGLE and Dawn/Vulkan) and a throwaway browser profile, so it requires no GPU or display server.
 
 ## Versioning (SemVer)
 

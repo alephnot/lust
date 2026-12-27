@@ -1482,8 +1482,16 @@ pub fn inspection_json_in(
     json!({
         "definitions": inspection.definitions.iter().map(|definition| {
             let item_source = source_of(&definition.file);
+            let slice = item_source
+                .text
+                .get(definition.span.start..definition.span.end)
+                .unwrap_or(definition.name.as_str());
+            let content_hash = crate::patch::sha256_hex(slice);
+            let persistent_id = format!("{}:{}", definition.kind, &content_hash[..16]);
             json!({
                 "id": definition.id,
+                "persistentId": persistent_id,
+                "contentHash": content_hash,
                 "kind": definition.kind,
                 "name": definition.name,
                 "owner": definition.owner,

@@ -16160,3 +16160,100 @@ fn v4_p1_dyn_trait_generic_traits_and_generic_impls() {
         String::from_utf8_lossy(&run.stderr)
     );
 }
+
+#[test]
+fn v4_p2_mcp_parity_and_persistent_inspect_ids() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+
+    let src_a = dir.join("a.lust");
+    let src_b = dir.join("b.lust");
+    let fn_text = "(defn helper ((x i64)) i64 (+ x 1))\n";
+    write(&src_a, &format!("{fn_text}(defn main () unit pass)\n"));
+    write(
+        &src_b,
+        &format!("\n\n\n{fn_text}(defn main () unit pass)\n"),
+    );
+
+    let insp_a = json_stdout(&run_lust(
+        &["inspect", src_a.to_str().unwrap(), "--json"],
+        dir,
+    ));
+    let insp_b = json_stdout(&run_lust(
+        &["inspect", src_b.to_str().unwrap(), "--json"],
+        dir,
+    ));
+    let find_pid = |v: &Value| -> String {
+        v["definitions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|d| d["id"] == "function/helper")
+            .unwrap()["persistentId"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let pid_a = find_pid(&insp_a);
+    let pid_b = find_pid(&insp_b);
+    assert!(pid_a.starts_with("function:"), "{pid_a}");
+    assert_eq!(
+        pid_a, pid_b,
+        "persistentId must remain stable across line shifts"
+    );
+
+    // MCP exposes test, new, cache, and map-trace alongside the original 10 tools.
+    let new_dir = dir.join("mcp_new_proj");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_lust"))
+        .arg("mcp")
+        .current_dir(dir)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .expect("mcp server spawns");
+    let session = format!(
+        "{}\n{}\n{}\n{}\n",
+        r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}"#,
+        format_args!(
+            r#"{{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{{"name":"new","arguments":{{"path":"{}"}}}}}}"#,
+            new_dir.display()
+        ),
+        format_args!(
+            r#"{{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{{"name":"test","arguments":{{"path":"{}"}}}}}}"#,
+            new_dir.display()
+        ),
+        r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"cache","arguments":{"action":"status"}}}"#,
+    );
+    {
+        use std::io::Write;
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(session.as_bytes())
+            .unwrap();
+    }
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success());
+    let lines: Vec<Value> = String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 4, "{lines:?}");
+    let tool_names: Vec<&str> = lines[0]["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    for expected in ["test", "new", "cache", "map-trace"] {
+        assert!(
+            tool_names.contains(&expected),
+            "missing {expected} in {tool_names:?}"
+        );
+    }
+    assert_eq!(lines[1]["result"]["isError"], false, "{:?}", lines[1]);
+    assert_eq!(lines[2]["result"]["isError"], false, "{:?}", lines[2]);
+    assert_eq!(lines[3]["result"]["isError"], false, "{:?}", lines[3]);
+}

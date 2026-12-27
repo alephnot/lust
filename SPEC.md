@@ -1115,6 +1115,8 @@ Nested bidirectional inference: `check_variant_shorthand` propagates expected en
 
 Trait objects and generic traits/impls: `(dyn Trait)` (behind `(ref (dyn Trait))` / `(mutref (dyn Trait))`) lowers to Rust `dyn Trait` with vtable dispatch through `Trait::method(...)` and implicit ref coercion in `let`, `return`, function results, and monomorphic call arguments when an impl is registered. `deftrait` accepts generic parameters `(deftrait (Name T (U Bound) ...) ...)`, and `impl` accepts optional type parameters, trait type arguments, and generic target types (`(impl (T ...) Trait|(Trait A...) for Type|(Type A...) ...)` and inherent `(impl (T ...) (Type T ...) ...)`).
 
+`inspect --json` definitions carry additive `contentHash` (SHA-256 hex of the definition's source slice) and `persistentId` (`<kind>:<first-16-hex>`) fields alongside the existing path-based `id` used by `patch`/`rename`. `lust mcp` exposes 14 tools (`check`, `inspect`, `expand`, `emit`, `build`, `fix`, `run`, `patch`, `fmt`, `test`, `new`, `cache`, `map-trace`, `guide`), with `test`/`new`/`cache`/`map-trace` delegating to the exact CLI `--json` contract via isolated subprocess execution so stdout remains pure JSON-RPC.
+
 ### Browser build and serve pipeline
 
 `lust build --web [-o DIR]` implies `wasm32-unknown-unknown`, validates the wasm magic/version, and emits a self-contained bundle:

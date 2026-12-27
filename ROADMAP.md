@@ -158,7 +158,7 @@ Triaged from the post-v3.0 language audit. Every item preserves Lust's core cont
 - [ ] Ownership inference hints and automated borrow/lifetime tightening suggestions above the `rustc` safety floor (paired with expanded `lust fix` repairs)
 - [ ] Structured concurrency and cancellation scopes (`task-scope`, cooperative cancellation tokens, timeout, and `select` over `defasync` futures)
 - [ ] Central published package registry index with discovery metadata and separate-compilation binary package caching (building on v3's local-directory/git/path resolution and `lust.lock`)
-- [ ] Expand `lust mcp` parity where appropriate (`test`, `new`, `cache`, `map-trace`) or document explicit CLI-only scope, plus persistent content-hashed `inspect` IDs
+- [x] Expand `lust mcp` parity (`test`, `new`, `cache`, `map-trace` delegating to the exact CLI `--json` contract via `run_self_json`), plus persistent content-hashed `inspect` IDs (`persistentId` + `contentHash` alongside stable `id`)
 
 ### P3 — Production 3D WebGPU & Native Windowing
 
