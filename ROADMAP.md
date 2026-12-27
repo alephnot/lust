@@ -152,8 +152,8 @@ Triaged from the post-v3.0 language audit. Every item preserves Lust's core cont
 
 ### P2 — Compiler Architecture, Safety Metadata & Ecosystem Scale
 
-- [ ] Modularize monolithic compiler files into focused submodules (`src/effects.rs`, `src/ownership.rs`, `src/db.rs`, `src/check_tests.rs`, and `src/expand_tests.rs` extracted; production splits of `src/check.rs` 22.7k LOC, `src/codegen.rs` 9.1k LOC, `src/expand.rs` 3.2k LOC, and `tests/end_to_end.rs` 16.4k LOC remain)
-- [ ] Separate/incremental compilation database (`src/db.rs` content-addressed per-module/per-definition fingerprint DB and diffing shipped; separate per-module `.rlib`/object artifact reuse remains)
+- [x] Modularize monolithic compiler files into focused submodules (`src/effects.rs`, `src/ownership.rs`, `src/db.rs`, `src/check_analysis.rs`, `src/check_tests.rs`, `src/codegen_runtime.rs`, `src/codegen_tests.rs`, `src/expand_proc.rs`, and `src/expand_tests.rs` extracted with zero behavior change; further splitting of `src/check.rs` 20.0k LOC / `src/codegen.rs` 7.7k LOC / `tests/end_to_end.rs` 16.4k LOC can proceed incrementally)
+- [ ] Separate/incremental compilation database (`src/db.rs` content-addressed per-module/per-definition fingerprint DB wired into `src/cli/driver.rs` and `lust cache status --json`; separate per-module `.rlib`/object artifact reuse remains)
 - [x] Effect and capability annotations (`pure` / `io` / `fs` / `net` / `thread` / `gpu`) inferred transitively in `src/effects.rs`, surfaced on `inspect --json`, and enforced at `(effects ...)` call boundaries (`LST3044`)
 - [x] Ownership inference hints and automated borrow/lifetime tightening suggestions above the `rustc` safety floor (`src/ownership.rs` borrow-param & redundant-clone hints on `inspect --json`, `LST3502` automated `remove-redundant-clone` `lust fix` repair, and `E0507` Lust-vocabulary guidance)
 - [x] Structured concurrency and cancellation helpers (`std/concurrency.lust`: `CancelToken`, `join-all!` join barrier, monotonic deadlines, `poll-until`, `join-timeout-ms`, and `select-first` over `thread-finished?` / `JoinHandle::is_finished`)

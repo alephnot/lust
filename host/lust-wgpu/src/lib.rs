@@ -2621,4 +2621,18 @@ mod tests {
         assert_eq!(next_handle(&mut tables), 1);
         assert_eq!(next_handle(&mut tables), 2);
     }
+
+    #[test]
+    fn p3_robustness_and_3d_validation_rejects_bad_handles_and_layouts() {
+        assert!(!destroy_device(999_999));
+        assert!(last_error().contains("unknown device handle"));
+        assert_eq!(create_depth_stencil_texture(999_999, 8, 8, 1), 0);
+        assert_eq!(create_texture_rgba8_mipmapped(999_999, 4, 4, 2, &[]), 0);
+        assert_eq!(create_bind_group_layout(999_999, &[0, 1]), 0);
+        assert_eq!(create_timestamp_query_set(999_999, 2), 0);
+        assert!(!frame_draw_indirect(999_999, 1, 0));
+        assert!(!frame_draw_indexed_indirect(999_999, 1, 0));
+        assert!(!destroy_bind_group_layout(999_999));
+        assert!(!destroy_query_set(999_999));
+    }
 }
