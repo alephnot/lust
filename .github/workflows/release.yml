@@ -16,8 +16,13 @@ jobs:
         include:
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
+            ext: tar.gz
           - os: macos-latest
             target: aarch64-apple-darwin
+            ext: tar.gz
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            ext: zip
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -30,31 +35,45 @@ jobs:
       - name: Build release binary
         run: cargo build --release --locked --target "${{ matrix.target }}"
       - name: Smoke-test binary
-        run: '"./target/${{ matrix.target }}/release/lust" --version'
+        shell: bash
+        run: |
+          if [[ "${{ matrix.os }}" == "windows-latest" ]]; then
+            "./target/${{ matrix.target }}/release/lust.exe" --version
+          else
+            "./target/${{ matrix.target }}/release/lust" --version
+          fi
       - name: Package archive
         shell: bash
         env:
           TAG: ${{ github.ref_name }}
           TARGET: ${{ matrix.target }}
+          EXT: ${{ matrix.ext }}
         run: |
           set -euo pipefail
           pkg="lust-${TAG}-${TARGET}"
           mkdir -p "dist/${pkg}"
-          cp "target/${TARGET}/release/lust" README.md SPEC.md "dist/${pkg}/"
-          tar -C dist -czf "dist/${pkg}.tar.gz" "${pkg}"
-          (
-            cd dist
-            if command -v sha256sum >/dev/null 2>&1; then
-              sha256sum "${pkg}.tar.gz"
-            else
-              shasum -a 256 "${pkg}.tar.gz"
-            fi > "${pkg}.tar.gz.sha256"
-          )
+          if [[ "$EXT" == "zip" ]]; then
+            cp "target/${TARGET}/release/lust.exe" README.md SPEC.md "dist/${pkg}/"
+            pwsh -NoProfile -Command "Compress-Archive -Path 'dist/${pkg}' -DestinationPath 'dist/${pkg}.zip' -Force"
+            (cd dist && sha256sum "${pkg}.zip" > "${pkg}.zip.sha256")
+          else
+            cp "target/${TARGET}/release/lust" README.md SPEC.md "dist/${pkg}/"
+            tar -C dist -czf "dist/${pkg}.tar.gz" "${pkg}"
+            (
+              cd dist
+              if command -v sha256sum >/dev/null 2>&1; then
+                sha256sum "${pkg}.tar.gz"
+              else
+                shasum -a 256 "${pkg}.tar.gz"
+              fi > "${pkg}.tar.gz.sha256"
+            )
+          fi
       - uses: actions/upload-artifact@v4
         with:
           name: dist-${{ matrix.target }}
           path: |
             dist/*.tar.gz
+            dist/*.zip
             dist/*.sha256
           if-no-files-found: error
 

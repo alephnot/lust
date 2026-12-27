@@ -1,0 +1,47 @@
+{
+  "name": "lust-lang",
+  "displayName": "lust❤️‍🔥",
+  "description": "Language support, canonical formatting, and LSP integration for Lust (.lust)",
+  "version": "1.0.0",
+  "publisher": "alephnot",
+  "license": "MITNC-1.0",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Programming Languages",
+    "Formatters",
+    "Linters"
+  ],
+  "activationEvents": [
+    "onLanguage:lust"
+  ],
+  "main": "./extension.js",
+  "contributes": {
+    "languages": [
+      {
+        "id": "lust",
+        "aliases": ["Lust", "lust"],
+        "extensions": [".lust"],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "lust",
+        "scopeName": "source.lust",
+        "path": "./syntaxes/lust.tmLanguage.json"
+      }
+    ],
+    "configuration": {
+      "title": "Lust",
+      "properties": {
+        "lust.serverPath": {
+          "type": "string",
+          "default": "lust",
+          "description": "Path to the lust binary used for LSP, formatting, and diagnostics."
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,61 @@
+{
+  "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
+  "name": "Lust",
+  "scopeName": "source.lust",
+  "patterns": [
+    { "include": "#comment" },
+    { "include": "#string" },
+    { "include": "#char" },
+    { "include": "#lifetime" },
+    { "include": "#number" },
+    { "include": "#boolean" },
+    { "include": "#keyword" },
+    { "include": "#type" },
+    { "include": "#qualified" }
+  ],
+  "repository": {
+    "comment": {
+      "name": "comment.line.semicolon.lust",
+      "match": ";.*$"
+    },
+    "string": {
+      "name": "string.quoted.double.lust",
+      "begin": "\"",
+      "end": "\"",
+      "patterns": [
+        {
+          "name": "constant.character.escape.lust",
+          "match": "\\\\."
+        }
+      ]
+    },
+    "char": {
+      "name": "string.quoted.single.lust",
+      "match": "'(?:\\\\[ntr0\\\\']|[^'\\\\])'"
+    },
+    "lifetime": {
+      "name": "storage.modifier.lifetime.lust",
+      "match": "'(?:static|_|[a-z][a-zA-Z0-9_]*)\\b(?!')"
+    },
+    "number": {
+      "name": "constant.numeric.lust",
+      "match": "(?<=[\\s(\\[])[-]?[0-9]+(?:\\.[0-9]+)?\\b"
+    },
+    "boolean": {
+      "name": "constant.language.lust",
+      "match": "(?<=[\\s(\\[])(?:true|false|pass)\\b"
+    },
+    "keyword": {
+      "name": "keyword.control.lust",
+      "match": "(?<=\\()(?:defn|deftest|defgen|defextern|defopaque|defasync|defexport|defstruct|defenum|deftype|defconst|deftrait|impl|defmacro|defsyntax|defproc|mod|cfg|cfg-if|pub|let\\*|letrec|let|define|match|case|when|unless|cond|if|while|for|do|return|try|fn|set!|make|field|ref|mutref|deref|clone|as|quote|quasiquote|unquote-splicing|unquote|dynamic-wind|unwind-protect|yield|await|spawn-local|block-on|assert|panic)\\b"
+    },
+    "type": {
+      "name": "entity.name.type.lust",
+      "match": "(?<=[\\s(\\[])(?:unit|bool|char|i8|i16|i32|i64|i128|isize|u8|u16|u32|u64|u128|usize|f32|f64|never|str|string|bigint|rational|complex|sexpr|vec|hashmap|hashset|rc|rc-mut|arc|arc-mut|thread|reader|writer|array|tuple|iter|future|plist|pvec|pmap|pset|dyn|Self|[A-Z][a-zA-Z0-9_]*)\\b"
+    },
+    "qualified": {
+      "name": "entity.name.function.lust",
+      "match": "\\b[a-z][a-zA-Z0-9_-]*/[a-zA-Z][a-zA-Z0-9_!?\\-]*"
+    }
+  }
+}
