@@ -42,6 +42,14 @@
 (defextern raw-destroy-pipeline "lust_wgpu_host::destroy_pipeline" ((handle u32)) bool)
 (defextern raw-destroy-compute-pipeline "lust_wgpu_host::destroy_compute_pipeline" ((handle u32)) bool)
 (defextern raw-destroy-bind-group "lust_wgpu_host::destroy_bind_group" ((handle u32)) bool)
+(defextern raw-destroy-device "lust_wgpu_host::destroy_device" ((device u32)) bool)
+(defextern raw-create-depth-texture "lust_wgpu_host::create_depth_texture" ((device u32) (width u32) (height u32) (format u32) (sample-count u32)) u32)
+(defextern raw-create-render-target-rgba8 "lust_wgpu_host::create_render_target_rgba8" ((device u32) (width u32) (height u32) (sample-count u32)) u32)
+(defextern raw-create-storage-texture-rgba8 "lust_wgpu_host::create_storage_texture_rgba8" ((device u32) (width u32) (height u32)) u32)
+(defextern raw-create-pipeline-3d "lust_wgpu_host::create_pipeline_3d" ((device u32) (shader u32) (vs-entry str) (fs-entry str) (layout (ref (vec u32))) (topology u32) (strip-index-format u32) (cull-mode u32) (front-face u32) (blend-mode u32) (depth-format u32) (depth-write bool) (depth-compare u32) (sample-count u32)) u32)
+(defextern raw-frame-begin-target "lust_wgpu_host::frame_begin_target" ((device u32) (color-tex u32) (depth-tex u32) (r f32) (g f32) (b f32) (a f32) (clear-depth f32) (load-existing bool)) u32)
+(defextern raw-frame-draw-indirect "lust_wgpu_host::frame_draw_indirect" ((frame u32) (buffer u32) (offset u64)) bool)
+(defextern raw-frame-draw-indexed-indirect "lust_wgpu_host::frame_draw_indexed_indirect" ((frame u32) (buffer u32) (offset u64)) bool)
 (defextern raw-compute-begin "lust_wgpu_host::compute_begin" ((device u32)) u32)
 (defextern raw-compute-set-pipeline "lust_wgpu_host::compute_set_pipeline" ((pass u32) (pipeline u32)) bool)
 (defextern raw-compute-set-bind-group "lust_wgpu_host::compute_set_bind_group" ((pass u32) (index u32) (group u32)) bool)
@@ -267,6 +275,35 @@
 
 (defn pub end-frame ((frame Frame)) bool
   (raw-frame-end (field frame id)))
+
+(defn pub destroy-device ((device Device)) bool
+  (raw-destroy-device (field device id)))
+
+(defn pub create-depth-texture ((device Device) (width u32) (height u32) (format u32) (sample-count u32)) Texture
+  (let ((id u32 (raw-create-depth-texture (field device id) width height format sample-count)))
+    (if (= id 0) (panic (raw-last-error)) (make Texture (id id)))))
+
+(defn pub create-render-target-rgba8 ((device Device) (width u32) (height u32) (sample-count u32)) Texture
+  (let ((id u32 (raw-create-render-target-rgba8 (field device id) width height sample-count)))
+    (if (= id 0) (panic (raw-last-error)) (make Texture (id id)))))
+
+(defn pub create-storage-texture-rgba8 ((device Device) (width u32) (height u32)) Texture
+  (let ((id u32 (raw-create-storage-texture-rgba8 (field device id) width height)))
+    (if (= id 0) (panic (raw-last-error)) (make Texture (id id)))))
+
+(defn pub create-pipeline-3d ((device Device) (shader Shader) (vs-entry str) (fs-entry str) (layout (ref (vec u32))) (topology u32) (strip-index-format u32) (cull-mode u32) (front-face u32) (blend-mode u32) (depth-format u32) (depth-write bool) (depth-compare u32) (sample-count u32)) Pipeline
+  (let ((id u32 (raw-create-pipeline-3d (field device id) (field shader id) vs-entry fs-entry layout topology strip-index-format cull-mode front-face blend-mode depth-format depth-write depth-compare sample-count)))
+    (if (= id 0) (panic (raw-last-error)) (make Pipeline (id id)))))
+
+(defn pub begin-target-frame ((device Device) (color-tex Texture) (depth-tex u32) (r f32) (g f32) (b f32) (a f32) (clear-depth f32) (load-existing bool)) Frame
+  (let ((id u32 (raw-frame-begin-target (field device id) (field color-tex id) depth-tex r g b a clear-depth load-existing)))
+    (if (= id 0) (panic (raw-last-error)) (make Frame (id id)))))
+
+(defn pub draw-indirect ((frame (mutref Frame)) (buffer Buffer) (offset u64)) bool
+  (raw-frame-draw-indirect (field (deref frame) id) (field buffer id) offset))
+
+(defn pub draw-indexed-indirect ((frame (mutref Frame)) (buffer Buffer) (offset u64)) bool
+  (raw-frame-draw-indexed-indirect (field (deref frame) id) (field buffer id) offset))
 
 (cfg native
   (defn pub readback-checksum ((device Device)) u64

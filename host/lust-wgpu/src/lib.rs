@@ -187,6 +187,20 @@ pub fn destroy_bind_group(handle: u32) -> bool {
     })
 }
 
+/// Explicitly destroy a GPU device and drop its associated surface/target.
+/// Later commands targeting this handle fail deterministically with an error.
+pub fn destroy_device(device_id: u32) -> bool {
+    let removed = with_tables(|tables| tables.devices.remove(&device_id));
+    if let Some(state) = removed {
+        state.device.destroy();
+        clear_error();
+        true
+    } else {
+        set_error(format!("unknown device handle {device_id}"));
+        false
+    }
+}
+
 fn device_parts(id: u32) -> Option<(wgpu::Device, wgpu::Queue, wgpu::TextureFormat)> {
     with_tables(|tables| {
         tables
@@ -243,6 +257,12 @@ async fn request_device(
         .request_device(&wgpu::DeviceDescriptor::default())
         .await
         .map_err(|error| format!("request_device failed: {error}"))?;
+    device.on_uncaptured_error(Box::new(|err| {
+        set_error(format!("uncaptured GPU error: {err}"));
+    }));
+    device.set_device_lost_callback(|reason, message| {
+        set_error(format!("GPU device lost ({reason:?}): {message}"));
+    });
     Ok((adapter, device, queue))
 }
 
@@ -767,6 +787,127 @@ fn vertex_format(value: u32) -> Option<wgpu::VertexFormat> {
 /// flat u32 encoding: buffer count, then per buffer
 /// `[stride, step_mode, attribute_count, (location, offset, format)...]`.
 /// Formats are small stable integers (1..16), not wgpu bitflags. `topology`:
+/// Create a depth attachment texture (`depth_format`: 1 = Depth32Float, 2 = Depth24Plus).
+pub fn create_depth_texture(
+    device_id: u32,
+    width: u32,
+    height: u32,
+    depth_format: u32,
+    sample_count: u32,
+) -> u32 {
+    let Some((device, _, _)) = device_parts(device_id) else {
+        set_error(format!("invalid device handle {device_id}"));
+        return 0;
+    };
+    let format = match depth_format {
+        1 => wgpu::TextureFormat::Depth32Float,
+        2 => wgpu::TextureFormat::Depth24Plus,
+        other => {
+            set_error(format!("unknown depth format {other}"));
+            return 0;
+        }
+    };
+    let samples = if sample_count == 4 { 4 } else { 1 };
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("lust-depth-texture"),
+        size: wgpu::Extent3d {
+            width: width.max(1),
+            height: height.max(1),
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: samples,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+    });
+    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+    clear_error();
+    with_tables(|tables| {
+        let handle = next_handle(tables);
+        tables
+            .textures
+            .insert(handle, TextureState { texture, view });
+        handle
+    })
+}
+
+/// Create an RGBA8 render-to-texture color target usable across multi-pass rendering.
+pub fn create_render_target_rgba8(
+    device_id: u32,
+    width: u32,
+    height: u32,
+    sample_count: u32,
+) -> u32 {
+    let Some((device, _, format)) = device_parts(device_id) else {
+        set_error(format!("invalid device handle {device_id}"));
+        return 0;
+    };
+    let samples = if sample_count == 4 { 4 } else { 1 };
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("lust-render-target"),
+        size: wgpu::Extent3d {
+            width: width.max(1),
+            height: height.max(1),
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: samples,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+            | wgpu::TextureUsages::TEXTURE_BINDING
+            | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+    clear_error();
+    with_tables(|tables| {
+        let handle = next_handle(tables);
+        tables
+            .textures
+            .insert(handle, TextureState { texture, view });
+        handle
+    })
+}
+
+/// Create an RGBA8 storage texture writable by compute shaders and readable by samplers.
+pub fn create_storage_texture_rgba8(device_id: u32, width: u32, height: u32) -> u32 {
+    let Some((device, _, _)) = device_parts(device_id) else {
+        set_error(format!("invalid device handle {device_id}"));
+        return 0;
+    };
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("lust-storage-texture"),
+        size: wgpu::Extent3d {
+            width: width.max(1),
+            height: height.max(1),
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::STORAGE_BINDING
+            | wgpu::TextureUsages::TEXTURE_BINDING
+            | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+    clear_error();
+    with_tables(|tables| {
+        let handle = next_handle(tables);
+        tables
+            .textures
+            .insert(handle, TextureState { texture, view });
+        handle
+    })
+}
+
+/// Create a render pipeline with default 2D state (delegating to [`create_pipeline_3d`]).
+///
+/// Topology codes:
 /// 0 triangle-list, 1 triangle-strip, 2 line-list, 3 line-strip, 4 point-list.
 pub fn create_pipeline(
     device_id: u32,
@@ -776,6 +917,51 @@ pub fn create_pipeline(
     layout: &[u32],
     topology: u32,
     alpha_blend: bool,
+) -> u32 {
+    let strip_fmt = if matches!(topology, 1 | 3) { 1 } else { 0 };
+    create_pipeline_3d(
+        device_id,
+        shader_id,
+        vs_entry,
+        fs_entry,
+        layout,
+        topology,
+        strip_fmt,
+        0,
+        0,
+        u32::from(alpha_blend),
+        0,
+        false,
+        0,
+        1,
+    )
+}
+
+/// Create a configurable 3D render pipeline.
+///
+/// - `strip_index_format`: 0 = None, 1 = Uint32, 2 = Uint16
+/// - `cull_mode`: 0 = None, 1 = Front, 2 = Back
+/// - `front_face`: 0 = Ccw, 1 = Cw
+/// - `blend_mode`: 0 = Replace, 1 = AlphaBlending, 2 = Additive, 3 = Multiply
+/// - `depth_format`: 0 = None, 1 = Depth32Float, 2 = Depth24Plus
+/// - `depth_compare`: 0 = Always, 1 = Less, 2 = LessEqual, 3 = Greater, 4 = Equal
+/// - `sample_count`: 1 or 4 (MSAA)
+#[allow(clippy::too_many_arguments)]
+pub fn create_pipeline_3d(
+    device_id: u32,
+    shader_id: u32,
+    vs_entry: &str,
+    fs_entry: &str,
+    layout: &[u32],
+    topology: u32,
+    strip_index_format_code: u32,
+    cull_mode_code: u32,
+    front_face_code: u32,
+    blend_mode_code: u32,
+    depth_format_code: u32,
+    depth_write: bool,
+    depth_compare_code: u32,
+    sample_count: u32,
 ) -> u32 {
     let Some((device, _, format)) = device_parts(device_id) else {
         set_error(format!("invalid device handle {device_id}"));
@@ -880,15 +1066,100 @@ pub fn create_pipeline(
             return 0;
         }
     };
-    let strip_index_format = match primitive_topology {
-        wgpu::PrimitiveTopology::LineStrip | wgpu::PrimitiveTopology::TriangleStrip => {
-            Some(wgpu::IndexFormat::Uint32)
+    let strip_index_format = match strip_index_format_code {
+        0 => None,
+        1 => Some(wgpu::IndexFormat::Uint32),
+        2 => Some(wgpu::IndexFormat::Uint16),
+        other => {
+            set_error(format!("unknown strip index format {other}"));
+            return 0;
         }
-        _ => None,
     };
+    let cull_mode = match cull_mode_code {
+        0 => None,
+        1 => Some(wgpu::Face::Front),
+        2 => Some(wgpu::Face::Back),
+        other => {
+            set_error(format!("unknown cull mode {other}"));
+            return 0;
+        }
+    };
+    let front_face = match front_face_code {
+        0 => wgpu::FrontFace::Ccw,
+        1 => wgpu::FrontFace::Cw,
+        other => {
+            set_error(format!("unknown front face {other}"));
+            return 0;
+        }
+    };
+    let blend = match blend_mode_code {
+        0 => None,
+        1 => Some(wgpu::BlendState::ALPHA_BLENDING),
+        2 => Some(wgpu::BlendState {
+            color: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::SrcAlpha,
+                dst_factor: wgpu::BlendFactor::One,
+                operation: wgpu::BlendOperation::Add,
+            },
+            alpha: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::One,
+                dst_factor: wgpu::BlendFactor::One,
+                operation: wgpu::BlendOperation::Add,
+            },
+        }),
+        3 => Some(wgpu::BlendState {
+            color: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::Dst,
+                dst_factor: wgpu::BlendFactor::Zero,
+                operation: wgpu::BlendOperation::Add,
+            },
+            alpha: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::DstAlpha,
+                dst_factor: wgpu::BlendFactor::Zero,
+                operation: wgpu::BlendOperation::Add,
+            },
+        }),
+        other => {
+            set_error(format!("unknown blend mode {other}"));
+            return 0;
+        }
+    };
+    let depth_compare = match depth_compare_code {
+        0 => wgpu::CompareFunction::Always,
+        1 => wgpu::CompareFunction::Less,
+        2 => wgpu::CompareFunction::LessEqual,
+        3 => wgpu::CompareFunction::Greater,
+        4 => wgpu::CompareFunction::Equal,
+        other => {
+            set_error(format!("unknown depth compare {other}"));
+            return 0;
+        }
+    };
+    let depth_stencil = match depth_format_code {
+        0 => None,
+        1 => Some(wgpu::DepthStencilState {
+            format: wgpu::TextureFormat::Depth32Float,
+            depth_write_enabled: depth_write,
+            depth_compare,
+            stencil: wgpu::StencilState::default(),
+            bias: wgpu::DepthBiasState::default(),
+        }),
+        2 => Some(wgpu::DepthStencilState {
+            format: wgpu::TextureFormat::Depth24Plus,
+            depth_write_enabled: depth_write,
+            depth_compare,
+            stencil: wgpu::StencilState::default(),
+            bias: wgpu::DepthBiasState::default(),
+        }),
+        other => {
+            set_error(format!("unknown depth format {other}"));
+            return 0;
+        }
+    };
+    let samples = if sample_count == 4 { 4 } else { 1 };
     let color_target = Some(wgpu::ColorTargetState {
         format,
-        blend: alpha_blend.then_some(wgpu::BlendState::ALPHA_BLENDING),
+        blend,
         write_mask: wgpu::ColorWrites::ALL,
     });
     let targets = [color_target];
@@ -904,14 +1175,18 @@ pub fn create_pipeline(
         primitive: wgpu::PrimitiveState {
             topology: primitive_topology,
             strip_index_format,
-            front_face: wgpu::FrontFace::Ccw,
-            cull_mode: None,
+            front_face,
+            cull_mode,
             unclipped_depth: false,
             polygon_mode: wgpu::PolygonMode::Fill,
             conservative: false,
         },
-        depth_stencil: None,
-        multisample: wgpu::MultisampleState::default(),
+        depth_stencil,
+        multisample: wgpu::MultisampleState {
+            count: samples,
+            mask: !0,
+            alpha_to_coverage_enabled: false,
+        },
         fragment: Some(wgpu::FragmentState {
             module: &shader,
             entry_point: Some(fs_entry),
@@ -1154,6 +1429,130 @@ fn frame_begin_impl(device_id: u32, offscreen: bool, r: f32, g: f32, b: f32, a: 
         );
         handle
     })
+}
+
+/// Begin a render pass targeting an explicit color texture (and optional depth
+/// texture when `depth_texture_id != 0`), supporting multi-pass `LoadOp::Load`.
+#[allow(clippy::too_many_arguments)]
+pub fn frame_begin_target(
+    device_id: u32,
+    color_texture_id: u32,
+    depth_texture_id: u32,
+    r: f32,
+    g: f32,
+    b: f32,
+    a: f32,
+    clear_depth: f32,
+    load_existing: bool,
+) -> u32 {
+    let parts = with_tables(|tables| {
+        let device = tables.devices.get(&device_id)?.device.clone();
+        let color_view = tables.textures.get(&color_texture_id)?.view.clone();
+        let depth_view = if depth_texture_id == 0 {
+            None
+        } else {
+            Some(tables.textures.get(&depth_texture_id)?.view.clone())
+        };
+        Some((device, color_view, depth_view))
+    });
+    let Some((device, color_view, depth_view)) = parts else {
+        set_error(format!(
+            "invalid device/target/depth handles ({device_id}, {color_texture_id}, {depth_texture_id})"
+        ));
+        return 0;
+    };
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("lust-target-frame-encoder"),
+    });
+    let color_ops = wgpu::Operations {
+        load: if load_existing {
+            wgpu::LoadOp::Load
+        } else {
+            wgpu::LoadOp::Clear(wgpu::Color {
+                r: r as f64,
+                g: g as f64,
+                b: b as f64,
+                a: a as f64,
+            })
+        },
+        store: wgpu::StoreOp::Store,
+    };
+    let depth_stencil_attachment =
+        depth_view
+            .as_ref()
+            .map(|dv| wgpu::RenderPassDepthStencilAttachment {
+                view: dv,
+                depth_ops: Some(wgpu::Operations {
+                    load: if load_existing {
+                        wgpu::LoadOp::Load
+                    } else {
+                        wgpu::LoadOp::Clear(clear_depth)
+                    },
+                    store: wgpu::StoreOp::Store,
+                }),
+                stencil_ops: None,
+            });
+    let pass = encoder
+        .begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("lust-target-render-pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &color_view,
+                resolve_target: None,
+                ops: color_ops,
+                depth_slice: None,
+            })],
+            depth_stencil_attachment,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+        })
+        .forget_lifetime();
+    clear_error();
+    with_tables(|tables| {
+        let handle = next_handle(tables);
+        tables.frames.insert(
+            handle,
+            FrameState {
+                device_id,
+                encoder: Some(encoder),
+                pass: Some(pass),
+                surface_texture: None,
+                _view: color_view,
+            },
+        );
+        handle
+    })
+}
+
+/// Issue an indirect draw call using parameters stored in `buffer_id` at `offset`.
+pub fn frame_draw_indirect(frame_id: u32, buffer_id: u32, offset: u64) -> bool {
+    let Some(buffer) = with_tables(|tables| tables.buffers.get(&buffer_id).cloned()) else {
+        set_error(format!("invalid buffer handle {buffer_id}"));
+        return false;
+    };
+    let ok = with_frame_pass(frame_id, |pass| {
+        pass.draw_indirect(&buffer, offset);
+    })
+    .is_some();
+    if !ok {
+        set_error(format!("invalid frame handle {frame_id}"));
+    }
+    ok
+}
+
+/// Issue an indirect indexed draw call using parameters stored in `buffer_id` at `offset`.
+pub fn frame_draw_indexed_indirect(frame_id: u32, buffer_id: u32, offset: u64) -> bool {
+    let Some(buffer) = with_tables(|tables| tables.buffers.get(&buffer_id).cloned()) else {
+        set_error(format!("invalid buffer handle {buffer_id}"));
+        return false;
+    };
+    let ok = with_frame_pass(frame_id, |pass| {
+        pass.draw_indexed_indirect(&buffer, offset);
+    })
+    .is_some();
+    if !ok {
+        set_error(format!("invalid frame handle {frame_id}"));
+    }
+    ok
 }
 
 /// Begin a frame rendering to the canvas/surface when present (or the

@@ -1125,6 +1125,8 @@ Incremental fingerprint database (`src/db.rs`): content-addressed per-module and
 
 Cooperative concurrency (`std/concurrency.lust`): provides `CancelToken` (`cancel-token`, `clone-token`, `cancel!`, `cancelled?`, `check-cancelled` over `(arc-mut bool)`), `join-all!` (joins every handle in `(vec (thread T))` in order, returning the first panic message if any thread panicked), monotonic deadline helpers (`deadline-from-now`, `deadline-remaining`, `deadline-exceeded?`, `check-deadline`), and `poll-until`.
 
+WebGPU 3D/robustness (`host/lust-wgpu` + `std/wgpu.lust`): `request_device` registers `on_uncaptured_error` and `set_device_lost_callback` surfacing straight into `last_error()`. `destroy-device` drops the surface/target and calls `device.destroy()`. `create-pipeline-3d` configures `strip_index_format` (`0=None`, `1=Uint32`, `2=Uint16`), `cull_mode`, `front_face`, blend mode (`replace`/`alpha`/`additive`/`multiply`), depth format (`Depth32Float`/`Depth24Plus`), depth write/compare, and MSAA `sample_count` (`1` or `4`); `create-depth-texture`, `create-render-target-rgba8`, `create-storage-texture-rgba8`, `begin-target-frame` (multi-pass `LoadOp::Load` + optional depth attachment), `draw-indirect`, and `draw-indexed-indirect` extend the host without breaking existing 2D/compute signatures. Compile-time WGSL evaluation remains on external `.wgsl` validated by `naga` (`LST6027`) plus `std/wgsl.lust` rather than adding a redundant compiler-native WGSL translator.
+
 ### Browser build and serve pipeline
 
 `lust build --web [-o DIR]` implies `wasm32-unknown-unknown`, validates the wasm magic/version, and emits a self-contained bundle:

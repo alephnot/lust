@@ -162,7 +162,7 @@ Triaged from the post-v3.0 language audit. Every item preserves Lust's core cont
 
 ### P3 — Production 3D WebGPU & Native Windowing
 
-- [ ] 3D and multi-pass WebGPU capabilities in `host/lust-wgpu` + `std/wgpu.lust`: depth/stencil attachments and tests, `cull_mode`/`front_face`, custom blend modes, MSAA, mipmaps, render-to-texture targets, multi-pass encoders, storage textures, indirect draw, timestamp queries, and explicit bind-group layouts
-- [ ] WebGPU robustness fixes: configurable `strip_index_format` on strip topologies (replacing hardcoded `Uint32`), `destroy-device`, and device-lost / uncaptured-error callbacks surfaced through `last-error`
+- [ ] 3D and multi-pass WebGPU capabilities in `host/lust-wgpu` + `std/wgpu.lust` (depth textures, `cull_mode`/`front_face`, replace/alpha/additive/multiply blend modes, MSAA sample count, render-to-texture color targets, multi-pass `LoadOp::Load` target frames, storage textures, and indirect/indexed-indirect draws shipped; stencil ops, mipmaps, timestamp queries, and explicit bind-group layouts remain)
+- [x] WebGPU robustness fixes: configurable `strip_index_format` on strip topologies (via `create-pipeline-3d`, preserving `Uint32` default on `create-pipeline`), `destroy-device`, and device-lost / uncaptured-error callbacks surfaced through `last-error`
 - [ ] Optional native desktop windowing backend (`winit` surface host) sharing the same `std/wgpu.lust` and `std/game.lust` app code across desktop and browser
-- [ ] Evaluate a compiler-native compile-time WGSL translator once P1/P2 stabilize macro/const evaluation (external `.wgsl` remains primary until compile-time validation and spans stay exact)
+- [x] Evaluate a compiler-native compile-time WGSL translator once P1/P2 stabilize macro/const evaluation — decision recorded in `SPEC.md`: keep external `.wgsl` validated by `naga` (`LST6027`) + `std/wgsl.lust` primary because a translator would duplicate `naga`'s full WGSL type/layout semantics without stronger compile-time guarantees
