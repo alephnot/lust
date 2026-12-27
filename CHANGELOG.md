@@ -5,6 +5,39 @@
 Roadmap milestone series (`v2.0`–`v9.0`) track backwards-compatible additive
 capabilities.
 
+## Unreleased — CI Portability, Structured `EmitOptions`, Stdlib Depth & Editor Configs
+
+- **CI & cross-platform stack safety**:
+  - Boxed large `clap` subcommand payload structs in `src/main.rs` and
+    removed `#![allow(clippy::large_unopt_stack_frames)]` (fixes Linux
+    stable `-D unknown-lints` and nightly clippy without lint overrides).
+  - Broke `guide_json()` in `src/guide.rs` into small helper functions
+    building `serde_json::Map`s incrementally (verified on a `512 KiB`
+    stack thread for Windows debug safety).
+  - Added `clippy` to macOS/Windows CI jobs and `$GITHUB_STEP_SUMMARY`
+    tables to the benchmark job in `.github/workflows/ci.yml`.
+- **Structured separate compilation**:
+  - Added `codegen::EmitOptions` (`export_pub`, `module_export_pub`,
+    `emit_mod_decls`, `emit_prelude`, `emit_runtime`), deleting
+    `strip_top_level_def_blocks`, the `pub(crate) -> pub` string rewrite,
+    and `mod`-decl line stripping in `src/cli/driver.rs`.
+- **Language ergonomics & macro hygiene**:
+  - Enabled `(for ...)` iteration over persistent collections (`plist`,
+    `pvec`, `pmap`, `pset`) and shared references to them.
+  - Added cross-module `pub` reference auto-qualification for `defmacro`
+    and `defsyntax` templates in `src/expand.rs` + `src/project.rs`.
+- **Stdlib depth (`12` modules, `20` inline `deftest`s)**:
+  - Added full RFC-8259 JSON serializer (`stringify`, `stringify-pretty`),
+    `j-null`/`j-bool`/`j-num`/`j-str`, `keys`, control-char escaping, and
+    property-test round-trips in `std/json.lust`.
+  - Added `std/io.lust`, `std/time.lust`, and `std/collections.lust`, and
+    expanded `deftest` suites across `args`, `concurrency`, `ecs`, `math`,
+    and `path` (all `10` pure-Lust modules tested by `./verify`).
+- **Onboarding & releases**:
+  - Added zero-dependency VS Code extension (`editors/vscode/`), Neovim
+    LSP config (`editors/neovim/lust.lua`), Windows release target in
+    `.github/workflows/release.yml`, and `scripts/install.sh`.
+
 ## `v9.0` — Lean Separate Compilation, MCP/LSP Completion, Stdlib Tests & Differential Fuzzing
 
 - **Lean `--separate` & 24-tool MCP parity (P0)**:

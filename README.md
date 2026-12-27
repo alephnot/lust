@@ -13,7 +13,7 @@
   <img alt="Roadmap" src="https://img.shields.io/badge/v9.0-shipped-38bdf8?style=flat-square">
   <img alt="Backend" src="https://img.shields.io/badge/backend-rustc%20%2B%20wasm32-1e293b?style=flat-square">
   <img alt="Protocol" src="https://img.shields.io/badge/protocol-JSON%20%C2%B7%20MCP%20%C2%B7%20LSP-a855f7?style=flat-square">
-  <img alt="Tests" src="https://img.shields.io/badge/tests-136%20unit%20%C2%B7%20310%20integration%20%C2%B7%204%20wgpu-22c55e?style=flat-square">
+  <img alt="Tests" src="https://img.shields.io/badge/tests-137%20unit%20%C2%B7%20311%20integration%20%C2%B7%204%20wgpu-22c55e?style=flat-square">
 </p>
 
 ---
@@ -40,7 +40,7 @@ lust run hello_app
 lust test hello_app --parallel
 ```
 
-For browser WebGPU projects, `lust new my_game --webgpu` scaffolds a self-contained runnable package embedding `std/wgpu.lust`, `std/game.lust`, and both host crates.
+For browser WebGPU projects, `lust new my_game --webgpu` scaffolds a self-contained runnable package embedding `std/wgpu.lust`, `std/game.lust`, and both host crates. Prebuilt release binaries install via `scripts/install.sh`, and zero-dependency editor configs live under `editors/vscode/` and `editors/neovim/`.
 
 ## Capabilities
 
@@ -134,11 +134,12 @@ Compile latency overhead vs bare `rustc --emit=metadata` on synthetic programs m
 ## Repository layout
 
 - `src/` — compiler library (`lexer`, `parser`, `expand` + `expand_proc`/`expand_syntax`, `check` + `check_analysis`/`check_decls`/`check_traits`/`check_sigs`/`check_exprs`/`check_forms`/`check_control`/`check_collections`/`check_patterns`/`check_builtins`/`check_calls`, `codegen` + `codegen_runtime`/`codegen_types`/`codegen_gen`/`codegen_tco`/`codegen_exprs`/`codegen_forms`, `types`, `typed`, `effects`, `ownership`, `db`, `backend`, `format`, `inspect`, `patch` + `patch_refactors`, `manifest`, `packages`, `cargo_graph`, `web`, `shader`, `diagnostic`, `guide`, `fsutil`) + `src/cli/`, `lsp_server.rs`, `mcp_server.rs`, `main.rs`
-- `std/` — `math.lust`, `ecs.lust`, `wgsl.lust`, `wgpu.lust`, `game.lust`, `concurrency.lust`, `json.lust`, `path.lust`, `args.lust`
+- `std/` — `args.lust`, `collections.lust`, `concurrency.lust`, `ecs.lust`, `game.lust`, `io.lust`, `json.lust`, `math.lust`, `path.lust`, `time.lust`, `wgpu.lust`, `wgsl.lust` (`20` inline `deftest`s across the `10` pure-Lust modules)
+- `editors/` — `vscode/` (TextMate grammar + zero-dependency stdio LSP client) and `neovim/lust.lua`
 - `host/` — `lust-wgpu` (headless, browser, and `init_surface` desktop support) and `lust-game`
 - `examples/` — 21 standalone `.lust` programs + `logtool/`, `webgpu_game/`, `webgpu_compute/`, `webgpu_3d/`, `desktop_game/`
-- `tests/` — `end_to_end.rs` + `end_to_end/` (`305` tests) and `fuzz_and_mutation.rs` (`5` tests including a `500`-seed grammar fuzzer, Unicode `line_col` & LSP `didChange` fuzzing, `--separate` differential tests, mutation tests, and patch/effect invariants)
-- `scripts/` — pure-Lust `verify_json.lust`, `generate_banner.lust`, `bench.lust`, `smoke_oracle.lust` (`scripts/lust.toml` imports `std/json.lust`), plus `browser_smoke.mjs` / `browser_smoke_test.sh` (zero Python dependency)
+- `tests/` — `end_to_end.rs` + `end_to_end/` (`306` tests) and `fuzz_and_mutation.rs` (`5` tests including a `500`-seed grammar fuzzer, Unicode `line_col` & LSP `didChange` fuzzing, `--separate` differential tests, mutation tests, and patch/effect invariants)
+- `scripts/` — pure-Lust `verify_json.lust`, `generate_banner.lust`, `bench.lust`, `smoke_oracle.lust` (`scripts/lust.toml` imports `std/json.lust`), plus `browser_smoke.mjs` / `browser_smoke_test.sh` and `install.sh` (zero Python dependency)
 - `docs/`, `CHANGELOG.md`, `ROADMAP.md`, `SPEC.md`, `verify`, `bench/`
 
 ## Verification
@@ -154,7 +155,7 @@ cargo clippy --all-targets -- -D warnings
 ./bench/run --check
 ```
 
-Full `./verify` runs banner validation (`scripts/generate_banner.lust --check`), license-copy sync, `cargo fmt --check`, native + `wasm32-unknown-unknown` clippy for main and both host crates, all tests (`131` lib + `5` bin + `305` e2e + `5` fuzz), live browser smoke including `examples/webgpu_3d/` and compositor oracle (when `node`, Chromium/Chrome, and `wasm32-unknown-unknown` are installed), and check + `lust fmt --check` across all examples, `std/*.lust`, `scripts/*.lust`, `bench/kernels/*.lust`, and all 5 multi-file packages.
+Full `./verify` runs banner validation (`scripts/generate_banner.lust --check`), license-copy sync, `cargo fmt --check`, native + `wasm32-unknown-unknown` clippy for main and both host crates, all tests (`132` lib + `5` bin + `306` e2e + `5` fuzz + `4` `lust-wgpu` + `20` inline `std/*.lust` `deftest`s), live browser smoke including `examples/webgpu_3d/` and compositor oracle (when `node`, Chromium/Chrome, and `wasm32-unknown-unknown` are installed), and check + `lust fmt --check` across all examples, `std/*.lust`, `scripts/*.lust`, `bench/kernels/*.lust`, and all 5 multi-file packages.
 
 ## Versioning & license
 

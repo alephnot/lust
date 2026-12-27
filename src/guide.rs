@@ -241,7 +241,7 @@ fn guide_grammar() -> Value {
         ),
         (
             "defmacro",
-            "(defmacro name (param rest-param ...) (quasiquote template)) or multi-clause (defmacro name ((param ...) template) ((param rest ...) template) ...) — clauses discriminate by arity, first match wins, enabling recursive variadic macros with base cases. (defmacro pub name ...) exports the macro for module-qualified invocation from importing files; templates are copied to the use site, so module-local references inside templates should be written self-qualified",
+            "(defmacro name (param rest-param ...) (quasiquote template)) or multi-clause (defmacro name ((param ...) template) ((param rest ...) template) ...) — clauses discriminate by arity, first match wins, enabling recursive variadic macros with base cases. (defmacro pub name ...) exports the macro for module-qualified invocation from importing files; bare references to pub top-level items declared in the defining module are auto-qualified during cross-module expansion",
         ),
         (
             "mod",
@@ -610,7 +610,7 @@ fn guide_forms() -> Value {
         ("while", "(while condition body ...)"),
         (
             "for",
-            "(for ((name Type) iterable) body ...); owned vectors yield T, (ref vec) yields (ref T), and (mutref vec) yields (mutref T); use (mut name Type) for an assignable loop variable",
+            "(for ((name Type) iterable) body ...); owned vectors yield T, (ref vec) yields (ref T), (mutref vec) yields (mutref T), persistent (plist/pvec/pset T) yield T, and (pmap K V) yields (Pair K V); use (mut name Type) for an assignable loop variable",
         ),
         (
             "range",
