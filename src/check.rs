@@ -11676,7 +11676,8 @@ impl Checker {
                 "unsupported assignment target",
                 Some(expression.span),
             )
-            .expected("a mutable variable, (field place name), (at place index), or (deref mutable-reference)"),
+            .expected("a mutable variable, (field place name), (at place index), or (deref mutable-reference)")
+            .help("use (array-set! place index value) for fixed-size arrays"),
         );
     }
 
@@ -18576,10 +18577,22 @@ impl Checker {
         env: &mut Env,
         head: &str,
     ) -> TypedExpr {
-        if args.len() != 2 {
+        if args.len() < 2 {
+            self.diagnostics.push(Diagnostic::error(
+                "LST3003",
+                format!("{} requires at least two operands", head),
+                Some(expression.span),
+            ));
+            return TypedExpr::error(expression.span);
+        }
+        if head == "!=" && args.len() > 2 {
             self.diagnostics.push(
-                Diagnostic::error("LST3003", format!("{} currently requires exactly two operands", head), Some(expression.span))
-                    .help("variadic chained comparisons are not yet implemented; combine binary comparisons with `and`"),
+                Diagnostic::error(
+                    "LST3003",
+                    "!= requires exactly two operands",
+                    Some(expression.span),
+                )
+                .help("combine pairwise != checks with `and` so inequality semantics stay unambiguous"),
             );
             return TypedExpr::error(expression.span);
         }
@@ -18593,36 +18606,66 @@ impl Checker {
                 .and_then(Expr::as_symbol)
                 .is_some_and(is_type_name)
         };
-        let (mut left, mut right) = if is_ctor_shorthand(&args[0]) && !is_ctor_shorthand(&args[1]) {
-            let right = self.check_expr(&args[1], env, None);
-            let hint = comparison_type(&right.ty);
-            let hint =
-                (!matches!(hint, Type::Error | Type::InferInt | Type::InferFloat)).then_some(hint);
-            let left = self.check_expr(&args[0], env, hint.as_ref());
-            (left, right)
+        let mut typed_args: Vec<TypedExpr> = if args.len() == 2 {
+            let (left, right) = if is_ctor_shorthand(&args[0]) && !is_ctor_shorthand(&args[1]) {
+                let right = self.check_expr(&args[1], env, None);
+                let hint = comparison_type(&right.ty);
+                let hint = (!matches!(hint, Type::Error | Type::InferInt | Type::InferFloat))
+                    .then_some(hint);
+                let left = self.check_expr(&args[0], env, hint.as_ref());
+                (left, right)
+            } else {
+                let left = self.check_expr(&args[0], env, None);
+                let hint = comparison_type(&left.ty);
+                let hint = (!matches!(hint, Type::Error | Type::InferInt | Type::InferFloat))
+                    .then_some(hint);
+                let right = self.check_expr(&args[1], env, hint.as_ref());
+                (left, right)
+            };
+            vec![left, right]
         } else {
-            let left = self.check_expr(&args[0], env, None);
-            let hint = comparison_type(&left.ty);
-            let hint =
-                (!matches!(hint, Type::Error | Type::InferInt | Type::InferFloat)).then_some(hint);
-            let right = self.check_expr(&args[1], env, hint.as_ref());
-            (left, right)
-        };
-        let unified = match unify(&comparison_type(&left.ty), &comparison_type(&right.ty)) {
-            Some(ty) => ty,
-            None => {
-                self.diagnostics.push(
-                    Diagnostic::error(
-                        "LST3004",
-                        format!("comparison {} received incompatible types", head),
-                        Some(expression.span),
-                    )
-                    .expected(left.ty.to_string())
-                    .actual(right.ty.to_string()),
-                );
-                Type::Error
+            let mut slots: Vec<Option<TypedExpr>> = vec![None; args.len()];
+            let mut hint: Option<Type> = None;
+            if let Some(first_non_ctor) = args.iter().position(|arg| !is_ctor_shorthand(arg)) {
+                let first = self.check_expr(&args[first_non_ctor], env, None);
+                let candidate = comparison_type(&first.ty);
+                if !matches!(candidate, Type::Error | Type::InferInt | Type::InferFloat) {
+                    hint = Some(candidate);
+                }
+                slots[first_non_ctor] = Some(first);
             }
+            for (idx, arg) in args.iter().enumerate() {
+                if slots[idx].is_none() {
+                    let checked = self.check_expr(arg, env, hint.as_ref());
+                    if hint.is_none() {
+                        let candidate = comparison_type(&checked.ty);
+                        if !matches!(candidate, Type::Error | Type::InferInt | Type::InferFloat) {
+                            hint = Some(candidate);
+                        }
+                    }
+                    slots[idx] = Some(checked);
+                }
+            }
+            slots.into_iter().map(Option::unwrap).collect()
         };
+        let mut unified = comparison_type(&typed_args[0].ty);
+        for operand in &typed_args[1..] {
+            unified = match unify(&unified, &comparison_type(&operand.ty)) {
+                Some(ty) => ty,
+                None => {
+                    self.diagnostics.push(
+                        Diagnostic::error(
+                            "LST3004",
+                            format!("comparison {} received incompatible types", head),
+                            Some(operand.span),
+                        )
+                        .expected(unified.to_string())
+                        .actual(operand.ty.to_string()),
+                    );
+                    Type::Error
+                }
+            };
+        }
         let ordering = matches!(head, "<" | "<=" | ">" | ">=");
         // Ordering on type-parametric types is valid with a PartialOrd bound;
         // the numeric/string fast path is unchanged.
@@ -18689,11 +18732,13 @@ impl Checker {
             );
         }
         if unified.is_numeric() || unified.is_infer_numeric() {
-            force_type(&mut left, &unified);
-            force_type(&mut right, &unified);
+            for operand in &mut typed_args {
+                force_type(operand, &unified);
+            }
         }
-        default_inference(&mut left);
-        default_inference(&mut right);
+        for operand in &mut typed_args {
+            default_inference(operand);
+        }
         let op = match head {
             "=" => BinaryOp::Eq,
             "!=" => BinaryOp::Ne,
@@ -18703,11 +18748,131 @@ impl Checker {
             ">=" => BinaryOp::Ge,
             _ => unreachable!(),
         };
-        TypedExpr {
+        if typed_args.len() == 2 {
+            let right = typed_args.pop().unwrap();
+            let left = typed_args.pop().unwrap();
+            return TypedExpr {
+                kind: TypedExprKind::Binary {
+                    op,
+                    left: Box::new(left),
+                    right: Box::new(right),
+                },
+                ty: Type::Bool,
+                span: expression.span,
+            };
+        }
+        let mut bindings = Vec::with_capacity(typed_args.len());
+        let mut operands = Vec::with_capacity(typed_args.len());
+        for operand in typed_args {
+            let span = operand.span;
+            let var_id = self.alloc_var_id();
+            let name = format!("__lust_cmp_{}", var_id);
+            let (bind_ty, bind_val, cmp_ref) = match operand.ty.strip_lifetimes() {
+                Type::Ref {
+                    mutable: true,
+                    inner,
+                } => {
+                    let ref_ty = Type::Ref {
+                        mutable: false,
+                        inner,
+                    };
+                    let coerced = TypedExpr {
+                        kind: TypedExprKind::Ref {
+                            mutable: false,
+                            base: Box::new(TypedExpr {
+                                kind: TypedExprKind::Deref(Box::new(operand)),
+                                ty: match ref_ty.clone() {
+                                    Type::Ref { inner, .. } => *inner,
+                                    other => other,
+                                },
+                                span,
+                            }),
+                        },
+                        ty: ref_ty.clone(),
+                        span,
+                    };
+                    let var = TypedExpr {
+                        kind: TypedExprKind::Variable(name.clone()),
+                        ty: ref_ty.clone(),
+                        span,
+                    };
+                    (ref_ty, coerced, var)
+                }
+                Type::Ref { mutable: false, .. } => {
+                    let ty = operand.ty.clone();
+                    let var = TypedExpr {
+                        kind: TypedExprKind::Variable(name.clone()),
+                        ty: ty.clone(),
+                        span,
+                    };
+                    (ty, operand, var)
+                }
+                _ => {
+                    let ty = operand.ty.clone();
+                    let var = TypedExpr {
+                        kind: TypedExprKind::Variable(name.clone()),
+                        ty: ty.clone(),
+                        span,
+                    };
+                    let borrowed = TypedExpr {
+                        kind: TypedExprKind::Ref {
+                            mutable: false,
+                            base: Box::new(var),
+                        },
+                        ty: Type::Ref {
+                            mutable: false,
+                            inner: Box::new(ty.clone()),
+                        },
+                        span,
+                    };
+                    (ty, operand, borrowed)
+                }
+            };
+            bindings.push(crate::typed::TypedBinding {
+                name,
+                var_id,
+                mutable: false,
+                ty: bind_ty,
+                value: bind_val,
+                span,
+                name_span: span,
+                type_span: span,
+            });
+            operands.push(cmp_ref);
+        }
+        let mut chain = TypedExpr {
             kind: TypedExprKind::Binary {
                 op,
-                left: Box::new(left),
-                right: Box::new(right),
+                left: Box::new(operands[0].clone()),
+                right: Box::new(operands[1].clone()),
+            },
+            ty: Type::Bool,
+            span: expression.span,
+        };
+        for pair in operands.windows(2).skip(1) {
+            let next = TypedExpr {
+                kind: TypedExprKind::Binary {
+                    op,
+                    left: Box::new(pair[0].clone()),
+                    right: Box::new(pair[1].clone()),
+                },
+                ty: Type::Bool,
+                span: expression.span,
+            };
+            chain = TypedExpr {
+                kind: TypedExprKind::Binary {
+                    op: BinaryOp::And,
+                    left: Box::new(chain),
+                    right: Box::new(next),
+                },
+                ty: Type::Bool,
+                span: expression.span,
+            };
+        }
+        TypedExpr {
+            kind: TypedExprKind::Let {
+                bindings,
+                body: Box::new(chain),
             },
             ty: Type::Bool,
             span: expression.span,

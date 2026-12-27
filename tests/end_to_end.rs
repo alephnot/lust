@@ -16762,3 +16762,81 @@ fn v5_p0_std_math_3d_identities_and_invariants() {
         "std/math 3d ok"
     );
 }
+
+#[test]
+fn v5_p0_variadic_comparisons_and_assign_target_audit() {
+    let dir = tempfile::tempdir().unwrap();
+    let proj = dir.path();
+    fs::write(
+        proj.join("main.lust"),
+        r#"(defn bump ((counter (mutref i64)) (v i64)) i64
+  (set! (deref counter) (+ (deref counter) 1))
+  v)
+
+(defn check-mutrefs ((a (mutref i64)) (b (mutref i64)) (c (mutref i64))) bool
+  (< a b c))
+
+(defn main () unit
+  (let ((mut calls i64 0))
+    (assert (< (bump (mutref calls) 1) (bump (mutref calls) 2) (bump (mutref calls) 5)))
+    (assert (= calls 3)))
+  (assert (= 7 7 7 7))
+  (assert (not (= 7 7 8)))
+  (assert (<= 1 1 2 2 5))
+  (assert (> 9 5 2 0))
+  (assert (>= 9 9 3 1))
+  (assert (not (< 1 3 2)))
+  (assert (< (string "alpha") (string "beta") (string "gamma")))
+  (assert (= (None) (make (Maybe i64) (None)) (None)))
+  (let ((mut x i64 1) (mut y i64 2) (mut z i64 3))
+    (assert (check-mutrefs (mutref x) (mutref y) (mutref z))))
+  (assert (= (+ 1 2 3 4) 10))
+  (println "variadic ok"))
+"#,
+    )
+    .unwrap();
+    let out = run_lust(&["run", proj.join("main.lust").to_str().unwrap()], proj);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "variadic ok");
+
+    let ne_file = proj.join("ne.lust");
+    fs::write(&ne_file, "(defn main () unit (assert (!= 1 2 3)))\n").unwrap();
+    let ne_json = json_stdout(&run_lust(
+        &["check", ne_file.to_str().unwrap(), "--json"],
+        proj,
+    ));
+    assert_eq!(ne_json["ok"], false, "{ne_json}");
+    assert!(
+        ne_json["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["code"] == "LST3003"),
+        "{ne_json}"
+    );
+
+    let assign_file = proj.join("bad_assign.lust");
+    fs::write(
+        &assign_file,
+        "(defn main () unit (let ((mut a (array i64 2) (array i64 1 2))) (set! (array-get a 0) 9)))\n",
+    )
+    .unwrap();
+    let assign_json = json_stdout(&run_lust(
+        &["check", assign_file.to_str().unwrap(), "--json"],
+        proj,
+    ));
+    assert_eq!(assign_json["ok"], false, "{assign_json}");
+    assert!(
+        assign_json["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["code"] == "LST3024"
+                && d["help"].as_str().is_some_and(|h| h.contains("array-set!"))),
+        "{assign_json}"
+    );
+}
