@@ -4241,7 +4241,7 @@ fn v6_p1_mcp_query_tools_and_fmt_dir_stdin() {
         Path::new(env!("CARGO_MANIFEST_DIR")),
     ));
     assert_eq!(fmt_dir["ok"], true, "{fmt_dir}");
-    assert_eq!(fmt_dir["checked"], 7, "{fmt_dir}");
+    assert_eq!(fmt_dir["checked"], 9, "{fmt_dir}");
 
     let mut fmt_child = Command::new(env!("CARGO_BIN_EXE_lust"))
         .args(["fmt", "--stdin"])
@@ -6042,19 +6042,26 @@ fn v7_tradeoff_macro_help_and_non_leaf_prelude_rlib_cache() {
             mut_file.to_str().unwrap(),
             "--ops",
             mops.to_str().unwrap(),
+            "--require-clean",
             "--json",
         ],
         root,
     ));
-    assert_eq!(mut_res["ok"], false, "{mut_res}");
+    assert_eq!(mut_res["ok"], true, "{mut_res}");
+    assert_eq!(mut_res["verificationOk"], true, "{mut_res}");
+    let mut_after = fs::read_to_string(&mut_file).unwrap();
     assert!(
-        mut_res["diagnostics"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|d| d["code"] == "LST8007"),
-        "{mut_res}"
+        mut_after.contains("(defn bump ((c (mutref i64))) unit"),
+        "{mut_after}"
     );
+    assert!(mut_after.contains("(bump (mutref c))"), "{mut_after}");
+    let mut_run = run_lust(&["run", mut_file.to_str().unwrap()], root);
+    assert!(
+        mut_run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&mut_run.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&mut_run.stdout), "1\n");
 }
 
 #[test]
@@ -6318,4 +6325,45 @@ fn v8_p1_lsp_parsed_cache_and_deep_navigation() {
         &json!({ "jsonrpc": "2.0", "method": "exit", "params": {} }),
     );
     assert!(child.wait().unwrap().success());
+}
+
+#[test]
+fn v8_p2_fix_all_hints_and_std_modules() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let file = root.join("batch.lust");
+    fs::write(
+        &file,
+        "(defn dead-fn () i64 99)\n\n(defn single-lt ('a) ((s (str 'a))) usize\n  (len s))\n\n(defn main () unit\n  (let ((unused i64 1))\n    (println (single-lt \"ok\"))))\n",
+    )
+    .unwrap();
+    let fixed = json_stdout(&run_lust(
+        &["fix", file.to_str().unwrap(), "--all-hints", "--json"],
+        root,
+    ));
+    assert_eq!(fixed["ok"], true, "{fixed}");
+    assert_eq!(fixed["written"], true, "{fixed}");
+    assert!(fixed["appliedHints"].as_u64().unwrap_or(0) >= 3, "{fixed}");
+    let after = fs::read_to_string(&file).unwrap();
+    assert!(!after.contains("dead-fn"), "{after}");
+    assert!(after.contains("(defn single-lt ((s str)) usize"), "{after}");
+    assert!(after.contains("_unused i64 1"), "{after}");
+    let run = run_lust(&["run", file.to_str().unwrap()], root);
+    assert!(
+        run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&run.stdout), "2\n");
+
+    let std_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("std");
+    for name in ["json.lust", "path.lust", "args.lust"] {
+        let out = run_lust(&["test", std_dir.join(name).to_str().unwrap()], root);
+        assert!(
+            out.status.success(),
+            "{name}: {}\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
 }

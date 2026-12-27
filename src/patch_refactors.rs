@@ -36,8 +36,16 @@ pub(super) fn resolve_extract_function(
     let expr_span = Span::new(start + lead_ws, end - trail_ws);
     let body = raw_slice.trim();
 
-    let params: Vec<(String, String)> = if let Some(explicit) = explicit_params {
-        explicit.to_vec()
+    let (params, mutref_names, mutref_ref_spans): (
+        Vec<(String, String)>,
+        std::collections::HashSet<String>,
+        Vec<Span>,
+    ) = if let Some(explicit) = explicit_params {
+        (
+            explicit.to_vec(),
+            std::collections::HashSet::new(),
+            Vec::new(),
+        )
     } else {
         let Some(inspection) = input.inspection else {
             diagnostics.push(op_error(
@@ -66,6 +74,8 @@ pub(super) fn resolve_extract_function(
         }
         let mut seen = std::collections::HashSet::new();
         let mut inferred = Vec::new();
+        let mut promoted_targets = std::collections::HashSet::new();
+        let mut promoted_names = std::collections::HashSet::new();
         for r in &inspection.references {
             let ref_file = if r.file.is_empty() {
                 primary.as_str()
@@ -99,17 +109,6 @@ pub(super) fn resolve_extract_function(
             if def.span.start >= expr_span.start && def.span.end <= expr_span.end {
                 continue;
             }
-            if mutated_targets.contains(target_id) {
-                diagnostics.push(op_error(
-                    index,
-                    "LST8007",
-                    format!(
-                        "captured binding '{}' is mutated inside the extracted span; pass explicit \"params\" using (mutref ...) or avoid mutating outer locals",
-                        def.name
-                    ),
-                ));
-                return;
-            }
             let Some(sig) = def.signature.as_deref() else {
                 diagnostics.push(op_error(
                     index,
@@ -118,9 +117,62 @@ pub(super) fn resolve_extract_function(
                 ));
                 return;
             };
-            inferred.push((def.name.clone(), sig.to_owned()));
+            if mutated_targets.contains(target_id)
+                && !sig.starts_with("(mutref ")
+                && !sig.starts_with("(ref ")
+            {
+                promoted_targets.insert(target_id);
+                promoted_names.insert(def.name.clone());
+                inferred.push((def.name.clone(), format!("(mutref {sig})")));
+            } else {
+                inferred.push((def.name.clone(), sig.to_owned()));
+            }
         }
-        inferred
+        let mut ref_spans = Vec::new();
+        if !promoted_targets.is_empty() {
+            for r in &inspection.references {
+                let ref_file = if r.file.is_empty() {
+                    primary.as_str()
+                } else {
+                    r.file.as_str()
+                };
+                if ref_file == primary
+                    && r.span.start >= expr_span.start
+                    && r.span.end <= expr_span.end
+                    && r.target
+                        .as_deref()
+                        .is_some_and(|t| promoted_targets.contains(t))
+                {
+                    ref_spans.push(r.span);
+                }
+            }
+            ref_spans.sort_by_key(|s| (s.start, s.end));
+            ref_spans.dedup();
+            for pair in ref_spans.windows(2) {
+                if pair[0].end > pair[1].start {
+                    diagnostics.push(op_error(
+                        index,
+                        "LST8007",
+                        "overlapping mutated capture spans cannot be rewritten automatically; pass explicit \"params\"",
+                    ));
+                    return;
+                }
+            }
+        }
+        (inferred, promoted_names, ref_spans)
+    };
+
+    let body = if mutref_ref_spans.is_empty() {
+        body.to_owned()
+    } else {
+        let mut rewritten = body.to_owned();
+        for sp in mutref_ref_spans.iter().rev() {
+            let rel_s = sp.start - expr_span.start;
+            let rel_e = sp.end - expr_span.start;
+            let ident = rewritten[rel_s..rel_e].to_owned();
+            rewritten.replace_range(rel_s..rel_e, &format!("(deref {ident})"));
+        }
+        rewritten
     };
 
     let return_type: String = if let Some(explicit) = explicit_return_type {
@@ -152,7 +204,13 @@ pub(super) fn resolve_extract_function(
         .join(" ");
     let call_args = params
         .iter()
-        .map(|(pn, _)| pn.as_str())
+        .map(|(pn, _)| {
+            if mutref_names.contains(pn) {
+                format!("(mutref {pn})")
+            } else {
+                pn.clone()
+            }
+        })
         .collect::<Vec<_>>()
         .join(" ");
     let new_fn = format!(

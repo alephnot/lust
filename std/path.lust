@@ -1,0 +1,27 @@
+;; Pure-Lust path helpers wrapping std/core path builtins.
+(defn pub join-all ((parts (ref (vec string)))) string
+  (let ((mut acc string (string "")) (mut i usize 0))
+    (while (< i (len (deref parts)))
+      (let ((seg str (at-ref (deref parts) i)))
+        (if (= i 0)
+          (set! acc (string seg))
+          (set! acc (path-join (ref acc) seg))))
+      (set! i (+ i 1)))
+    acc))
+
+(defn pub has-ext? ((path str) (ext str)) bool
+  (match (path-extension path)
+    ((Some found) (= found ext))
+    ((None) false)))
+
+(defn pub base-name ((path str)) string
+  (match (path-file-name path)
+    ((Some name) (string name))
+    ((None) (string path))))
+
+(deftest path-helpers-roundtrip
+  (let ((parts (vec string) (vector string (string "a") (string "b") (string "c.lust"))))
+    (let ((joined string (join-all (ref parts))))
+      (assert (has-ext? (ref joined) "lust"))
+      (assert (not (has-ext? (ref joined) "rs")))
+      (assert (= (base-name (ref joined)) "c.lust")))))

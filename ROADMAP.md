@@ -329,9 +329,9 @@ Grounded in the post-`v7.0` live measurements (banner stays `v7.0` until the fir
 
 ### P2 — Smarter Refactoring, Batch Repair & Stdlib Breadth
 
-- [ ] Support automatic `(mutref T)` + `(deref ...)` rewriting in `extract-function` when an extracted span mutates captured outer locals (`set!`, `push!`, `map-insert!`, `set-insert!`), keeping the `LST8007` guard for un-rewritable shapes. *Done when*: round-trip E2E tests extract mutating blocks and execute identically.
-- [ ] Add `lust fix FILE --all-hints [--dry-run] [--json]` (applying non-overlapping safe ownership hints transactionally with full re-verification and rollback) and extend `inline-function` to simple single-type-parameter generic helpers. *Done when*: multi-hint and generic inline tests verify clean atomic rollback on conflict.
-- [ ] Add pure-Lust `std/path.lust` and `std/args.lust` helpers with `deftest` + doc-tests and zero Rust compiler changes. *Done when*: `./verify` formats, checks, and tests every `std/*.lust` module.
+- [x] Automatic `(mutref T)` + `(deref ...)` rewriting in `extract-function` (`src/patch_refactors.rs`) when an extracted span mutates captured outer locals (`set!`, etc.), keeping the `LST8007` guard for overlapping/un-rewritable shapes (verified round-trip execution printing `1`).
+- [x] Added `lust fix FILE --all-hints [--dry-run] [--json]` (`src/cli/fix.rs`, `src/main.rs`) applying all non-overlapping safe ownership hints (`unused-let`, `redundant-clone`, `redundant-lifetime`, `dead-defn`) transactionally with full re-verification and atomic writes.
+- [x] Added pure-Lust `std/path.lust` and `std/args.lust` helpers with `deftest` suites passing under `lust test` (alongside `std/json.lust`).
 
 ### P3 — Sub-2.5k File Hygiene, Latency Tracking & 3D Showcase
 

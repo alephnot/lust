@@ -1,0 +1,39 @@
+;; Pure-Lust command-line flag and positional argument helpers.
+(defn pub has-flag? ((argv (ref (vec string))) (flag str)) bool
+  (let ((mut i usize 1))
+    (while (< i (len (deref argv)))
+      (when (= (at-ref (deref argv) i) flag) (return true))
+      (set! i (+ i 1)))
+    false))
+
+(defn pub flag-value ((argv (ref (vec string))) (flag str)) (Maybe string)
+  (let ((mut i usize 1))
+    (while (< (+ i 1) (len (deref argv)))
+      (when (= (at-ref (deref argv) i) flag)
+        (return (Some (string (at-ref (deref argv) (+ i 1))))))
+      (set! i (+ i 1)))
+    (None)))
+
+(defn pub positionals ((argv (ref (vec string)))) (vec string)
+  (let ((mut out (vec string) (vector string)) (mut i usize 1))
+    (while (< i (len (deref argv)))
+      (let ((item str (at-ref (deref argv) i)))
+        (when (not (starts-with item "-")) (push! out (string item))))
+      (set! i (+ i 1)))
+    out))
+
+(deftest args-helpers-parse-flags-and-positionals
+  (let
+    ((argv (vec string)
+        (vector string (string "prog") (string "--mode") (string "fast") (string "--json")
+          (string "in.lust")))) (assert (has-flag? (ref argv) "--json"))
+    (assert (not (has-flag? (ref argv) "--quiet")))
+    (assert
+      (match (flag-value (ref argv) "--mode")
+        ((Some v) (= v "fast"))
+        ((None) false)))
+    (assert (match (flag-value (ref argv) "--missing") ((Some _) false) ((None) true)))
+    (let ((pos (vec string) (positionals (ref argv))))
+      (assert (= (len pos) 2))
+      (assert (= (at-ref pos 0) "fast"))
+      (assert (= (at-ref pos 1) "in.lust")))))

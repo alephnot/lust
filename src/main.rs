@@ -168,6 +168,9 @@ enum Commands {
         /// Optional owning function id (e.g. function/main) to disambiguate --hint
         #[arg(long)]
         function: Option<String>,
+        /// Apply all non-overlapping safe ownership hints transactionally
+        #[arg(long)]
+        all_hints: bool,
         #[arg(long)]
         json: bool,
     },
@@ -475,9 +478,12 @@ fn main() -> ExitCode {
             fix_id,
             hint,
             function,
+            all_hints,
             json,
         } => {
-            if let Some(hint_id) = hint.as_deref() {
+            if all_hints {
+                cli::fix::fix_all_hints_command(&file, dry_run, json)
+            } else if let Some(hint_id) = hint.as_deref() {
                 cli::fix::fix_hint_command(&file, hint_id, function.as_deref(), dry_run, json)
             } else {
                 cli::fix::fix_command(&file, dry_run, apply_reviewed, fix_id.as_deref(), json)
