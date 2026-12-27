@@ -30,8 +30,8 @@ Primitive types:
 - `never` (the bottom type of diverging expressions — `panic`, `exit`, `break`; annotating a diverging helper's return as `never` lets it compose into any expected type)
 - `reader` (move-only buffered input stream; see streaming I/O)
 - `writer` (move-only buffered output stream; see streaming I/O)
-- `bigint`, `rational`, `complex` (opt-in demand-emitted numeric tower; see below)
-- `sexpr` (opt-in demand-emitted runtime s-expression value for `quote` / value-level `quasiquote`)
+- `bigint`, `rational`, `complex` (built-in numeric tower, demand-emitted with zero flags or imports; see below)
+- `sexpr` (built-in demand-emitted runtime s-expression value for `quote` / value-level `quasiquote`)
 
 Constructors:
 
@@ -41,7 +41,7 @@ Constructors:
 - `(tuple A B ...)` — first-class heterogeneous tuple (arity >= 2), constructed with `(tuple ...)`, projected with `tuple-get`, and destructured in bindings or `match`
 - `(array T N)` — fixed-size contiguous array (`[T; N]`) for exact layout, GPU data, and C ABIs
 - `(future T)` — asynchronous computation produced by `defasync` or async externs
-- `(plist T)` / `(pvec T)` / `(pmap K V)` / `(pset T)` — opt-in demand-emitted persistent immutable collections (`Rc` structural sharing; see below)
+- `(plist T)` / `(pvec T)` / `(pmap K V)` / `(pset T)` — built-in demand-emitted persistent immutable collections (`Rc` structural sharing; see below)
 - `(iter T)` — lazy zero-allocation generator/iterator returned by `(defgen ...)`
 - `(rc T)` — shared immutable ownership (`std::rc::Rc`)
 - `(rc-mut T)` — shared interior-mutable ownership (`Rc<RefCell<T>>`)
@@ -470,17 +470,17 @@ I/O failures are values rather than panics. Error payloads are owned strings car
 - `(args)` — command-line arguments as `(vec string)`, program name at index 0, mirroring Rust's `env::args`. `lust run file.lust -- arg ...` forwards trailing arguments to the program
 - `(exit code)` — terminate the process with an integer status
 
-### Opt-in numeric tower: `bigint`, `rational`, and `complex`
+### Numeric tower: `bigint`, `rational`, and `complex`
 
-Programs that do not reference these types emit zero runtime helper code. No implicit promotion or silent boxing exists; every construction and conversion is explicit:
+Built into the compiler with zero flags or imports; programs that do not reference these types emit zero runtime helper code. No implicit promotion or silent boxing exists; every construction and conversion is explicit:
 
 - `bigint` — arbitrary-precision signed integer (`Clone`, `PartialEq`, `Eq`, `PartialOrd`, `Ord`, `Hash`, `Display`, `Debug`; base-$10^9$ `u32` limbs). Constructors/conversions: `(bigint n)`, `(parse-bigint s)` -> `(Result bigint string)`, `(big-to-i64 a)` -> `(Result i64 string)`, `(big-to-string a)`. Non-consuming ops: `big-add`, `big-sub`, `big-mul`, `big-div`, `big-rem`, `big-neg`, `big-abs`, `big-pow`, `big-gcd`. Supports `=`, `!=`, `<`, `<=`, `>`, `>=`, `cmp`, `sort!`, and `hashmap`/`hashset` keys.
 - `rational` — always-reduced exact fraction backed by `bigint` (`Clone`, `PartialEq`, `Eq`, `PartialOrd`, `Ord`, `Hash`, `Display`, `Debug`). Constructors/conversions: `(rational a b)` (both integers or both `bigint`s — mixed int+`bigint` rejected `LST3004`), `(rat-num r)`, `(rat-den r)`, `(rat-to-f64 r)`, `(rat-to-string r)`. Non-consuming ops: `rat-add`, `rat-sub`, `rat-mul`, `rat-div`, `rat-neg`, `rat-abs`. Exact cross-multiplied `=`, `<`, `cmp`, `sort!`, and `hashmap`/`hashset` keys.
 - `complex` — stack-allocated `Copy` Cartesian `f64` pair (`Clone`, `Copy`, `PartialEq`, `Display`, `Debug`; honestly unordered: `<`/`cmp`/`hashset` refused). Constructor/accessors/ops: `(complex re im)` (`f64`, `f64`), `cx-re`, `cx-im`, `cx-add`, `cx-sub`, `cx-mul`, `cx-div` (Smith's overflow-safe algorithm), `cx-neg`, `cx-conj`, `cx-abs` (`hypot`), `cx-norm`, `cx-to-string`.
 
-- `sexpr` — opt-in runtime s-expression value (`LustSExpr`: `Sym`, `Int`, `Float`, `Str`, `Bool`, `Char`, `List`; `Clone`, `PartialEq`, `Display`, `Debug`, demand-emitted with zero bloat when unused). Built with `(quote datum)` and value-level `(quasiquote template)` supporting nested `quasiquote`, `(unquote expr)` (`sexpr` or `(ref sexpr)`), and `(unquote-splicing expr)` (`(vec sexpr)` or `(ref (vec sexpr))` inside lists). Explicit constructors/accessors: `sexpr-sym`, `sexpr-int`, `sexpr-float`, `sexpr-str`, `sexpr-bool`, `sexpr-char`, `sexpr-list`, `sexpr-to-string`, `sexpr-tag`, `sexpr-items` -> `(Maybe (vec sexpr))`.
+- `sexpr` — built-in demand-emitted runtime s-expression value (`LustSExpr`: `Sym`, `Int`, `Float`, `Str`, `Bool`, `Char`, `List`; `Clone`, `PartialEq`, `Display`, `Debug`, zero bloat when unused). Built with `(quote datum)` and value-level `(quasiquote template)` supporting nested `quasiquote`, `(unquote expr)` (`sexpr` or `(ref sexpr)`), and `(unquote-splicing expr)` (`(vec sexpr)` or `(ref (vec sexpr))` inside lists). Explicit constructors/accessors: `sexpr-sym`, `sexpr-int`, `sexpr-float`, `sexpr-str`, `sexpr-bool`, `sexpr-char`, `sexpr-list`, `sexpr-to-string`, `sexpr-tag`, `sexpr-items` -> `(Maybe (vec sexpr))`.
 
-- `(plist T)` / `(pvec T)` / `(pmap K V)` / `(pset T)` — opt-in persistent immutable collections with `std::rc::Rc` structural sharing and demand-emitted pure-Rust runtimes (zero bloat when unused; non-consuming ops):
+- `(plist T)` / `(pvec T)` / `(pmap K V)` / `(pset T)` — built-in demand-emitted persistent immutable collections with `std::rc::Rc` structural sharing and pure-Rust runtimes (zero bloat when unused; non-consuming ops):
   - `(plist T elem ...)`, `plist-cons`, `plist-head` -> `(Maybe T)`, `plist-tail` -> `(Maybe (plist T))`, `plist-empty?`, `plist-len` (O(1)), `plist-to-vec`. Implements `Clone`, `PartialEq`, `Eq`, `Hash`, `Debug`.
   - `(pvec T elem ...)` (32-way radix bit-partitioned trie), `pvec-push`, `pvec-pop` -> `(Maybe (pvec T))`, `pvec-get` -> `(Maybe T)`, `pvec-set`, `pvec-len` (O(1)), `pvec-empty?`, `pvec-to-vec`. Implements `Clone`, `PartialEq`, `Eq`, `Hash`, `Debug`.
   - `(pmap K V)` (32-way bitmap-indexed HAMT), `pmap-insert`, `pmap-remove`, `pmap-get` -> `(Maybe V)`, `pmap-contains?`, `pmap-len` (O(1)), `pmap-keys`, `pmap-entries` -> `(vec (Pair K V))`. Order-independent `PartialEq`/`Eq`; `K: Eq + Hash + Clone`, `V: Clone`.

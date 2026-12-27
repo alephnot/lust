@@ -972,7 +972,7 @@ pub enum TypedExprKind {
     Pass,
     Variable(String),
     Const(String),
-    /// Opt-in numeric tower operations (`bigint`, `rational`, `complex`).
+    /// Built-in demand-emitted numeric tower operations (`bigint`, `rational`, `complex`).
     NumericTower {
         op: NumericTowerOp,
         args: Vec<TypedExpr>,

@@ -214,7 +214,7 @@ pub fn guide_json() -> Value {
             "boolean": ["and", "or", "not"],
             "numeric": ["sqrt", "sin", "cos", "tan", "asin", "acos", "atan", "atan2", "pow", "exp", "log", "floor", "ceil", "round", "abs", "min", "max", "clamp", "lerp", "to-radians", "to-degrees", "(pi)", "(tau)", "(inf)", "(neg-inf)", "is-nan?", "is-finite?", "is-infinite?", "bit-and", "bit-or", "bit-xor", "bit-not", "shl", "shr", "popcount", "leading-zeros", "trailing-zeros", "div-euclid", "rem-euclid", "wrapping-add", "wrapping-sub", "wrapping-mul", "saturating-add", "saturating-sub", "saturating-mul", "checked-add", "checked-sub", "checked-mul", "to-le-bytes"],
             "numericTower": {
-                "status": "implemented (demand-emitted; zero runtime code when unused, no implicit promotion)",
+                "status": "built-in with zero flags or imports (demand-emitted: zero runtime code when unused; explicit constructors/ops, no implicit promotion)",
                 "bigint": "(bigint n), (parse-bigint s) -> (Result bigint string), (big-to-i64 a) -> (Result i64 string), (big-to-string a); non-consuming ops: big-add, big-sub, big-mul, big-div, big-rem, big-neg, big-abs, big-pow, big-gcd; supports =, !=, <, <=, >, >=, cmp, sort!, hashmap/hashset keys",
                 "rational": "(rational a b) (both ints or both bigints), (rat-num r), (rat-den r), (rat-to-f64 r), (rat-to-string r); non-consuming ops: rat-add, rat-sub, rat-mul, rat-div, rat-neg, rat-abs; exact cross-multiplied =, <, cmp, sort!, hashmap/hashset keys",
                 "complex": "(complex re im) (f64, f64; Copy, unordered — </cmp/hashset refused), cx-re, cx-im, cx-add, cx-sub, cx-mul, cx-div (Smith's algorithm), cx-neg, cx-conj, cx-abs, cx-norm, cx-to-string"

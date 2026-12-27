@@ -53,13 +53,13 @@ pub enum Type {
     Usize,
     F32,
     F64,
-    /// Opt-in arbitrary-precision signed integer (`crate::LustBigInt`).
+    /// Built-in demand-emitted arbitrary-precision signed integer (`crate::LustBigInt`).
     BigInt,
-    /// Opt-in exact normalized fraction backed by `LustBigInt`.
+    /// Built-in demand-emitted exact normalized fraction backed by `LustBigInt`.
     Rational,
-    /// Opt-in Cartesian complex number over `f64` (`Copy`, unordered).
+    /// Built-in demand-emitted Cartesian complex number over `f64` (`Copy`, unordered).
     Complex,
-    /// Opt-in runtime s-expression value (`crate::LustSExpr`) for `quote` and
+    /// Built-in demand-emitted runtime s-expression value (`crate::LustSExpr`) for `quote` and
     /// value-level `quasiquote`.
     SExpr,
     /// A borrowed string slice. When no explicit lifetime is written,
