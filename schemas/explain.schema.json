@@ -258,6 +258,9 @@
       },
       "type": "array"
     },
+    "etag": {
+      "type": "string"
+    },
     "example": {
       "type": "string"
     },
@@ -291,6 +294,9 @@
     },
     "schemaVersion": {
       "const": 1
+    },
+    "sessionId": {
+      "type": "string"
     },
     "summary": {
       "type": "string"

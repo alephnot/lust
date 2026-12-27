@@ -261,6 +261,9 @@
     "edits": {
       "type": "array"
     },
+    "etag": {
+      "type": "string"
+    },
     "input": {
       "type": "string"
     },
@@ -291,6 +294,9 @@
     },
     "schemaVersion": {
       "const": 1
+    },
+    "sessionId": {
+      "type": "string"
     },
     "tool": {
       "$ref": "#/$defs/toolInfo"

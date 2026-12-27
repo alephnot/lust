@@ -256,6 +256,9 @@
       "minimum": 0,
       "type": "number"
     },
+    "etag": {
+      "type": "string"
+    },
     "failed": {
       "minimum": 0,
       "type": "integer"
@@ -291,6 +294,9 @@
     },
     "schemaVersion": {
       "const": 1
+    },
+    "sessionId": {
+      "type": "string"
     },
     "skipped": {
       "minimum": 0,

@@ -44,13 +44,22 @@ pub(super) fn handle_pull_diagnostic(state: &LspState, params: &Value) -> Value 
     }
     let result_id = compute_result_id(state.revision, &items);
     if prev == Some(result_id.as_str()) && related.is_empty() {
-        return json!({ "kind": "unchanged", "resultId": result_id });
+        return json!({
+            "kind": "unchanged",
+            "resultId": result_id,
+            "sessionId": state.session_id,
+        });
     }
+    let etag = doc_text(state, &path).map(|t| lust::schema::content_etag(&t));
     let mut report = json!({
         "kind": "full",
         "resultId": result_id,
+        "sessionId": state.session_id,
         "items": items,
     });
+    if let Some(etag) = etag {
+        report["etag"] = json!(etag);
+    }
     if !related.is_empty() {
         let mut by_uri: Map<String, Value> = Map::new();
         for (file, d) in related {
@@ -362,24 +371,33 @@ pub(super) fn handle_execute_command(state: &mut LspState, params: &Value) -> (V
             ops_val.clone()
         };
         let (doc_opt, parse_diags) = parse_patch_document(&doc_val);
-        let Some(doc) = doc_opt else {
+        let Some(mut doc) = doc_opt else {
             return (
                 json!({ "ok": false, "error": parse_diags.first().map(|d| d.message.as_str()).unwrap_or("invalid patch document") }),
                 false,
             );
         };
+        if doc.base_sha256.is_none()
+            && let Some(etag) = doc_val.get("etag").and_then(Value::as_str)
+        {
+            doc.base_sha256 = Some(etag.to_owned());
+        }
         let outcome = patch_source(&path.display().to_string(), &text, &doc);
         let verification_ok = outcome.compile.as_ref().is_none_or(|c| !c.has_errors())
             && !outcome
                 .diagnostics
                 .iter()
                 .any(|d| d.severity == Severity::Error);
+        let patched_hash = outcome.patched_text.as_deref().map(lust::patch::sha256_hex);
+        let base_hash = lust::patch::sha256_hex(&text);
         return (
             json!({
                 "ok": verification_ok && outcome.patched_text.is_some(),
+                "sessionId": state.session_id,
+                "etag": patched_hash.as_deref().unwrap_or(&base_hash),
                 "verificationOk": verification_ok,
-                "baseSha256": lust::patch::sha256_hex(&text),
-                "patchedSha256": outcome.patched_text.as_deref().map(lust::patch::sha256_hex),
+                "baseSha256": base_hash,
+                "patchedSha256": patched_hash,
                 "patchedSource": outcome.patched_text,
                 "editCount": outcome.resolved_edits.len(),
             }),

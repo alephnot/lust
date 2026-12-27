@@ -47,10 +47,20 @@ impl LogLevel {
     }
 }
 
-#[derive(Default)]
 pub struct McpState {
+    pub session_id: String,
     pub log_level: LogLevel,
     pub cancelled: HashSet<String>,
+}
+
+impl Default for McpState {
+    fn default() -> Self {
+        Self {
+            session_id: lust::schema::new_session_id("mcp"),
+            log_level: LogLevel::default(),
+            cancelled: HashSet::new(),
+        }
+    }
 }
 
 impl McpState {

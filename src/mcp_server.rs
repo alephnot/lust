@@ -106,7 +106,7 @@ fn handle_line_with_state(line: &str, state: &mut mcp_protocol::McpState) -> Vec
         Err((-32800, "request cancelled".to_owned()))
     } else {
         match method {
-            "initialize" => Ok(initialize_result()),
+            "initialize" => Ok(initialize_result(state)),
             "ping" => Ok(json!({})),
             "tools/list" => Ok(json!({ "tools": tool_definitions() })),
             "tools/call" => {
@@ -153,9 +153,10 @@ fn handle_line_with_state(line: &str, state: &mut mcp_protocol::McpState) -> Vec
     outgoing
 }
 
-fn initialize_result() -> Value {
+fn initialize_result(state: &mcp_protocol::McpState) -> Value {
     json!({
         "protocolVersion": PROTOCOL_VERSION,
+        "sessionId": state.session_id,
         "capabilities": {
             "tools": {},
             "resources": { "subscribe": false, "listChanged": false },
@@ -327,6 +328,7 @@ fn tool_definitions() -> Value {
                         "items": { "type": "object" },
                     },
                     "baseSha256": { "type": "string", "description": "expected sha256 of the current file content" },
+                    "etag": { "type": "string", "description": "alias for baseSha256 (accepts etag from check/inspect/fix/LSP diagnostics)" },
                     "dryRun": { "type": "boolean", "description": "validate without writing; response includes patchedSource" },
                     "requireClean": { "type": "boolean", "description": "refuse to write when the patched source has errors" },
                     "frontendOnly": { "type": "boolean", "description": "skip rustc validation of the patched source" }
@@ -616,7 +618,11 @@ fn call_tool(
             &format!("starting {name}"),
         ));
     }
-    let (envelope, ok) = dispatch_single_tool(name, arguments)?;
+    let (mut envelope, ok) = dispatch_single_tool(name, arguments)?;
+    if let Some(obj) = envelope.as_object_mut() {
+        obj.entry("sessionId".to_owned())
+            .or_insert_with(|| json!(state.session_id));
+    }
     if let Some(tok) = progress_token
         && matches!(name, "check" | "build" | "test")
     {
@@ -713,6 +719,7 @@ fn batch_tool(
         "schemaVersion": SCHEMA_VERSION,
         "tool": { "name": "lust", "version": env!("CARGO_PKG_VERSION") },
         "command": "batch",
+        "sessionId": state.session_id,
         "ok": all_ok,
         "completed": results.len(),
         "total": calls.len(),
@@ -1420,7 +1427,9 @@ fn patch_tool(arguments: &Map<String, Value>) -> ToolResult {
     let mut document = Map::new();
     document.insert("schemaVersion".to_owned(), json!(SCHEMA_VERSION));
     document.insert("operations".to_owned(), operations.clone());
-    if let Some(hash) = optional_str(arguments, "baseSha256", "patch")? {
+    if let Some(hash) = optional_str(arguments, "baseSha256", "patch")?
+        .or(optional_str(arguments, "etag", "patch")?)
+    {
         document.insert("baseSha256".to_owned(), json!(hash));
     }
     let (envelope, execution) = patch_execute(

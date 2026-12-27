@@ -40,8 +40,8 @@ struct CachedParsed {
     line_starts: Arc<Vec<usize>>,
 }
 
-#[derive(Default)]
 struct LspState {
+    session_id: String,
     docs: HashMap<PathBuf, String>,
     revision: u64,
     cache: RefCell<HashMap<(PathBuf, bool), CachedCompile>>,
@@ -50,6 +50,22 @@ struct LspState {
     codelens_refresh: bool,
     inlay_hint_refresh: bool,
     shutdown_requested: bool,
+}
+
+impl Default for LspState {
+    fn default() -> Self {
+        Self {
+            session_id: lust::schema::new_session_id("lsp"),
+            docs: HashMap::new(),
+            revision: 0,
+            cache: RefCell::new(HashMap::new()),
+            parsed_cache: RefCell::new(HashMap::new()),
+            cancelled: std::collections::HashSet::new(),
+            codelens_refresh: false,
+            inlay_hint_refresh: false,
+            shutdown_requested: false,
+        }
+    }
 }
 
 impl LspState {
@@ -193,6 +209,7 @@ pub fn serve() -> ExitCode {
                         "codeLensProvider": { "resolveProvider": false },
                         "renameProvider": { "prepareProvider": true }
                     },
+                    "sessionId": state.session_id,
                     "serverInfo": {
                         "name": "lust",
                         "version": env!("CARGO_PKG_VERSION")

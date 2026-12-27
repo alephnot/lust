@@ -3,6 +3,18 @@ use std::collections::BTreeMap;
 
 pub const JSON_SCHEMA_DRAFT: &str = "https://json-schema.org/draft/2020-12/schema";
 
+pub fn content_etag(text: &str) -> String {
+    crate::patch::sha256_hex(text)
+}
+
+pub fn new_session_id(prefix: &str) -> String {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!("{prefix}-{}-{nanos}", std::process::id())
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 pub struct JsonBudget {
     pub max_bytes: Option<usize>,
@@ -141,6 +153,8 @@ fn envelope_properties(command: &str) -> Map<String, Value> {
         "maxBytes".to_owned(),
         json!({ "type": "integer", "minimum": 1 }),
     );
+    props.insert("etag".to_owned(), json!({ "type": "string" }));
+    props.insert("sessionId".to_owned(), json!({ "type": "string" }));
     props
 }
 
@@ -375,65 +389,98 @@ pub fn apply_max_bytes(value: &mut Value, max_bytes: usize, cursor: Option<usize
         "ownershipHints",
         "items",
     ];
-    let target_array_key = ARRAY_KEYS
+    let mut array_keys: Vec<(&str, usize)> = ARRAY_KEYS
         .iter()
         .copied()
         .filter_map(|key| {
             obj.get(key)
                 .and_then(Value::as_array)
                 .filter(|arr| !arr.is_empty() || start > 0)
-                .map(|arr| (key, arr.len(), encoded_len(&Value::Array(arr.clone()))))
+                .map(|arr| (key, encoded_len(&Value::Array(arr.clone()))))
         })
-        .max_by_key(|(_, _, bytes)| *bytes)
-        .map(|(key, _, _)| key);
+        .collect();
+    array_keys.sort_by_key(|(_, bytes)| std::cmp::Reverse(*bytes));
 
-    if let Some(key) = target_array_key {
-        let full = obj
-            .get(key)
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
-        let total = full.len();
-        let offset = start.min(total);
-        let available = &full[offset..];
-
-        // Binary-search the largest prefix starting at `offset` that fits.
-        let mut lo = 0usize;
-        let mut hi = available.len();
-        let mut best = 0usize;
-        while lo <= hi {
-            let mid = lo + (hi - lo) / 2;
-            let omitted = offset + (available.len() - mid);
-            let next_cursor = if offset + mid < total {
-                Value::from(offset + mid)
-            } else {
-                Value::Null
-            };
-            obj.insert(key.to_owned(), Value::Array(available[..mid].to_vec()));
-            obj.insert("truncated".to_owned(), json!(omitted > 0));
-            obj.insert("omittedCount".to_owned(), json!(omitted));
-            obj.insert("nextCursor".to_owned(), next_cursor);
+    if !array_keys.is_empty() {
+        let mut total_omitted = 0usize;
+        let mut primary_next_cursor = Value::Null;
+        for (pass_idx, (key, _)) in array_keys.iter().enumerate() {
+            let full = obj
+                .get(*key)
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            let total = full.len();
+            let offset = if pass_idx == 0 { start.min(total) } else { 0 };
+            let available = &full[offset..];
+            let mut lo = 0usize;
+            let mut hi = available.len();
+            let mut best = 0usize;
+            while lo <= hi {
+                let mid = lo + (hi - lo) / 2;
+                let omitted = total_omitted + offset + (available.len() - mid);
+                let next_cursor = if pass_idx == 0 {
+                    if offset + mid < total {
+                        Value::from(offset + mid)
+                    } else {
+                        Value::Null
+                    }
+                } else {
+                    primary_next_cursor.clone()
+                };
+                obj.insert((*key).to_owned(), Value::Array(available[..mid].to_vec()));
+                obj.insert("truncated".to_owned(), json!(omitted > 0));
+                obj.insert("omittedCount".to_owned(), json!(omitted));
+                obj.insert("nextCursor".to_owned(), next_cursor);
+                obj.insert("maxBytes".to_owned(), json!(max_bytes));
+                if encoded_len(&Value::Object(obj.clone())) <= max_bytes {
+                    best = mid;
+                    lo = mid + 1;
+                } else if mid == 0 {
+                    break;
+                } else {
+                    hi = mid - 1;
+                }
+            }
+            let this_omitted = offset + (available.len() - best);
+            total_omitted += this_omitted;
+            if pass_idx == 0 {
+                primary_next_cursor = if offset + best < total {
+                    Value::from(offset + best)
+                } else {
+                    Value::Null
+                };
+            }
+            obj.insert((*key).to_owned(), Value::Array(available[..best].to_vec()));
+            obj.insert("truncated".to_owned(), json!(total_omitted > 0));
+            obj.insert("omittedCount".to_owned(), json!(total_omitted));
+            obj.insert("nextCursor".to_owned(), primary_next_cursor.clone());
             obj.insert("maxBytes".to_owned(), json!(max_bytes));
             if encoded_len(&Value::Object(obj.clone())) <= max_bytes {
-                best = mid;
-                lo = mid + 1;
-            } else if mid == 0 {
-                break;
-            } else {
-                hi = mid - 1;
+                return;
             }
         }
-        let omitted = offset + (available.len() - best);
-        let next_cursor = if offset + best < total {
-            Value::from(offset + best)
-        } else {
-            Value::Null
-        };
-        obj.insert(key.to_owned(), Value::Array(available[..best].to_vec()));
-        obj.insert("truncated".to_owned(), json!(omitted > 0));
-        obj.insert("omittedCount".to_owned(), json!(omitted));
-        obj.insert("nextCursor".to_owned(), next_cursor);
-        obj.insert("maxBytes".to_owned(), json!(max_bytes));
+        // If object maps such as `effects` still push the envelope over budget, drop entries deterministically.
+        for map_key in ["effects", "calls", "members"] {
+            if encoded_len(&Value::Object(obj.clone())) <= max_bytes {
+                break;
+            }
+            if let Some(m) = obj.get(map_key).and_then(Value::as_object).cloned() {
+                let mut kept = Map::new();
+                for (k, v) in m {
+                    kept.insert(k.clone(), v);
+                    obj.insert(map_key.to_owned(), Value::Object(kept.clone()));
+                    if encoded_len(&Value::Object(obj.clone())) > max_bytes {
+                        kept.remove(&k);
+                        total_omitted += 1;
+                    }
+                }
+                obj.insert(map_key.to_owned(), Value::Object(kept));
+                obj.insert("truncated".to_owned(), json!(total_omitted > 0));
+                obj.insert("omittedCount".to_owned(), json!(total_omitted));
+                obj.insert("maxBytes".to_owned(), json!(max_bytes));
+            }
+        }
         return;
     }
 

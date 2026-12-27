@@ -17,7 +17,8 @@ if [[ "${1:-}" == "--ide" ]]; then
   for label_cmd in \
     "guide --json|guide --json" \
     "inspect webgpu_game --summary|inspect examples/webgpu_game --summary --json" \
-    "inspect webgpu_game --hints-only|inspect examples/webgpu_game --hints-only --json"; do
+    "inspect webgpu_game --hints-only|inspect examples/webgpu_game --hints-only --json" \
+    "inspect webgpu_game --max-bytes|inspect examples/webgpu_game --max-bytes 4096 --json"; do
     label="${label_cmd%%|*}"
     args="${label_cmd#*|}"
     t0="$(date +%s%3N)"
@@ -62,11 +63,38 @@ recv_id(4)
 send({"jsonrpc":"2.0","id":5,"method":"textDocument/foldingRange","params":{"textDocument":{"uri":uri}}})
 recv_id(5)
 dt = (time.perf_counter() - t0) * 1000
+send({"jsonrpc":"2.0","id":7,"method":"textDocument/diagnostic","params":{"textDocument":{"uri":uri}}})
+d1 = recv_id(7)
+rid = d1.get("result", {}).get("resultId", "")
+t1 = time.perf_counter()
+send({"jsonrpc":"2.0","id":8,"method":"textDocument/diagnostic","params":{"textDocument":{"uri":uri},"previousResultId":rid}})
+recv_id(8)
+dt_pull = (time.perf_counter() - t1) * 1000
 send({"jsonrpc":"2.0","id":6,"method":"shutdown","params":{}})
 recv_id(6)
 send({"jsonrpc":"2.0","method":"exit","params":{}})
 p.wait()
 print(f"  {'lsp warm (sym+lens+fold)':36s} {'cached':>9s}   {dt:4.1f} ms")
+print(f"  {'lsp pull-diagnostic (unchanged)':36s} {'cached':>9s}   {dt_pull:4.1f} ms")
+
+mp = subprocess.Popen([bin_path, "mcp"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+def mcall(mid, method, params):
+    mp.stdin.write((json.dumps({"jsonrpc":"2.0","id":mid,"method":method,"params":params}) + "\n").encode())
+    mp.stdin.flush()
+    while True:
+        msg = json.loads(mp.stdout.readline().decode())
+        if msg.get("id") == mid:
+            return msg
+mcall(1, "initialize", {"protocolVersion": "2025-06-18"})
+mt0 = time.perf_counter()
+tlist = mcall(2, "tools/list", {})
+rread = mcall(3, "resources/read", {"uri": "lust://guide/mcp"})
+mbatch = mcall(4, "tools/call", {"name": "batch", "arguments": {"calls": [{"name": "explain", "arguments": {"code": "LST3502"}}, {"name": "guide", "arguments": {"section": "mcp"}}]}})
+mdt = (time.perf_counter() - mt0) * 1000
+mbytes = len(json.dumps(tlist)) + len(json.dumps(rread)) + len(json.dumps(mbatch))
+mp.stdin.close()
+mp.wait()
+print(f"  {'mcp (tools+resource+batch)':36s} {mbytes:9d} B  {mdt:4.1f} ms")
 PY
   exit 0
 fi

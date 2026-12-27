@@ -749,3 +749,229 @@ fn v11_p2_differential_for_iterable_emit_and_bench() {
     let ms = r1["tests"][0]["suiteBestMs"].as_f64().unwrap();
     assert!(ms.is_finite() && ms >= 0.0, "unexpected suiteBestMs: {ms}");
 }
+
+#[test]
+fn v12_p3_cross_protocol_parity_etag_and_cancel_fuzz() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::process::{Command, Stdio};
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let file = root.join("parity.lust");
+    let src =
+        "(defn helper ((x i64)) i64 (+ (clone x) 1))\n(defn main () unit (println (helper 41)))\n";
+    std::fs::write(&file, src).unwrap();
+    let uri = format!("file://{}", file.display());
+
+    // 1. CLI check envelope.
+    let cli_out = Command::new(env!("CARGO_BIN_EXE_lust"))
+        .args(["check", file.to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    let cli_json: serde_json::Value = serde_json::from_slice(&cli_out.stdout).unwrap();
+    let cli_etag = cli_json["etag"].as_str().expect("cli etag").to_owned();
+    let cli_codes: Vec<&str> = cli_json["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|d| d["code"].as_str())
+        .collect();
+    assert!(cli_codes.contains(&"LST3502"), "{cli_json}");
+
+    // 2. MCP parity + etag->patch chaining + stale-etag rejection + 20-round cancel fuzz.
+    let mut mcp = Command::new(env!("CARGO_BIN_EXE_lust"))
+        .arg("mcp")
+        .current_dir(root)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut min = mcp.stdin.take().unwrap();
+    let mut mrd = BufReader::new(mcp.stdout.take().unwrap());
+    let msend = |stdin: &mut std::process::ChildStdin, msg: &serde_json::Value| {
+        writeln!(stdin, "{}", serde_json::to_string(msg).unwrap()).unwrap();
+        stdin.flush().unwrap();
+    };
+    let mrecv =
+        |reader: &mut BufReader<std::process::ChildStdout>, want_id: i64| -> serde_json::Value {
+            loop {
+                let mut line = String::new();
+                assert!(reader.read_line(&mut line).unwrap() > 0);
+                let v: serde_json::Value = serde_json::from_str(&line).unwrap();
+                if v.get("id").and_then(serde_json::Value::as_i64) == Some(want_id) {
+                    return v;
+                }
+            }
+        };
+    msend(
+        &mut min,
+        &serde_json::json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}),
+    );
+    let minit = mrecv(&mut mrd, 1);
+    let msid = minit["result"]["sessionId"]
+        .as_str()
+        .expect("mcp sessionId")
+        .to_owned();
+    msend(
+        &mut min,
+        &serde_json::json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"check","arguments":{"path":file.to_str().unwrap()}}}),
+    );
+    let mcheck = mrecv(&mut mrd, 2);
+    let msc = &mcheck["result"]["structuredContent"];
+    assert_eq!(msc["sessionId"], msid);
+    assert_eq!(msc["etag"], cli_etag);
+    let mcp_codes: Vec<&str> = msc["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|d| d["code"].as_str())
+        .collect();
+    assert_eq!(mcp_codes, cli_codes);
+
+    // Chain inspect etag -> patch via etag alias -> verify new etag -> reject stale etag.
+    msend(
+        &mut min,
+        &serde_json::json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"patch","arguments":{"path":file.to_str().unwrap(),"etag":cli_etag,"operations":[{"op":"rename","id":"function/helper","newName":"inc"}]}}}),
+    );
+    let mpatch = mrecv(&mut mrd, 3);
+    assert_eq!(
+        mpatch["result"]["structuredContent"]["ok"], true,
+        "{mpatch}"
+    );
+    let new_etag = mpatch["result"]["structuredContent"]["patchedSha256"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_ne!(new_etag, cli_etag);
+
+    msend(
+        &mut min,
+        &serde_json::json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"patch","arguments":{"path":file.to_str().unwrap(),"etag":cli_etag,"operations":[{"op":"rename","id":"function/inc","newName":"inc2"}]}}}),
+    );
+    let mstale = mrecv(&mut mrd, 4);
+    assert_eq!(mstale["result"]["isError"], true, "{mstale}");
+    assert!(
+        mstale["result"]["structuredContent"]["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["code"] == "LST8002"),
+        "{mstale}"
+    );
+
+    // 20-round deterministic MCP cancellation fuzzing.
+    for i in 100..120i64 {
+        msend(
+            &mut min,
+            &serde_json::json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":i}}),
+        );
+        msend(
+            &mut min,
+            &serde_json::json!({"jsonrpc":"2.0","id":i,"method":"tools/call","params":{"name":"explain","arguments":{"code":"LST3502"}}}),
+        );
+        let resp = mrecv(&mut mrd, i);
+        assert_eq!(resp["error"]["code"], -32800, "{resp}");
+    }
+    msend(
+        &mut min,
+        &serde_json::json!({"jsonrpc":"2.0","id":200,"method":"tools/call","params":{"name":"explain","arguments":{"code":"LST3502"}}}),
+    );
+    let alive = mrecv(&mut mrd, 200);
+    assert_eq!(alive["result"]["isError"], false);
+    drop(min);
+    assert!(mcp.wait().unwrap().success());
+
+    // 3. LSP parity (etag, diagnostic codes, lust://diagnostics href) + 20-round cancel fuzz.
+    let updated_src = std::fs::read_to_string(&file).unwrap();
+    let mut lsp = Command::new(env!("CARGO_BIN_EXE_lust"))
+        .arg("lsp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut lin = lsp.stdin.take().unwrap();
+    let mut lrd = BufReader::new(lsp.stdout.take().unwrap());
+    let lsend = |stdin: &mut std::process::ChildStdin, msg: &serde_json::Value| {
+        let body = serde_json::to_vec(msg).unwrap();
+        write!(stdin, "Content-Length: {}\r\n\r\n", body.len()).unwrap();
+        stdin.write_all(&body).unwrap();
+        stdin.flush().unwrap();
+    };
+    let lrecv =
+        |reader: &mut BufReader<std::process::ChildStdout>, want_id: i64| -> serde_json::Value {
+            loop {
+                let mut len = 0usize;
+                loop {
+                    let mut line = String::new();
+                    assert!(reader.read_line(&mut line).unwrap() > 0);
+                    let t = line.trim();
+                    if t.is_empty() {
+                        break;
+                    }
+                    if let Some(v) = t.strip_prefix("Content-Length:") {
+                        len = v.trim().parse().unwrap();
+                    }
+                }
+                let mut buf = vec![0u8; len];
+                reader.read_exact(&mut buf).unwrap();
+                let v: serde_json::Value = serde_json::from_slice(&buf).unwrap();
+                if v.get("id").and_then(serde_json::Value::as_i64) == Some(want_id) {
+                    return v;
+                }
+            }
+        };
+    lsend(
+        &mut lin,
+        &serde_json::json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}),
+    );
+    let linit = lrecv(&mut lrd, 1);
+    let lsid = linit["result"]["sessionId"]
+        .as_str()
+        .expect("lsp sessionId")
+        .to_owned();
+    lsend(
+        &mut lin,
+        &serde_json::json!({
+            "jsonrpc":"2.0","method":"textDocument/didOpen",
+            "params":{"textDocument":{"uri":uri,"languageId":"lust","version":1,"text":updated_src}}
+        }),
+    );
+    lsend(
+        &mut lin,
+        &serde_json::json!({"jsonrpc":"2.0","id":2,"method":"textDocument/diagnostic","params":{"textDocument":{"uri":uri}}}),
+    );
+    let ldiag = lrecv(&mut lrd, 2);
+    assert_eq!(ldiag["result"]["sessionId"], lsid);
+    assert_eq!(ldiag["result"]["etag"], new_etag);
+    let lsp_codes: Vec<&str> = ldiag["result"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|d| d["code"].as_str())
+        .collect();
+    assert_eq!(lsp_codes, cli_codes);
+    for i in 100..120i64 {
+        lsend(
+            &mut lin,
+            &serde_json::json!({"jsonrpc":"2.0","method":"$/cancelRequest","params":{"id":i}}),
+        );
+        lsend(
+            &mut lin,
+            &serde_json::json!({"jsonrpc":"2.0","id":i,"method":"textDocument/hover","params":{"textDocument":{"uri":uri},"position":{"line":0,"character":6}}}),
+        );
+        let resp = lrecv(&mut lrd, i);
+        assert_eq!(resp["error"]["code"], -32800, "{resp}");
+    }
+    lsend(
+        &mut lin,
+        &serde_json::json!({"jsonrpc":"2.0","id":999,"method":"shutdown","params":{}}),
+    );
+    let _ = lrecv(&mut lrd, 999);
+    lsend(
+        &mut lin,
+        &serde_json::json!({"jsonrpc":"2.0","method":"exit","params":{}}),
+    );
+    assert!(lsp.wait().unwrap().success());
+}

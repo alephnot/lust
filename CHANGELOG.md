@@ -2,9 +2,51 @@
 
 `lust` follows [Semantic Versioning 2.0.0](https://semver.org/) for `Cargo.toml`
 (currently `1.0.0`, keeping the `v1.0.0` JSON/MCP/CLI contract frozen).
-Roadmap milestone series (`v2.0`–`v11.0`) track backwards-compatible additive
-capabilities; `v12.0` is planned to expand and refine agent communication (MCP,
-JSON, LSP).
+Roadmap milestone series (`v2.0`–`v12.0`) track backwards-compatible additive
+capabilities.
+
+## `v12.0` — Agent Communication: MCP, JSON & LSP
+
+- **Formal JSON Schemas, token budgets & enriched diagnostics (P0)**:
+  - Added `src/schema.rs` and `lust schema [COMMAND] [--write-dir DIR] [--json]`
+    emitting Draft 2020-12 JSON Schemas checked in under `schemas/`
+    (`check`, `inspect`, `patch`, `fix`, `test`, `explain`, `guide`).
+  - Added uniform `JsonBudget` (`--max-bytes N` / `--cursor N` on CLI,
+    `maxBytes` / `cursor` in MCP) across `check`, `inspect`, `doc`, and `guide`
+    emitting `truncated`, `omittedCount`, `nextCursor`, and `maxBytes`.
+  - Enriched `Diagnostic` JSON additively with `relatedInformation`, `tags`
+    (`unnecessary`/`deprecated`), `fix.cost` (`zero`/`allocation`/
+    `behavior-change`), and `why` (`lust://diagnostics/<code>`).
+- **MCP protocol depth (P1)**:
+  - Added `src/mcp_protocol.rs` attaching Draft 2020-12 `outputSchema` and all
+    4 annotations (`readOnlyHint`, `destructiveHint`, `idempotentHint`,
+    `openWorldHint`) to all **25** tools (incl. new sequential `batch` tool
+    with `stopOnError` and nested-`batch` guard).
+  - Implemented `resources/list`, `resources/templates/list`, `resources/read`
+    (`lust://guide/*`, `lust://diagnostics/*`, `lust://project/*`,
+    `lust://file/*` with path-traversal rejection), `prompts/list`,
+    `prompts/get` (`fix-diagnostic`, `refactor-safe`, `review-ownership`,
+    `write-deftest`), `logging/setLevel`, `notifications/progress`, and
+    `notifications/cancelled` (`-32800`).
+- **LSP 3.17 pull diagnostics, cancel, rangeFormatting & agent actions (P2)**:
+  - Split `src/lsp_extras.rs` (`438` LOC) from `src/lsp_server.rs` (`2,333` LOC,
+    zero `include!`).
+  - Added `textDocument/diagnostic` and `workspace/diagnostic` with
+    content-hashed `resultId`/`unchanged` short-circuiting, `$/cancelRequest`
+    (`-32800`), `textDocument/rangeFormatting`, capability-gated
+    `workspace/codeLens/refresh` + `workspace/inlayHint/refresh`, LSP diagnostic
+    `tags`/`codeDescription`/`relatedInformation`, structured `codeAction.data`,
+    and `lust.explainDiagnostic` + `lust.previewPatch` commands (wired into
+    `editors/vscode/` and `editors/neovim/lust.lua`).
+- **Session bridge, telemetry & cross-protocol fuzzing (P3)**:
+  - Added `sessionId` and `etag` (`patchedSha256`/`baseSha256` alias) bridging
+    CLI, MCP, and LSP concurrency chains.
+  - Extended `./bench/run --ide` with `--max-bytes 4096`, LSP pull-diagnostic
+    `unchanged`, and MCP `tools/list` + `resources/read` + `batch` timings.
+  - Added `tests/schema_conformance.rs` (`4` tests) and
+    `v12_p3_cross_protocol_parity_etag_and_cancel_fuzz` in
+    `tests/fuzz_and_mutation.rs`, regenerated `assets/banner.svg` to `v12.0`,
+    and synced docs/badges/`src/guide.rs`.
 
 ## `v11.0` — Generic Stdlib, Deep AST Refactors, Interactive 3D Showcase & Ecosystem Distribution
 

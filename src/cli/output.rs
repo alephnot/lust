@@ -149,6 +149,12 @@ pub fn command_json_value_in(
     object.insert("input".to_owned(), json!(file.display().to_string()));
     object.insert("ok".to_owned(), json!(ok));
     object.insert("diagnostics".to_owned(), Value::Array(diagnostic_values));
+    if matches!(command, "check" | "inspect" | "fix" | "patch") && !source.text.is_empty() {
+        object.insert(
+            "etag".to_owned(),
+            json!(lust::schema::content_etag(&source.text)),
+        );
+    }
     object.extend(extra);
     Value::Object(object)
 }
