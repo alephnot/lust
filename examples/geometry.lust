@@ -1,8 +1,7 @@
 ;; A small module: definitions are private unless marked pub. Other files
 ;; bring this module into scope with (mod geometry) and refer to its public
 ;; definitions with geometry/-qualified names.
-(defstruct pub
-  Point
+(defstruct pub Point
   (x f64)
   (y f64))
 
