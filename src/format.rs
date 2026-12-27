@@ -130,6 +130,45 @@ pub fn format_program_with_comments(
     output
 }
 
+/// Format only top-level expressions whose spans intersect `[start_byte, end_byte)`,
+/// leaving all surrounding bytes strictly untouched.
+pub fn format_range_with_comments(
+    expressions: &[Expr],
+    comments: &[Comment],
+    source: &SourceFile,
+    start_byte: usize,
+    end_byte: usize,
+) -> String {
+    let clamped_start = start_byte.min(source.text.len());
+    let clamped_end = end_byte.max(clamped_start).min(source.text.len());
+    let intersecting: Vec<&Expr> = expressions
+        .iter()
+        .filter(|expr| expr.span.end > clamped_start && expr.span.start < clamped_end)
+        .collect();
+    if intersecting.is_empty() {
+        return source.text.clone();
+    }
+    let range_start = intersecting.first().unwrap().span.start;
+    let range_end = intersecting.last().unwrap().span.end;
+    let sub_exprs: Vec<Expr> = intersecting.into_iter().cloned().collect();
+    let sub_comments: Vec<Comment> = comments
+        .iter()
+        .filter(|c| c.span.start >= range_start && c.span.end <= range_end)
+        .cloned()
+        .collect();
+    let mut formatted = format_program_with_comments(&sub_exprs, &sub_comments, source);
+    if formatted.ends_with('\n') && !source.text[range_start..range_end].ends_with('\n') {
+        formatted.pop();
+    }
+    let mut out = String::with_capacity(
+        range_start + formatted.len() + source.text.len().saturating_sub(range_end),
+    );
+    out.push_str(&source.text[..range_start]);
+    out.push_str(&formatted);
+    out.push_str(&source.text[range_end..]);
+    out
+}
+
 /// Comment-aware formatting state. Comments are consumed strictly in
 /// position order as the recursive layout reaches them: whole-line comments
 /// take their own line at the indentation of the position they precede,
@@ -432,13 +471,67 @@ fn fn_header_body_start(head: &str, items: &[Expr]) -> Option<usize> {
                     .all(|parameter| parameter.as_symbol().is_some())
         });
     let param_index = 2 + base + usize::from(has_type_params);
-    let body_index = param_index + 2;
+    let mut body_index = param_index + 2;
+    if items
+        .get(body_index)
+        .is_some_and(|expr| expr.head_symbol() == Some("effects"))
+    {
+        body_index += 1;
+    }
     (items.len() > body_index).then_some(body_index)
 }
 
-/// Where a special form's body items begin, mirroring the shapes the
-/// comment-free layout recognizes. The prefix is always the flat join of the
-/// items before the body.
+fn format_enum_variant(variant: &Expr, indent: usize) -> String {
+    let flat = variant.flat();
+    if flat.len() + indent * 2 <= WIDTH && !flat.contains('\n') {
+        return flat;
+    }
+    let Some(items) = variant.as_list() else {
+        return flat;
+    };
+    if items.len() <= 2 {
+        return flat;
+    }
+    let mut output = format!("({}", items[0].flat());
+    for field in &items[1..] {
+        output.push('\n');
+        output.push_str(&"  ".repeat(indent + 1));
+        output.push_str(&format_expr(field, indent + 1));
+    }
+    output.push(')');
+    output
+}
+
+fn format_letrec_binding(binding: &Expr, indent: usize) -> String {
+    let flat = binding.flat();
+    if flat.len() + indent * 2 <= WIDTH && !flat.contains('\n') {
+        return flat;
+    }
+    let Some(items) = binding.as_list() else {
+        return flat;
+    };
+    if items.len() < 4 {
+        return format_expr(binding, indent);
+    }
+    let header = format!(
+        "({} {} {}",
+        items[0].flat(),
+        items[1].flat(),
+        items[2].flat()
+    );
+    if header.len() + indent * 2 <= WIDTH {
+        let mut output = header;
+        for body in &items[3..] {
+            output.push('\n');
+            output.push_str(&"  ".repeat(indent + 1));
+            output.push_str(&format_expr(body, indent + 1));
+        }
+        output.push(')');
+        return output;
+    }
+    format_expr(binding, indent)
+}
+
 fn special_shape(items: &[Expr]) -> Option<usize> {
     let head = items.first()?.as_symbol()?;
     match head {
@@ -451,18 +544,24 @@ fn special_shape(items: &[Expr]) -> Option<usize> {
             (items.len() > body_index).then_some(body_index)
         }
         "impl" if items.len() > 4 && items[2].is_symbol("for") => Some(4),
-        "defstruct" | "defenum" | "deftest" | "cfg" if items.len() >= 2 => Some(2),
+        "defstruct" | "defenum" if items.len() >= 2 => {
+            let public = items.get(1).is_some_and(|item| item.is_symbol("pub"));
+            let body_index = if public { 3 } else { 2 };
+            (items.len() > body_index).then_some(body_index)
+        }
+        "deftest" | "cfg" if items.len() >= 2 => Some(2),
         "cfg-if" if items.len() >= 2 => Some(1),
         "defmacro" | "defsyntax" | "defproc" if items.len() == 4 || items.len() == 5 => {
             let public = items[1].is_symbol("pub");
             let body_index = if public { 4 } else { 3 };
             (items.len() == body_index + 1).then_some(body_index)
         }
-        "defconst" if items.len() == 4 || items.len() == 5 => {
+        "defconst" | "deftype" if items.len() == 4 || items.len() == 5 => {
             let public = items[1].is_symbol("pub");
             let body_index = if public { 4 } else { 3 };
             (items.len() == body_index + 1).then_some(body_index)
         }
+        "deftype" if items.len() == 3 => Some(2),
         "if" if items.len() == 4 => Some(2),
         "match" | "case" | "while" | "for" | "let" | "let*" | "letrec" | "unwind-protect"
             if items.len() >= 3 =>
@@ -597,7 +696,28 @@ fn format_special(items: &[Expr], indent: usize) -> Option<String> {
             }
             None
         }
-        "defstruct" | "defenum" | "deftest" | "cfg" if items.len() >= 2 => {
+        "defstruct" | "defenum" if items.len() >= 2 => {
+            let public = items.get(1).is_some_and(|item| item.is_symbol("pub"));
+            let body_index = if public && items.len() > 2 { 3 } else { 2 };
+            let prefix = if public && items.len() > 2 {
+                format!("({} pub {}", head, items[2].flat())
+            } else {
+                format!("({} {}", head, items[1].flat())
+            };
+            let mut output = prefix;
+            for field in &items[body_index..] {
+                output.push('\n');
+                output.push_str(&"  ".repeat(indent + 1));
+                if head == "defenum" {
+                    output.push_str(&format_enum_variant(field, indent + 1));
+                } else {
+                    output.push_str(&format_expr(field, indent + 1));
+                }
+            }
+            output.push(')');
+            Some(output)
+        }
+        "deftest" | "cfg" if items.len() >= 2 => {
             let mut output = format!("({} {}", head, items[1].flat());
             for field in &items[2..] {
                 output.push('\n');
@@ -617,11 +737,17 @@ fn format_special(items: &[Expr], indent: usize) -> Option<String> {
             output.push(')');
             Some(output)
         }
-        "defmacro" | "defsyntax" | "defproc" | "defconst"
-            if items.len() == 4 || items.len() == 5 =>
+        "defmacro" | "defsyntax" | "defproc" | "defconst" | "deftype"
+            if items.len() == 3 || items.len() == 4 || items.len() == 5 =>
         {
             let public = items[1].is_symbol("pub");
-            let body_index = if public { 4 } else { 3 };
+            let body_index = if head == "deftype" {
+                if public { 3 } else { 2 }
+            } else if public {
+                4
+            } else {
+                3
+            };
             if items.len() != body_index + 1 {
                 return None;
             }
@@ -630,7 +756,7 @@ fn format_special(items: &[Expr], indent: usize) -> Option<String> {
                 prefix.push(' ');
                 prefix.push_str(&item.flat());
             }
-            if head == "defconst" {
+            if matches!(head, "defconst" | "deftype") {
                 let body = format_expr(&items[body_index], indent + 1);
                 if !body.contains('\n') && prefix.len() + 1 + body.len() + 1 + indent * 2 <= WIDTH {
                     return Some(format!("{} {})", prefix, body));
@@ -749,7 +875,7 @@ fn format_special(items: &[Expr], indent: usize) -> Option<String> {
                         output.push_str(&"  ".repeat(indent + 1));
                         output.push(' ');
                     }
-                    output.push_str(&format_expr(binding, indent + 2));
+                    output.push_str(&format_letrec_binding(binding, indent + 2));
                 }
                 output.push(')');
             } else {
@@ -914,5 +1040,41 @@ mod tests {
             formatted,
             "; module docs\n(defn main () unit\n  (println \"hello\"))  ; trailing\n\n; footer\n"
         );
+    }
+
+    #[test]
+    fn formats_v5_forms_and_range_preserves_surrounding_bytes() {
+        let src = "(defstruct pub Point (x f32) (y f32))\n\
+(defenum pub Shape (Circle (radius f32) (segments usize) (filled bool) (stroke f32) (opacity f32) (z_index i32)) (Dot))\n\
+(deftype pub Alias (Result i64 string))\n\
+(defn foo ((x i64)) i64 (effects pure) (+ x 1))\n\
+(letrec ((even? ((n i64)) bool (if (= n 0) true (odd? (- n 1)))) (odd? ((n i64)) bool (if (= n 0) false (even? (- n 1))))) (even? 4))\n";
+        let sf = SourceFile::new("test.lust", src.to_owned());
+        let parsed = parse_source(&sf);
+        let once = format_program_with_comments(&parsed.expressions, &parsed.comments, &sf);
+        let sf2 = SourceFile::new("test.lust", once.clone());
+        let parsed2 = parse_source(&sf2);
+        let twice = format_program_with_comments(&parsed2.expressions, &parsed2.comments, &sf2);
+        assert_eq!(once, twice, "v5 formatting must be idempotent:\n{once}");
+        assert!(once.contains("(defstruct pub Point\n"), "{once}");
+        assert!(
+            once.contains("(deftype pub Alias (Result i64 string))"),
+            "{once}"
+        );
+        assert!(
+            once.contains("(defn foo ((x i64)) i64 (effects pure)\n"),
+            "{once}"
+        );
+
+        let messy = "(defn   a () unit   pass)\n\n(defn  b () unit   pass)\n";
+        let msf = SourceFile::new("range.lust", messy.to_owned());
+        let mp = parse_source(&msf);
+        let ranged =
+            format_range_with_comments(&mp.expressions, &mp.comments, &msf, 26, messy.len());
+        assert!(
+            ranged.starts_with("(defn   a () unit   pass)\n\n"),
+            "{ranged}"
+        );
+        assert!(ranged.ends_with("(defn b () unit\n  pass)\n"), "{ranged}");
     }
 }

@@ -128,6 +128,9 @@ enum Commands {
         check: bool,
         #[arg(long)]
         write: bool,
+        /// Optional UTF-8 byte range `START:END` (or `START..END`) to format
+        #[arg(long)]
+        range: Option<String>,
         #[arg(long)]
         json: bool,
     },
@@ -303,8 +306,9 @@ fn main() -> ExitCode {
             file,
             check,
             write,
+            range,
             json,
-        } => cli::fmt_command(&file, check, write, json),
+        } => cli::fmt_command(&file, check, write, range.as_deref(), json),
         Commands::Fix {
             file,
             dry_run,

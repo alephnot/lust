@@ -877,36 +877,85 @@ pub fn run_command(
     }
 }
 
-pub fn fmt_command(file: &Path, check: bool, write: bool, json_output: bool) -> ExitCode {
-    let (source, mut diagnostics) = match read_source(file) {
+fn parse_byte_range(raw: &str) -> Result<(usize, usize), String> {
+    let (a, b) = raw
+        .split_once(':')
+        .or_else(|| raw.split_once(".."))
+        .ok_or_else(|| format!("invalid --range '{}'; expected START:END", raw))?;
+    let start = a
+        .trim()
+        .parse::<usize>()
+        .map_err(|_| format!("invalid range start '{}' in '{}'", a, raw))?;
+    let end = b
+        .trim()
+        .parse::<usize>()
+        .map_err(|_| format!("invalid range end '{}' in '{}'", b, raw))?;
+    if end < start {
+        return Err(format!("invalid --range '{}'; end < start", raw));
+    }
+    Ok((start, end))
+}
+
+pub fn fmt_command(
+    file: &Path,
+    check: bool,
+    write: bool,
+    range: Option<&str>,
+    json_output: bool,
+) -> ExitCode {
+    let (source, mut diagnostics, parsed_opt) = match read_source(file) {
         Ok(source) => {
             let parsed = parse_source(&source);
-            (source, parsed.diagnostics)
+            let diags = parsed.diagnostics.clone();
+            (source, diags, Some(parsed))
         }
-        Err((source, diagnostic)) => (source, vec![diagnostic]),
+        Err((source, diagnostic)) => (source, vec![diagnostic], None),
     };
     let mut formatted = String::new();
     let mut changed = false;
     let mut extra = Map::new();
-    if !diagnostics
-        .iter()
-        .any(|diagnostic| diagnostic.severity == Severity::Error)
+    if let Some(parsed) = parsed_opt
+        && !diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.severity == Severity::Error)
     {
-        let parsed = parse_source(&source);
-        formatted = format_program_with_comments(&parsed.expressions, &parsed.comments, &source);
-        changed = formatted != source.text;
-        if write {
-            if let Err(error) = fs::write(file, &formatted) {
-                diagnostics.push(io_diagnostic(file, "write formatted source", &error));
+        if let Some(raw_range) = range {
+            match parse_byte_range(raw_range) {
+                Ok((start, end)) => {
+                    formatted = lust::format::format_range_with_comments(
+                        &parsed.expressions,
+                        &parsed.comments,
+                        &source,
+                        start,
+                        end,
+                    );
+                }
+                Err(msg) => {
+                    diagnostics.push(Diagnostic::error("LST6001", msg, None));
+                }
             }
         } else {
-            // check is the safe default, even when --check was not supplied.
-            let _ = check;
-            if changed {
-                diagnostics.push(
-                    Diagnostic::error("LST6001", "file is not in canonical format", None)
-                        .help("run lust fmt --write"),
-                );
+            formatted =
+                format_program_with_comments(&parsed.expressions, &parsed.comments, &source);
+        }
+        if !diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.severity == Severity::Error)
+        {
+            changed = formatted != source.text;
+            if write {
+                if let Err(error) = lust::fsutil::write_file_atomic(file, formatted.as_bytes()) {
+                    diagnostics.push(io_diagnostic(file, "write formatted source", &error));
+                }
+            } else {
+                // check is the safe default, even when --check was not supplied.
+                let _ = check;
+                if changed {
+                    diagnostics.push(
+                        Diagnostic::error("LST6001", "file is not in canonical format", None)
+                            .help("run lust fmt --write"),
+                    );
+                }
             }
         }
     }
