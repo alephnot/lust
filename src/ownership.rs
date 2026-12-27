@@ -3,7 +3,7 @@ use crate::source::Span;
 use crate::typed::{CheckedFunction, CheckedProgram, TypedExpr, TypedExprKind};
 use crate::types::Type;
 use serde_json::{Value, json};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 #[derive(Clone, Debug)]
 pub struct OwnershipHint {
@@ -64,8 +64,45 @@ fn fn_id(root: &str, func: &CheckedFunction) -> String {
     }
 }
 
+/// Mark the root variable of a mutating place (`(set! (field (deref p) f) ...)`,
+/// `(push! (deref v) ...)`, `(vec-clear! (deref v))`, etc.) as mutated without
+/// flipping `under_borrow` to `true` while peeling `Field`/`Deref`/`Index`.
+fn mark_place_mutated(
+    expr: &TypedExpr,
+    param: &str,
+    moved_or_mutated: &mut bool,
+    borrowed_or_read: &mut bool,
+) {
+    if *moved_or_mutated {
+        return;
+    }
+    match &expr.kind {
+        TypedExprKind::Variable(name) if name == param => {
+            *moved_or_mutated = true;
+        }
+        TypedExprKind::Deref(inner)
+        | TypedExprKind::Field { base: inner, .. }
+        | TypedExprKind::Ref { base: inner, .. } => {
+            mark_place_mutated(inner, param, moved_or_mutated, borrowed_or_read);
+        }
+        TypedExprKind::Index { vector, index }
+        | TypedExprKind::IndexRef { vector, index }
+        | TypedExprKind::IndexMut { vector, index }
+        | TypedExprKind::ArrayGet {
+            array: vector,
+            index,
+        } => {
+            mark_place_mutated(vector, param, moved_or_mutated, borrowed_or_read);
+            scan_param_uses(index, param, true, moved_or_mutated, borrowed_or_read);
+        }
+        _ => scan_param_uses(expr, param, false, moved_or_mutated, borrowed_or_read),
+    }
+}
+
 /// Analyze whether `param` is only ever borrowed or inspected inside `expr`
 /// (never moved into a consuming slot, assigned, mutated, or returned).
+/// Exhaustive over `TypedExprKind` so new mutating/consuming forms cannot
+/// silently produce false-positive `mutref-param` or `borrow-param` hints.
 fn scan_param_uses(
     expr: &TypedExpr,
     param: &str,
@@ -84,17 +121,34 @@ fn scan_param_uses(
                 *moved_or_mutated = true;
             }
         }
+        TypedExprKind::Variable(_)
+        | TypedExprKind::Integer(_)
+        | TypedExprKind::Float(_)
+        | TypedExprKind::Bool(_)
+        | TypedExprKind::Char(_)
+        | TypedExprKind::String(_)
+        | TypedExprKind::Pass
+        | TypedExprKind::Const(_)
+        | TypedExprKind::Break
+        | TypedExprKind::Continue
+        | TypedExprKind::FnValue { .. }
+        | TypedExprKind::SizeOf(_)
+        | TypedExprKind::AlignOf(_)
+        | TypedExprKind::IncludeBytes { .. }
+        | TypedExprKind::IncludeStr(_)
+        | TypedExprKind::HashMapNew
+        | TypedExprKind::HashSetNew
+        | TypedExprKind::Return(None) => {}
+        TypedExprKind::SExprQuote(tmpl) => {
+            if sexpr_template_references_var(tmpl, param) {
+                *moved_or_mutated = true;
+            }
+        }
         TypedExprKind::Ref {
             mutable: true,
             base,
         } => {
-            if let TypedExprKind::Variable(name) = &base.kind
-                && name == param
-            {
-                *moved_or_mutated = true;
-            } else {
-                scan_param_uses(base, param, false, moved_or_mutated, borrowed_or_read);
-            }
+            mark_place_mutated(base, param, moved_or_mutated, borrowed_or_read);
         }
         TypedExprKind::Ref {
             mutable: false,
@@ -103,18 +157,30 @@ fn scan_param_uses(
             scan_param_uses(base, param, true, moved_or_mutated, borrowed_or_read);
         }
         TypedExprKind::Len(inner)
+        | TypedExprKind::ArrayLen(inner)
         | TypedExprKind::Field { base: inner, .. }
         | TypedExprKind::Deref(inner)
         | TypedExprKind::Clone(inner)
         | TypedExprKind::ToString(inner)
+        | TypedExprKind::ToLeBytes(inner)
         | TypedExprKind::StrBorrowCoerce { expr: inner }
-        | TypedExprKind::Assert(inner) => {
+        | TypedExprKind::Assert(inner)
+        | TypedExprKind::Panic(inner)
+        | TypedExprKind::Print { expr: inner, .. }
+        | TypedExprKind::ThreadFinished(inner)
+        | TypedExprKind::Sqrt(inner) => {
             scan_param_uses(inner, param, true, moved_or_mutated, borrowed_or_read);
         }
-        TypedExprKind::Print { expr: inner, .. } => {
-            scan_param_uses(inner, param, true, moved_or_mutated, borrowed_or_read);
+        TypedExprKind::Format { args, .. } | TypedExprKind::Builtin { args, .. } => {
+            for arg in args {
+                scan_param_uses(arg, param, true, moved_or_mutated, borrowed_or_read);
+            }
         }
-        TypedExprKind::Format { args, .. } => {
+        TypedExprKind::Math { args, .. }
+        | TypedExprKind::NumericTower { args, .. }
+        | TypedExprKind::SExprOp { args, .. }
+        | TypedExprKind::Persistent { args, .. }
+        | TypedExprKind::Prop { args, .. } => {
             for arg in args {
                 scan_param_uses(arg, param, true, moved_or_mutated, borrowed_or_read);
             }
@@ -123,47 +189,77 @@ fn scan_param_uses(
             scan_param_uses(left, param, true, moved_or_mutated, borrowed_or_read);
             scan_param_uses(right, param, true, moved_or_mutated, borrowed_or_read);
         }
-        TypedExprKind::Index { vector, index } => {
+        TypedExprKind::Index { vector, index }
+        | TypedExprKind::IndexRef { vector, index }
+        | TypedExprKind::ArrayGet {
+            array: vector,
+            index,
+        }
+        | TypedExprKind::MapContains {
+            map: vector,
+            key: index,
+        }
+        | TypedExprKind::MapGet {
+            map: vector,
+            key: index,
+            ..
+        } => {
             scan_param_uses(vector, param, true, moved_or_mutated, borrowed_or_read);
             scan_param_uses(index, param, true, moved_or_mutated, borrowed_or_read);
         }
-        TypedExprKind::MapContains { map, key } => {
-            scan_param_uses(map, param, true, moved_or_mutated, borrowed_or_read);
-            scan_param_uses(key, param, true, moved_or_mutated, borrowed_or_read);
-        }
-        TypedExprKind::MapGet { map, key, .. } => {
-            scan_param_uses(map, param, true, moved_or_mutated, borrowed_or_read);
-            scan_param_uses(key, param, true, moved_or_mutated, borrowed_or_read);
-        }
-        TypedExprKind::Builtin { args, .. } => {
-            for arg in args {
-                scan_param_uses(arg, param, true, moved_or_mutated, borrowed_or_read);
-            }
+        TypedExprKind::IndexMut { vector, index } => {
+            mark_place_mutated(vector, param, moved_or_mutated, borrowed_or_read);
+            scan_param_uses(index, param, true, moved_or_mutated, borrowed_or_read);
         }
         TypedExprKind::CollOp { op, args, .. } => {
             for (idx, arg) in args.iter().enumerate() {
-                let borrow = !(idx == 0 && op.mutates_first_arg());
-                scan_param_uses(arg, param, borrow, moved_or_mutated, borrowed_or_read);
+                if idx == 0 && op.mutates_first_arg() {
+                    mark_place_mutated(arg, param, moved_or_mutated, borrowed_or_read);
+                } else {
+                    scan_param_uses(arg, param, true, moved_or_mutated, borrowed_or_read);
+                }
             }
         }
-        TypedExprKind::Do(items) => {
+        TypedExprKind::Stream {
+            handle, operand, ..
+        } => {
+            mark_place_mutated(handle, param, moved_or_mutated, borrowed_or_read);
+            if let Some(op) = operand {
+                scan_param_uses(op, param, true, moved_or_mutated, borrowed_or_read);
+            }
+        }
+        TypedExprKind::Do(items) | TypedExprKind::ThreadScope(items) => {
             for item in items {
                 scan_param_uses(item, param, false, moved_or_mutated, borrowed_or_read);
             }
         }
         TypedExprKind::Let { bindings, body } => {
+            let mut shadowed = false;
             for binding in bindings {
-                scan_param_uses(
-                    &binding.value,
-                    param,
-                    false,
-                    moved_or_mutated,
-                    borrowed_or_read,
-                );
+                if !shadowed {
+                    scan_param_uses(
+                        &binding.value,
+                        param,
+                        false,
+                        moved_or_mutated,
+                        borrowed_or_read,
+                    );
+                }
+                if binding.name == param {
+                    shadowed = true;
+                }
             }
-            if !bindings.iter().any(|b| b.name == param) {
+            if !shadowed {
                 scan_param_uses(body, param, false, moved_or_mutated, borrowed_or_read);
             }
+        }
+        TypedExprKind::Letrec { bindings, body, .. } => {
+            for b in bindings {
+                if !b.params.iter().any(|p| p.name == param) {
+                    scan_param_uses(&b.body, param, false, moved_or_mutated, borrowed_or_read);
+                }
+            }
+            scan_param_uses(body, param, false, moved_or_mutated, borrowed_or_read);
         }
         TypedExprKind::If {
             condition,
@@ -190,9 +286,16 @@ fn scan_param_uses(
             scan_param_uses(condition, param, false, moved_or_mutated, borrowed_or_read);
             scan_param_uses(body, param, false, moved_or_mutated, borrowed_or_read);
         }
-        TypedExprKind::For { iterable, body, .. } => {
+        TypedExprKind::For {
+            binding,
+            iterable,
+            body,
+            ..
+        } => {
             scan_param_uses(iterable, param, false, moved_or_mutated, borrowed_or_read);
-            scan_param_uses(body, param, false, moved_or_mutated, borrowed_or_read);
+            if binding != param {
+                scan_param_uses(body, param, false, moved_or_mutated, borrowed_or_read);
+            }
         }
         TypedExprKind::Match { scrutinee, arms } => {
             scan_param_uses(scrutinee, param, true, moved_or_mutated, borrowed_or_read);
@@ -213,26 +316,94 @@ fn scan_param_uses(
                 scan_param_uses(arg, param, false, moved_or_mutated, borrowed_or_read);
             }
         }
+        TypedExprKind::Make { fields, base, .. } => {
+            if let Some(b) = base {
+                scan_param_uses(b, param, false, moved_or_mutated, borrowed_or_read);
+            }
+            for (_, v) in fields {
+                scan_param_uses(v, param, false, moved_or_mutated, borrowed_or_read);
+            }
+        }
+        TypedExprKind::ClosureCall { callee, args } => {
+            scan_param_uses(callee, param, false, moved_or_mutated, borrowed_or_read);
+            for arg in args {
+                scan_param_uses(arg, param, false, moved_or_mutated, borrowed_or_read);
+            }
+        }
         TypedExprKind::Closure { params, body, .. } => {
             if !params.iter().any(|p| p.name == param) {
                 scan_param_uses(body, param, false, moved_or_mutated, borrowed_or_read);
             }
         }
         TypedExprKind::Assign { target, value } => {
-            scan_param_uses(target, param, false, moved_or_mutated, borrowed_or_read);
+            mark_place_mutated(target, param, moved_or_mutated, borrowed_or_read);
             scan_param_uses(value, param, false, moved_or_mutated, borrowed_or_read);
         }
-        TypedExprKind::Push { vector, value }
-        | TypedExprKind::RcMutSet {
-            cell: vector,
-            value,
+        TypedExprKind::Push { vector, value } => {
+            mark_place_mutated(vector, param, moved_or_mutated, borrowed_or_read);
+            scan_param_uses(value, param, false, moved_or_mutated, borrowed_or_read);
         }
-        | TypedExprKind::ArcMutSet {
-            cell: vector,
+        TypedExprKind::Pop { vector } | TypedExprKind::Sort { vector } => {
+            mark_place_mutated(vector, param, moved_or_mutated, borrowed_or_read);
+        }
+        TypedExprKind::SortBy { vector, comparator } => {
+            mark_place_mutated(vector, param, moved_or_mutated, borrowed_or_read);
+            scan_param_uses(comparator, param, false, moved_or_mutated, borrowed_or_read);
+        }
+        TypedExprKind::Swap {
+            vector,
+            first,
+            second,
+        } => {
+            mark_place_mutated(vector, param, moved_or_mutated, borrowed_or_read);
+            scan_param_uses(first, param, true, moved_or_mutated, borrowed_or_read);
+            scan_param_uses(second, param, true, moved_or_mutated, borrowed_or_read);
+        }
+        TypedExprKind::ArraySet {
+            array,
+            index,
             value,
         } => {
-            scan_param_uses(vector, param, false, moved_or_mutated, borrowed_or_read);
+            mark_place_mutated(array, param, moved_or_mutated, borrowed_or_read);
+            scan_param_uses(index, param, true, moved_or_mutated, borrowed_or_read);
             scan_param_uses(value, param, false, moved_or_mutated, borrowed_or_read);
+        }
+        TypedExprKind::MapInsert { map, key, value } => {
+            mark_place_mutated(map, param, moved_or_mutated, borrowed_or_read);
+            scan_param_uses(key, param, false, moved_or_mutated, borrowed_or_read);
+            scan_param_uses(value, param, false, moved_or_mutated, borrowed_or_read);
+        }
+        TypedExprKind::MapRemove { map, key } => {
+            mark_place_mutated(map, param, moved_or_mutated, borrowed_or_read);
+            scan_param_uses(key, param, true, moved_or_mutated, borrowed_or_read);
+        }
+        TypedExprKind::SetInsert { set, element } => {
+            mark_place_mutated(set, param, moved_or_mutated, borrowed_or_read);
+            scan_param_uses(element, param, false, moved_or_mutated, borrowed_or_read);
+        }
+        TypedExprKind::SetRemove { set, element } => {
+            mark_place_mutated(set, param, moved_or_mutated, borrowed_or_read);
+            scan_param_uses(element, param, true, moved_or_mutated, borrowed_or_read);
+        }
+        TypedExprKind::RcMutSet { cell, value } | TypedExprKind::ArcMutSet { cell, value } => {
+            mark_place_mutated(cell, param, moved_or_mutated, borrowed_or_read);
+            scan_param_uses(value, param, false, moved_or_mutated, borrowed_or_read);
+        }
+        TypedExprKind::RcMutWith {
+            cell,
+            callback,
+            mutable,
+        } => {
+            if *mutable {
+                mark_place_mutated(cell, param, moved_or_mutated, borrowed_or_read);
+            } else {
+                scan_param_uses(cell, param, true, moved_or_mutated, borrowed_or_read);
+            }
+            scan_param_uses(callback, param, false, moved_or_mutated, borrowed_or_read);
+        }
+        TypedExprKind::ArcMutWith { cell, callback } => {
+            mark_place_mutated(cell, param, moved_or_mutated, borrowed_or_read);
+            scan_param_uses(callback, param, false, moved_or_mutated, borrowed_or_read);
         }
         TypedExprKind::Return(Some(inner))
         | TypedExprKind::Yield(inner)
@@ -242,7 +413,19 @@ fn scan_param_uses(
         | TypedExprKind::Cast { base: inner, .. }
         | TypedExprKind::Not(inner)
         | TypedExprKind::UnaryMinus(inner)
-        | TypedExprKind::TupleGet { tuple: inner, .. } => {
+        | TypedExprKind::TupleGet { tuple: inner, .. }
+        | TypedExprKind::ArrayToVec(inner)
+        | TypedExprKind::ArrayRepeat { value: inner, .. }
+        | TypedExprKind::RcNew(inner)
+        | TypedExprKind::RcMutNew(inner)
+        | TypedExprKind::ArcNew(inner)
+        | TypedExprKind::ArcMutNew(inner)
+        | TypedExprKind::ThreadSpawn(inner)
+        | TypedExprKind::ThreadJoin(inner)
+        | TypedExprKind::GenNext(inner)
+        | TypedExprKind::Await(inner)
+        | TypedExprKind::SpawnLocal(inner)
+        | TypedExprKind::BlockOn(inner) => {
             scan_param_uses(inner, param, false, moved_or_mutated, borrowed_or_read);
         }
         TypedExprKind::Try {
@@ -253,7 +436,62 @@ fn scan_param_uses(
                 scan_param_uses(m, param, false, moved_or_mutated, borrowed_or_read);
             }
         }
-        _ => {}
+        TypedExprKind::ResultCombinator {
+            result, operand, ..
+        } => {
+            scan_param_uses(result, param, false, moved_or_mutated, borrowed_or_read);
+            if let Some(op) = operand {
+                scan_param_uses(op, param, false, moved_or_mutated, borrowed_or_read);
+            }
+        }
+        TypedExprKind::Range { lo, hi } => {
+            scan_param_uses(lo, param, true, moved_or_mutated, borrowed_or_read);
+            scan_param_uses(hi, param, true, moved_or_mutated, borrowed_or_read);
+        }
+        TypedExprKind::UnwindProtect { body, cleanup } => {
+            scan_param_uses(body, param, false, moved_or_mutated, borrowed_or_read);
+            scan_param_uses(cleanup, param, false, moved_or_mutated, borrowed_or_read);
+        }
+        TypedExprKind::DynamicWind {
+            before,
+            thunk,
+            after,
+        } => {
+            scan_param_uses(before, param, false, moved_or_mutated, borrowed_or_read);
+            scan_param_uses(thunk, param, false, moved_or_mutated, borrowed_or_read);
+            scan_param_uses(after, param, false, moved_or_mutated, borrowed_or_read);
+        }
+        TypedExprKind::WithRestarts {
+            max_retries,
+            action,
+            handler,
+        } => {
+            scan_param_uses(
+                max_retries,
+                param,
+                false,
+                moved_or_mutated,
+                borrowed_or_read,
+            );
+            scan_param_uses(action, param, false, moved_or_mutated, borrowed_or_read);
+            scan_param_uses(handler, param, false, moved_or_mutated, borrowed_or_read);
+        }
+        TypedExprKind::OrRecover { result, handler } => {
+            scan_param_uses(result, param, false, moved_or_mutated, borrowed_or_read);
+            scan_param_uses(handler, param, false, moved_or_mutated, borrowed_or_read);
+        }
+        TypedExprKind::CondErr { kind, message } => {
+            scan_param_uses(kind, param, false, moved_or_mutated, borrowed_or_read);
+            scan_param_uses(message, param, false, moved_or_mutated, borrowed_or_read);
+        }
+        TypedExprKind::AsyncSelect { first, second } => {
+            scan_param_uses(first, param, false, moved_or_mutated, borrowed_or_read);
+            scan_param_uses(second, param, false, moved_or_mutated, borrowed_or_read);
+        }
+        TypedExprKind::AsyncTimeout { future, timeout_ms } => {
+            scan_param_uses(future, param, false, moved_or_mutated, borrowed_or_read);
+            scan_param_uses(timeout_ms, param, true, moved_or_mutated, borrowed_or_read);
+        }
     }
 }
 
@@ -1048,7 +1286,7 @@ fn collect_unused_lets(expr: &TypedExpr, file: &str, fn_key: &str, hints: &mut V
 
 pub fn analyze_ownership(program: &CheckedProgram) -> (Vec<OwnershipHint>, Vec<Diagnostic>) {
     let root = &program.root_module;
-    let module_paths: HashSet<(&str, &str)> = program
+    let module_paths: HashMap<&str, &str> = program
         .modules
         .iter()
         .map(|m| (m.name.as_str(), m.path.as_str()))
@@ -1081,9 +1319,8 @@ pub fn analyze_ownership(program: &CheckedProgram) -> (Vec<OwnershipHint>, Vec<D
             continue;
         }
         let file = module_paths
-            .iter()
-            .find(|(m, _)| *m == func.module)
-            .map(|(_, p)| *p)
+            .get(func.module.as_str())
+            .copied()
             .unwrap_or("");
         let fid = fn_id(root, func);
         collect_redundant_clones(&func.body, file, &fid, &mut hints, &mut diagnostics);

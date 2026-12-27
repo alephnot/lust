@@ -18573,3 +18573,136 @@ fn v6_p2_inline_function_and_guards() {
     }
     assert_eq!(fs::read_to_string(&guarded).unwrap(), orig);
 }
+
+#[test]
+fn v6_ownership_mutref_place_mutation_and_apply_hint_disambiguation() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let file = root.join("hints.lust");
+    fs::write(
+        &file,
+        r#"(defstruct State (n i64))
+
+(defn bump-state ((s (mutref State))) unit
+  (set! (field (deref s) n) (+ (field (deref s) n) 1)))
+
+(defn push-item ((xs (mutref (vec i64))) (v i64)) unit
+  (push! (deref xs) v))
+
+(defn clear-items ((xs (mutref (vec i64)))) unit
+  (vec-clear! (deref xs)))
+
+(defn read-a ((s (mutref State))) i64
+  (field (deref s) n))
+
+(defn read-b ((s (mutref State))) i64
+  (+ (field (deref s) n) 1))
+
+(defn main () unit
+  (let ((mut st State (make State (n 0)))
+        (mut xs (vec i64) (vector i64)))
+    (bump-state (mutref st))
+    (push-item (mutref xs) 1)
+    (clear-items (mutref xs))
+    (println (+ (read-a (mutref st)) (read-b (mutref st))))))
+"#,
+    )
+    .unwrap();
+
+    let insp = json_stdout(&run_lust(
+        &["inspect", file.to_str().unwrap(), "--hints-only", "--json"],
+        root,
+    ));
+    assert_eq!(insp["ok"], true, "{insp}");
+    let hints = insp["ownershipHints"].as_array().unwrap();
+    for mutating in [
+        "function/bump-state",
+        "function/push-item",
+        "function/clear-items",
+    ] {
+        assert!(
+            !hints
+                .iter()
+                .any(|h| h["function"] == mutating && h["kind"] == "mutref-param"),
+            "false-positive mutref-param on {mutating}: {hints:?}"
+        );
+    }
+    for readonly in ["function/read-a", "function/read-b"] {
+        assert!(
+            hints
+                .iter()
+                .any(|h| h["function"] == readonly && h["kind"] == "mutref-param"),
+            "expected mutref-param on {readonly}: {hints:?}"
+        );
+    }
+
+    // Ambiguous fixId without "function" is refused with LST8006.
+    let ambig_ops = root.join("ambig.json");
+    fs::write(
+        &ambig_ops,
+        json!({
+            "schemaVersion": 1,
+            "operations": [{ "op": "apply-hint", "fixId": "weaken-mutref-s" }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let ambig = json_stdout(&run_lust(
+        &[
+            "patch",
+            file.to_str().unwrap(),
+            "--ops",
+            ambig_ops.to_str().unwrap(),
+            "--dry-run",
+            "--json",
+        ],
+        root,
+    ));
+    assert_eq!(ambig["ok"], false, "{ambig}");
+    assert!(
+        ambig["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["code"] == "LST8006"
+                && d["message"]
+                    .as_str()
+                    .is_some_and(|m| m.contains("ambiguous"))),
+        "{ambig}"
+    );
+
+    // Passing "function" selects the exact hint and verifies cleanly.
+    let disambig_ops = root.join("disambig.json");
+    fs::write(
+        &disambig_ops,
+        json!({
+            "schemaVersion": 1,
+            "operations": [{
+                "op": "apply-hint",
+                "fixId": "weaken-mutref-s",
+                "function": "function/read-b"
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let ok = json_stdout(&run_lust(
+        &[
+            "patch",
+            file.to_str().unwrap(),
+            "--ops",
+            disambig_ops.to_str().unwrap(),
+            "--require-clean",
+            "--json",
+        ],
+        root,
+    ));
+    assert_eq!(ok["ok"], true, "{ok}");
+    assert_eq!(ok["verificationOk"], true, "{ok}");
+    let after = fs::read_to_string(&file).unwrap();
+    assert!(
+        after.contains("(defn read-a ((s (mutref State)))"),
+        "{after}"
+    );
+    assert!(after.contains("(defn read-b ((s (ref State)))"), "{after}");
+}

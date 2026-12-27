@@ -68,6 +68,7 @@ pub enum PatchOperation {
     },
     ApplyHint {
         fix_id: String,
+        function: Option<String>,
     },
     ChangeSignature {
         id: String,
@@ -556,9 +557,24 @@ fn parse_operation(index: usize, value: &Value) -> Result<PatchOperation, Vec<Di
                     None
                 }
             };
+            let function = match object.get("function") {
+                None => None,
+                Some(v) => match v.as_str() {
+                    Some(s) if !s.is_empty() => Some(s.to_owned()),
+                    _ => {
+                        errors.push(op_error(
+                            index,
+                            "LST8001",
+                            "apply-hint \"function\" must be a non-empty string",
+                        ));
+                        None
+                    }
+                },
+            };
             if errors.is_empty() {
                 Ok(PatchOperation::ApplyHint {
                     fix_id: fix_id.expect("validated"),
+                    function,
                 })
             } else {
                 Err(errors)
@@ -1178,7 +1194,7 @@ fn resolve_operation(
                 replacement: call_site,
             });
         }
-        PatchOperation::ApplyHint { fix_id } => {
+        PatchOperation::ApplyHint { fix_id, function } => {
             let Some(inspection) = input.inspection else {
                 diagnostics.push(op_error(
                     index,
@@ -1187,17 +1203,45 @@ fn resolve_operation(
                 ));
                 return;
             };
-            let Some(hint) = inspection
+            let matches: Vec<_> = inspection
                 .ownership_hints
                 .iter()
-                .find(|h| h.fix_id.as_deref() == Some(fix_id.as_str()))
-            else {
-                diagnostics.push(op_error(
-                    index,
-                    "LST8006",
-                    format!("no ownership hint with fixId '{}'", fix_id),
-                ));
-                return;
+                .filter(|h| {
+                    h.fix_id.as_deref() == Some(fix_id.as_str())
+                        && function.as_deref().is_none_or(|f| h.function_id == f)
+                })
+                .collect();
+            let hint = match matches.as_slice() {
+                [] => {
+                    diagnostics.push(op_error(
+                        index,
+                        "LST8006",
+                        format!("no ownership hint with fixId '{}'", fix_id),
+                    ));
+                    return;
+                }
+                [single] => *single,
+                many => {
+                    let owners = many
+                        .iter()
+                        .map(|h| h.function_id.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    diagnostics.push(
+                        op_error(
+                            index,
+                            "LST8006",
+                            format!(
+                                "ownership hint fixId '{}' is ambiguous across {} hints ({})",
+                                fix_id,
+                                many.len(),
+                                owners
+                            ),
+                        )
+                        .help("pass \"function\": \"function/<name>\" to disambiguate"),
+                    );
+                    return;
+                }
             };
             if hint.edits.is_empty() {
                 diagnostics.push(op_error(
