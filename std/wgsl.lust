@@ -19,30 +19,19 @@
 ;; The file must keep the module name `wgsl` (i.e. stay named wgsl.lust):
 ;; defsyntax templates refer to the sibling procs through the self-qualified
 ;; `wgsl/` prefix.
-
 (defproc pub fragment-body (expr)
   (quasiquote
     (wgsl
       (unquote
-        (concat
-          "@fragment\nfn main() -> @location(0) vec4<f32> {\n  return "
-          (str-of expr)
+        (concat "@fragment\nfn main() -> @location(0) vec4<f32> {\n  return " (str-of expr)
           ";\n}\n")))))
 
 (defproc pub solid-fragment (r g b)
   (quasiquote
     (wgsl
       (unquote
-        (concat
-          "@fragment\nfn main() -> @location(0) vec4<f32> {\n  return vec4<f32>("
-          (str-of r)
-          ", "
-          (str-of g)
-          ", "
-          (str-of b)
-          ", 1.0);\n}\n")))))
+        (concat "@fragment\nfn main() -> @location(0) vec4<f32> {\n  return vec4<f32>("
+          (str-of r) ", " (str-of g) ", " (str-of b) ", 1.0);\n}\n")))))
 
-(defsyntax pub shader
-  ()
-  ((shader r g b) (wgsl/solid-fragment r g b))
+(defsyntax pub shader () ((shader r g b) (wgsl/solid-fragment r g b))
   ((shader expr) (wgsl/fragment-body expr)))

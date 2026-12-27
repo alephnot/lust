@@ -1,20 +1,17 @@
-(defstruct pub
-  Vec2
+(defstruct pub Vec2
   (repr C)
   (derive Copy)
   (x f32)
   (y f32))
 
-(defstruct pub
-  Vec3
+(defstruct pub Vec3
   (repr C)
   (derive Copy)
   (x f32)
   (y f32)
   (z f32))
 
-(defstruct pub
-  Vec4
+(defstruct pub Vec4
   (repr C)
   (derive Copy)
   (x f32)
@@ -22,8 +19,7 @@
   (z f32)
   (w f32))
 
-(defstruct pub
-  Quat
+(defstruct pub Quat
   (repr C)
   (derive Copy)
   (x f32)
@@ -31,8 +27,7 @@
   (z f32)
   (w f32))
 
-(defstruct pub
-  Mat4
+(defstruct pub Mat4
   (repr C)
   (derive Copy)
   (cols (array f32 16)))

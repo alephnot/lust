@@ -9,132 +9,369 @@
 ;; The public wrappers turn construction failures into panics and command
 ;; failures into booleans so simple programs stay terse while tools can still
 ;; inspect `last-error`.
+(defstruct pub Device
+  (derive Copy)
+  (id u32))
 
-(defstruct pub Device (derive Copy) (id u32))
-(defstruct pub Shader (derive Copy) (id u32))
-(defstruct pub Buffer (derive Copy) (id u32))
-(defstruct pub Pipeline (derive Copy) (id u32))
-(defstruct pub ComputePipeline (derive Copy) (id u32))
-(defstruct pub Texture (derive Copy) (id u32))
-(defstruct pub Sampler (derive Copy) (id u32))
-(defstruct pub BindGroup (derive Copy) (id u32))
-(defstruct pub PipelineLayout (derive Copy) (id u32))
-(defstruct pub Frame (id u32))
-(defstruct pub ComputePass (id u32))
+(defstruct pub Shader
+  (derive Copy)
+  (id u32))
+
+(defstruct pub Buffer
+  (derive Copy)
+  (id u32))
+
+(defstruct pub Pipeline
+  (derive Copy)
+  (id u32))
+
+(defstruct pub ComputePipeline
+  (derive Copy)
+  (id u32))
+
+(defstruct pub Texture
+  (derive Copy)
+  (id u32))
+
+(defstruct pub Sampler
+  (derive Copy)
+  (id u32))
+
+(defstruct pub BindGroup
+  (derive Copy)
+  (id u32))
+
+(defstruct pub PipelineLayout
+  (derive Copy)
+  (id u32))
+
+(defstruct pub Frame
+  (id u32))
+
+(defstruct pub ComputePass
+  (id u32))
 
 (defextern raw-last-error "lust_wgpu_host::last_error" () string)
-(defextern raw-init-headless (async "lust_wgpu_host::init_headless") ((width u32) (height u32) (fallback bool)) u32)
-(defextern raw-init-canvas (async "lust_wgpu_host::init_canvas") ((canvas-id str) (width u32) (height u32)) u32)
-(defextern raw-resize-device "lust_wgpu_host::resize_device" ((device u32) (width u32) (height u32)) bool)
-(defextern raw-create-shader "lust_wgpu_host::create_shader" ((device u32) (source str)) u32)
-(defextern raw-create-buffer "lust_wgpu_host::create_buffer" ((device u32) (kind u32) (size u64)) u32)
-(defextern raw-create-buffer-init ((T (rust "bytemuck::Pod"))) "lust_wgpu_host::create_buffer_init" ((device u32) (kind u32) (data (ref (vec T)))) u32)
-(defextern raw-write-buffer ((T (rust "bytemuck::Pod"))) "lust_wgpu_host::write_buffer" ((device u32) (buffer u32) (offset u64) (data (ref (vec T)))) bool)
-(defextern raw-create-texture-rgba8 "lust_wgpu_host::create_texture_rgba8" ((device u32) (width u32) (height u32) (data (ref (vec u8)))) u32)
-(defextern raw-create-sampler "lust_wgpu_host::create_sampler" ((device u32) (linear bool)) u32)
-(defextern raw-create-pipeline "lust_wgpu_host::create_pipeline" ((device u32) (shader u32) (vs-entry str) (fs-entry str) (layout (ref (vec u32))) (topology u32) (alpha-blend bool)) u32)
-(defextern raw-create-bind-group "lust_wgpu_host::create_bind_group" ((device u32) (pipeline u32) (layout-index u32) (entries (ref (vec u32)))) u32)
-(defextern raw-create-compute-pipeline "lust_wgpu_host::create_compute_pipeline" ((device u32) (shader u32) (entry-point str)) u32)
-(defextern raw-create-compute-bind-group "lust_wgpu_host::create_compute_bind_group" ((device u32) (pipeline u32) (layout-index u32) (entries (ref (vec u32)))) u32)
+
+(defextern raw-init-headless (async "lust_wgpu_host::init_headless")
+  ((width u32) (height u32) (fallback bool)) u32)
+
+(defextern raw-init-canvas (async "lust_wgpu_host::init_canvas")
+  ((canvas-id str) (width u32) (height u32)) u32)
+
+(defextern raw-resize-device "lust_wgpu_host::resize_device"
+  ((device u32) (width u32) (height u32)) bool)
+
+(defextern raw-create-shader "lust_wgpu_host::create_shader" ((device u32) (source str))
+  u32)
+
+(defextern raw-create-buffer "lust_wgpu_host::create_buffer"
+  ((device u32) (kind u32) (size u64)) u32)
+
+(defextern raw-create-buffer-init ((T (rust "bytemuck::Pod")))
+  "lust_wgpu_host::create_buffer_init" ((device u32) (kind u32) (data (ref (vec T))))
+  u32)
+
+(defextern raw-write-buffer ((T (rust "bytemuck::Pod"))) "lust_wgpu_host::write_buffer"
+  ((device u32) (buffer u32) (offset u64) (data (ref (vec T)))) bool)
+
+(defextern raw-create-texture-rgba8 "lust_wgpu_host::create_texture_rgba8"
+  ((device u32) (width u32) (height u32) (data (ref (vec u8)))) u32)
+
+(defextern raw-create-sampler "lust_wgpu_host::create_sampler"
+  ((device u32) (linear bool)) u32)
+
+(defextern raw-create-pipeline "lust_wgpu_host::create_pipeline"
+  ((device u32) (shader u32) (vs-entry str) (fs-entry str) (layout (ref (vec u32)))
+    (topology u32) (alpha-blend bool)) u32)
+
+(defextern raw-create-bind-group "lust_wgpu_host::create_bind_group"
+  ((device u32) (pipeline u32) (layout-index u32) (entries (ref (vec u32)))) u32)
+
+(defextern raw-create-compute-pipeline "lust_wgpu_host::create_compute_pipeline"
+  ((device u32) (shader u32) (entry-point str)) u32)
+
+(defextern raw-create-compute-bind-group "lust_wgpu_host::create_compute_bind_group"
+  ((device u32) (pipeline u32) (layout-index u32) (entries (ref (vec u32)))) u32)
+
 (defextern raw-destroy-buffer "lust_wgpu_host::destroy_buffer" ((handle u32)) bool)
+
 (defextern raw-destroy-texture "lust_wgpu_host::destroy_texture" ((handle u32)) bool)
+
 (defextern raw-destroy-sampler "lust_wgpu_host::destroy_sampler" ((handle u32)) bool)
+
 (defextern raw-destroy-shader "lust_wgpu_host::destroy_shader" ((handle u32)) bool)
+
 (defextern raw-destroy-pipeline "lust_wgpu_host::destroy_pipeline" ((handle u32)) bool)
-(defextern raw-destroy-compute-pipeline "lust_wgpu_host::destroy_compute_pipeline" ((handle u32)) bool)
-(defextern raw-destroy-bind-group "lust_wgpu_host::destroy_bind_group" ((handle u32)) bool)
+
+(defextern raw-destroy-compute-pipeline "lust_wgpu_host::destroy_compute_pipeline"
+  ((handle u32)) bool)
+
+(defextern raw-destroy-bind-group "lust_wgpu_host::destroy_bind_group" ((handle u32))
+  bool)
+
 (defextern raw-destroy-device "lust_wgpu_host::destroy_device" ((device u32)) bool)
-(defextern raw-create-depth-texture "lust_wgpu_host::create_depth_texture" ((device u32) (width u32) (height u32) (format u32) (sample-count u32)) u32)
-(defextern raw-create-render-target-rgba8 "lust_wgpu_host::create_render_target_rgba8" ((device u32) (width u32) (height u32) (sample-count u32)) u32)
-(defextern raw-create-storage-texture-rgba8 "lust_wgpu_host::create_storage_texture_rgba8" ((device u32) (width u32) (height u32)) u32)
-(defextern raw-create-pipeline-3d "lust_wgpu_host::create_pipeline_3d" ((device u32) (shader u32) (vs-entry str) (fs-entry str) (layout (ref (vec u32))) (topology u32) (strip-index-format u32) (cull-mode u32) (front-face u32) (blend-mode u32) (depth-format u32) (depth-write bool) (depth-compare u32) (sample-count u32)) u32)
-(defextern raw-frame-begin-target "lust_wgpu_host::frame_begin_target" ((device u32) (color-tex u32) (depth-tex u32) (r f32) (g f32) (b f32) (a f32) (clear-depth f32) (load-existing bool)) u32)
-(defextern raw-frame-draw-indirect "lust_wgpu_host::frame_draw_indirect" ((frame u32) (buffer u32) (offset u64)) bool)
-(defextern raw-frame-draw-indexed-indirect "lust_wgpu_host::frame_draw_indexed_indirect" ((frame u32) (buffer u32) (offset u64)) bool)
-(defextern raw-create-depth-stencil-texture "lust_wgpu_host::create_depth_stencil_texture" ((device u32) (width u32) (height u32) (sample-count u32)) u32)
-(defextern raw-create-texture-rgba8-mipmapped "lust_wgpu_host::create_texture_rgba8_mipmapped" ((device u32) (width u32) (height u32) (mip-levels u32) (data (ref (vec u8)))) u32)
-(defextern raw-create-bind-group-layout "lust_wgpu_host::create_bind_group_layout" ((device u32) (entries (ref (vec u32)))) u32)
-(defextern raw-create-bind-group-explicit "lust_wgpu_host::create_bind_group_explicit" ((device u32) (layout u32) (entries (ref (vec u32)))) u32)
-(defextern raw-destroy-bind-group-layout "lust_wgpu_host::destroy_bind_group_layout" ((handle u32)) bool)
-(defextern raw-create-timestamp-query-set "lust_wgpu_host::create_timestamp_query_set" ((device u32) (count u32)) u32)
-(defextern raw-frame-write-timestamp "lust_wgpu_host::frame_write_timestamp" ((frame u32) (query-set u32) (index u32)) bool)
-(defextern raw-resolve-query-set "lust_wgpu_host::resolve_query_set" ((device u32) (query-set u32) (first-query u32) (query-count u32) (dst-buffer u32) (dst-offset u64)) bool)
+
+(defextern raw-create-depth-texture "lust_wgpu_host::create_depth_texture"
+  ((device u32) (width u32) (height u32) (format u32) (sample-count u32)) u32)
+
+(defextern raw-create-render-target-rgba8 "lust_wgpu_host::create_render_target_rgba8"
+  ((device u32) (width u32) (height u32) (sample-count u32)) u32)
+
+(defextern raw-create-storage-texture-rgba8
+  "lust_wgpu_host::create_storage_texture_rgba8" ((device u32) (width u32) (height u32))
+  u32)
+
+(defextern raw-create-pipeline-3d "lust_wgpu_host::create_pipeline_3d"
+  ((device u32) (shader u32) (vs-entry str) (fs-entry str) (layout (ref (vec u32)))
+    (topology u32) (strip-index-format u32) (cull-mode u32) (front-face u32)
+    (blend-mode u32) (depth-format u32) (depth-write bool) (depth-compare u32)
+    (sample-count u32)) u32)
+
+(defextern raw-frame-begin-target "lust_wgpu_host::frame_begin_target"
+  ((device u32) (color-tex u32) (depth-tex u32) (r f32) (g f32) (b f32) (a f32)
+    (clear-depth f32) (load-existing bool)) u32)
+
+(defextern raw-frame-draw-indirect "lust_wgpu_host::frame_draw_indirect"
+  ((frame u32) (buffer u32) (offset u64)) bool)
+
+(defextern raw-frame-draw-indexed-indirect "lust_wgpu_host::frame_draw_indexed_indirect"
+  ((frame u32) (buffer u32) (offset u64)) bool)
+
+(defextern raw-create-depth-stencil-texture
+  "lust_wgpu_host::create_depth_stencil_texture"
+  ((device u32) (width u32) (height u32) (sample-count u32)) u32)
+
+(defextern raw-create-texture-rgba8-mipmapped
+  "lust_wgpu_host::create_texture_rgba8_mipmapped"
+  ((device u32) (width u32) (height u32) (mip-levels u32) (data (ref (vec u8)))) u32)
+
+(defextern raw-create-bind-group-layout "lust_wgpu_host::create_bind_group_layout"
+  ((device u32) (entries (ref (vec u32)))) u32)
+
+(defextern raw-create-bind-group-explicit "lust_wgpu_host::create_bind_group_explicit"
+  ((device u32) (layout u32) (entries (ref (vec u32)))) u32)
+
+(defextern raw-destroy-bind-group-layout "lust_wgpu_host::destroy_bind_group_layout"
+  ((handle u32)) bool)
+
+(defextern raw-create-timestamp-query-set "lust_wgpu_host::create_timestamp_query_set"
+  ((device u32) (count u32)) u32)
+
+(defextern raw-frame-write-timestamp "lust_wgpu_host::frame_write_timestamp"
+  ((frame u32) (query-set u32) (index u32)) bool)
+
+(defextern raw-resolve-query-set "lust_wgpu_host::resolve_query_set"
+  ((device u32) (query-set u32) (first-query u32) (query-count u32) (dst-buffer u32)
+    (dst-offset u64)) bool)
+
 (defextern raw-destroy-query-set "lust_wgpu_host::destroy_query_set" ((handle u32)) bool)
-(defextern raw-create-pipeline-layout "lust_wgpu_host::create_pipeline_layout" ((device u32) (bgls (ref (vec u32)))) u32)
-(defextern raw-destroy-pipeline-layout "lust_wgpu_host::destroy_pipeline_layout" ((handle u32)) bool)
-(defextern raw-create-pipeline-with-layout "lust_wgpu_host::create_pipeline_with_layout" ((device u32) (shader u32) (pipeline-layout u32) (vs-entry str) (fs-entry str) (layout (ref (vec u32))) (topology u32) (strip-index-format u32) (cull-mode u32) (front-face u32) (blend-mode u32) (depth-format u32) (depth-write bool) (depth-compare u32) (sample-count u32)) u32)
-(defextern raw-create-compute-pipeline-with-layout "lust_wgpu_host::create_compute_pipeline_with_layout" ((device u32) (shader u32) (pipeline-layout u32) (entry-point str)) u32)
-(defextern raw-frame-begin-target-resolve "lust_wgpu_host::frame_begin_target_resolve" ((device u32) (color-tex u32) (resolve-tex u32) (depth-tex u32) (r f32) (g f32) (b f32) (a f32) (clear-depth f32) (load-existing bool)) u32)
-(defextern raw-frame-begin-msaa "lust_wgpu_host::frame_begin_msaa" ((device u32) (msaa-tex u32) (depth-tex u32) (offscreen bool) (r f32) (g f32) (b f32) (a f32) (clear-depth f32)) u32)
-(defextern raw-frame-set-viewport "lust_wgpu_host::frame_set_viewport" ((frame u32) (x f32) (y f32) (width f32) (height f32) (min-depth f32) (max-depth f32)) bool)
-(defextern raw-frame-set-scissor-rect "lust_wgpu_host::frame_set_scissor_rect" ((frame u32) (x u32) (y u32) (width u32) (height u32)) bool)
-(defextern raw-frame-set-stencil-reference "lust_wgpu_host::frame_set_stencil_reference" ((frame u32) (reference u32)) bool)
-(defextern raw-write-texture-region "lust_wgpu_host::write_texture_region" ((device u32) (texture u32) (mip-level u32) (x u32) (y u32) (width u32) (height u32) (data (ref (vec u8)))) bool)
-(defextern raw-copy-texture-to-texture "lust_wgpu_host::copy_texture_to_texture" ((device u32) (src-tex u32) (src-mip u32) (src-x u32) (src-y u32) (dst-tex u32) (dst-mip u32) (dst-x u32) (dst-y u32) (width u32) (height u32)) bool)
+
+(defextern raw-create-pipeline-layout "lust_wgpu_host::create_pipeline_layout"
+  ((device u32) (bgls (ref (vec u32)))) u32)
+
+(defextern raw-destroy-pipeline-layout "lust_wgpu_host::destroy_pipeline_layout"
+  ((handle u32)) bool)
+
+(defextern raw-create-pipeline-with-layout "lust_wgpu_host::create_pipeline_with_layout"
+  ((device u32) (shader u32) (pipeline-layout u32) (vs-entry str) (fs-entry str)
+    (layout (ref (vec u32))) (topology u32) (strip-index-format u32) (cull-mode u32)
+    (front-face u32) (blend-mode u32) (depth-format u32) (depth-write bool)
+    (depth-compare u32) (sample-count u32)) u32)
+
+(defextern raw-create-compute-pipeline-with-layout
+  "lust_wgpu_host::create_compute_pipeline_with_layout"
+  ((device u32) (shader u32) (pipeline-layout u32) (entry-point str)) u32)
+
+(defextern raw-frame-begin-target-resolve "lust_wgpu_host::frame_begin_target_resolve"
+  ((device u32) (color-tex u32) (resolve-tex u32) (depth-tex u32) (r f32) (g f32) (b f32)
+    (a f32) (clear-depth f32) (load-existing bool)) u32)
+
+(defextern raw-frame-begin-msaa "lust_wgpu_host::frame_begin_msaa"
+  ((device u32) (msaa-tex u32) (depth-tex u32) (offscreen bool) (r f32) (g f32) (b f32)
+    (a f32) (clear-depth f32)) u32)
+
+(defextern raw-frame-set-viewport "lust_wgpu_host::frame_set_viewport"
+  ((frame u32) (x f32) (y f32) (width f32) (height f32) (min-depth f32) (max-depth f32))
+  bool)
+
+(defextern raw-frame-set-scissor-rect "lust_wgpu_host::frame_set_scissor_rect"
+  ((frame u32) (x u32) (y u32) (width u32) (height u32)) bool)
+
+(defextern raw-frame-set-stencil-reference "lust_wgpu_host::frame_set_stencil_reference"
+  ((frame u32) (reference u32)) bool)
+
+(defextern raw-write-texture-region "lust_wgpu_host::write_texture_region"
+  ((device u32) (texture u32) (mip-level u32) (x u32) (y u32) (width u32) (height u32)
+    (data (ref (vec u8)))) bool)
+
+(defextern raw-copy-texture-to-texture "lust_wgpu_host::copy_texture_to_texture"
+  ((device u32) (src-tex u32) (src-mip u32) (src-x u32) (src-y u32) (dst-tex u32)
+    (dst-mip u32) (dst-x u32) (dst-y u32) (width u32) (height u32)) bool)
+
 (defextern raw-compute-begin "lust_wgpu_host::compute_begin" ((device u32)) u32)
-(defextern raw-compute-set-pipeline "lust_wgpu_host::compute_set_pipeline" ((pass u32) (pipeline u32)) bool)
-(defextern raw-compute-set-bind-group "lust_wgpu_host::compute_set_bind_group" ((pass u32) (index u32) (group u32)) bool)
-(defextern raw-compute-dispatch "lust_wgpu_host::compute_dispatch" ((pass u32) (x u32) (y u32) (z u32)) bool)
+
+(defextern raw-compute-set-pipeline "lust_wgpu_host::compute_set_pipeline"
+  ((pass u32) (pipeline u32)) bool)
+
+(defextern raw-compute-set-bind-group "lust_wgpu_host::compute_set_bind_group"
+  ((pass u32) (index u32) (group u32)) bool)
+
+(defextern raw-compute-dispatch "lust_wgpu_host::compute_dispatch"
+  ((pass u32) (x u32) (y u32) (z u32)) bool)
+
 (defextern raw-compute-end "lust_wgpu_host::compute_end" ((pass u32)) bool)
-(defextern raw-read-buffer ((T (rust "bytemuck::Pod"))) (async "lust_wgpu_host::read_buffer") ((device u32) (buffer u32) (offset u64) (count u32)) (vec T))
-(defextern raw-frame-begin "lust_wgpu_host::frame_begin" ((device u32) (r f32) (g f32) (b f32) (a f32)) u32)
-(defextern raw-frame-begin-offscreen "lust_wgpu_host::frame_begin_offscreen" ((device u32) (r f32) (g f32) (b f32) (a f32)) u32)
-(defextern raw-frame-set-pipeline "lust_wgpu_host::frame_set_pipeline" ((frame u32) (pipeline u32)) bool)
-(defextern raw-frame-set-vertex-buffer "lust_wgpu_host::frame_set_vertex_buffer" ((frame u32) (slot u32) (buffer u32)) bool)
-(defextern raw-frame-set-index-buffer "lust_wgpu_host::frame_set_index_buffer" ((frame u32) (buffer u32) (format u32)) bool)
-(defextern raw-frame-set-bind-group "lust_wgpu_host::frame_set_bind_group" ((frame u32) (index u32) (group u32)) bool)
-(defextern raw-frame-draw "lust_wgpu_host::frame_draw" ((frame u32) (vertex-start u32) (vertex-end u32) (instance-start u32) (instance-end u32)) bool)
-(defextern raw-frame-draw-indexed "lust_wgpu_host::frame_draw_indexed" ((frame u32) (index-start u32) (index-end u32) (base-vertex i32) (instance-start u32) (instance-end u32)) bool)
+
+(defextern raw-read-buffer ((T (rust "bytemuck::Pod")))
+  (async "lust_wgpu_host::read_buffer")
+  ((device u32) (buffer u32) (offset u64) (count u32)) (vec T))
+
+(defextern raw-frame-begin "lust_wgpu_host::frame_begin"
+  ((device u32) (r f32) (g f32) (b f32) (a f32)) u32)
+
+(defextern raw-frame-begin-offscreen "lust_wgpu_host::frame_begin_offscreen"
+  ((device u32) (r f32) (g f32) (b f32) (a f32)) u32)
+
+(defextern raw-frame-set-pipeline "lust_wgpu_host::frame_set_pipeline"
+  ((frame u32) (pipeline u32)) bool)
+
+(defextern raw-frame-set-vertex-buffer "lust_wgpu_host::frame_set_vertex_buffer"
+  ((frame u32) (slot u32) (buffer u32)) bool)
+
+(defextern raw-frame-set-index-buffer "lust_wgpu_host::frame_set_index_buffer"
+  ((frame u32) (buffer u32) (format u32)) bool)
+
+(defextern raw-frame-set-bind-group "lust_wgpu_host::frame_set_bind_group"
+  ((frame u32) (index u32) (group u32)) bool)
+
+(defextern raw-frame-draw "lust_wgpu_host::frame_draw"
+  ((frame u32) (vertex-start u32) (vertex-end u32) (instance-start u32) (instance-end u32))
+  bool)
+
+(defextern raw-frame-draw-indexed "lust_wgpu_host::frame_draw_indexed"
+  ((frame u32) (index-start u32) (index-end u32) (base-vertex i32) (instance-start u32)
+    (instance-end u32)) bool)
+
 (defextern raw-frame-end "lust_wgpu_host::frame_end" ((frame u32)) bool)
+
 (defextern raw-readback-checksum "lust_wgpu_host::readback_checksum" ((device u32)) u64)
-(defextern raw-readback-checksum-async (async "lust_wgpu_host::readback_checksum_async") ((device u32)) u64)
-(defextern raw-readback-checksum-window "lust_wgpu_host::readback_checksum_window" ((device u32) (x u32) (y u32) (width u32) (height u32)) u64)
-(defextern raw-readback-checksum-window-async (async "lust_wgpu_host::readback_checksum_window_async") ((device u32) (x u32) (y u32) (width u32) (height u32)) u64)
+
+(defextern raw-readback-checksum-async (async "lust_wgpu_host::readback_checksum_async")
+  ((device u32)) u64)
+
+(defextern raw-readback-checksum-window "lust_wgpu_host::readback_checksum_window"
+  ((device u32) (x u32) (y u32) (width u32) (height u32)) u64)
+
+(defextern raw-readback-checksum-window-async
+  (async "lust_wgpu_host::readback_checksum_window_async")
+  ((device u32) (x u32) (y u32) (width u32) (height u32)) u64)
 
 (defn pub last-error () string
   (raw-last-error))
 
-(defn pub buffer-kind-vertex () u32 1)
-(defn pub buffer-kind-index () u32 2)
-(defn pub buffer-kind-uniform () u32 3)
-(defn pub buffer-kind-storage () u32 4)
-(defn pub buffer-kind-query-resolve () u32 5)
+(defn pub buffer-kind-vertex () u32
+  1)
 
-(defn pub topology-triangle-list () u32 0)
-(defn pub topology-triangle-strip () u32 1)
-(defn pub topology-line-list () u32 2)
-(defn pub topology-line-strip () u32 3)
-(defn pub topology-point-list () u32 4)
+(defn pub buffer-kind-index () u32
+  2)
 
-(defn pub vertex-format-float32 () u32 1)
-(defn pub vertex-format-float32x2 () u32 2)
-(defn pub vertex-format-float32x3 () u32 3)
-(defn pub vertex-format-float32x4 () u32 4)
-(defn pub vertex-format-uint32 () u32 5)
-(defn pub vertex-format-uint32x2 () u32 6)
-(defn pub vertex-format-uint32x3 () u32 7)
-(defn pub vertex-format-uint32x4 () u32 8)
-(defn pub vertex-format-sint32 () u32 9)
-(defn pub vertex-format-sint32x2 () u32 10)
-(defn pub vertex-format-sint32x3 () u32 11)
-(defn pub vertex-format-sint32x4 () u32 12)
-(defn pub vertex-format-unorm8x2 () u32 13)
-(defn pub vertex-format-unorm8x4 () u32 14)
-(defn pub vertex-format-snorm8x2 () u32 15)
-(defn pub vertex-format-snorm8x4 () u32 16)
+(defn pub buffer-kind-uniform () u32
+  3)
 
-(defn pub index-format-uint16 () u32 0)
-(defn pub index-format-uint32 () u32 1)
+(defn pub buffer-kind-storage () u32
+  4)
 
-(defn pub bind-kind-buffer () u32 0)
-(defn pub bind-kind-texture () u32 1)
-(defn pub bind-kind-sampler () u32 2)
+(defn pub buffer-kind-query-resolve () u32
+  5)
 
-(defn pub step-vertex () u32 0)
-(defn pub step-instance () u32 1)
+(defn pub topology-triangle-list () u32
+  0)
+
+(defn pub topology-triangle-strip () u32
+  1)
+
+(defn pub topology-line-list () u32
+  2)
+
+(defn pub topology-line-strip () u32
+  3)
+
+(defn pub topology-point-list () u32
+  4)
+
+(defn pub vertex-format-float32 () u32
+  1)
+
+(defn pub vertex-format-float32x2 () u32
+  2)
+
+(defn pub vertex-format-float32x3 () u32
+  3)
+
+(defn pub vertex-format-float32x4 () u32
+  4)
+
+(defn pub vertex-format-uint32 () u32
+  5)
+
+(defn pub vertex-format-uint32x2 () u32
+  6)
+
+(defn pub vertex-format-uint32x3 () u32
+  7)
+
+(defn pub vertex-format-uint32x4 () u32
+  8)
+
+(defn pub vertex-format-sint32 () u32
+  9)
+
+(defn pub vertex-format-sint32x2 () u32
+  10)
+
+(defn pub vertex-format-sint32x3 () u32
+  11)
+
+(defn pub vertex-format-sint32x4 () u32
+  12)
+
+(defn pub vertex-format-unorm8x2 () u32
+  13)
+
+(defn pub vertex-format-unorm8x4 () u32
+  14)
+
+(defn pub vertex-format-snorm8x2 () u32
+  15)
+
+(defn pub vertex-format-snorm8x4 () u32
+  16)
+
+(defn pub index-format-uint16 () u32
+  0)
+
+(defn pub index-format-uint32 () u32
+  1)
+
+(defn pub bind-kind-buffer () u32
+  0)
+
+(defn pub bind-kind-texture () u32
+  1)
+
+(defn pub bind-kind-sampler () u32
+  2)
+
+(defn pub step-vertex () u32
+  0)
+
+(defn pub step-instance () u32
+  1)
 
 (defn handle-or-panic ((id u32) (what str)) u32
-  (if (= id 0) (panic (fmt "{} failed: {}" what (raw-last-error))) id))
+  (if (= id 0)
+    (panic (fmt "{} failed: {}" what (raw-last-error)))
+    id))
 
 (cfg native
   ;; Prefer a high-performance adapter but automatically retry a software /
@@ -168,7 +405,8 @@
   (let ((id u32 (raw-create-buffer (field device id) kind size)))
     (make Buffer (id (handle-or-panic id "create-buffer")))))
 
-(defn pub create-buffer-init ((T (rust "bytemuck::Pod"))) ((device Device) (kind u32) (data (ref (vec T)))) Buffer
+(defn pub create-buffer-init ((T (rust "bytemuck::Pod")))
+  ((device Device) (kind u32) (data (ref (vec T)))) Buffer
   ;; Full-buffer initialization accepts arbitrary Pod byte lengths. When the
   ;; length is not a multiple of WebGPU's 4-byte queue-write alignment, the
   ;; host zero-pads only the allocation tail; partial `write-buffer` calls
@@ -176,13 +414,15 @@
   (let ((id u32 (raw-create-buffer-init (field device id) kind data)))
     (make Buffer (id (handle-or-panic id "create-buffer-init")))))
 
-(defn pub write-buffer ((T (rust "bytemuck::Pod"))) ((device Device) (buffer Buffer) (offset u64) (data (ref (vec T)))) bool
+(defn pub write-buffer ((T (rust "bytemuck::Pod")))
+  ((device Device) (buffer Buffer) (offset u64) (data (ref (vec T)))) bool
   ;; WebGPU queue writes require 4-byte-aligned offsets and byte sizes. The
   ;; host validates that contract up front instead of hiding a read-modify-write
   ;; copy that could clobber packed neighboring data.
   (raw-write-buffer (field device id) (field buffer id) offset data))
 
-(defn pub create-texture-rgba8 ((device Device) (width u32) (height u32) (data (ref (vec u8)))) Texture
+(defn pub create-texture-rgba8
+  ((device Device) (width u32) (height u32) (data (ref (vec u8)))) Texture
   (let ((id u32 (raw-create-texture-rgba8 (field device id) width height data)))
     (make Texture (id (handle-or-panic id "create-texture-rgba8")))))
 
@@ -207,21 +447,36 @@
       (push! out x))
     out))
 
-(defn pub create-pipeline ((device Device) (shader Shader) (vs-entry str) (fs-entry str) (layout (ref (vec u32))) (topology u32) (alpha-blend bool)) Pipeline
-  (let ((id u32 (raw-create-pipeline (field device id) (field shader id) vs-entry fs-entry layout topology alpha-blend)))
+(defn pub create-pipeline
+  ((device Device) (shader Shader) (vs-entry str) (fs-entry str) (layout (ref (vec u32)))
+    (topology u32) (alpha-blend bool)) Pipeline
+  (let
+    ((id u32
+        (raw-create-pipeline (field device id) (field shader id) vs-entry fs-entry layout
+          topology alpha-blend)))
     (make Pipeline (id (handle-or-panic id "create-pipeline")))))
 
 ;; Bind entries are flat [kind, binding, handle] triples.
-(defn pub create-bind-group ((device Device) (pipeline Pipeline) (layout-index u32) (entries (ref (vec u32)))) BindGroup
-  (let ((id u32 (raw-create-bind-group (field device id) (field pipeline id) layout-index entries)))
+(defn pub create-bind-group
+  ((device Device) (pipeline Pipeline) (layout-index u32) (entries (ref (vec u32))))
+  BindGroup
+  (let
+    ((id u32
+        (raw-create-bind-group (field device id) (field pipeline id) layout-index entries)))
     (make BindGroup (id (handle-or-panic id "create-bind-group")))))
 
-(defn pub create-compute-pipeline ((device Device) (shader Shader) (entry-point str)) ComputePipeline
+(defn pub create-compute-pipeline ((device Device) (shader Shader) (entry-point str))
+  ComputePipeline
   (let ((id u32 (raw-create-compute-pipeline (field device id) (field shader id) entry-point)))
     (make ComputePipeline (id (handle-or-panic id "create-compute-pipeline")))))
 
-(defn pub create-compute-bind-group ((device Device) (pipeline ComputePipeline) (layout-index u32) (entries (ref (vec u32)))) BindGroup
-  (let ((id u32 (raw-create-compute-bind-group (field device id) (field pipeline id) layout-index entries)))
+(defn pub create-compute-bind-group
+  ((device Device) (pipeline ComputePipeline) (layout-index u32) (entries (ref (vec u32))))
+  BindGroup
+  (let
+    ((id u32
+        (raw-create-compute-bind-group (field device id) (field pipeline id) layout-index
+          entries)))
     (make BindGroup (id (handle-or-panic id "create-compute-bind-group")))))
 
 ;; Explicit GPU-memory lifetime control. Handles stay Copy (they are ids, not
@@ -254,19 +509,22 @@
   (let ((id u32 (raw-compute-begin (field device id))))
     (make ComputePass (id (handle-or-panic id "begin-compute")))))
 
-(defn pub set-compute-pipeline ((compute-pass (mutref ComputePass)) (pipeline ComputePipeline)) bool
+(defn pub set-compute-pipeline
+  ((compute-pass (mutref ComputePass)) (pipeline ComputePipeline)) bool
   (raw-compute-set-pipeline (field (deref compute-pass) id) (field pipeline id)))
 
-(defn pub set-compute-bind-group ((compute-pass (mutref ComputePass)) (index u32) (group BindGroup)) bool
+(defn pub set-compute-bind-group
+  ((compute-pass (mutref ComputePass)) (index u32) (group BindGroup)) bool
   (raw-compute-set-bind-group (field (deref compute-pass) id) index (field group id)))
 
-(defn pub dispatch-compute ((compute-pass (mutref ComputePass)) (x u32) (y u32) (z u32)) bool
-  (raw-compute-dispatch (field (deref compute-pass) id) x y z))
+(defn pub dispatch-compute ((compute-pass (mutref ComputePass)) (x u32) (y u32) (z u32))
+  bool (raw-compute-dispatch (field (deref compute-pass) id) x y z))
 
 (defn pub end-compute ((compute-pass ComputePass)) bool
   (raw-compute-end (field compute-pass id)))
 
-(defasync pub read-buffer ((T (rust "bytemuck::Pod"))) ((device Device) (buffer Buffer) (offset u64) (count u32)) (vec T)
+(defasync pub read-buffer ((T (rust "bytemuck::Pod")))
+  ((device Device) (buffer Buffer) (offset u64) (count u32)) (vec T)
   (await (raw-read-buffer (field device id) (field buffer id) offset count)))
 
 (defn pub begin-frame ((device Device) (r f32) (g f32) (b f32) (a f32)) Frame
@@ -289,11 +547,17 @@
 (defn pub set-bind-group ((frame (mutref Frame)) (index u32) (group BindGroup)) bool
   (raw-frame-set-bind-group (field (deref frame) id) index (field group id)))
 
-(defn pub draw ((frame (mutref Frame)) (vertex-start u32) (vertex-end u32) (instance-start u32) (instance-end u32)) bool
-  (raw-frame-draw (field (deref frame) id) vertex-start vertex-end instance-start instance-end))
+(defn pub draw
+  ((frame (mutref Frame)) (vertex-start u32) (vertex-end u32) (instance-start u32)
+    (instance-end u32)) bool
+  (raw-frame-draw (field (deref frame) id) vertex-start vertex-end instance-start
+    instance-end))
 
-(defn pub draw-indexed ((frame (mutref Frame)) (index-start u32) (index-end u32) (base-vertex i32) (instance-start u32) (instance-end u32)) bool
-  (raw-frame-draw-indexed (field (deref frame) id) index-start index-end base-vertex instance-start instance-end))
+(defn pub draw-indexed
+  ((frame (mutref Frame)) (index-start u32) (index-end u32) (base-vertex i32)
+    (instance-start u32) (instance-end u32)) bool
+  (raw-frame-draw-indexed (field (deref frame) id) index-start index-end base-vertex
+    instance-start instance-end))
 
 (defn pub end-frame ((frame Frame)) bool
   (raw-frame-end (field frame id)))
@@ -301,46 +565,85 @@
 (defn pub destroy-device ((device Device)) bool
   (raw-destroy-device (field device id)))
 
-(defn pub create-depth-texture ((device Device) (width u32) (height u32) (format u32) (sample-count u32)) Texture
+(defn pub create-depth-texture
+  ((device Device) (width u32) (height u32) (format u32) (sample-count u32)) Texture
   (let ((id u32 (raw-create-depth-texture (field device id) width height format sample-count)))
-    (if (= id 0) (panic (raw-last-error)) (make Texture (id id)))))
+    (if (= id 0)
+      (panic (raw-last-error))
+      (make Texture (id id)))))
 
-(defn pub create-render-target-rgba8 ((device Device) (width u32) (height u32) (sample-count u32)) Texture
+(defn pub create-render-target-rgba8
+  ((device Device) (width u32) (height u32) (sample-count u32)) Texture
   (let ((id u32 (raw-create-render-target-rgba8 (field device id) width height sample-count)))
-    (if (= id 0) (panic (raw-last-error)) (make Texture (id id)))))
+    (if (= id 0)
+      (panic (raw-last-error))
+      (make Texture (id id)))))
 
-(defn pub create-storage-texture-rgba8 ((device Device) (width u32) (height u32)) Texture
+(defn pub create-storage-texture-rgba8 ((device Device) (width u32) (height u32))
+  Texture
   (let ((id u32 (raw-create-storage-texture-rgba8 (field device id) width height)))
-    (if (= id 0) (panic (raw-last-error)) (make Texture (id id)))))
+    (if (= id 0)
+      (panic (raw-last-error))
+      (make Texture (id id)))))
 
-(defn pub create-pipeline-3d ((device Device) (shader Shader) (vs-entry str) (fs-entry str) (layout (ref (vec u32))) (topology u32) (strip-index-format u32) (cull-mode u32) (front-face u32) (blend-mode u32) (depth-format u32) (depth-write bool) (depth-compare u32) (sample-count u32)) Pipeline
-  (let ((id u32 (raw-create-pipeline-3d (field device id) (field shader id) vs-entry fs-entry layout topology strip-index-format cull-mode front-face blend-mode depth-format depth-write depth-compare sample-count)))
-    (if (= id 0) (panic (raw-last-error)) (make Pipeline (id id)))))
+(defn pub create-pipeline-3d
+  ((device Device) (shader Shader) (vs-entry str) (fs-entry str) (layout (ref (vec u32)))
+    (topology u32) (strip-index-format u32) (cull-mode u32) (front-face u32)
+    (blend-mode u32) (depth-format u32) (depth-write bool) (depth-compare u32)
+    (sample-count u32)) Pipeline
+  (let
+    ((id u32
+        (raw-create-pipeline-3d (field device id) (field shader id) vs-entry fs-entry layout
+          topology strip-index-format cull-mode front-face blend-mode depth-format
+          depth-write depth-compare sample-count)))
+    (if (= id 0)
+      (panic (raw-last-error))
+      (make Pipeline (id id)))))
 
-(defn pub begin-target-frame ((device Device) (color-tex Texture) (depth-tex u32) (r f32) (g f32) (b f32) (a f32) (clear-depth f32) (load-existing bool)) Frame
-  (let ((id u32 (raw-frame-begin-target (field device id) (field color-tex id) depth-tex r g b a clear-depth load-existing)))
-    (if (= id 0) (panic (raw-last-error)) (make Frame (id id)))))
+(defn pub begin-target-frame
+  ((device Device) (color-tex Texture) (depth-tex u32) (r f32) (g f32) (b f32) (a f32)
+    (clear-depth f32) (load-existing bool)) Frame
+  (let
+    ((id u32
+        (raw-frame-begin-target (field device id) (field color-tex id) depth-tex r g b a
+          clear-depth load-existing)))
+    (if (= id 0)
+      (panic (raw-last-error))
+      (make Frame (id id)))))
 
 (defn pub draw-indirect ((frame (mutref Frame)) (buffer Buffer) (offset u64)) bool
   (raw-frame-draw-indirect (field (deref frame) id) (field buffer id) offset))
 
-(defn pub draw-indexed-indirect ((frame (mutref Frame)) (buffer Buffer) (offset u64)) bool
+(defn pub draw-indexed-indirect ((frame (mutref Frame)) (buffer Buffer) (offset u64))
+  bool
   (raw-frame-draw-indexed-indirect (field (deref frame) id) (field buffer id) offset))
 
-(defn pub create-depth-stencil-texture ((device Device) (width u32) (height u32) (sample-count u32)) Texture
+(defn pub create-depth-stencil-texture
+  ((device Device) (width u32) (height u32) (sample-count u32)) Texture
   (let ((id u32 (raw-create-depth-stencil-texture (field device id) width height sample-count)))
-    (if (= id 0) (panic (raw-last-error)) (make Texture (id id)))))
+    (if (= id 0)
+      (panic (raw-last-error))
+      (make Texture (id id)))))
 
-(defn pub create-texture-rgba8-mipmapped ((device Device) (width u32) (height u32) (mip-levels u32) (data (ref (vec u8)))) Texture
-  (let ((id u32 (raw-create-texture-rgba8-mipmapped (field device id) width height mip-levels data)))
-    (if (= id 0) (panic (raw-last-error)) (make Texture (id id)))))
+(defn pub create-texture-rgba8-mipmapped
+  ((device Device) (width u32) (height u32) (mip-levels u32) (data (ref (vec u8))))
+  Texture
+  (let
+    ((id u32
+        (raw-create-texture-rgba8-mipmapped (field device id) width height mip-levels data)))
+    (if (= id 0)
+      (panic (raw-last-error))
+      (make Texture (id id)))))
 
 (defn pub create-bind-group-layout ((device Device) (entries (ref (vec u32)))) u32
   (raw-create-bind-group-layout (field device id) entries))
 
-(defn pub create-bind-group-explicit ((device Device) (layout u32) (entries (ref (vec u32)))) BindGroup
+(defn pub create-bind-group-explicit
+  ((device Device) (layout u32) (entries (ref (vec u32)))) BindGroup
   (let ((id u32 (raw-create-bind-group-explicit (field device id) layout entries)))
-    (if (= id 0) (panic (raw-last-error)) (make BindGroup (id id)))))
+    (if (= id 0)
+      (panic (raw-last-error))
+      (make BindGroup (id id)))))
 
 (defn pub destroy-bind-group-layout ((handle u32)) bool
   (raw-destroy-bind-group-layout handle))
@@ -354,8 +657,11 @@
 (defn pub destroy-query-set ((handle u32)) bool
   (raw-destroy-query-set handle))
 
-(defn pub resolve-query-set ((device Device) (query-set u32) (first-query u32) (query-count u32) (dst-buffer Buffer) (dst-offset u64)) bool
-  (raw-resolve-query-set (field device id) query-set first-query query-count (field dst-buffer id) dst-offset))
+(defn pub resolve-query-set
+  ((device Device) (query-set u32) (first-query u32) (query-count u32) (dst-buffer Buffer)
+    (dst-offset u64)) bool
+  (raw-resolve-query-set (field device id) query-set first-query query-count
+    (field dst-buffer id) dst-offset))
 
 (defn pub create-pipeline-layout ((device Device) (bgls (ref (vec u32)))) PipelineLayout
   (let ((id u32 (raw-create-pipeline-layout (field device id) bgls)))
@@ -364,47 +670,82 @@
 (defn pub destroy-pipeline-layout ((layout PipelineLayout)) bool
   (raw-destroy-pipeline-layout (field layout id)))
 
-(defn pub create-pipeline-with-layout ((device Device) (shader Shader) (pipeline-layout PipelineLayout) (vs-entry str) (fs-entry str) (layout (ref (vec u32))) (topology u32) (strip-index-format u32) (cull-mode u32) (front-face u32) (blend-mode u32) (depth-format u32) (depth-write bool) (depth-compare u32) (sample-count u32)) Pipeline
-  (let ((id u32 (raw-create-pipeline-with-layout (field device id) (field shader id) (field pipeline-layout id) vs-entry fs-entry layout topology strip-index-format cull-mode front-face blend-mode depth-format depth-write depth-compare sample-count)))
+(defn pub create-pipeline-with-layout
+  ((device Device) (shader Shader) (pipeline-layout PipelineLayout) (vs-entry str)
+    (fs-entry str) (layout (ref (vec u32))) (topology u32) (strip-index-format u32)
+    (cull-mode u32) (front-face u32) (blend-mode u32) (depth-format u32)
+    (depth-write bool) (depth-compare u32) (sample-count u32)) Pipeline
+  (let
+    ((id u32
+        (raw-create-pipeline-with-layout (field device id) (field shader id)
+          (field pipeline-layout id) vs-entry fs-entry layout topology
+          strip-index-format cull-mode front-face blend-mode depth-format depth-write
+          depth-compare sample-count)))
     (make Pipeline (id (handle-or-panic id "create-pipeline-with-layout")))))
 
-(defn pub create-compute-pipeline-with-layout ((device Device) (shader Shader) (pipeline-layout PipelineLayout) (entry-point str)) ComputePipeline
-  (let ((id u32 (raw-create-compute-pipeline-with-layout (field device id) (field shader id) (field pipeline-layout id) entry-point)))
+(defn pub create-compute-pipeline-with-layout
+  ((device Device) (shader Shader) (pipeline-layout PipelineLayout) (entry-point str))
+  ComputePipeline
+  (let
+    ((id u32
+        (raw-create-compute-pipeline-with-layout (field device id) (field shader id)
+          (field pipeline-layout id) entry-point)))
     (make ComputePipeline (id (handle-or-panic id "create-compute-pipeline-with-layout")))))
 
-(defn pub begin-target-frame-resolve ((device Device) (color-tex Texture) (resolve-tex Texture) (depth-tex u32) (r f32) (g f32) (b f32) (a f32) (clear-depth f32) (load-existing bool)) Frame
-  (let ((id u32 (raw-frame-begin-target-resolve (field device id) (field color-tex id) (field resolve-tex id) depth-tex r g b a clear-depth load-existing)))
+(defn pub begin-target-frame-resolve
+  ((device Device) (color-tex Texture) (resolve-tex Texture) (depth-tex u32) (r f32)
+    (g f32) (b f32) (a f32) (clear-depth f32) (load-existing bool)) Frame
+  (let
+    ((id u32
+        (raw-frame-begin-target-resolve (field device id) (field color-tex id)
+          (field resolve-tex id) depth-tex r g b a clear-depth load-existing)))
     (make Frame (id (handle-or-panic id "begin-target-frame-resolve")))))
 
-(defn pub begin-msaa-frame ((device Device) (msaa-tex Texture) (depth-tex u32) (offscreen bool) (r f32) (g f32) (b f32) (a f32) (clear-depth f32)) Frame
-  (let ((id u32 (raw-frame-begin-msaa (field device id) (field msaa-tex id) depth-tex offscreen r g b a clear-depth)))
-    (make Frame (id (handle-or-panic id "begin-msaa-frame")))))
+(defn pub begin-msaa-frame
+  ((device Device) (msaa-tex Texture) (depth-tex u32) (offscreen bool) (r f32) (g f32)
+    (b f32) (a f32) (clear-depth f32)) Frame
+  (let
+    ((id u32
+        (raw-frame-begin-msaa (field device id) (field msaa-tex id) depth-tex offscreen r g b a
+          clear-depth))) (make Frame (id (handle-or-panic id "begin-msaa-frame")))))
 
-(defn pub set-viewport ((frame (mutref Frame)) (x f32) (y f32) (width f32) (height f32) (min-depth f32) (max-depth f32)) bool
+(defn pub set-viewport
+  ((frame (mutref Frame)) (x f32) (y f32) (width f32) (height f32) (min-depth f32)
+    (max-depth f32)) bool
   (raw-frame-set-viewport (field (deref frame) id) x y width height min-depth max-depth))
 
-(defn pub set-scissor-rect ((frame (mutref Frame)) (x u32) (y u32) (width u32) (height u32)) bool
+(defn pub set-scissor-rect
+  ((frame (mutref Frame)) (x u32) (y u32) (width u32) (height u32)) bool
   (raw-frame-set-scissor-rect (field (deref frame) id) x y width height))
 
 (defn pub set-stencil-reference ((frame (mutref Frame)) (reference u32)) bool
   (raw-frame-set-stencil-reference (field (deref frame) id) reference))
 
-(defn pub write-texture-region ((device Device) (texture Texture) (mip-level u32) (x u32) (y u32) (width u32) (height u32) (data (ref (vec u8)))) bool
-  (raw-write-texture-region (field device id) (field texture id) mip-level x y width height data))
+(defn pub write-texture-region
+  ((device Device) (texture Texture) (mip-level u32) (x u32) (y u32) (width u32)
+    (height u32) (data (ref (vec u8)))) bool
+  (raw-write-texture-region (field device id) (field texture id) mip-level x y width
+    height data))
 
-(defn pub copy-texture-to-texture ((device Device) (src-tex Texture) (src-mip u32) (src-x u32) (src-y u32) (dst-tex Texture) (dst-mip u32) (dst-x u32) (dst-y u32) (width u32) (height u32)) bool
-  (raw-copy-texture-to-texture (field device id) (field src-tex id) src-mip src-x src-y (field dst-tex id) dst-mip dst-x dst-y width height))
+(defn pub copy-texture-to-texture
+  ((device Device) (src-tex Texture) (src-mip u32) (src-x u32) (src-y u32)
+    (dst-tex Texture) (dst-mip u32) (dst-x u32) (dst-y u32) (width u32) (height u32))
+  bool
+  (raw-copy-texture-to-texture (field device id) (field src-tex id) src-mip src-x src-y
+    (field dst-tex id) dst-mip dst-x dst-y width height))
 
 (cfg native
   (defn pub readback-checksum ((device Device)) u64
     (raw-readback-checksum (field device id))))
 
 (cfg native
-  (defn pub readback-checksum-window ((device Device) (x u32) (y u32) (width u32) (height u32)) u64
+  (defn pub readback-checksum-window
+    ((device Device) (x u32) (y u32) (width u32) (height u32)) u64
     (raw-readback-checksum-window (field device id) x y width height)))
 
 (defasync pub readback-checksum-async ((device Device)) u64
   (await (raw-readback-checksum-async (field device id))))
 
-(defasync pub readback-checksum-window-async ((device Device) (x u32) (y u32) (width u32) (height u32)) u64
+(defasync pub readback-checksum-window-async
+  ((device Device) (x u32) (y u32) (width u32) (height u32)) u64
   (await (raw-readback-checksum-window-async (field device id) x y width height)))

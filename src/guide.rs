@@ -141,21 +141,21 @@ pub fn guide_json() -> Value {
                 "userTraits": "user-defined traits (see the traits block) are valid bounds; they do not propagate structurally through vec or user types"
             },
             "limitations": [
-                "user traits are non-generic and impls target concrete named types only; no higher-kinded type parameters, variance controls, or user-written lifetime bounds on traits",
+                "higher-kinded type parameters and variance controls are not supported",
                 "struct/enum type parameters must be used by a field/variant; function type parameters must occur in the signature",
                 "operations on type parameters require the declared bounds listed in traitBounds"
             ]
         },
         "traits": {
-            "define": "(deftrait Name (type AssocName) ... (method ((receiver (ref Self)) (param Type) ...) ReturnType [body ...]) ...); omit body for required methods, supply body for default methods",
-            "associatedTypes": "(type AssocName) declares an associated type on a trait; (type AssocName ConcreteType) defines it in impl; project with (assoc T AssocName) or (assoc T Trait AssocName) when disambiguating across bounds",
-            "implement": "(impl Name for Type (type AssocName Type) ... (method ((receiver (ref Type)) ...) ReturnType body ...) ...); every required method and associated type exactly once, default methods may be omitted (inherited) or overridden, no extra items; signatures must match with Self and associated types substituted",
-            "receiver": "every method's first parameter must be exactly Self, (ref Self), or (mutref Self); dispatch is static on that receiver type",
+            "define": "(deftrait pub? Name|(Name T ...) (super Super ...)? (type AssocName [Default])? (method ((receiver (ref Self)) (param Type static?) ...) ReturnType [body ...]) ...); omit body for required methods, supply body for default methods",
+            "associatedTypes": "(type AssocName [Default]) declares an associated type (with optional default); (type AssocName ConcreteType) defines it in impl; project with (assoc T AssocName) or (assoc T Trait AssocName) when disambiguating across bounds",
+            "implement": "(impl [(T ...)] Name|(Name Arg...) for Type|(Type Arg...) (type AssocName Type) ... (method ...) ...) or inherent (impl [(T ...)] Type|(Type Arg...) (method ...) ...); signatures must match with Self and associated types substituted",
+            "receiver": "every method's first parameter must be exactly Self, (ref Self), or (mutref Self); dispatch is static for concrete/generic bounds and dynamic through (ref (dyn Trait)) / (mutref (dyn Trait))",
             "invocation": "ordinary function-call syntax with explicit receivers: (area (ref shape)), (increment (mutref tally))",
-            "bounds": "user trait names are valid type-parameter bounds, optionally module-qualified: ((T Measurable)) or ((T geometry/Measurable)); user trait bounds do not propagate structurally",
+            "bounds": "user trait names (and supertraits transitively) are valid type-parameter bounds, optionally module-qualified: ((T Measurable)) or ((T geometry/Measurable)); user trait bounds do not propagate structurally",
             "visibility": "pub traits cross modules like functions; private traits are module-local; impls may live in any module that sees both trait and type",
-            "rename": "trait/Name/method/method-name renames rewrite the declaration, every impl, and every call site transactionally",
-            "limitations": "no generic traits, generic impls, supertraits, or trait objects; trait methods are not first-class values"
+            "rename": "trait/Name/method/method-name and impl-method renames rewrite declarations, impls, and call sites transactionally",
+            "limitations": "the receiver is the only dispatch input; trait methods are not first-class values"
         },
         "forms": {
             "do": "(do expr ...) evaluates in order and returns the final expression",
@@ -203,7 +203,8 @@ pub fn guide_json() -> Value {
             "assert": "(assert bool-expr)",
             "panic": "(panic display-expr)",
             "arithmetic": ["+", "-", "*", "/", "%"],
-            "comparison": ["=", "!=", "<", "<=", ">", ">="],
+            "comparison": ["=", "!=", "<", "<=", ">", ">=", "(= / < / <= / > / >= accept 3+ operands with single-eval chaining; != is binary)"],
+            "concurrency": ["(thread-spawn (fn move () body))", "(thread-scope (fn () body) ...)", "(thread-join handle)", "(thread-finished? (ref handle))", "(async-select f1 f2)", "(async-timeout f ms)"],
             "boolean": ["and", "or", "not"],
             "numeric": ["sqrt", "sin", "cos", "tan", "asin", "acos", "atan", "atan2", "pow", "exp", "log", "floor", "ceil", "round", "abs", "min", "max", "clamp", "lerp", "to-radians", "to-degrees", "(pi)", "(tau)", "(inf)", "(neg-inf)", "is-nan?", "is-finite?", "is-infinite?", "bit-and", "bit-or", "bit-xor", "bit-not", "shl", "shr", "popcount", "leading-zeros", "trailing-zeros", "div-euclid", "rem-euclid", "wrapping-add", "wrapping-sub", "wrapping-mul", "saturating-add", "saturating-sub", "saturating-mul", "checked-add", "checked-sub", "checked-mul", "to-le-bytes"],
             "layoutAndAssets": ["(array T N) type & (array T e...) literal", "(array-repeat T val N)", "(array-len a)", "(array-get a i)", "(array-set! place i v)", "(array-to-vec a)", "(repr C|transparent)", "(derive Copy|Pod|Zeroable|Default)", "(size-of T)", "(align-of T)", "(include-str \"path\")", "(include-bytes \"path\")", "(cfg pred form...)", "(cfg-if (pred form...)... (else form...))", "(pub use mod/item [alias])"],
@@ -237,7 +238,7 @@ pub fn guide_json() -> Value {
         "ownership": {
             "model": "Rust ownership, moves, borrowing, lifetimes, and drops are enforced by rustc on generated Rust",
             "visibleCosts": "clone is explicit; vector at requires copy data; use (clone (at-ref xs i)) for intentional copies",
-            "currentLimitation": "Lust does not yet implement ownership inference; unannotated reference fields in named structs/enums are rejected with LST2017 (add an explicit lifetime parameter such as (defstruct (View 'a) (r (ref 'a T)))), unannotated str fields are static-only, and direct infinitely sized type recursion is rejected"
+            "currentLimitation": "rustc remains the ownership/borrow authority (src/ownership.rs emits advisory borrow-param/mutref-param/unused-let/dead-defn/redundant-lifetime hints and LST3502 redundant-clone fixes); unannotated reference fields in named structs/enums are rejected with LST2017 (add an explicit lifetime parameter such as (defstruct (View 'a) (r (ref 'a T)))), unannotated str fields are static-only, and direct infinitely sized type recursion is rejected"
         },
         "patching": {
             "document": {
@@ -252,7 +253,9 @@ pub fn guide_json() -> Value {
                 "insert-definition": "{\"op\": \"insert-definition\", \"text\": \"(defn ...)\", \"after\": \"function/name\"}; before/after optional, defaults to end of file; blank-line separation is added automatically",
                 "replace-definition": "{\"op\": \"replace-definition\", \"id\": \"function/name\", \"text\": \"(defn ...)\"}; exact replacement of the top-level form",
                 "delete-definition": "{\"op\": \"delete-definition\", \"id\": \"function/name\"}; consumes separation whitespace cleanly",
-                "rename": "{\"op\": \"rename\", \"id\": \"function/name\", \"newName\": \"other\"}; graph-aware: rewrites the definition token plus every reference whose inspect target is the id, with correct shadowing semantics; cross-file references rewrite in their own files as one rolled-back transaction"
+                "rename": "{\"op\": \"rename\", \"id\": \"function/name\", \"newName\": \"other\"}; graph-aware: rewrites the definition token plus every reference whose inspect target is the id, with correct shadowing semantics; cross-file references rewrite in their own files as one rolled-back transaction",
+                "convert-to-ref": "{\"op\": \"convert-to-ref\", \"id\": \"function/name\", \"param\": \"s\"}; rewrites an owned parameter annotation (s T) into (s (ref T))",
+                "extract-function": "{\"op\": \"extract-function\", \"span\": {\"startByte\": 0, \"endByte\": 12}, \"name\": \"helper\", \"params\": [{\"name\": \"x\", \"type\": \"i64\"}], \"returnType\": \"i64\"}; hoists the selected expression above its enclosing top-level form and replaces the site with a call"
             },
             "rules": [
                 "spans are UTF-8 byte offsets into the original file; overlapping edits are rejected atomically",

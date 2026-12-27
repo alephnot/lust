@@ -262,13 +262,14 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "fmt",
-            "description": "Check or atomically apply canonical Lust formatting (preserving comments in every position).",
+            "description": "Check or atomically apply canonical Lust formatting (preserving comments in every position, with optional byte range).",
             "annotations": { "readOnlyHint": false, "destructiveHint": false },
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "path": { "type": "string", "description": "path to the .lust source file" },
-                    "write": { "type": "boolean", "description": "write the formatted source atomically instead of only checking" }
+                    "write": { "type": "boolean", "description": "write the formatted source atomically instead of only checking" },
+                    "range": { "type": "string", "description": "optional UTF-8 byte range START:END (or START..END) to format" }
                 },
                 "required": ["path"],
             },
@@ -282,7 +283,13 @@ fn tool_definitions() -> Value {
                 "properties": {
                     "path": { "type": "string", "description": "path to the .lust file or project directory" },
                     "filter": { "type": "string", "description": "optional substring filter for test names" },
-                    "target": { "type": "string", "description": "optional Rust target triple" }
+                    "target": { "type": "string", "description": "optional Rust target triple" },
+                    "parallel": { "type": "boolean", "description": "run test files in parallel" },
+                    "jobs": { "type": "integer", "minimum": 1, "description": "maximum parallel worker threads" },
+                    "snapshot": { "type": "boolean", "description": "verify test stdout against __snapshots__/" },
+                    "updateSnapshots": { "type": "boolean", "description": "create or update snapshot files" },
+                    "bench": { "type": "boolean", "description": "compile in release mode and measure best-of-N duration" },
+                    "benchIters": { "type": "integer", "minimum": 1, "description": "iterations per test file in bench mode" }
                 },
                 "required": ["path"],
             },
@@ -318,13 +325,13 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "registry",
-            "description": "Generate a deterministic local package registry index.json catalog with SHA-256 digests and yank flags.",
+            "description": "Generate a deterministic local package registry index.json catalog or fetch a static-HTTP/file catalog with offline cache fallback.",
             "annotations": { "readOnlyHint": false, "destructiveHint": false },
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "action": { "type": "string", "enum": ["index"], "description": "registry operation" },
-                    "dir": { "type": "string", "description": "local registry root directory" },
+                    "action": { "type": "string", "enum": ["index", "fetch"], "description": "registry operation" },
+                    "dir": { "type": "string", "description": "local registry root directory (index) or URL/path (fetch)" },
                     "output": { "type": "string", "description": "optional path to write index.json atomically" }
                 },
                 "required": ["action", "dir"],
@@ -806,6 +813,7 @@ fn patch_tool(arguments: &Map<String, Value>) -> ToolResult {
 fn fmt_tool(arguments: &Map<String, Value>) -> ToolResult {
     let file: &Path = &required_path(arguments)?;
     let write = optional_bool(arguments, "write", "fmt")?;
+    let range = optional_str(arguments, "range", "fmt")?;
     let (source, parsed, mut diagnostics) = match read_source(file) {
         Ok(source) => {
             let parsed = parse_source(&source);
@@ -821,25 +829,48 @@ fn fmt_tool(arguments: &Map<String, Value>) -> ToolResult {
         .any(|diagnostic| diagnostic.severity == Severity::Error)
         && let Some(parsed) = parsed
     {
-        formatted = format_program_with_comments(&parsed.expressions, &parsed.comments, &source);
-        changed = formatted != source.text;
-        if write {
-            if let Err(error) = write_file_atomic(file, formatted.as_bytes()) {
-                diagnostics.push(lust::diagnostic::Diagnostic::error(
-                    "LST0001",
-                    format!("failed to write formatted source: {}", error),
-                    None,
-                ));
+        if let Some(raw_range) = range {
+            match lust::format::parse_byte_range(raw_range) {
+                Ok((start, end)) => {
+                    formatted = lust::format::format_range_with_comments(
+                        &parsed.expressions,
+                        &parsed.comments,
+                        &source,
+                        start,
+                        end,
+                    );
+                }
+                Err(msg) => {
+                    diagnostics.push(lust::diagnostic::Diagnostic::error("LST6001", msg, None));
+                }
             }
-        } else if changed {
-            diagnostics.push(
-                lust::diagnostic::Diagnostic::error(
-                    "LST6001",
-                    "file is not in canonical format",
-                    None,
-                )
-                .help("run lust fmt --write"),
-            );
+        } else {
+            formatted =
+                format_program_with_comments(&parsed.expressions, &parsed.comments, &source);
+        }
+        if !diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.severity == Severity::Error)
+        {
+            changed = formatted != source.text;
+            if write {
+                if let Err(error) = write_file_atomic(file, formatted.as_bytes()) {
+                    diagnostics.push(lust::diagnostic::Diagnostic::error(
+                        "LST0001",
+                        format!("failed to write formatted source: {}", error),
+                        None,
+                    ));
+                }
+            } else if changed {
+                diagnostics.push(
+                    lust::diagnostic::Diagnostic::error(
+                        "LST6001",
+                        "file is not in canonical format",
+                        None,
+                    )
+                    .help("run lust fmt --write"),
+                );
+            }
         }
     }
     let ok = !diagnostics
@@ -893,6 +924,38 @@ fn test_tool(arguments: &Map<String, Value>) -> ToolResult {
         args.push("--target".to_owned());
         args.push(target.to_owned());
     }
+    if optional_bool(arguments, "parallel", "test")? {
+        args.push("--parallel".to_owned());
+    }
+    if let Some(raw_jobs) = arguments.get("jobs")
+        && !raw_jobs.is_null()
+    {
+        let jobs = raw_jobs.as_u64().filter(|n| *n >= 1).ok_or((
+            -32602,
+            "test \"jobs\" must be a positive integer".to_owned(),
+        ))?;
+        args.push("--jobs".to_owned());
+        args.push(jobs.to_string());
+    }
+    if optional_bool(arguments, "snapshot", "test")? {
+        args.push("--snapshot".to_owned());
+    }
+    if optional_bool(arguments, "updateSnapshots", "test")? {
+        args.push("--update-snapshots".to_owned());
+    }
+    if optional_bool(arguments, "bench", "test")? {
+        args.push("--bench".to_owned());
+    }
+    if let Some(raw_iters) = arguments.get("benchIters")
+        && !raw_iters.is_null()
+    {
+        let iters = raw_iters.as_u64().filter(|n| *n >= 1).ok_or((
+            -32602,
+            "test \"benchIters\" must be a positive integer".to_owned(),
+        ))?;
+        args.push("--bench-iters".to_owned());
+        args.push(iters.to_string());
+    }
     args.push("--json".to_owned());
     run_self_json(&args, None)
 }
@@ -941,7 +1004,7 @@ fn cache_tool(arguments: &Map<String, Value>) -> ToolResult {
 
 fn registry_tool(arguments: &Map<String, Value>) -> ToolResult {
     let action = required_str(arguments, "action", "registry")?;
-    if action != "index" {
+    if !matches!(action, "index" | "fetch") {
         return Err((-32602, format!("unknown registry action: {}", action)));
     }
     let dir = required_str(arguments, "dir", "registry")?;
@@ -1016,6 +1079,23 @@ mod tests {
 
         let tools = tool_definitions();
         assert_eq!(tools.as_array().unwrap().len(), 15);
+        let mcp_names: Vec<&str> = tools
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+        let guide = guide_json();
+        let guide_names: Vec<&str> = guide["mcp"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert_eq!(
+            guide_names, mcp_names,
+            "guide.mcp.tools must stay in lockstep with MCP tools/list"
+        );
     }
 
     #[test]

@@ -1256,25 +1256,6 @@ pub fn run_command(
     }
 }
 
-fn parse_byte_range(raw: &str) -> Result<(usize, usize), String> {
-    let (a, b) = raw
-        .split_once(':')
-        .or_else(|| raw.split_once(".."))
-        .ok_or_else(|| format!("invalid --range '{}'; expected START:END", raw))?;
-    let start = a
-        .trim()
-        .parse::<usize>()
-        .map_err(|_| format!("invalid range start '{}' in '{}'", a, raw))?;
-    let end = b
-        .trim()
-        .parse::<usize>()
-        .map_err(|_| format!("invalid range end '{}' in '{}'", b, raw))?;
-    if end < start {
-        return Err(format!("invalid --range '{}'; end < start", raw));
-    }
-    Ok((start, end))
-}
-
 pub fn fmt_command(
     file: &Path,
     check: bool,
@@ -1299,7 +1280,7 @@ pub fn fmt_command(
             .any(|diagnostic| diagnostic.severity == Severity::Error)
     {
         if let Some(raw_range) = range {
-            match parse_byte_range(raw_range) {
+            match lust::format::parse_byte_range(raw_range) {
                 Ok((start, end)) => {
                     formatted = lust::format::format_range_with_comments(
                         &parsed.expressions,

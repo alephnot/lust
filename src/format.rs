@@ -130,6 +130,26 @@ pub fn format_program_with_comments(
     output
 }
 
+/// Parse a UTF-8 byte range formatted as `START:END` or `START..END`.
+pub fn parse_byte_range(raw: &str) -> Result<(usize, usize), String> {
+    let (a, b) = raw
+        .split_once(':')
+        .or_else(|| raw.split_once(".."))
+        .ok_or_else(|| format!("invalid --range '{}'; expected START:END", raw))?;
+    let start = a
+        .trim()
+        .parse::<usize>()
+        .map_err(|_| format!("invalid range start '{}' in '{}'", a, raw))?;
+    let end = b
+        .trim()
+        .parse::<usize>()
+        .map_err(|_| format!("invalid range end '{}' in '{}'", b, raw))?;
+    if end < start {
+        return Err(format!("invalid --range '{}'; end < start", raw));
+    }
+    Ok((start, end))
+}
+
 /// Format only top-level expressions whose spans intersect `[start_byte, end_byte)`,
 /// leaving all surrounding bytes strictly untouched.
 pub fn format_range_with_comments(
