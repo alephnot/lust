@@ -164,7 +164,7 @@
 
 (defn pub reverse ((T Clone)) ((xs (ref (vec T))))
   (vec T)
-  (let ((n usize (len (deref xs))) (mut out (vec T) (vector T)) (mut i usize 0))
+  (let ((n usize (len (deref xs))) (mut out (vec T) (vec-with-capacity T n)) (mut i usize 0))
     (while (< i n)
       (push! out (clone (deref (at-ref (deref xs) (- (- n 1) i)))))
       (set! i (+ i 1)))
@@ -174,18 +174,19 @@
   (vec T)
   (let
     ((limit usize (if (< n (len (deref xs))) n (len (deref xs))))
-      (mut out (vec T) (vector T)) (mut i usize 0))
+      (mut out (vec T) (vec-with-capacity T limit)) (mut i usize 0))
     (while (< i limit)
       (push! out (clone (deref (at-ref (deref xs) i))))
       (set! i (+ i 1))) out))
 
 (defn pub drop ((T Clone)) ((xs (ref (vec T))) (n usize))
   (vec T)
-  (let ((mut out (vec T) (vector T)) (mut i usize n))
-    (while (< i (len (deref xs)))
+  (let
+    ((total usize (len (deref xs))) (cap usize (if (< n total) (- total n) 0))
+      (mut out (vec T) (vec-with-capacity T cap)) (mut i usize n))
+    (while (< i total)
       (push! out (clone (deref (at-ref (deref xs) i))))
-      (set! i (+ i 1)))
-    out))
+      (set! i (+ i 1))) out))
 
 (defn pub count-if (T) ((xs (ref (vec T))) (pred (fn ((ref T)) bool))) usize
   (let ((mut count usize 0))

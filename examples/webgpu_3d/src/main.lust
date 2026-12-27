@@ -113,28 +113,35 @@
       (math/vec3 p0 n0 p0) (math/vec3 n0 n0 p0) (math/vec3 0.0 -1.0 0.0))
     (make (Pair (vec Vertex) (vec u16)) (first verts) (second indices))))
 
+(defn fill-instances! ((out (mutref (vec Instance))) (time f32)) unit
+  (set! (at (deref out) 0)
+    (make Instance (offset (array f32 0.0 0.0 0.0)) (scale 0.85)
+      (color (array f32 1.0 0.94 0.88)) (spin (* time 0.55))))
+  (let ((sat-count usize (- (cube-instance-count) 1)) (mut i usize 0))
+    (while (< i sat-count)
+      (let
+        ((fi f32 (as i f32)) (phase f32 (+ (* fi 1.0471976) (* time 0.35))) (orbit-r f32 2.45)
+          (ox f32 (* orbit-r (cos phase))) (oy f32 (* 0.55 (sin (* phase 2.0))))
+          (oz f32 (* orbit-r (sin phase))) (r f32 (+ 0.45 (* 0.5 (cos phase))))
+          (g f32 (+ 0.45 (* 0.5 (sin phase))))
+          (b f32 (+ 0.55 (* 0.4 (cos (+ phase 2.0943951))))))
+        (set! (at (deref out) (+ i 1))
+          (make Instance (offset (array f32 ox oy oz)) (scale 0.42) (color (array f32 r g b))
+            (spin (+ (* time 1.1) fi)))))
+      (set! i (+ i 1)))))
+
 (defn build-instances ((time f32)) (vec Instance)
-  (let ((mut out (vec Instance) (vec-with-capacity Instance (cube-instance-count))))
-    (push! out
-      (make Instance (offset (array f32 0.0 0.0 0.0)) (scale 0.85)
-        (color (array f32 1.0 0.94 0.88)) (spin (* time 0.55))))
-    (let ((sat-count usize (- (cube-instance-count) 1)) (mut i usize 0))
-      (while (< i sat-count)
-        (let
-          ((fi f32 (as i f32)) (phase f32 (+ (* fi 1.0471976) (* time 0.35))) (orbit-r f32 2.45)
-            (ox f32 (* orbit-r (cos phase))) (oy f32 (* 0.55 (sin (* phase 2.0))))
-            (oz f32 (* orbit-r (sin phase))) (r f32 (+ 0.45 (* 0.5 (cos phase))))
-            (g f32 (+ 0.45 (* 0.5 (sin phase))))
-            (b f32 (+ 0.55 (* 0.4 (cos (+ phase 2.0943951))))))
-          (push! out
-            (make Instance (offset (array f32 ox oy oz)) (scale 0.42) (color (array f32 r g b))
-              (spin (+ (* time 1.1) fi)))))
-        (set! i (+ i 1))))
-    out))
+  (let
+    ((mut out (vec Instance) (vec-with-capacity Instance (cube-instance-count)))
+      (mut i usize 0))
+    (while (< i (cube-instance-count))
+      (push! out
+        (make Instance (offset (array f32 0.0 0.0 0.0)) (scale 1.0)
+          (color (array f32 1.0 1.0 1.0)) (spin 0.0)))
+      (set! i (+ i 1))) (fill-instances! (mutref out) time) out))
 
 (defn update-instances! ((out (mutref (vec Instance))) (time f32)) unit
-  (let ((next (vec Instance) (build-instances time)))
-    (set! (deref out) next)))
+  (fill-instances! out time))
 
 (defn orbit-camera-view ((yaw f32) (pitch f32) (dist f32)) math/Mat4
   (let

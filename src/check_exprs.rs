@@ -1,5 +1,27 @@
 use super::*;
 
+fn complex_literal_expr(re: String, span: Span) -> TypedExpr {
+    TypedExpr {
+        kind: TypedExprKind::NumericTower {
+            op: crate::typed::NumericTowerOp::ComplexNew,
+            args: vec![
+                TypedExpr {
+                    kind: TypedExprKind::Float(re),
+                    ty: Type::F64,
+                    span,
+                },
+                TypedExpr {
+                    kind: TypedExprKind::Float("0.0".to_owned()),
+                    ty: Type::F64,
+                    span,
+                },
+            ],
+        },
+        ty: Type::Complex,
+        span,
+    }
+}
+
 impl Checker {
     pub(super) fn check_function(&mut self, signature: &FunctionSig) -> Option<CheckedFunction> {
         if signature.extern_spec.is_some() {
@@ -284,25 +306,7 @@ impl Checker {
                         };
                     }
                     if matches!(target, Type::Complex) {
-                        return TypedExpr {
-                            kind: TypedExprKind::NumericTower {
-                                op: crate::typed::NumericTowerOp::ComplexNew,
-                                args: vec![
-                                    TypedExpr {
-                                        kind: TypedExprKind::Float(format!("{value}.0")),
-                                        ty: Type::F64,
-                                        span: expression.span,
-                                    },
-                                    TypedExpr {
-                                        kind: TypedExprKind::Float("0.0".to_owned()),
-                                        ty: Type::F64,
-                                        span: expression.span,
-                                    },
-                                ],
-                            },
-                            ty: Type::Complex,
-                            span: expression.span,
-                        };
+                        return complex_literal_expr(format!("{value}.0"), expression.span);
                     }
                 }
                 let ty = expected
@@ -317,25 +321,7 @@ impl Checker {
             }
             ExprKind::Float(value) => {
                 if matches!(expected.map(Type::strip_lifetimes), Some(Type::Complex)) {
-                    return TypedExpr {
-                        kind: TypedExprKind::NumericTower {
-                            op: crate::typed::NumericTowerOp::ComplexNew,
-                            args: vec![
-                                TypedExpr {
-                                    kind: TypedExprKind::Float(value.clone()),
-                                    ty: Type::F64,
-                                    span: expression.span,
-                                },
-                                TypedExpr {
-                                    kind: TypedExprKind::Float("0.0".to_owned()),
-                                    ty: Type::F64,
-                                    span: expression.span,
-                                },
-                            ],
-                        },
-                        ty: Type::Complex,
-                        span: expression.span,
-                    };
+                    return complex_literal_expr(value.clone(), expression.span);
                 }
                 let ty = expected
                     .filter(|ty| ty.is_float())

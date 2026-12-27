@@ -8,6 +8,11 @@
     ((UnterminatedQuote msg) (clone (deref msg)))
     ((InvalidQuote msg) (clone (deref msg)))))
 
+(defn bytes-to-string ((bytes (vec u8))) string
+  (match (from-utf8 bytes)
+    ((Ok s) s)
+    ((Err _) (string ""))))
+
 (defn pub parse-csv-typed ((src str)) (Result (vec (vec string)) CsvError)
   (let
     ((bytes (vec u8) (str-as-bytes src)) (n usize (len bytes))
@@ -42,27 +47,25 @@
                   (set! i (+ i 1)))
                 (return (Err (InvalidQuote (fmt "csv: unexpected quote inside field at byte {}" i)))))
               (if (= b 44)
-                (let
-                  ((text string
-                      (match (from-utf8 field)
-                        ((Ok s) s)
-                        ((Err _) (string ""))))) (push! row text)
-                  (set! field (vector u8)) (set! at-field-start true) (set! i (+ i 1)))
+                (do
+                  (push! row (bytes-to-string field))
+                  (set! field (vector u8))
+                  (set! at-field-start true)
+                  (set! i (+ i 1)))
                 (if (= b 10)
-                  (let
-                    ((text string
-                        (match (from-utf8 field)
-                          ((Ok s) s)
-                          ((Err _) (string ""))))) (push! row text) (push! rows row)
-                    (set! row (vector string)) (set! field (vector u8))
-                    (set! at-field-start true) (set! i (+ i 1)))
+                  (do
+                    (push! row (bytes-to-string field))
+                    (push! rows row)
+                    (set! row (vector string))
+                    (set! field (vector u8))
+                    (set! at-field-start true)
+                    (set! i (+ i 1)))
                   (if (= b 13)
-                    (let
-                      ((text string
-                          (match (from-utf8 field)
-                            ((Ok s) s)
-                            ((Err _) (string ""))))) (push! row text) (push! rows row)
-                      (set! row (vector string)) (set! field (vector u8))
+                    (do
+                      (push! row (bytes-to-string field))
+                      (push! rows row)
+                      (set! row (vector string))
+                      (set! field (vector u8))
                       (set! at-field-start true)
                       (set! i
                         (if (and (< (+ i 1) n) (= (at bytes (+ i 1)) 10))
@@ -75,9 +78,7 @@
       (when in-quotes
         (return (Err (UnterminatedQuote (string "csv: unterminated quoted field")))))
       (when (or (> (len row) 0) (> (len field) 0) (not at-field-start))
-        (let ((text string (match (from-utf8 field) ((Ok s) s) ((Err _) (string "")))))
-          (push! row text)
-          (push! rows row))) (Ok rows))))
+        (push! row (bytes-to-string field)) (push! rows row)) (Ok rows))))
 
 (defn pub parse-csv ((src str)) (Result (vec (vec string)) string)
   (match (parse-csv-typed src)

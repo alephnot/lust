@@ -61,4 +61,6 @@ and non-open disk mtime invalidation), supporting incremental ranged `didChange`
    and the content-addressed `.rlib`/check cache automatically (shared
    `lust_prelude` + demand-emitted `lust_runtime` + acyclic sibling DAGs via
    structured `codegen::EmitOptions`). Zero-dependency editor integrations live
-   under `editors/vscode/` and `editors/neovim/lust.lua`.
+   under `editors/vscode/` (packaged via `scripts/package_vsix.sh`) and
+   `editors/neovim/lust.lua`; `scripts/doc_check.lust` validates docs and local
+   asset links in `./verify`.
