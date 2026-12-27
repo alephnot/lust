@@ -867,3 +867,147 @@ struct RustcChild {
     #[serde(default)]
     spans: Vec<RustcSpan>,
 }
+
+/// Compile a standalone Rust library module into a content-addressed `.rlib`
+/// artifact inside `<cache_dir>/rlibs/`. Returns `(artifact_path, cache_hit)`.
+pub fn compile_cached_rlib(
+    crate_name: &str,
+    rust_source: &str,
+    target: Option<&str>,
+    cache_dir: &Path,
+) -> Result<(std::path::PathBuf, bool), Diagnostic> {
+    let valid_crate_name = !crate_name.is_empty()
+        && crate_name
+            .bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+        && crate_name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_');
+    if !valid_crate_name {
+        return Err(Diagnostic::error(
+            "LST0001",
+            format!("invalid crate name '{}' for rlib cache", crate_name),
+            None,
+        ));
+    }
+    let mut hasher = Sha256::new();
+    hasher.update(env!("CARGO_PKG_VERSION").as_bytes());
+    hasher.update(b"\0");
+    hasher.update(rustc_version().as_bytes());
+    hasher.update(b"\0");
+    hasher.update(target.unwrap_or("host").as_bytes());
+    hasher.update(b"\0");
+    hasher.update(crate_name.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(rust_source.as_bytes());
+    let key: String = hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{:02x}", b))
+        .collect();
+    let rlib_dir = cache_dir.join("rlibs");
+    std::fs::create_dir_all(&rlib_dir).map_err(|error| {
+        Diagnostic::error(
+            "LST0001",
+            format!(
+                "failed to create rlib cache '{}': {}",
+                rlib_dir.display(),
+                error
+            ),
+            None,
+        )
+    })?;
+    let artifact = rlib_dir.join(format!("lib{}-{}.rlib", crate_name, &key[..16]));
+    if artifact.is_file() && artifact.metadata().is_ok_and(|meta| meta.len() > 0) {
+        return Ok((artifact, true));
+    }
+    let src_tmp =
+        crate::fsutil::temp_sibling(&rlib_dir.join(format!("{}.rs", crate_name)), "rlib-src");
+    let out_tmp = crate::fsutil::temp_sibling(&artifact, "rlib-out");
+    crate::fsutil::write_file_atomic(&src_tmp, rust_source.as_bytes()).map_err(|error| {
+        Diagnostic::error(
+            "LST0001",
+            format!(
+                "failed to stage module source '{}': {}",
+                src_tmp.display(),
+                error
+            ),
+            None,
+        )
+    })?;
+    let mut cmd = Command::new("rustc");
+    cmd.arg("--crate-type")
+        .arg("lib")
+        .arg("--edition")
+        .arg("2024")
+        .arg("--crate-name")
+        .arg(crate_name)
+        .arg("-o")
+        .arg(&out_tmp)
+        .arg(&src_tmp);
+    if let Some(triple) = target {
+        cmd.arg("--target").arg(triple);
+    }
+    let output = cmd.output();
+    let _ = std::fs::remove_file(&src_tmp);
+    let output = output.map_err(|error| {
+        let _ = std::fs::remove_file(&out_tmp);
+        Diagnostic::error(
+            "LST5001",
+            format!("failed to invoke rustc for rlib cache: {}", error),
+            None,
+        )
+    })?;
+    if !output.status.success() {
+        let _ = std::fs::remove_file(&out_tmp);
+        return Err(Diagnostic::error(
+            "LST5001",
+            format!(
+                "rustc failed building cached rlib '{}': {}",
+                crate_name,
+                String::from_utf8_lossy(&output.stderr).trim()
+            ),
+            None,
+        ));
+    }
+    crate::fsutil::rename_replacing(&out_tmp, &artifact).map_err(|error| {
+        let _ = std::fs::remove_file(&out_tmp);
+        Diagnostic::error(
+            "LST0001",
+            format!(
+                "failed to install cached rlib '{}': {}",
+                artifact.display(),
+                error
+            ),
+            None,
+        )
+    })?;
+    Ok((artifact, false))
+}
+
+#[cfg(test)]
+mod rlib_cache_tests {
+    use super::*;
+
+    #[test]
+    fn compile_cached_rlib_misses_then_hits() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = "pub fn answer() -> i64 { 42 }\n";
+        let (path1, hit1) = compile_cached_rlib("lust_demo_mod", src, None, dir.path()).unwrap();
+        assert!(!hit1);
+        assert!(path1.is_file());
+        let (path2, hit2) = compile_cached_rlib("lust_demo_mod", src, None, dir.path()).unwrap();
+        assert!(hit2);
+        assert_eq!(path1, path2);
+        let (path3, hit3) = compile_cached_rlib(
+            "lust_demo_mod",
+            "pub fn answer() -> i64 { 43 }\n",
+            None,
+            dir.path(),
+        )
+        .unwrap();
+        assert!(!hit3);
+        assert_ne!(path1, path3);
+    }
+}

@@ -1496,6 +1496,98 @@ fn io_diag(path: &Path, action: &str, error: &std::io::Error) -> Diagnostic {
     )
 }
 
+/// Copy a verified package directory into a content-addressed cache slot
+/// (`<cache_dir>/packages/<name>-<version>-<sha[..16]>/`). Returns
+/// `(cached_dir, cache_hit)`.
+pub fn cache_verified_package(
+    name: &str,
+    version: &str,
+    expected_sha256: &str,
+    source_dir: &Path,
+    cache_dir: &Path,
+) -> Result<(PathBuf, bool), Diagnostic> {
+    let safe_segment = |seg: &str| -> bool {
+        !seg.is_empty()
+            && seg != "."
+            && seg != ".."
+            && !seg.contains('/')
+            && !seg.contains('\\')
+            && !seg.chars().any(char::is_control)
+    };
+    if !safe_segment(name) || !safe_segment(version) {
+        return Err(Diagnostic::error(
+            "LST6025",
+            format!(
+                "invalid package name or version for cache slot: '{}@{}'",
+                name, version
+            ),
+            None,
+        ));
+    }
+    if expected_sha256.len() < 16 || !expected_sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(Diagnostic::error(
+            "LST6025",
+            format!(
+                "invalid sha256 digest '{}' for package '{}'",
+                expected_sha256, name
+            ),
+            None,
+        ));
+    }
+    let slot =
+        cache_dir
+            .join("packages")
+            .join(format!("{}-{}-{}", name, version, &expected_sha256[..16]));
+    let sentinel = slot.join(".verified");
+    if sentinel.is_file()
+        && std::fs::read_to_string(&sentinel).is_ok_and(|stored| stored.trim() == expected_sha256)
+    {
+        return Ok((slot, true));
+    }
+    let actual_sha = package_sha256(source_dir)?;
+    if actual_sha != expected_sha256 {
+        return Err(Diagnostic::error(
+            "LST6025",
+            format!(
+                "package '{}' integrity mismatch before caching: expected {}, found {}",
+                name, expected_sha256, actual_sha
+            ),
+            None,
+        ));
+    }
+    std::fs::create_dir_all(&slot)
+        .map_err(|error| io_diag(&slot, "create package cache", &error))?;
+    copy_dir_recursive(source_dir, &slot)?;
+    crate::fsutil::write_file_atomic(&sentinel, expected_sha256.as_bytes())
+        .map_err(|error| io_diag(&sentinel, "write package cache sentinel", &error))?;
+    Ok((slot, false))
+}
+
+fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), Diagnostic> {
+    std::fs::create_dir_all(dst).map_err(|error| io_diag(dst, "create directory", &error))?;
+    for entry in std::fs::read_dir(src).map_err(|error| io_diag(src, "read directory", &error))? {
+        let entry = entry.map_err(|error| io_diag(src, "read directory entry", &error))?;
+        let path = entry.path();
+        let target = dst.join(entry.file_name());
+        let file_type = entry
+            .file_type()
+            .map_err(|error| io_diag(&path, "stat entry", &error))?;
+        if file_type.is_symlink() {
+            continue;
+        }
+        if file_type.is_dir() {
+            if entry.file_name() == "target" || entry.file_name() == ".git" {
+                continue;
+            }
+            copy_dir_recursive(&path, &target)?;
+        } else if file_type.is_file() {
+            crate::fsutil::copy_file_atomic(&path, &target)
+                .map_err(|error| io_diag(&target, "copy package file", &error))?;
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod index_tests {
     use super::*;
@@ -1527,5 +1619,31 @@ mod index_tests {
             "{}",
             err.message
         );
+    }
+
+    #[test]
+    fn cache_verified_package_misses_hits_and_rejects_tampering() {
+        let dir = tempfile::tempdir().unwrap();
+        let src_dir = dir.path().join("pkg_src");
+        let cache_dir = dir.path().join("cache");
+        std::fs::create_dir_all(src_dir.join("src")).unwrap();
+        std::fs::write(
+            src_dir.join("lust.toml"),
+            "[package]\nname = \"util\"\nversion = \"0.1.0\"\nentry = \"src/lib.lust\"\n",
+        )
+        .unwrap();
+        std::fs::write(src_dir.join("src/lib.lust"), "(defn pub k () i64 7)\n").unwrap();
+        let sha = package_sha256(&src_dir).unwrap();
+        let (slot1, hit1) =
+            cache_verified_package("util", "0.1.0", &sha, &src_dir, &cache_dir).unwrap();
+        assert!(!hit1);
+        assert!(slot1.join("src/lib.lust").is_file());
+        let (slot2, hit2) =
+            cache_verified_package("util", "0.1.0", &sha, &src_dir, &cache_dir).unwrap();
+        assert!(hit2);
+        assert_eq!(slot1, slot2);
+        std::fs::write(src_dir.join("src/lib.lust"), "(defn pub k () i64 8)\n").unwrap();
+        let fake_sha = "0".repeat(64);
+        assert!(cache_verified_package("util", "0.1.0", &fake_sha, &src_dir, &cache_dir).is_err());
     }
 }

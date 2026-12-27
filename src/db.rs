@@ -19,6 +19,8 @@ pub struct DefDigest {
 pub struct ModuleRecord {
     pub path: String,
     pub content_hash: String,
+    #[serde(default)]
+    pub rlib_path: Option<String>,
     pub defs: Vec<DefDigest>,
 }
 
@@ -81,22 +83,12 @@ impl IncrementalDb {
             ) {
                 continue;
             }
-            let module = module_sources
+            let module = program
+                .modules
                 .iter()
-                .find(|(_, path_or_src)| {
-                    let _ = path_or_src;
-                    def.id.contains('/')
-                        && def.file.contains(def.id.split('/').nth(1).unwrap_or(""))
-                })
-                .map(|(m, _)| m.clone())
-                .unwrap_or_else(|| {
-                    program
-                        .modules
-                        .iter()
-                        .find(|m| m.path == def.file)
-                        .map(|m| m.name.clone())
-                        .unwrap_or_else(|| program.root_module.clone())
-                });
+                .find(|m| m.path == def.file)
+                .map(|m| m.name.clone())
+                .unwrap_or_else(|| program.root_module.clone());
             let text = module_sources
                 .get(&module)
                 .and_then(|src| src.get(def.span.start..def.span.end))
@@ -122,6 +114,7 @@ impl IncrementalDb {
                 ModuleRecord {
                     path: m.path.clone(),
                     content_hash,
+                    rlib_path: None,
                     defs,
                 },
             );
@@ -173,6 +166,7 @@ mod tests {
             ModuleRecord {
                 path: "src/main.lust".to_owned(),
                 content_hash: sha256_hex("main v1"),
+                rlib_path: None,
                 defs: vec![DefDigest {
                     id: "function/main".to_owned(),
                     persistent_id: "function:deadbeefdeadbeef".to_owned(),
@@ -185,6 +179,7 @@ mod tests {
             ModuleRecord {
                 path: "src/math.lust".to_owned(),
                 content_hash: sha256_hex("math v1"),
+                rlib_path: None,
                 defs: Vec::new(),
             },
         );

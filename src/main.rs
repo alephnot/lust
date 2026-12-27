@@ -198,6 +198,18 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+    /// Manage local package registry discovery catalogs (`lust registry index DIR`)
+    Registry {
+        /// index
+        action: String,
+        /// Local registry root directory
+        dir: PathBuf,
+        /// Write generated index.json atomically to this path
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
     /// Inspect, prune, clear, export, or import the compiler cache
     Cache {
         /// status | prune | clear | export | import (defaults to status)
@@ -332,6 +344,12 @@ fn main() -> ExitCode {
             target.as_deref(),
             json,
         ),
+        Commands::Registry {
+            action,
+            dir,
+            output,
+            json,
+        } => cli::registry_command(&action, &dir, output.as_deref(), json),
         Commands::Cache {
             action,
             bundle,

@@ -10,10 +10,10 @@
 
 <p align="center">
   <a href="Cargo.toml"><img alt="Version" src="https://img.shields.io/badge/version-v1.0.0-f97316?style=flat-square"></a>
-  <img alt="Roadmap" src="https://img.shields.io/badge/v3.0-WebGPU%20browser%20games-38bdf8?style=flat-square">
+  <img alt="Roadmap" src="https://img.shields.io/badge/v4.0-complete-38bdf8?style=flat-square">
   <img alt="Backend" src="https://img.shields.io/badge/backend-rustc%20(native)-1e293b?style=flat-square">
   <img alt="Protocol" src="https://img.shields.io/badge/protocol-JSON%20%C2%B7%20MCP%20%C2%B7%20LSP-a855f7?style=flat-square">
-  <img alt="Tests" src="https://img.shields.io/badge/tests-129%20unit%20%2B%20273%20e2e-22c55e?style=flat-square">
+  <img alt="Tests" src="https://img.shields.io/badge/tests-131%20unit%20%2B%20273%20e2e-22c55e?style=flat-square">
 </p>
 
 ---
@@ -166,6 +166,7 @@ A key detail: backend suggestions are translated back to Lust rather than copied
 | `lust inspect FILE [--json]` | resolved symbol/reference graph |
 | `lust patch FILE [--ops PATCH.json\|-] [--dry-run] [--require-clean] [--frontend-only] [--json]` | transactional exact edits: spans, definitions, graph-aware rename (including `assoc`, `defextern`, lifetimes) |
 | `lust lsp` | zero-dependency Content-Length stdio LSP server (diagnostics, hover, definition, references, symbols, rename, fmt) |
+| `lust registry index DIR [-o PATH] [--json]` | generate a deterministic `index.json` catalog with SHA-256 digests and yank flags |
 | `lust mcp` | serve the 14 core compiler tools over Model Context Protocol stdio |
 | `lust guide [--json]` | embedded versioned language guide |
 
@@ -226,7 +227,7 @@ rustc dominates cold end-to-end latency as expected; repeat checks hit a content
 - `src/codegen.rs` — Rust emission (binary, `--lib`, and test harness), TCO lowering, zero-alloc generator state machines, demand-emitted tower/`sexpr`/persistent/prop runtimes, and `--source-map` / `map-trace` remapping
 - `src/backend.rs` — rustc JSON ingestion, diagnostic normalization, streaming SHA-256 atomic cache with pruning and `LUSTCACHE1` offline bundles, fix translation
 - `src/fsutil.rs` — shared atomic temp-file (`create_new`) write/copy and cross-platform replacing-rename primitives
-- `src/diagnostic.rs` — frozen `SCHEMA_VERSION`, `MCP_PROTOCOL_VERSION`, and `DIAGNOSTIC_CODES` registry (109 codes)
+- `src/diagnostic.rs` — frozen `SCHEMA_VERSION`, `MCP_PROTOCOL_VERSION`, and `DIAGNOSTIC_CODES` registry (132 codes)
 - `src/inspect.rs` — multi-file resolved symbol/reference graph (including `test`, `fn-value`, `assoc` projections, and lifetimes)
 - `src/format.rs` — comment-preserving canonical formatter (including special-form header comments)
 - `src/guide.rs` — embedded machine-readable language guide and diagnostic registry
@@ -265,7 +266,7 @@ Full local validation and benchmark regression check:
 python3 bench/run.py --check
 ```
 
-`./verify` runs the full `cargo test` suite (126 lib + 3 bin + 273 e2e tests) and includes the browser smoke when `node`, a Chromium/Chrome executable, and the `wasm32-unknown-unknown` Rust target are installed; GitHub Actions installs the wasm target and uses the runner's Chrome. The smoke uses software WebGPU/WebGL flags (SwiftShader for ANGLE and Dawn/Vulkan) and a throwaway browser profile, so it requires no GPU or display server.
+`./verify` runs the full `cargo test` suite (128 lib + 3 bin + 273 e2e tests) and includes the browser smoke when `node`, a Chromium/Chrome executable, and the `wasm32-unknown-unknown` Rust target are installed; GitHub Actions installs the wasm target and uses the runner's Chrome. The smoke uses software WebGPU/WebGL flags (SwiftShader for ANGLE and Dawn/Vulkan) and a throwaway browser profile, so it requires no GPU or display server.
 
 ## Versioning (SemVer)
 

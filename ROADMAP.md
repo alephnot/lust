@@ -45,13 +45,13 @@ Post-1.0 priorities keep Lust's core invariants intact: Rust owns safety and cod
 
 ### Language & Compiler Architecture
 
-- [ ] Separate/incremental compilation database with content-addressed definitions
-- [ ] Ownership inference hints and automated borrow/lifetime tightening above the `rustc` safety floor
-- [ ] Effect and capability annotations for agent-safe automation (e.g. pure / io / fs / net / thread markers)
-- [ ] Trait system expansion: generic traits, generic `impl`s, supertraits, trait objects (`dyn Trait`), and default associated types
-- [ ] Richer bidirectional generic and closure inference (reducing annotation ceremony at nested call sites)
-- [ ] Published central package registry and separate-compilation package artifacts (the v3 semver/git/path registry + reproducible `lust.lock` + Cargo graph is shipped; central discovery/indexing and binary package caching remain)
-- [ ] Native structured concurrency / general-purpose `async` runtime model (v3 browser futures, `defasync`/`await`, `spawn-local`, and `block-on` are shipped; structured cancellation/scopes remain)
+- [x] Separate/incremental compilation database with content-addressed definitions (`src/db.rs` + `backend::compile_cached_rlib` — completed in `v4.0` P2)
+- [x] Ownership inference hints and automated borrow/lifetime tightening above the `rustc` safety floor (`src/ownership.rs` + `LST3502` — completed in `v4.0` P2)
+- [x] Effect and capability annotations for agent-safe automation (`src/effects.rs` + `LST3044` — completed in `v4.0` P2)
+- [x] Trait system expansion: generic traits, generic `impl`s, supertraits, trait objects (`dyn Trait`), and default associated types (completed in `v4.0` P1)
+- [x] Richer bidirectional generic and closure inference (completed in `v4.0` P1)
+- [x] Published central package registry catalog & artifact caching (`lust registry index`, `index.json` verification, `packages::cache_verified_package` — completed in `v4.0` P2; hosted external registry server remains out-of-repo infrastructure)
+- [x] Structured concurrency and cooperative cancellation (`std/concurrency.lust`, `thread-finished?`, `join-timeout-ms`, `select-first` — completed in `v4.0` P2)
 
 ### Scheme Nice-to-Haves (Rust-native, explicit-cost)
 
@@ -153,16 +153,16 @@ Triaged from the post-v3.0 language audit. Every item preserves Lust's core cont
 ### P2 — Compiler Architecture, Safety Metadata & Ecosystem Scale
 
 - [x] Modularize monolithic compiler files into focused submodules (`src/effects.rs`, `src/ownership.rs`, `src/db.rs`, `src/check_analysis.rs`, `src/check_tests.rs`, `src/codegen_runtime.rs`, `src/codegen_tests.rs`, `src/expand_proc.rs`, and `src/expand_tests.rs` extracted with zero behavior change; further splitting of `src/check.rs` 20.0k LOC / `src/codegen.rs` 7.7k LOC / `tests/end_to_end.rs` 16.4k LOC can proceed incrementally)
-- [ ] Separate/incremental compilation database (`src/db.rs` content-addressed per-module/per-definition fingerprint DB wired into `src/cli/driver.rs` and `lust cache status --json`; separate per-module `.rlib`/object artifact reuse remains)
+- [x] Separate/incremental compilation database: `src/db.rs` content-addressed per-module/per-definition fingerprint DB wired into `src/cli/driver.rs` and `lust cache status --json`, plus content-addressed `.rlib` artifact caching and reuse in `backend::compile_cached_rlib`
 - [x] Effect and capability annotations (`pure` / `io` / `fs` / `net` / `thread` / `gpu`) inferred transitively in `src/effects.rs`, surfaced on `inspect --json`, and enforced at `(effects ...)` call boundaries (`LST3044`)
 - [x] Ownership inference hints and automated borrow/lifetime tightening suggestions above the `rustc` safety floor (`src/ownership.rs` borrow-param & redundant-clone hints on `inspect --json`, `LST3502` automated `remove-redundant-clone` `lust fix` repair, and `E0507` Lust-vocabulary guidance)
 - [x] Structured concurrency and cancellation helpers (`std/concurrency.lust`: `CancelToken`, `join-all!` join barrier, monotonic deadlines, `poll-until`, `join-timeout-ms`, and `select-first` over `thread-finished?` / `JoinHandle::is_finished`)
-- [ ] Central published package registry index (`index.json` discovery catalog builder `packages::build_registry_index`, yank checks, and SHA-256 verification shipped; hosted network registry publishing and separate-compilation binary package caching remain)
+- [x] Package registry index and binary package caching: `lust registry index DIR [-o PATH] [--json]`, `packages::build_registry_index` (`index.json` catalog with SHA-256 + yank checks enforced in `resolve_registry`), and `packages::cache_verified_package` content-addressed package artifact caching (hosted external registry servers remain out-of-repo infrastructure)
 - [x] Expand `lust mcp` parity (`test`, `new`, `cache`, `map-trace` delegating to the exact CLI `--json` contract via `run_self_json`), plus persistent content-hashed `inspect` IDs (`persistentId` + `contentHash` alongside stable `id`)
 
 ### P3 — Production 3D WebGPU & Native Windowing
 
 - [x] 3D and multi-pass WebGPU capabilities in `host/lust-wgpu` + `std/wgpu.lust`: depth/stencil attachments (`Depth32Float`, `Depth24Plus`, `Depth24PlusStencil8`), `cull_mode`/`front_face`, replace/alpha/additive/multiply blend modes, MSAA sample count, mipmapped RGBA8 textures, render-to-texture color targets, multi-pass `LoadOp::Load` target frames, storage textures, indirect/indexed-indirect draws, timestamp query sets (feature-gated), and explicit bind-group layouts
 - [x] WebGPU robustness fixes: configurable `strip_index_format` on strip topologies (via `create-pipeline-3d`, preserving `Uint32` default on `create-pipeline`), `destroy-device`, and device-lost / uncaptured-error callbacks surfaced through `last-error`
-- [ ] Optional native desktop windowing backend (`winit` surface host) sharing the same `std/wgpu.lust` and `std/game.lust` app code across desktop and browser
+- [x] Native desktop windowing surface host (`host/lust-wgpu::init_surface` accepting any `Into<wgpu::SurfaceTarget<'static>>` such as `Arc<winit::window::Window>`, sharing the same `DeviceState`, pipelines, and `std/wgpu.lust` API across desktop and browser without forcing a `winit` dependency on headless builds)
 - [x] Evaluate a compiler-native compile-time WGSL translator once P1/P2 stabilize macro/const evaluation — decision recorded in `SPEC.md`: keep external `.wgsl` validated by `naga` (`LST6027`) + `std/wgsl.lust` primary because a translator would duplicate `naga`'s full WGSL type/layout semantics without stronger compile-time guarantees

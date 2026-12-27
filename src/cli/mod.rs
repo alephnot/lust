@@ -23,6 +23,70 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
+pub fn registry_command(
+    action: &str,
+    dir: &Path,
+    output: Option<&Path>,
+    json_output: bool,
+) -> ExitCode {
+    let fail = |diag: Diagnostic| -> ExitCode {
+        if json_output {
+            let payload = json!({
+                "schemaVersion": lust::diagnostic::SCHEMA_VERSION,
+                "tool": { "name": "lust", "version": env!("CARGO_PKG_VERSION") },
+                "command": "registry",
+                "action": action,
+                "ok": false,
+                "diagnostics": [{
+                    "severity": "error",
+                    "code": diag.code,
+                    "message": diag.message,
+                }],
+            });
+            println!("{}", serde_json::to_string_pretty(&payload).expect("json"));
+        } else {
+            eprintln!("error[{}]: {}", diag.code, diag.message);
+        }
+        ExitCode::FAILURE
+    };
+    if action != "index" {
+        return fail(Diagnostic::error(
+            "LST6025",
+            format!("unknown registry action '{}'; expected index", action),
+            None,
+        ));
+    }
+    let index = match lust::packages::build_registry_index(dir) {
+        Ok(index) => index,
+        Err(diag) => return fail(diag),
+    };
+    let rendered = serde_json::to_string_pretty(&index).expect("index json");
+    if let Some(out_path) = output
+        && let Err(error) = lust::fsutil::write_file_atomic(out_path, rendered.as_bytes())
+    {
+        return fail(io_diagnostic(out_path, "write registry index", &error));
+    }
+    if json_output {
+        let payload = json!({
+            "schemaVersion": lust::diagnostic::SCHEMA_VERSION,
+            "tool": { "name": "lust", "version": env!("CARGO_PKG_VERSION") },
+            "command": "registry",
+            "action": "index",
+            "ok": true,
+            "diagnostics": [],
+            "registryDir": dir.display().to_string(),
+            "output": output.map(|p| p.display().to_string()),
+            "index": index,
+        });
+        println!("{}", serde_json::to_string_pretty(&payload).expect("json"));
+    } else if let Some(out_path) = output {
+        println!("wrote {}", out_path.display());
+    } else {
+        println!("{}", rendered);
+    }
+    ExitCode::SUCCESS
+}
+
 pub fn cache_command(
     action: &str,
     bundle: Option<&Path>,

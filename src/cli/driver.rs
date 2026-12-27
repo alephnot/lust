@@ -48,10 +48,14 @@ pub fn attach_backend_diagnostics_for_target(
     if result.has_errors() {
         return;
     }
-    if let Some(checked) = &result.checked {
+    if let Some(checked) = &result.checked
+        && !result.files.is_empty()
+    {
         let mut module_sources = std::collections::BTreeMap::new();
-        for (name, src) in &result.files {
-            module_sources.insert(name.clone(), src.text.clone());
+        for module in &checked.program.modules {
+            if let Some(src) = result.files.get(&module.path) {
+                module_sources.insert(module.name.clone(), src.text.clone());
+            }
         }
         let cache_dir = lust::backend::resolve_cache_dir(None);
         let db = lust::db::IncrementalDb::snapshot(&checked.program, &module_sources);
