@@ -2,7 +2,7 @@
 name = "lust"
 version = "1.0.0"
 edition = "2024"
-description = "A Rust-native, agent-first Lisp compiler with explicit ownership, native codegen, and versioned JSON/MCP/LSP tooling"
+description = "lust❤️‍🔥 — a Rust-native, agent-first Lisp compiler with explicit ownership, native codegen, and versioned JSON/MCP/LSP tooling"
 repository = "https://github.com/alephnot/lust"
 readme = "README.md"
 license-file = "LICENSE"

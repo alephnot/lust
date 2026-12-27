@@ -377,7 +377,7 @@ pub fn guide_filtered(section: Option<&str>, lookup: Option<&str>) -> Result<Val
 
 pub fn guide_human() -> String {
     format!(
-        "Lust v{} — Rust-native agentic Lisp\n\
+        "lust❤️‍🔥 v{} — Rust-native agentic Lisp\n\
          \n\
          Core forms: defn, defgen, defextern, defopaque, defasync, defexport, defstruct, defenum, deftrait, impl, match, case, defmacro, defsyntax, defproc, let, let*, letrec, define, if, while, for, vector, array, hashmap, hashset, make, field, ref, mutref, deref, clone, fmt.\n\
          Agent contract: frozen schemaVersion=1 JSON envelopes, MCP stdio (2025-06-18), canonical formatting, explicit types, hygienic macros, inspectable provenance stacks.\n\

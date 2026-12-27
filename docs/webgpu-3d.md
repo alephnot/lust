@@ -1,4 +1,4 @@
-# WebGPU 3D Guide
+# lust❤️‍🔥 WebGPU 3D Guide
 
 Lust's 3D stack pairs pure-Lust math (`std/math.lust`) and WGSL shaders
 (validated at compile time by `naga` with `LST6027`) with explicit handle-based

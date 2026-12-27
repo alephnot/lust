@@ -11,7 +11,7 @@ mod lsp_server;
 mod mcp_server;
 
 #[derive(Parser)]
-#[command(name = "lust", version, about = "Lust: a Rust-native agentic Lisp", long_about = None)]
+#[command(name = "lust", version, about = "lust❤️‍🔥: a Rust-native agentic Lisp", long_about = None)]
 struct Cli {
     #[command(subcommand)]
     command: Commands,

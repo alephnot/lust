@@ -1,8 +1,8 @@
 <p align="center">
-  <img src="assets/banner.svg" alt="Lust — A Rust-native, agent-first Lisp" width="100%">
+  <img src="assets/banner.svg" alt="lust❤️‍🔥 — A Rust-native, agent-first Lisp" width="100%">
 </p>
 
-<h1 align="center">Lust</h1>
+<h1 align="center">lust❤️‍🔥</h1>
 
 <p align="center">
   A <strong>Rust-native, agent-first Lisp</strong> compiling homoiconic <code>.lust</code> source to readable native Rust and WebAssembly — zero hidden GC, explicit ownership costs, and a frozen JSON/MCP/LSP compiler protocol.
@@ -18,7 +18,7 @@
 
 ---
 
-Lust pairs a small, parentheses-only homoiconic surface with `rustc` as the authority on types, lifetimes, traits, borrowing, ABI, and optimization. Every major compiler command speaks a frozen `schemaVersion: 1` protocol (`132` locked `LSTxxxx` diagnostic codes) alongside stdio MCP (`2025-06-18`) and LSP servers.
+lust❤️‍🔥 pairs a small, parentheses-only homoiconic surface with `rustc` as the authority on types, lifetimes, traits, borrowing, ABI, and optimization. Every major compiler command speaks a frozen `schemaVersion: 1` protocol (`132` locked `LSTxxxx` diagnostic codes) alongside stdio MCP (`2025-06-18`) and LSP servers.
 
 ```lisp
 (defn fib ((n i64)) i64

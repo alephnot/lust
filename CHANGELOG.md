@@ -1,6 +1,6 @@
-# Changelog
+# lust❤️‍🔥 Changelog
 
-Lust follows [Semantic Versioning 2.0.0](https://semver.org/) for `Cargo.toml`
+`lust` follows [Semantic Versioning 2.0.0](https://semver.org/) for `Cargo.toml`
 (currently `1.0.0`, keeping the `v1.0.0` JSON/MCP/CLI contract frozen).
 Roadmap milestone series (`v2.0`–`v6.0`) track backwards-compatible additive
 capabilities.

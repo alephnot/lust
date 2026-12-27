@@ -1,4 +1,4 @@
-# Agent Workflow Guide
+# lust❤️‍🔥 Agent Workflow Guide
 
 Lust is built around frozen, versioned machine contracts (`SCHEMA_VERSION = 1`,
 `MCP_PROTOCOL_VERSION = "2025-06-18"`, 132 locked `LSTxxxx` diagnostic codes).

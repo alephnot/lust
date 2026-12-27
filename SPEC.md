@@ -1,4 +1,4 @@
-# Lust v1.0 specification (+ shipped v2.0–v6.0 extensions)
+# lust❤️‍🔥 v1.0 specification (+ shipped v2.0–v6.0 extensions)
 
 This document describes the implemented `v1.0.0` frozen language/protocol contract together with shipped `v2.0`–`v6.0` milestones (sliced `inspect`, filtered `guide`, `lust explain`, Lust-vocabulary `rustc` ownership guidance, actionable `ownershipHints` `TextEdit`s incl. `dead-defn`, 23-tool MCP, workspace `check`/`build`/`test --member`, dir/`--stdin` `fmt`, `patch` `persistentId`/macro/`deftype` rename + shorthand pattern expansion + `apply-hint`/`change-signature` (`append`/`remove`/`reorder`)/`inline-function`, per-project `IncrementalDb`, `LUSTCACHE1` `rlibs/`, `lust doc`, `lust watch`, live `examples/webgpu_3d` Chromium smoke, and `host/lust-game` panning/Clipboard/ResizeObserver APIs). Anything not listed here should be treated as unimplemented; historical milestone checklists live in `ROADMAP.md`.
 

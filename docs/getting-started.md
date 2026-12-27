@@ -1,4 +1,4 @@
-# Getting Started with Lust
+# Getting Started with lust❤️‍🔥
 
 Lust compiles homoiconic `.lust` source to readable native Rust (or
 `wasm32-unknown-unknown`) with zero hidden GC and rustc-enforced ownership.
