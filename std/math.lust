@@ -298,3 +298,15 @@
                     (* (+ (- (* a0 c3) (* a1 c1)) (* a2 c0)) inv)
                     (* (- (+ (- 0.0 (* a12 s3)) (* a13 s1)) (* a14 s0)) inv)
                     (* (+ (- (* a8 s3) (* a9 s1)) (* a10 s0)) inv)))))))))))
+
+(deftest math-identities
+  (let ((id Mat4 (mat4-identity)) (t Mat4 (mat4-translation (vec3 2.0 3.0 4.0))))
+    (assert
+      (match (mat4-inverse id)
+        ((Some inv) (= (array-get (field inv cols) 0) 1.0))
+        ((None) false)))
+    (let ((p Vec4 (mat4-transform-vec4 t (vec4 1.0 1.0 1.0 1.0))))
+      (assert (= (field p x) 3.0))
+      (assert (= (field p y) 4.0))
+      (assert (= (field p z) 5.0)))
+    (assert (= (clamp-f32 5.0 0.0 1.0) 1.0))))

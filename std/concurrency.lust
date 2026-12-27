@@ -168,3 +168,11 @@
       (if (= (len (field (deref st) items)) 0)
         (make (Maybe T) (None))
         (make (Maybe T) (Some (vec-remove! (field (deref st) items) 0)))))))
+
+(deftest oneshot-send-and-recv
+  (let ((ch (Pair (OneshotSender i64) (OneshotReceiver i64)) (oneshot-channel)))
+    (let ((tx (OneshotSender i64) (field ch first)) (rx (OneshotReceiver i64) (field ch second)))
+      (assert (match (oneshot-try-recv! (ref rx)) ((None) true) ((Some _) false)))
+      (assert (match (oneshot-send! (ref tx) 77) ((Ok _) true) ((Err _) false)))
+      (assert (match (oneshot-send! (ref tx) 88) ((Err _) true) ((Ok _) false)))
+      (assert (match (oneshot-try-recv! (ref rx)) ((Some v) (= v 77)) ((None) false))))))

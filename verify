@@ -69,4 +69,8 @@ if rustup target list --installed 2>/dev/null | rg -qx 'wasm32-unknown-unknown';
   "$lust_bin" check examples/webgpu_3d --target wasm32-unknown-unknown --json >"$verify_json"
   "$verify_json_bin" "$verify_json"
 fi
+for std_mod in std/args.lust std/concurrency.lust std/ecs.lust std/json.lust std/math.lust std/path.lust std/wgsl.lust; do
+  echo "testing $std_mod"
+  "$lust_bin" test "$std_mod"
+done
 echo "lust verification ok"

@@ -51,3 +51,17 @@
         pass)
       (set! i (+ i 1)))
     n))
+
+(deftest ecs-spawn-despawn-generation
+  (let ((mut w World (world-new)))
+    (let ((e1 Entity (spawn! (mutref w))))
+      (assert (is-alive (ref w) e1))
+      (assert (= (alive-count (ref w)) 1))
+      (assert (despawn! (mutref w) e1))
+      (assert (not (is-alive (ref w) e1)))
+      (assert (not (despawn! (mutref w) e1)))
+      (let ((e2 Entity (spawn! (mutref w))))
+        (assert (= (field e2 index) (field e1 index)))
+        (assert (= (field e2 generation) (+ (field e1 generation) 1)))
+        (assert (is-alive (ref w) e2))
+        (assert (not (is-alive (ref w) e1)))))))

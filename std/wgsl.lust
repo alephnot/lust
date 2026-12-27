@@ -35,3 +35,8 @@
 
 (defsyntax pub shader () ((shader r g b) (wgsl/solid-fragment r g b))
   ((shader expr) (wgsl/fragment-body expr)))
+
+(deftest wgsl-solid-fragment-validates
+  (let ((src str (solid-fragment 1.0 0.5 0.0)))
+    (assert (contains src "@fragment"))
+    (assert (contains src "vec4<f32>(1.0, 0.5, 0.0, 1.0)"))))

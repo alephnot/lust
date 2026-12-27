@@ -363,8 +363,8 @@ Grounded in the post-`v8.0` live measurements (banner stays `v8.0` until the fir
 
 ### P2 — Stdlib `deftest` Depth & Sub-3k Test Hygiene
 
-- [ ] Add inline `deftest` suites directly to `std/math.lust`, `std/ecs.lust`, `std/wgsl.lust`, and `std/concurrency.lust`, wired into `./verify`. *Done when*: `lust test std/` exercises every pure-Lust stdlib module cleanly.
-- [ ] Split `tests/end_to_end/e2e_4_v2_v3.rs` (`6,463` LOC) and `tests/end_to_end/e2e_5_v4_v7.rs` (`6,369` LOC) into cohesive `< 3k` LOC submodules under `tests/end_to_end/` with zero test loss. *Done when*: total integration test count matches exactly and no file in the repository exceeds `3,000` LOC.
+- [x] Added inline `deftest` suites directly to `std/math.lust`, `std/ecs.lust`, `std/wgsl.lust`, and `std/concurrency.lust` (alongside `std/json.lust`, `std/path.lust`, `std/args.lust`) and wired all 7 pure-Lust stdlib modules into `./verify`.
+- [x] Split `tests/end_to_end/e2e_4_v2_v3.rs` and `tests/end_to_end/e2e_5_v4_v7.rs` into balanced `< 2.8k` LOC submodules (`e2e_4a`/`4b`/`4c`, `e2e_5a`/`5b`/`5c`); all `305` integration tests preserved and no `.rs` file in the entire repository exceeds `2,798` LOC.
 
 ### P3 — Differential Fuzzing, 3D Showcase & Release Polish
 
