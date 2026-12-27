@@ -261,6 +261,192 @@ impl Checker {
         })
     }
 
+    pub(super) fn try_resolve_trait_method_value(
+        &mut self,
+        name: &str,
+        span: Span,
+        expected: Option<&Type>,
+    ) -> Option<TypedExpr> {
+        let (method_key, trait_key, method_index) =
+            self.resolve_trait_method(name).or_else(|| {
+                let (trait_part, method_part) = name.rsplit_once('/')?;
+                let trait_key = self.resolve_trait_key(trait_part)?;
+                let trait_def = self.traits.get(&trait_key)?;
+                let idx = trait_def
+                    .methods
+                    .iter()
+                    .position(|m| m.name == method_part)?;
+                let method_key = if trait_def.module == self.root_module {
+                    method_part.to_owned()
+                } else {
+                    format!("{}/{}", trait_def.module, method_part)
+                };
+                Some((method_key, trait_key, idx))
+            })?;
+        if !self.trait_method_visible(&trait_key) {
+            return None;
+        }
+        let trait_def = self.traits.get(&trait_key)?.clone();
+        let declared = trait_def.methods[method_index].clone();
+        let Some(Type::Fn {
+            params: exp_params,
+            ret: exp_ret,
+        }) = expected
+        else {
+            self.diagnostics.push(
+                Diagnostic::error(
+                    "LST3032",
+                    format!(
+                        "trait method '{}' in value position requires an expected function type",
+                        name
+                    ),
+                    Some(span),
+                )
+                .help(format!(
+                    "annotate the binding as (fn ...) or wrap '{}' in (fn ...)",
+                    name
+                )),
+            );
+            return Some(TypedExpr::error(span));
+        };
+        if exp_params.is_empty() || exp_params.len() != declared.params.len() {
+            return None;
+        }
+        let mut witness = exp_params[0].clone();
+        while let Type::Ref { inner, .. } = witness.clone() {
+            witness = *inner;
+        }
+        let witness_key = match &witness {
+            Type::Struct(key) => Some(key.clone()),
+            Type::Generic { name, .. } => Some(name.clone()),
+            Type::DynTrait(key) => Some(key.clone()),
+            Type::Param(_) => None,
+            _ => return None,
+        };
+        match &witness {
+            Type::DynTrait(dyn_key) => {
+                let dyn_resolved = self
+                    .resolve_trait_key(dyn_key)
+                    .unwrap_or_else(|| dyn_key.clone());
+                let simple = trait_key.rsplit('/').next().unwrap_or(&trait_key);
+                let mut ok = dyn_resolved == trait_key;
+                if !ok {
+                    let mut stack = self
+                        .traits
+                        .get(&dyn_resolved)
+                        .map(|td| td.supertraits.clone())
+                        .unwrap_or_default();
+                    while let Some(sup) = stack.pop() {
+                        if sup == trait_key || sup.rsplit('/').next() == Some(simple) {
+                            ok = true;
+                            break;
+                        }
+                        if let Some(td) = self.traits.get(&sup) {
+                            stack.extend(td.supertraits.iter().cloned());
+                        }
+                    }
+                }
+                if !ok {
+                    return None;
+                }
+            }
+            Type::Param(param_name) => {
+                if !self.has_trait_bound_or_super(param_name, &trait_key) {
+                    return None;
+                }
+            }
+            _ => {
+                let key = witness_key.as_deref()?;
+                if !self.has_impl(&trait_key, key) {
+                    return None;
+                }
+            }
+        }
+        let mut trait_subst: HashMap<String, Type> = HashMap::new();
+        if !trait_def.type_params.is_empty()
+            && let Some(key) = &witness_key
+            && let Some((_, _, targs, _)) = self
+                .impl_registry
+                .iter()
+                .find(|(tk, tyk, _, _)| tk == &trait_key && tyk == key)
+        {
+            for (tp, arg) in trait_def.type_params.iter().zip(targs.iter()) {
+                trait_subst.insert(tp.name.clone(), arg.clone());
+            }
+        }
+        let substituted: Vec<Type> = declared
+            .params
+            .iter()
+            .map(|param| {
+                let st = substitute_type(&param.ty, &trait_subst);
+                self.normalize_assoc_type(&substitute_self(&st, &witness))
+            })
+            .collect();
+        let ret_ty = self.normalize_assoc_type(&substitute_self(
+            &substitute_type(&declared.return_type, &trait_subst),
+            &witness,
+        ));
+        for (got, want) in exp_params.iter().zip(substituted.iter()) {
+            unify_or_report(
+                &mut self.diagnostics,
+                got,
+                want,
+                span,
+                "trait method value parameter",
+            );
+        }
+        unify_or_report(
+            &mut self.diagnostics,
+            &ret_ty,
+            exp_ret,
+            span,
+            "trait method value return",
+        );
+        let synth_params: Vec<CheckedParam> = substituted
+            .iter()
+            .enumerate()
+            .map(|(i, ty)| CheckedParam {
+                name: format!("__lust_tm_arg{}", i),
+                var_id: self.alloc_var_id(),
+                ty: ty.clone(),
+                span,
+                name_span: span,
+                type_span: span,
+                static_fn: false,
+            })
+            .collect();
+        let call_args: Vec<TypedExpr> = synth_params
+            .iter()
+            .map(|p| TypedExpr {
+                kind: TypedExprKind::Variable(p.name.clone()),
+                ty: p.ty.clone(),
+                span,
+            })
+            .collect();
+        let body = TypedExpr {
+            kind: TypedExprKind::Call {
+                function: method_key,
+                name_span: span,
+                args: call_args,
+                through_trait: Some(trait_key),
+            },
+            ty: ret_ty.clone(),
+            span,
+        };
+        Some(TypedExpr {
+            kind: TypedExprKind::Closure {
+                move_capture: false,
+                params: synth_params,
+                body: Box::new(body),
+            },
+            ty: Type::Fn {
+                params: substituted,
+                ret: Box::new(ret_ty),
+            },
+            span,
+        })
+    }
+
     /// Resolve a trait method name in the current module context using the
     /// same module discipline as function resolution. Returns the canonical
     /// method key plus its trait key and method index.

@@ -351,6 +351,11 @@ impl Checker {
                 if let Some(fn_value) = self.try_resolve_fn_value(name, expression.span, expected) {
                     return fn_value;
                 }
+                if let Some(trait_fn_value) =
+                    self.try_resolve_trait_method_value(name, expression.span, expected)
+                {
+                    return trait_fn_value;
+                }
                 self.diagnostics.push(
                     Diagnostic::error(
                         "LST3001",

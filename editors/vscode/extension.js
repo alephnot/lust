@@ -191,7 +191,128 @@ function activate(context) {
           return ci;
         });
       },
-    })
+    }),
+    vscode.languages.registerReferenceProvider("lust", {
+      async provideReferences(doc, pos, ctx) {
+        const res = await client.request("textDocument/references", {
+          ...posParam(doc, pos),
+          context: { includeDeclaration: !!ctx.includeDeclaration },
+        });
+        return (res || []).map(
+          (loc) => new vscode.Location(vscode.Uri.parse(loc.uri), toVscodeRange(loc.range))
+        );
+      },
+    }),
+    vscode.languages.registerTypeDefinitionProvider("lust", {
+      async provideTypeDefinition(doc, pos) {
+        const res = await client.request("textDocument/typeDefinition", posParam(doc, pos));
+        if (!res) return null;
+        const list = Array.isArray(res) ? res : [res];
+        return list.map(
+          (loc) => new vscode.Location(vscode.Uri.parse(loc.uri), toVscodeRange(loc.range))
+        );
+      },
+    }),
+    vscode.languages.registerImplementationProvider("lust", {
+      async provideImplementation(doc, pos) {
+        const res = await client.request("textDocument/implementation", posParam(doc, pos));
+        if (!res) return null;
+        const list = Array.isArray(res) ? res : [res];
+        return list.map(
+          (loc) => new vscode.Location(vscode.Uri.parse(loc.uri), toVscodeRange(loc.range))
+        );
+      },
+    }),
+    vscode.languages.registerRenameProvider("lust", {
+      async provideRenameEdits(doc, pos, newName) {
+        const res = await client.request("textDocument/rename", {
+          ...posParam(doc, pos),
+          newName,
+        });
+        if (!res?.changes) return null;
+        const edit = new vscode.WorkspaceEdit();
+        for (const [uri, list] of Object.entries(res.changes)) {
+          const target = vscode.Uri.parse(uri);
+          for (const te of list) {
+            edit.replace(target, toVscodeRange(te.range), te.newText);
+          }
+        }
+        return edit;
+      },
+    }),
+    vscode.languages.registerDocumentSymbolProvider("lust", {
+      async provideDocumentSymbols(doc) {
+        const res = await client.request("textDocument/documentSymbol", {
+          textDocument: { uri: doc.uri.toString() },
+        });
+        return (res || []).map((s) => {
+          const range = toVscodeRange(s.range || s.location.range);
+          const sel = s.selectionRange ? toVscodeRange(s.selectionRange) : range;
+          return new vscode.DocumentSymbol(s.name, s.detail || "", vscode.SymbolKind.Function, range, sel);
+        });
+      },
+    }),
+    vscode.languages.registerDocumentHighlightProvider("lust", {
+      async provideDocumentHighlights(doc, pos) {
+        const res = await client.request("textDocument/documentHighlight", posParam(doc, pos));
+        return (res || []).map((h) => new vscode.DocumentHighlight(toVscodeRange(h.range)));
+      },
+    }),
+    vscode.languages.registerFoldingRangeProvider("lust", {
+      async provideFoldingRanges(doc) {
+        const res = await client.request("textDocument/foldingRange", {
+          textDocument: { uri: doc.uri.toString() },
+        });
+        return (res || []).map((f) => new vscode.FoldingRange(f.startLine, f.endLine));
+      },
+    }),
+    vscode.languages.registerCodeLensProvider("lust", {
+      async provideCodeLenses(doc) {
+        const res = await client.request("textDocument/codeLens", {
+          textDocument: { uri: doc.uri.toString() },
+        });
+        return (res || []).map((l) => new vscode.CodeLens(toVscodeRange(l.range), l.command));
+      },
+    }),
+    vscode.languages.registerCodeActionsProvider("lust", {
+      async provideCodeActions(doc, range, ctx) {
+        const res = await client.request("textDocument/codeAction", {
+          textDocument: { uri: doc.uri.toString() },
+          range: {
+            start: { line: range.start.line, character: range.start.character },
+            end: { line: range.end.line, character: range.end.character },
+          },
+          context: { diagnostics: [] },
+        });
+        void ctx;
+        return (res || []).map((a) => {
+          const ca = new vscode.CodeAction(a.title, vscode.CodeActionKind.QuickFix);
+          if (a.edit?.changes) {
+            const edit = new vscode.WorkspaceEdit();
+            for (const [uri, list] of Object.entries(a.edit.changes)) {
+              const target = vscode.Uri.parse(uri);
+              for (const te of list) {
+                edit.replace(target, toVscodeRange(te.range), te.newText);
+              }
+            }
+            ca.edit = edit;
+          }
+          return ca;
+        });
+      },
+    }),
+    vscode.commands.registerCommand("lust.applyHint", (uri, fixId, fnId) =>
+      client.request("workspace/executeCommand", {
+        command: "lust.applyHint",
+        arguments: fnId ? [uri, fixId, fnId] : [uri, fixId],
+      })
+    ),
+    vscode.commands.registerCommand("lust.applyAllHints", (uri) =>
+      client.request("workspace/executeCommand", {
+        command: "lust.applyAllHints",
+        arguments: [uri],
+      })
+    )
   );
 }
 

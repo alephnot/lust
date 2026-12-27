@@ -90,6 +90,58 @@
     (when (pred (deref x)) (return true)))
   false)
 
+(defn pub filter-i64 ((xs (ref (vec i64))) (pred (fn (i64) bool))) (vec i64)
+  (let ((mut out (vec i64) (vector i64)))
+    (for ((x (ref i64)) xs)
+      (let ((v i64 (deref x)))
+        (when (pred v) (push! out v))))
+    out))
+
+(defn pub map-i64 ((xs (ref (vec i64))) (f (fn (i64) i64))) (vec i64)
+  (let ((mut out (vec i64) (vector i64)))
+    (for ((x (ref i64)) xs)
+      (push! out (f (deref x))))
+    out))
+
+(defn pub fold-i64 ((xs (ref (vec i64))) (init i64) (f (fn (i64 i64) i64))) i64
+  (let ((mut acc i64 init))
+    (for ((x (ref i64)) xs)
+      (set! acc (f acc (deref x))))
+    acc))
+
+(defn pub partition-i64 ((xs (ref (vec i64))) (pred (fn (i64) bool)))
+  (Pair (vec i64) (vec i64))
+  (let ((mut yes (vec i64) (vector i64)) (mut no (vec i64) (vector i64)))
+    (for ((x (ref i64)) xs)
+      (let ((v i64 (deref x)))
+        (if (pred v)
+          (push! yes v)
+          (push! no v))))
+    (make (Pair (vec i64) (vec i64)) (first yes) (second no))))
+
+(defn pub unique-i64 ((xs (ref (vec i64)))) (vec i64)
+  (let ((mut seen (hashset i64) (hashset i64)) (mut out (vec i64) (vector i64)))
+    (for ((x (ref i64)) xs)
+      (let ((v i64 (deref x)))
+        (when (not (set-contains? seen v)) (set-insert! seen v) (push! out v))))
+    out))
+
+(deftest collections-transform-and-unique
+  (let ((nums (vec i64) (vector i64 3 1 4 1 5 9)))
+    (let ((evens (vec i64) (filter-i64 (ref nums) (fn ((x i64)) (= (% x 2) 0)))))
+      (assert (= (len evens) 1))
+      (assert (= (at evens 0) 4)))
+    (let ((doubled (vec i64) (map-i64 (ref nums) (fn ((x i64)) (* x 2)))))
+      (assert (= (at doubled 0) 6))
+      (assert (= (at doubled 5) 18)))
+    (assert (= (fold-i64 (ref nums) 0 (fn ((acc i64) (x i64)) (+ acc x))) 23))
+    (let ((split (Pair (vec i64) (vec i64)) (partition-i64 (ref nums) (fn ((x i64)) (>= x 4)))))
+      (assert (= (len (field split first)) 3))
+      (assert (= (len (field split second)) 3)))
+    (let ((uniq (vec i64) (unique-i64 (ref nums))))
+      (assert (= (len uniq) 5))
+      (assert (= (at uniq 4) 9)))))
+
 (deftest collections-numeric-and-preds
   (let ((nums (vec i64) (vector i64 3 1 4 1 5)) (empty (vec i64) (vector i64)))
     (assert (= (sum-i64 (ref nums)) 14))

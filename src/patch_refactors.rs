@@ -1051,19 +1051,26 @@ pub(super) fn resolve_inline_function(
         .iter()
         .filter(|d| d.kind == "parameter" && d.owner.as_deref() == Some(def.id.as_str()))
         .collect();
-    let mut single_tp: Option<String> = None;
+    let mut type_params: Vec<String> = Vec::new();
     let mut params_idx = name_idx + 1;
     if let Some(maybe_tp) = items[name_idx + 1].as_list()
-        && maybe_tp.len() == 1
-        && let Some(tp_name) = maybe_tp[0].as_symbol()
-        && tp_name
-            .bytes()
-            .next()
-            .is_some_and(|b| b.is_ascii_uppercase())
-        && !tp_name.starts_with('\'')
+        && !maybe_tp.is_empty()
+        && maybe_tp.iter().all(|item| {
+            item.as_symbol().is_some_and(|tp_name| {
+                !tp_name.starts_with('\'')
+                    && tp_name
+                        .bytes()
+                        .next()
+                        .is_some_and(|b| b.is_ascii_uppercase())
+            })
+        })
         && items.len() >= name_idx + 5
     {
-        single_tp = Some(tp_name.to_owned());
+        for item in maybe_tp {
+            if let Some(tp_name) = item.as_symbol() {
+                type_params.push(tp_name.to_owned());
+            }
+        }
         params_idx = name_idx + 2;
     }
     let Some(param_list) = items[params_idx].as_list() else {
@@ -1221,8 +1228,11 @@ pub(super) fn resolve_inline_function(
                 format!("(do\n  {})", body_joined)
             }
         } else {
-            let mut concrete_tp: Option<String> = None;
-            if let Some(tp) = single_tp.as_deref() {
+            let mut inferred_tps: std::collections::HashMap<String, String> =
+                std::collections::HashMap::new();
+            if !type_params.is_empty() {
+                let tp_set: std::collections::HashSet<&str> =
+                    type_params.iter().map(String::as_str).collect();
                 for ((_, pty), arg) in param_specs.iter().zip(args.iter()) {
                     let abs_start = open_pos + arg.span.start;
                     let abs_end = open_pos + arg.span.end;
@@ -1256,33 +1266,37 @@ pub(super) fn resolve_inline_function(
                     } else {
                         None
                     };
-                    if let Some(arg_ty) = inferred {
-                        if pty == tp {
-                            concrete_tp = Some(arg_ty);
-                            break;
-                        }
-                        if let Some(inner) =
-                            pty.strip_prefix("(ref ").and_then(|s| s.strip_suffix(')'))
-                            && inner.trim() == tp
-                            && let Some(stripped) = arg_ty
-                                .strip_prefix("(ref ")
-                                .and_then(|s| s.strip_suffix(')'))
-                        {
-                            concrete_tp = Some(stripped.trim().to_owned());
-                            break;
-                        }
+                    if let Some(arg_ty) = inferred
+                        && !match_type_pattern(
+                            pty.trim(),
+                            arg_ty.trim(),
+                            &tp_set,
+                            &mut inferred_tps,
+                        )
+                    {
+                        diagnostics.push(op_error(
+                            index,
+                            "LST8007",
+                            format!(
+                                "inline-function encountered conflicting generic instantiation at call site of '{}'",
+                                def.id
+                            ),
+                        ));
+                        return;
                     }
                 }
-                if concrete_tp.is_none() {
-                    diagnostics.push(op_error(
-                        index,
-                        "LST8007",
-                        format!(
-                            "inline-function could not infer concrete type for generic parameter '{}' at call site of '{}'",
-                            tp, def.id
-                        ),
-                    ));
-                    return;
+                for tp in &type_params {
+                    if !inferred_tps.contains_key(tp) {
+                        diagnostics.push(op_error(
+                            index,
+                            "LST8007",
+                            format!(
+                                "inline-function could not infer concrete type for generic parameter '{}' at call site of '{}'",
+                                tp, def.id
+                            ),
+                        ));
+                        return;
+                    }
                 }
             }
             let mut bindings = Vec::with_capacity(param_specs.len());
@@ -1295,20 +1309,10 @@ pub(super) fn resolve_inline_function(
                     ));
                     return;
                 };
-                let eff_ty = match (single_tp.as_deref(), concrete_tp.as_deref()) {
-                    (Some(tp), Some(ct)) => {
-                        if pty == tp {
-                            ct.to_owned()
-                        } else if let Some(inner) =
-                            pty.strip_prefix("(ref ").and_then(|s| s.strip_suffix(')'))
-                            && inner.trim() == tp
-                        {
-                            format!("(ref {ct})")
-                        } else {
-                            pty.clone()
-                        }
-                    }
-                    _ => pty.clone(),
+                let eff_ty = if inferred_tps.is_empty() {
+                    pty.clone()
+                } else {
+                    substitute_type_text(pty, &inferred_tps)
                 };
                 bindings.push(format!("({} {} {})", pname, eff_ty, arg_slice));
             }
@@ -1331,6 +1335,59 @@ pub(super) fn resolve_inline_function(
             edit: deletion_edit_for_form(def_src, def.span.start, def.span.end),
         });
     }
+}
+
+fn match_type_pattern(
+    pat: &str,
+    actual: &str,
+    tp_set: &std::collections::HashSet<&str>,
+    subs: &mut std::collections::HashMap<String, String>,
+) -> bool {
+    if tp_set.contains(pat) {
+        if let Some(prev) = subs.get(pat) {
+            return prev == actual;
+        }
+        subs.insert(pat.to_owned(), actual.to_owned());
+        return true;
+    }
+    for prefix in ["(ref ", "(mutref ", "(vec "] {
+        if let Some(pi) = pat.strip_prefix(prefix).and_then(|s| s.strip_suffix(')')) {
+            if let Some(ai) = actual
+                .strip_prefix(prefix)
+                .and_then(|s| s.strip_suffix(')'))
+            {
+                return match_type_pattern(pi.trim(), ai.trim(), tp_set, subs);
+            }
+            return true;
+        }
+    }
+    true
+}
+
+fn substitute_type_text(ty_text: &str, subs: &std::collections::HashMap<String, String>) -> String {
+    let mut out = String::with_capacity(ty_text.len() + 8);
+    let mut token = String::new();
+    let flush = |tok: &mut String, dst: &mut String| {
+        if tok.is_empty() {
+            return;
+        }
+        if let Some(repl) = subs.get(tok.as_str()) {
+            dst.push_str(repl);
+        } else {
+            dst.push_str(tok);
+        }
+        tok.clear();
+    };
+    for ch in ty_text.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' || ch == '\'' || ch == '/' {
+            token.push(ch);
+        } else {
+            flush(&mut token, &mut out);
+            out.push(ch);
+        }
+    }
+    flush(&mut token, &mut out);
+    out
 }
 
 pub(super) fn find_enclosing_close_paren(src: &str, from: usize) -> Option<usize> {

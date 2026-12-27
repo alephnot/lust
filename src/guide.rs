@@ -558,7 +558,7 @@ fn guide_traits() -> Value {
         ),
         (
             "limitations",
-            "the receiver is the only dispatch input; trait methods are not first-class values",
+            "the receiver is the only dispatch input; trait method values (Trait/method or bare method) require an expected (fn ...) type annotation",
         ),
     ] {
         insert_str(&mut m, k, v);
@@ -1064,7 +1064,7 @@ fn guide_patching() -> Value {
         ),
         (
             "inline-function",
-            "{\"op\": \"inline-function\", \"id\": \"function/name\", \"removeDef\": true}; replaces call sites with a let-bound body across the project and optionally removes the definition (supports simple single-type-parameter generics; rejects recursive/multi-param-generic/bounded/multi-arity/main and non-call refs with LST8007)",
+            "{\"op\": \"inline-function\", \"id\": \"function/name\", \"removeDef\": true}; replaces call sites with a let-bound body across the project and optionally removes the definition (supports unbounded single- and multi-type-parameter generics; rejects recursive/bounded-generic/multi-arity/main and non-call refs with LST8007)",
         ),
     ] {
         insert_str(&mut ops, k, v);

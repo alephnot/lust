@@ -30,11 +30,24 @@ capabilities.
   - Added full RFC-8259 JSON serializer (`stringify`, `stringify-pretty`),
     `j-null`/`j-bool`/`j-num`/`j-str`, `keys`, control-char escaping, and
     property-test round-trips in `std/json.lust`.
-  - Added `std/io.lust`, `std/time.lust`, and `std/collections.lust`, and
-    expanded `deftest` suites across `args`, `concurrency`, `ecs`, `math`,
-    and `path` (all `10` pure-Lust modules tested by `./verify`).
+  - Added `std/io.lust`, `std/time.lust`, and `std/collections.lust`
+    (incl. `filter-i64`/`map-i64`/`fold-i64`/`partition-i64`/`unique-i64`),
+    and expanded `deftest` suites across `args`, `concurrency`, `ecs`,
+    `math`, and `path` (all `10` pure-Lust modules tested by `./verify`).
+  - Added `as-obj` and `get-bool`/`get-f64`/`get-i64`/`get-str`/`get-arr`
+    convenience accessors in `std/json.lust`.
+- **First-class trait method values & multi-param generic inline**:
+  - Enabled `Trait/method` (and bare trait method) in value positions
+    when an expected `(fn ...)` type is present (`src/check_calls.rs`),
+    lowering cleanly to a dispatch closure compatible with `effects`,
+    `inspect`, and `dyn Trait`.
+  - Extended `inline-function` in `src/patch_refactors.rs` to unbounded
+    multi-type-parameter generic functions with conflict checking.
 - **Onboarding & releases**:
-  - Added zero-dependency VS Code extension (`editors/vscode/`), Neovim
+  - Added zero-dependency VS Code extension (`editors/vscode/` with
+    hover, definition, typeDefinition, implementation, references,
+    rename, documentSymbol, documentHighlight, foldingRange, codeLens,
+    codeAction, completion, formatting, and hint commands), Neovim
     LSP config (`editors/neovim/lust.lua`), Windows release target in
     `.github/workflows/release.yml`, and `scripts/install.sh`.
 

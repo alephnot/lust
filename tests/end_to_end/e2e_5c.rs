@@ -433,12 +433,12 @@ fn v6_p2_inline_function_and_guards() {
     );
     assert_eq!(String::from_utf8_lossy(&run.stdout), "62\n");
 
-    // Reject recursive, generic, main, and fn-value-referenced definitions cleanly.
+    // Reject recursive, bounded-generic, main, and fn-value-referenced definitions cleanly.
     let guarded = root.join("guarded.lust");
     let orig = r#"(defn rec ((n i64)) i64
   (if (<= n 0) 0 (rec (- n 1))))
 
-(defn gen (T U) ((x T) (y U)) T x)
+(defn gen ((T Clone)) ((x T)) T (clone x))
 
 (defn cb ((x i64)) i64 (+ x 1))
 
@@ -446,7 +446,7 @@ fn v6_p2_inline_function_and_guards() {
 
 (defn main () unit
   (println (rec 1))
-  (println (gen 2 3))
+  (println (gen 2))
   (println (apply-cb cb 3)))
 "#;
     fs::write(&guarded, orig).unwrap();
@@ -2286,4 +2286,81 @@ fn v10_persistent_for_and_cross_module_macro_auto_qualify() {
         String::from_utf8_lossy(&run2.stderr)
     );
     assert_eq!(String::from_utf8_lossy(&run2.stdout), "15\n25\n");
+}
+
+#[test]
+fn v10_trait_method_values_and_multiparam_inline() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let root = temp.path();
+
+    // First-class trait method values via Trait/method and bare method name.
+    let tv = root.join("trait_val.lust");
+    fs::write(
+        &tv,
+        r#"(defstruct Boxed (v i64))
+
+(deftrait Score
+  (score ((self (ref Self))) i64))
+
+(impl Score for Boxed
+  (score ((self (ref Boxed))) i64
+    (+ (field (deref self) v) 1)))
+
+(defn apply-score ((b (ref Boxed)) (f (fn ((ref Boxed)) i64))) i64
+  (f b))
+
+(defn main () unit
+  (let ((b Boxed (make Boxed (v 41)))
+        (f1 (fn ((ref Boxed)) i64) Score/score))
+    (println (f1 (ref b)))
+    (println (apply-score (ref b) Score/score))
+    (println (apply-score (ref b) score))))
+"#,
+    )
+    .unwrap();
+    let run = run_lust(&["run", tv.to_str().unwrap()], root);
+    assert!(
+        run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&run.stdout), "42\n42\n42\n");
+
+    // Multi-type-parameter generic inline-function.
+    let mi = root.join("multi_inline.lust");
+    fs::write(
+        &mi,
+        "(defn pick-first (T U) ((x T) (y U)) T x)\n(defn main () unit\n  (println (pick-first 99 \"ok\")))\n",
+    )
+    .unwrap();
+    let ops = root.join("multi_ops.json");
+    fs::write(
+        &ops,
+        json!({
+            "schemaVersion": 1,
+            "operations": [{ "op": "inline-function", "id": "function/pick-first", "removeDef": true }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let patched = json_stdout(&run_lust(
+        &[
+            "patch",
+            mi.to_str().unwrap(),
+            "--ops",
+            ops.to_str().unwrap(),
+            "--require-clean",
+            "--json",
+        ],
+        root,
+    ));
+    assert_eq!(patched["ok"], true, "{patched}");
+    assert_eq!(patched["verificationOk"], true, "{patched}");
+    let run2 = run_lust(&["run", mi.to_str().unwrap()], root);
+    assert!(
+        run2.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run2.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&run2.stdout), "99\n");
 }

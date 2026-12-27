@@ -373,6 +373,36 @@
     ((JArr items) (Some items))
     (_ (None))))
 
+(defn pub as-obj ((val (ref Json))) (Maybe (ref (vec (Pair string Json))))
+  (match val
+    ((JObj entries) (Some entries))
+    (_ (None))))
+
+(defn pub get-bool ((obj (ref Json)) (key str)) (Maybe bool)
+  (match (get obj key)
+    ((Some v) (as-bool v))
+    ((None) (None))))
+
+(defn pub get-f64 ((obj (ref Json)) (key str)) (Maybe f64)
+  (match (get obj key)
+    ((Some v) (as-f64 v))
+    ((None) (None))))
+
+(defn pub get-i64 ((obj (ref Json)) (key str)) (Maybe i64)
+  (match (get obj key)
+    ((Some v) (as-i64 v))
+    ((None) (None))))
+
+(defn pub get-str ((obj (ref Json)) (key str)) (Maybe (ref string))
+  (match (get obj key)
+    ((Some v) (as-str v))
+    ((None) (None))))
+
+(defn pub get-arr ((obj (ref Json)) (key str)) (Maybe (ref (vec Json)))
+  (match (get obj key)
+    ((Some v) (as-arr v))
+    ((None) (None))))
+
 (defn pub is-null? ((val (ref Json))) bool
   (match val
     ((JNull) true)
@@ -526,25 +556,17 @@
   (let
     ((src string (string "{\"ok\":true,\"n\":42,\"arr\":[1,2],\"s\":\"hi\\n\"}"))
       (doc Json (unwrap (parse (ref src)))))
+    (assert (match (get-bool (ref doc) "ok") ((Some b) b) ((None) false)))
+    (assert (match (get-f64 (ref doc) "n") ((Some n) (= n 42.0)) ((None) false)))
+    (assert (match (get-i64 (ref doc) "n") ((Some n) (= n 42)) ((None) false)))
     (assert
-      (match (get (ref doc) "ok")
-        ((Some v) (match (as-bool v) ((Some b) b) ((None) false)))
+      (match (get-arr (ref doc) "arr")
+        ((Some xs) (= (len (deref xs)) 2))
         ((None) false)))
+    (assert (match (get-str (ref doc) "s") ((Some s) (= s "hi\n")) ((None) false)))
     (assert
-      (match (get (ref doc) "n")
-        ((Some v) (match (as-f64 v) ((Some n) (= n 42.0)) ((None) false)))
-        ((None) false)))
-    (assert
-      (match (get (ref doc) "n")
-        ((Some v) (match (as-i64 v) ((Some n) (= n 42)) ((None) false)))
-        ((None) false)))
-    (assert
-      (match (get (ref doc) "arr")
-        ((Some v) (match (as-arr v) ((Some xs) (= (len (deref xs)) 2)) ((None) false)))
-        ((None) false)))
-    (assert
-      (match (get (ref doc) "s")
-        ((Some v) (match (as-str v) ((Some s) (= s "hi\n")) ((None) false)))
+      (match (as-obj (ref doc))
+        ((Some es) (= (len (deref es)) 4))
         ((None) false)))
     (let ((ks (vec string) (keys (ref doc))))
       (assert (= (len ks) 4)))
