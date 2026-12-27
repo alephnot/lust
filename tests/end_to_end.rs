@@ -17141,3 +17141,97 @@ fn v5_p1_lsp_capabilities_end_to_end() {
     );
     assert!(child.wait().unwrap().success());
 }
+
+#[test]
+fn v5_p1_higher_order_effects_and_ownership_hints() {
+    let dir = tempfile::tempdir().unwrap();
+    let proj = dir.path();
+    let path = proj.join("main.lust");
+    fs::write(
+        &path,
+        r#"(deftrait Speaker
+  (speak ((s (ref Self))) unit))
+
+(defstruct Loud (id i64))
+
+(impl Speaker for Loud
+  (speak ((s (ref Loud))) unit
+    (println (field (deref s) id))))
+
+(defn use-speaker ((T Speaker)) ((item (ref T))) unit
+  (speak item))
+
+(defn use-dyn ((item (ref (dyn Speaker)))) unit
+  (speak item))
+
+(defn read-only-mutref ((x (mutref i64))) i64
+  (deref x))
+
+(defn unused-helper () unit
+  pass)
+
+(defn single-lt ('a) ((s (str 'a))) usize
+  (len s))
+
+(defn main () unit
+  (let ((dead-var i64 42)
+        (mut n i64 7)
+        (loud Loud (make Loud (id 1))))
+    (use-speaker (ref loud))
+    (use-dyn (ref loud))
+    (println (read-only-mutref (mutref n)))
+    (println (single-lt "ok"))))
+"#,
+    )
+    .unwrap();
+    let insp = json_stdout(&run_lust(
+        &["inspect", path.to_str().unwrap(), "--json"],
+        proj,
+    ));
+    assert_eq!(insp["ok"], true, "{insp}");
+    let defs = insp["definitions"].as_array().unwrap();
+    for name in ["use-speaker", "use-dyn"] {
+        let def = defs
+            .iter()
+            .find(|d| d["name"] == name && d["kind"] == "function")
+            .unwrap();
+        assert!(
+            def["effects"].as_array().unwrap().iter().any(|e| e == "io"),
+            "expected io effect on {name}: {def}"
+        );
+    }
+    let hints = insp["ownershipHints"].as_array().unwrap();
+    for expected_kind in [
+        "mutref-param",
+        "unused-let",
+        "dead-defn",
+        "redundant-lifetime",
+    ] {
+        assert!(
+            hints.iter().any(|h| h["kind"] == expected_kind),
+            "missing hint {expected_kind} in {hints:?}"
+        );
+    }
+
+    let bad = proj.join("bad_eff.lust");
+    fs::write(
+        &bad,
+        r#"(deftrait Speaker (speak ((s (ref Self))) unit))
+(defstruct Loud (id i64))
+(impl Speaker for Loud (speak ((s (ref Loud))) unit (println (field (deref s) id))))
+(defn claimed-pure ((T Speaker)) ((item (ref T))) unit (effects pure) (speak item))
+(defn main () unit (let ((l Loud (make Loud (id 1)))) (claimed-pure (ref l))))
+"#,
+    )
+    .unwrap();
+    let bad_json = json_stdout(&run_lust(&["check", bad.to_str().unwrap(), "--json"], proj));
+    assert_eq!(bad_json["ok"], false, "{bad_json}");
+    assert!(
+        bad_json["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["code"] == "LST3044"),
+        "{bad_json}"
+    );
+}

@@ -84,8 +84,19 @@ fn classify_extern_effects(func: &CheckedFunction) -> u8 {
 
 fn collect_direct_effects(expr: &TypedExpr, effects: &mut u8, callees: &mut HashSet<String>) {
     match &expr.kind {
-        TypedExprKind::Print { .. } => *effects |= EFFECT_IO,
-        TypedExprKind::Stream { .. } => *effects |= EFFECT_IO | EFFECT_FS,
+        TypedExprKind::Print { expr: inner, .. } => {
+            *effects |= EFFECT_IO;
+            collect_direct_effects(inner, effects, callees);
+        }
+        TypedExprKind::Stream {
+            handle, operand, ..
+        } => {
+            *effects |= EFFECT_IO | EFFECT_FS;
+            collect_direct_effects(handle, effects, callees);
+            if let Some(op) = operand {
+                collect_direct_effects(op, effects, callees);
+            }
+        }
         TypedExprKind::ThreadSpawn(inner) => {
             *effects |= EFFECT_THREAD;
             collect_direct_effects(inner, effects, callees);
@@ -144,12 +155,17 @@ fn collect_direct_effects(expr: &TypedExpr, effects: &mut u8, callees: &mut Hash
             through_trait,
             ..
         } => {
-            if through_trait.is_none() {
+            if let Some(trait_name) = through_trait {
+                callees.insert(format!("trait:{}:{}", trait_name, function));
+            } else {
                 callees.insert(function.clone());
             }
             for arg in args {
                 collect_direct_effects(arg, effects, callees);
             }
+        }
+        TypedExprKind::FnValue { function, .. } => {
+            callees.insert(function.clone());
         }
         TypedExprKind::ClosureCall { callee, args } => {
             collect_direct_effects(callee, effects, callees);
@@ -351,7 +367,8 @@ fn collect_direct_effects(expr: &TypedExpr, effects: &mut u8, callees: &mut Hash
     }
 }
 
-/// Infer transitive effect bitsets for every function in `program`.
+/// Infer transitive effect bitsets for every function in `program`,
+/// including higher-order `FnValue` propagation and trait/`dyn Trait` dispatch.
 pub fn infer_program_effects(program: &CheckedProgram) -> HashMap<String, u8> {
     let root = &program.root_module;
     let mut effects: HashMap<String, u8> = HashMap::new();
@@ -366,6 +383,45 @@ pub fn infer_program_effects(program: &CheckedProgram) -> HashMap<String, u8> {
             collect_direct_effects(&func.body, &mut direct, &mut callees);
             effects.insert(key.clone(), direct);
             edges.insert(key, callees);
+        }
+    }
+    for tr in &program.traits {
+        let trait_key = if tr.module == *root {
+            tr.name.clone()
+        } else {
+            format!("{}/{}", tr.module, tr.name)
+        };
+        for method in &tr.methods {
+            if let Some(default_body) = &method.default_body {
+                let mut direct = EFFECT_PURE;
+                let mut callees = HashSet::new();
+                collect_direct_effects(default_body, &mut direct, &mut callees);
+                let agg_key = format!("trait:{}:{}", trait_key, method.name);
+                *effects.entry(agg_key.clone()).or_insert(EFFECT_PURE) |= direct;
+                edges.entry(agg_key).or_default().extend(callees);
+            }
+        }
+    }
+    for imp in &program.impls {
+        if imp.trait_name.is_empty() {
+            continue;
+        }
+        let mut trait_keys = vec![imp.trait_name.clone()];
+        if let Some((_, simple)) = imp.trait_name.rsplit_once('/') {
+            trait_keys.push(simple.to_owned());
+        }
+        for method in &imp.methods {
+            let mut direct = EFFECT_PURE;
+            let mut callees = HashSet::new();
+            collect_direct_effects(&method.body, &mut direct, &mut callees);
+            for tkey in &trait_keys {
+                let agg_key = format!("trait:{}:{}", tkey, method.name);
+                *effects.entry(agg_key.clone()).or_insert(EFFECT_PURE) |= direct;
+                edges
+                    .entry(agg_key)
+                    .or_default()
+                    .extend(callees.iter().cloned());
+            }
         }
     }
     let mut changed = true;

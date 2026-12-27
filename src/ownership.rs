@@ -427,6 +427,341 @@ fn collect_redundant_clones(
     }
 }
 
+fn count_lifetime_occurrences(ty: &Type, target: &str) -> usize {
+    match ty {
+        Type::Lifetime { lifetime, inner } => {
+            usize::from(lifetime == target) + count_lifetime_occurrences(inner, target)
+        }
+        Type::LifetimeApp {
+            lifetimes, args, ..
+        } => {
+            lifetimes.iter().filter(|lt| lt.as_str() == target).count()
+                + args
+                    .iter()
+                    .map(|a| count_lifetime_occurrences(a, target))
+                    .sum::<usize>()
+        }
+        Type::Ref { inner, .. }
+        | Type::Vec(inner)
+        | Type::Rc(inner)
+        | Type::RcMut(inner)
+        | Type::Arc(inner)
+        | Type::ArcMut(inner)
+        | Type::Thread(inner)
+        | Type::HashSet(inner)
+        | Type::Array(inner, _)
+        | Type::Range(inner)
+        | Type::Iter(inner)
+        | Type::Future(inner)
+        | Type::PList(inner)
+        | Type::PVec(inner)
+        | Type::PSet(inner) => count_lifetime_occurrences(inner, target),
+        Type::HashMap(k, v) | Type::PMap(k, v) => {
+            count_lifetime_occurrences(k, target) + count_lifetime_occurrences(v, target)
+        }
+        Type::Tuple(elems) => elems
+            .iter()
+            .map(|e| count_lifetime_occurrences(e, target))
+            .sum(),
+        Type::Generic { args, .. } => args
+            .iter()
+            .map(|a| count_lifetime_occurrences(a, target))
+            .sum(),
+        Type::Fn { params, ret } => {
+            params
+                .iter()
+                .map(|p| count_lifetime_occurrences(p, target))
+                .sum::<usize>()
+                + count_lifetime_occurrences(ret, target)
+        }
+        _ => 0,
+    }
+}
+
+fn collect_called_functions(expr: &TypedExpr, out: &mut HashSet<String>) {
+    match &expr.kind {
+        TypedExprKind::Call {
+            function,
+            args,
+            through_trait,
+            ..
+        } => {
+            if through_trait.is_none() {
+                out.insert(function.clone());
+            }
+            for a in args {
+                collect_called_functions(a, out);
+            }
+        }
+        TypedExprKind::FnValue { function, .. } => {
+            out.insert(function.clone());
+        }
+        TypedExprKind::ClosureCall { callee, args } => {
+            collect_called_functions(callee, out);
+            for a in args {
+                collect_called_functions(a, out);
+            }
+        }
+        TypedExprKind::Do(items)
+        | TypedExprKind::TupleLiteral(items)
+        | TypedExprKind::Vector {
+            elements: items, ..
+        }
+        | TypedExprKind::ArrayLiteral {
+            elements: items, ..
+        }
+        | TypedExprKind::Format { args: items, .. }
+        | TypedExprKind::Math { args: items, .. }
+        | TypedExprKind::CollOp { args: items, .. }
+        | TypedExprKind::Builtin { args: items, .. }
+        | TypedExprKind::MakeEnum { args: items, .. }
+        | TypedExprKind::LetrecCall { args: items, .. }
+        | TypedExprKind::NumericTower { args: items, .. }
+        | TypedExprKind::SExprOp { args: items, .. }
+        | TypedExprKind::Persistent { args: items, .. } => {
+            for item in items {
+                collect_called_functions(item, out);
+            }
+        }
+        TypedExprKind::Let { bindings, body } => {
+            for b in bindings {
+                collect_called_functions(&b.value, out);
+            }
+            collect_called_functions(body, out);
+        }
+        TypedExprKind::Letrec { bindings, body, .. } => {
+            for b in bindings {
+                collect_called_functions(&b.body, out);
+            }
+            collect_called_functions(body, out);
+        }
+        TypedExprKind::If {
+            condition,
+            then_branch,
+            else_branch,
+        } => {
+            collect_called_functions(condition, out);
+            collect_called_functions(then_branch, out);
+            collect_called_functions(else_branch, out);
+        }
+        TypedExprKind::Match { scrutinee, arms } => {
+            collect_called_functions(scrutinee, out);
+            for arm in arms {
+                if let Some(g) = &arm.guard {
+                    collect_called_functions(g, out);
+                }
+                collect_called_functions(&arm.body, out);
+            }
+        }
+        TypedExprKind::For { iterable, body, .. } => {
+            collect_called_functions(iterable, out);
+            collect_called_functions(body, out);
+        }
+        TypedExprKind::While { condition, body }
+        | TypedExprKind::Assign {
+            target: condition,
+            value: body,
+        }
+        | TypedExprKind::Binary {
+            left: condition,
+            right: body,
+            ..
+        }
+        | TypedExprKind::Cmp {
+            left: condition,
+            right: body,
+        }
+        | TypedExprKind::Index {
+            vector: condition,
+            index: body,
+        }
+        | TypedExprKind::Push {
+            vector: condition,
+            value: body,
+        }
+        | TypedExprKind::SortBy {
+            vector: condition,
+            comparator: body,
+        }
+        | TypedExprKind::RcMutSet {
+            cell: condition,
+            value: body,
+        }
+        | TypedExprKind::ArcMutSet {
+            cell: condition,
+            value: body,
+        }
+        | TypedExprKind::RcMutWith {
+            cell: condition,
+            callback: body,
+            ..
+        }
+        | TypedExprKind::ArcMutWith {
+            cell: condition,
+            callback: body,
+        } => {
+            collect_called_functions(condition, out);
+            collect_called_functions(body, out);
+        }
+        TypedExprKind::Make { fields, base, .. } => {
+            if let Some(b) = base {
+                collect_called_functions(b, out);
+            }
+            for (_, v) in fields {
+                collect_called_functions(v, out);
+            }
+        }
+        TypedExprKind::Closure { body, .. }
+        | TypedExprKind::BoxClosure(body)
+        | TypedExprKind::Yield(body)
+        | TypedExprKind::GenNext(body)
+        | TypedExprKind::Await(body)
+        | TypedExprKind::BlockOn(body)
+        | TypedExprKind::SpawnLocal(body)
+        | TypedExprKind::ThreadSpawn(body)
+        | TypedExprKind::ThreadJoin(body)
+        | TypedExprKind::ThreadFinished(body)
+        | TypedExprKind::Assert(body)
+        | TypedExprKind::Panic(body)
+        | TypedExprKind::UnaryMinus(body)
+        | TypedExprKind::Not(body)
+        | TypedExprKind::Deref(body)
+        | TypedExprKind::Clone(body)
+        | TypedExprKind::Len(body)
+        | TypedExprKind::Cast { base: body, .. }
+        | TypedExprKind::Ref { base: body, .. }
+        | TypedExprKind::Print { expr: body, .. }
+        | TypedExprKind::Field { base: body, .. }
+        | TypedExprKind::TupleGet { tuple: body, .. }
+        | TypedExprKind::Pop { vector: body }
+        | TypedExprKind::Sort { vector: body }
+        | TypedExprKind::RcNew(body)
+        | TypedExprKind::RcMutNew(body)
+        | TypedExprKind::ArcNew(body)
+        | TypedExprKind::ArcMutNew(body)
+        | TypedExprKind::StringCoerce { expr: body }
+        | TypedExprKind::StrBorrowCoerce { expr: body }
+        | TypedExprKind::IndexCoerce { expr: body }
+        | TypedExprKind::ToString(body) => collect_called_functions(body, out),
+        TypedExprKind::Return(Some(inner)) => collect_called_functions(inner, out),
+        TypedExprKind::Try {
+            operand, map_err, ..
+        } => {
+            collect_called_functions(operand, out);
+            if let Some(m) = map_err {
+                collect_called_functions(m, out);
+            }
+        }
+        TypedExprKind::ResultCombinator {
+            result, operand, ..
+        } => {
+            collect_called_functions(result, out);
+            if let Some(op) = operand {
+                collect_called_functions(op, out);
+            }
+        }
+        TypedExprKind::Stream {
+            handle, operand, ..
+        } => {
+            collect_called_functions(handle, out);
+            if let Some(op) = operand {
+                collect_called_functions(op, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn expr_references_var(expr: &TypedExpr, target: &str) -> bool {
+    let mut moved = false;
+    let mut borrowed = false;
+    scan_param_uses(expr, target, false, &mut moved, &mut borrowed);
+    moved || borrowed
+}
+
+fn collect_unused_lets(expr: &TypedExpr, file: &str, fn_key: &str, hints: &mut Vec<OwnershipHint>) {
+    match &expr.kind {
+        TypedExprKind::Let { bindings, body } => {
+            for (idx, binding) in bindings.iter().enumerate() {
+                collect_unused_lets(&binding.value, file, fn_key, hints);
+                if binding.name.starts_with('_') || binding.name.starts_with("__lust_") {
+                    continue;
+                }
+                let shadowed_later = bindings[idx + 1..]
+                    .iter()
+                    .position(|b| b.name == binding.name);
+                let limit = shadowed_later
+                    .map(|off| idx + 1 + off + 1)
+                    .unwrap_or(bindings.len());
+                let used_in_later_inits = bindings[idx + 1..limit]
+                    .iter()
+                    .any(|b| expr_references_var(&b.value, &binding.name));
+                let used_in_body =
+                    shadowed_later.is_none() && expr_references_var(body, &binding.name);
+                if !used_in_later_inits && !used_in_body {
+                    hints.push(OwnershipHint {
+                        function_id: fn_key.to_owned(),
+                        kind: "unused-let",
+                        target: binding.name.clone(),
+                        message: format!("local binding '{}' is never used", binding.name),
+                        suggestion: format!(
+                            "prefix with '_{}' or remove the binding",
+                            binding.name
+                        ),
+                        span: binding.name_span,
+                        file: file.to_owned(),
+                    });
+                }
+            }
+            collect_unused_lets(body, file, fn_key, hints);
+        }
+        TypedExprKind::Do(items) => {
+            for item in items {
+                collect_unused_lets(item, file, fn_key, hints);
+            }
+        }
+        TypedExprKind::If {
+            condition,
+            then_branch,
+            else_branch,
+        } => {
+            collect_unused_lets(condition, file, fn_key, hints);
+            collect_unused_lets(then_branch, file, fn_key, hints);
+            collect_unused_lets(else_branch, file, fn_key, hints);
+        }
+        TypedExprKind::Match { scrutinee, arms } => {
+            collect_unused_lets(scrutinee, file, fn_key, hints);
+            for arm in arms {
+                if let Some(g) = &arm.guard {
+                    collect_unused_lets(g, file, fn_key, hints);
+                }
+                collect_unused_lets(&arm.body, file, fn_key, hints);
+            }
+        }
+        TypedExprKind::For { iterable, body, .. } => {
+            collect_unused_lets(iterable, file, fn_key, hints);
+            collect_unused_lets(body, file, fn_key, hints);
+        }
+        TypedExprKind::While { condition, body } => {
+            collect_unused_lets(condition, file, fn_key, hints);
+            collect_unused_lets(body, file, fn_key, hints);
+        }
+        TypedExprKind::Letrec { bindings, body, .. } => {
+            for b in bindings {
+                collect_unused_lets(&b.body, file, fn_key, hints);
+            }
+            collect_unused_lets(body, file, fn_key, hints);
+        }
+        TypedExprKind::Closure { body, .. }
+        | TypedExprKind::BoxClosure(body)
+        | TypedExprKind::Await(body)
+        | TypedExprKind::BlockOn(body)
+        | TypedExprKind::SpawnLocal(body)
+        | TypedExprKind::ThreadSpawn(body) => collect_unused_lets(body, file, fn_key, hints),
+        _ => {}
+    }
+}
+
 pub fn analyze_ownership(program: &CheckedProgram) -> (Vec<OwnershipHint>, Vec<Diagnostic>) {
     let root = &program.root_module;
     let module_paths: HashSet<(&str, &str)> = program
@@ -434,6 +769,22 @@ pub fn analyze_ownership(program: &CheckedProgram) -> (Vec<OwnershipHint>, Vec<D
         .iter()
         .map(|m| (m.name.as_str(), m.path.as_str()))
         .collect();
+    let mut called_fns = HashSet::new();
+    for func in &program.functions {
+        collect_called_functions(&func.body, &mut called_fns);
+    }
+    for imp in &program.impls {
+        for m in &imp.methods {
+            collect_called_functions(&m.body, &mut called_fns);
+        }
+    }
+    for tr in &program.traits {
+        for m in &tr.methods {
+            if let Some(body) = &m.default_body {
+                collect_called_functions(body, &mut called_fns);
+            }
+        }
+    }
     let mut hints = Vec::new();
     let mut diagnostics = Vec::new();
     for func in &program.functions {
@@ -452,8 +803,74 @@ pub fn analyze_ownership(program: &CheckedProgram) -> (Vec<OwnershipHint>, Vec<D
             .unwrap_or("");
         let fid = fn_id(root, func);
         collect_redundant_clones(&func.body, file, &fid, &mut hints, &mut diagnostics);
+        collect_unused_lets(&func.body, file, &fid, &mut hints);
+        let key_name = fid.strip_prefix("function/").unwrap_or(&func.name);
+        if !func.public
+            && !func.is_test
+            && func.name != "main"
+            && !func.name.starts_with('_')
+            && !called_fns.contains(key_name)
+            && !called_fns.contains(&func.name)
+        {
+            hints.push(OwnershipHint {
+                function_id: fid.clone(),
+                kind: "dead-defn",
+                target: func.name.clone(),
+                message: format!("private function '{}' is never called", func.name),
+                suggestion: "remove unused definition or mark pub if exported".to_owned(),
+                span: func.name_span,
+                file: file.to_owned(),
+            });
+        }
+        for lt in &func.lifetimes {
+            let count: usize = func
+                .params
+                .iter()
+                .map(|p| count_lifetime_occurrences(&p.ty, lt))
+                .sum::<usize>()
+                + count_lifetime_occurrences(&func.return_type, lt);
+            if count <= 1 {
+                hints.push(OwnershipHint {
+                    function_id: fid.clone(),
+                    kind: "redundant-lifetime",
+                    target: lt.clone(),
+                    message: format!(
+                        "lifetime parameter '{}' appears {} time(s) in '{}' signature",
+                        lt, count, func.name
+                    ),
+                    suggestion: "omit the explicit lifetime parameter when borrows are independent"
+                        .to_owned(),
+                    span: func.name_span,
+                    file: file.to_owned(),
+                });
+            }
+        }
         if !func.public {
             for param in &func.params {
+                if matches!(param.ty.strip_lifetimes(), Type::Ref { mutable: true, .. }) {
+                    let mut mutated = false;
+                    let mut read = false;
+                    scan_param_uses(&func.body, &param.name, false, &mut mutated, &mut read);
+                    if read && !mutated {
+                        let inner_ty = match param.ty.strip_lifetimes() {
+                            Type::Ref { inner, .. } => inner.to_string(),
+                            _ => unreachable!(),
+                        };
+                        hints.push(OwnershipHint {
+                            function_id: fid.clone(),
+                            kind: "mutref-param",
+                            target: param.name.clone(),
+                            message: format!(
+                                "mutable reference parameter '{}' is only read",
+                                param.name
+                            ),
+                            suggestion: format!("({} (ref {}))", param.name, inner_ty),
+                            span: param.span,
+                            file: file.to_owned(),
+                        });
+                    }
+                    continue;
+                }
                 if !is_owned_non_copy_hint_candidate(&param.ty) {
                     continue;
                 }
