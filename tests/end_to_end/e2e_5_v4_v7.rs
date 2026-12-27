@@ -5932,4 +5932,83 @@ fn v7_tradeoff_macro_help_and_non_leaf_prelude_rlib_cache() {
             >= 2,
         "{lt_status}"
     );
+
+    // 5. Cross-module sibling DAG (mid imports leaf) caches leaf, mid, and lust_prelude,
+    //    and rejects extract-function when inferring a mutated outer binding.
+    let dag = root.join("dag");
+    let dag_cache = root.join("dag_cache");
+    fs::create_dir_all(&dag).unwrap();
+    fs::write(
+        dag.join("leaf.lust"),
+        "(defn pub inc-res ((x i64)) (Result i64 string)\n  (Ok (+ x 1)))\n",
+    )
+    .unwrap();
+    fs::write(
+        dag.join("mid.lust"),
+        "(mod leaf)\n(defn pub inc-twice ((x i64)) (Result i64 string)\n  (let ((y i64 (try (leaf/inc-res x))))\n    (leaf/inc-res y)))\n",
+    )
+    .unwrap();
+    fs::write(
+        dag.join("main.lust"),
+        "(mod mid)\n(defn main () unit\n  (match (mid/inc-twice 40)\n    ((Ok v) (println v))\n    ((Err e) (println e))))\n",
+    )
+    .unwrap();
+    let dag_check = json_stdout(
+        &Command::new(env!("CARGO_BIN_EXE_lust"))
+            .args(["check", dag.join("main.lust").to_str().unwrap(), "--json"])
+            .env("LUST_CACHE_DIR", &dag_cache)
+            .current_dir(&dag)
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(dag_check["ok"], true, "{dag_check}");
+    let dag_rlibs: Vec<String> = fs::read_dir(dag_cache.join("rlibs"))
+        .expect("dag rlibs dir")
+        .filter_map(|e| e.ok().map(|e| e.file_name().to_string_lossy().into_owned()))
+        .collect();
+    assert!(
+        dag_rlibs.iter().any(|n| n.starts_with("liblust_prelude-"))
+            && dag_rlibs.iter().any(|n| n.starts_with("libleaf-"))
+            && dag_rlibs.iter().any(|n| n.starts_with("libmid-")),
+        "expected DAG rlibs (lust_prelude + leaf + mid): {dag_rlibs:?}"
+    );
+    let mut_src =
+        "(defn main () unit\n  (let ((mut c i64 0))\n    (set! c (+ c 1))\n    (println c)))\n";
+    let mut_file = root.join("mut_extract.lust");
+    fs::write(&mut_file, mut_src).unwrap();
+    let ms = mut_src.find("(set! c (+ c 1))").unwrap();
+    let me = ms + "(set! c (+ c 1))".len();
+    let mops = root.join("mut_ops.json");
+    fs::write(
+        &mops,
+        json!({
+            "schemaVersion": 1,
+            "operations": [{
+                "op": "extract-function",
+                "span": { "startByte": ms, "endByte": me },
+                "name": "bump"
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let mut_res = json_stdout(&run_lust(
+        &[
+            "patch",
+            mut_file.to_str().unwrap(),
+            "--ops",
+            mops.to_str().unwrap(),
+            "--json",
+        ],
+        root,
+    ));
+    assert_eq!(mut_res["ok"], false, "{mut_res}");
+    assert!(
+        mut_res["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["code"] == "LST8007"),
+        "{mut_res}"
+    );
 }

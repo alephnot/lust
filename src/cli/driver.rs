@@ -41,7 +41,17 @@ pub fn attach_backend_diagnostics(result: &mut CompileResult) {
     attach_backend_diagnostics_for_target(result, None);
 }
 
-fn rewrite_module_for_rlib(code: &str, self_mod: &str) -> Option<(String, bool)> {
+struct RewrittenModule {
+    source: String,
+    needs_prelude: bool,
+    sibling_deps: Vec<String>,
+}
+
+fn rewrite_module_for_rlib(
+    code: &str,
+    self_mod: &str,
+    known_siblings: &std::collections::HashSet<String>,
+) -> Option<RewrittenModule> {
     if code.contains("super::") {
         return None;
     }
@@ -65,6 +75,8 @@ fn rewrite_module_for_rlib(code: &str, self_mod: &str) -> Option<(String, bool)>
     let mut out = String::with_capacity(code.len() + 32);
     let mut rest = code;
     let mut needs_prelude = false;
+    let mut sibling_deps = Vec::new();
+    let mut seen_deps = std::collections::HashSet::new();
     while let Some(pos) = rest.find("crate::") {
         out.push_str(&rest[..pos]);
         let after = &rest[pos + "crate::".len()..];
@@ -73,22 +85,50 @@ fn rewrite_module_for_rlib(code: &str, self_mod: &str) -> Option<(String, bool)>
             rest = tail;
             continue;
         }
-        let matched = PRELUDE_ITEMS.iter().find(|name| {
+        if let Some(name) = PRELUDE_ITEMS.iter().find(|name| {
             after.strip_prefix(**name).is_some_and(|tail| {
                 !tail
                     .chars()
                     .next()
                     .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
             })
-        });
-        let name = matched?;
-        out.push_str("lust_prelude::");
-        out.push_str(name);
-        rest = &after[name.len()..];
-        needs_prelude = true;
+        }) {
+            out.push_str("lust_prelude::");
+            out.push_str(name);
+            rest = &after[name.len()..];
+            needs_prelude = true;
+            continue;
+        }
+        let seg_len = after
+            .find(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+            .unwrap_or(after.len());
+        let seg = &after[..seg_len];
+        if seg != self_mod && known_siblings.contains(seg) && after[seg_len..].starts_with("::") {
+            if seen_deps.insert(seg.to_owned()) {
+                sibling_deps.push(seg.to_owned());
+            }
+            out.push_str(seg);
+            rest = &after[seg_len..];
+            continue;
+        }
+        return None;
     }
     out.push_str(rest);
-    Some((out, needs_prelude))
+    // In single-crate mode module items emit `pub(crate)` (the Lust frontend
+    // already enforces module visibility). Promote top-level `pub(crate)` to
+    // `pub` in cached `.rlib` copies so downstream sibling `.rlib`s can resolve
+    // cross-module references identically.
+    let source = if let Some(tail) = out.strip_prefix("pub(crate) ") {
+        format!("pub {tail}")
+    } else {
+        out
+    }
+    .replace("\npub(crate) ", "\npub ");
+    Some(RewrittenModule {
+        source,
+        needs_prelude,
+        sibling_deps,
+    })
 }
 
 fn update_incremental_db(result: &CompileResult, target: Option<&TargetSpec>, allow_rlibs: bool) {
@@ -116,72 +156,115 @@ fn update_incremental_db(result: &CompileResult, target: Option<&TargetSpec>, al
 
     if allow_rlibs && let Some(rust) = &result.rust {
         let target_triple = target.and_then(|spec| spec.triple.as_deref());
+        let known_siblings: std::collections::HashSet<String> = rust
+            .modules
+            .iter()
+            .map(|gm| lust::ident::rust_value_ident(&gm.name))
+            .collect();
+        let crate_to_mod: std::collections::HashMap<String, String> = rust
+            .modules
+            .iter()
+            .map(|gm| (lust::ident::rust_value_ident(&gm.name), gm.name.clone()))
+            .collect();
+        let mut prepared: Vec<(String, String, RewrittenModule)> = rust
+            .modules
+            .iter()
+            .filter_map(|gm| {
+                let crate_name = lust::ident::rust_value_ident(&gm.name);
+                let rw = rewrite_module_for_rlib(&gm.code, &crate_name, &known_siblings)?;
+                Some((gm.name.clone(), crate_name, rw))
+            })
+            .collect();
+        let mut built_rlibs: std::collections::HashMap<String, PathBuf> =
+            std::collections::HashMap::new();
         let mut prelude_rlib: Option<PathBuf> = None;
         let mut prelude_attempted = false;
-        for gm in &rust.modules {
-            let crate_name = lust::ident::rust_value_ident(&gm.name);
-            let (source_for_rlib, uses_prelude) =
-                if gm.code.contains("crate::") || gm.code.contains("super::") {
-                    match rewrite_module_for_rlib(&gm.code, &crate_name) {
-                        Some((rewritten, needs_prelude)) => {
-                            (std::borrow::Cow::Owned(rewritten), needs_prelude)
-                        }
-                        None => continue,
-                    }
-                } else {
-                    (std::borrow::Cow::Borrowed(gm.code.as_str()), false)
-                };
-            let Some(rec) = next_db.modules.get_mut(&gm.name) else {
-                continue;
-            };
-            if diff.unchanged_modules.contains(&gm.name)
-                && rec
-                    .rlib_path
-                    .as_deref()
-                    .is_some_and(|p| Path::new(p).is_file())
-            {
-                next_db.rlib_hits += 1;
-                continue;
-            }
-            let compiled = if uses_prelude {
-                if !prelude_attempted {
-                    prelude_attempted = true;
-                    if let Ok((artifact, hit)) =
-                        lust::backend::compile_cached_prelude_rlib(target_triple, &cache_dir)
-                    {
-                        if hit {
-                            next_db.rlib_hits += 1;
-                        } else {
-                            next_db.rlib_misses += 1;
-                        }
-                        prelude_rlib = Some(artifact);
-                    }
+
+        // Topological fixed-point pass: build modules only after all sibling
+        // crate dependencies have resolved .rlib artifacts. Cycles terminate
+        // cleanly without hanging.
+        loop {
+            let mut progressed = false;
+            let mut remaining = Vec::with_capacity(prepared.len());
+            for (mod_name, crate_name, rw) in prepared {
+                if !rw
+                    .sibling_deps
+                    .iter()
+                    .all(|dep| built_rlibs.contains_key(dep))
+                {
+                    remaining.push((mod_name, crate_name, rw));
+                    continue;
                 }
-                let Some(prelude_path) = prelude_rlib.as_deref() else {
+                progressed = true;
+                let Some(rec) = next_db.modules.get_mut(&mod_name) else {
                     continue;
                 };
-                lust::backend::compile_cached_rlib_with_externs(
-                    &crate_name,
-                    &source_for_rlib,
-                    &[("lust_prelude", prelude_path)],
-                    target_triple,
-                    &cache_dir,
-                )
-            } else {
-                lust::backend::compile_cached_rlib(
-                    &crate_name,
-                    &source_for_rlib,
-                    target_triple,
-                    &cache_dir,
-                )
-            };
-            if let Ok((artifact, hit)) = compiled {
-                rec.rlib_path = Some(artifact.display().to_string());
-                if hit {
+                let deps_unchanged = rw.sibling_deps.iter().all(|dep| {
+                    crate_to_mod
+                        .get(dep)
+                        .is_some_and(|m| diff.unchanged_modules.contains(m))
+                });
+                if deps_unchanged
+                    && diff.unchanged_modules.contains(&mod_name)
+                    && let Some(existing) = rec.rlib_path.as_deref()
+                    && Path::new(existing).is_file()
+                {
+                    built_rlibs.insert(crate_name, PathBuf::from(existing));
                     next_db.rlib_hits += 1;
-                } else {
-                    next_db.rlib_misses += 1;
+                    continue;
                 }
+                let mut externs: Vec<(&str, &Path)> = Vec::new();
+                if rw.needs_prelude {
+                    if !prelude_attempted {
+                        prelude_attempted = true;
+                        if let Ok((artifact, hit)) =
+                            lust::backend::compile_cached_prelude_rlib(target_triple, &cache_dir)
+                        {
+                            if hit {
+                                next_db.rlib_hits += 1;
+                            } else {
+                                next_db.rlib_misses += 1;
+                            }
+                            prelude_rlib = Some(artifact);
+                        }
+                    }
+                    let Some(prelude_path) = prelude_rlib.as_deref() else {
+                        continue;
+                    };
+                    externs.push(("lust_prelude", prelude_path));
+                }
+                for dep in &rw.sibling_deps {
+                    externs.push((dep.as_str(), built_rlibs[dep].as_path()));
+                }
+                let compiled = if externs.is_empty() {
+                    lust::backend::compile_cached_rlib(
+                        &crate_name,
+                        &rw.source,
+                        target_triple,
+                        &cache_dir,
+                    )
+                } else {
+                    lust::backend::compile_cached_rlib_with_externs(
+                        &crate_name,
+                        &rw.source,
+                        &externs,
+                        target_triple,
+                        &cache_dir,
+                    )
+                };
+                if let Ok((artifact, hit)) = compiled {
+                    rec.rlib_path = Some(artifact.display().to_string());
+                    built_rlibs.insert(crate_name, artifact);
+                    if hit {
+                        next_db.rlib_hits += 1;
+                    } else {
+                        next_db.rlib_misses += 1;
+                    }
+                }
+            }
+            prepared = remaining;
+            if !progressed || prepared.is_empty() {
+                break;
             }
         }
     }

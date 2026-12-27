@@ -53,6 +53,22 @@ pub(super) fn resolve_extract_function(
                 .iter()
                 .map(|d| (d.id.as_str(), d))
                 .collect();
+        let mut mutated_targets = std::collections::HashSet::new();
+        for r in &inspection.references {
+            let ref_file = if r.file.is_empty() {
+                primary.as_str()
+            } else {
+                r.file.as_str()
+            };
+            if ref_file == primary
+                && r.span.start >= expr_span.start
+                && r.span.end <= expr_span.end
+                && r.kind == "write"
+                && let Some(target_id) = r.target.as_deref()
+            {
+                mutated_targets.insert(target_id);
+            }
+        }
         let mut seen = std::collections::HashSet::new();
         let mut inferred = Vec::new();
         for r in &inspection.references {
@@ -86,6 +102,17 @@ pub(super) fn resolve_extract_function(
             }
             if def.span.start >= expr_span.start && def.span.end <= expr_span.end {
                 continue;
+            }
+            if mutated_targets.contains(target_id) {
+                diagnostics.push(op_error(
+                    index,
+                    "LST8007",
+                    format!(
+                        "captured binding '{}' is mutated inside the extracted span; pass explicit \"params\" using (mutref ...) or avoid mutating outer locals",
+                        def.name
+                    ),
+                ));
+                return;
             }
             let Some(sig) = def.signature.as_deref() else {
                 diagnostics.push(op_error(
