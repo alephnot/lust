@@ -1338,6 +1338,30 @@ fn collect_lust_files(dir: &Path, out: &mut Vec<PathBuf>) -> std::io::Result<()>
     Ok(())
 }
 
+fn format_parsed_source(
+    source: &SourceFile,
+    parsed: &lust::parser::Parsed,
+    range: Option<&str>,
+) -> Result<String, Diagnostic> {
+    if let Some(raw_range) = range {
+        let (start, end) = lust::format::parse_byte_range(raw_range)
+            .map_err(|msg| Diagnostic::error("LST6001", msg, None))?;
+        Ok(lust::format::format_range_with_comments(
+            &parsed.expressions,
+            &parsed.comments,
+            source,
+            start,
+            end,
+        ))
+    } else {
+        Ok(format_program_with_comments(
+            &parsed.expressions,
+            &parsed.comments,
+            source,
+        ))
+    }
+}
+
 pub fn fmt_stdin_command(range: Option<&str>, json_output: bool) -> ExitCode {
     use std::io::Read;
     let mut text = String::new();
@@ -1364,24 +1388,13 @@ pub fn fmt_stdin_command(range: Option<&str>, json_output: bool) -> ExitCode {
     let mut formatted = String::new();
     let mut changed = false;
     if !diagnostics.iter().any(|d| d.severity == Severity::Error) {
-        if let Some(raw_range) = range {
-            match lust::format::parse_byte_range(raw_range) {
-                Ok((start, end)) => {
-                    formatted = lust::format::format_range_with_comments(
-                        &parsed.expressions,
-                        &parsed.comments,
-                        &source,
-                        start,
-                        end,
-                    );
-                }
-                Err(msg) => diagnostics.push(Diagnostic::error("LST6001", msg, None)),
+        match format_parsed_source(&source, &parsed, range) {
+            Ok(out) => {
+                changed = out != source.text;
+                formatted = out;
             }
-        } else {
-            formatted =
-                format_program_with_comments(&parsed.expressions, &parsed.comments, &source);
+            Err(diag) => diagnostics.push(diag),
         }
-        changed = formatted != source.text;
     }
     let ok = !diagnostics.iter().any(|d| d.severity == Severity::Error);
     if json_output {
@@ -1494,44 +1507,26 @@ pub fn fmt_command(
             .iter()
             .any(|diagnostic| diagnostic.severity == Severity::Error)
     {
-        if let Some(raw_range) = range {
-            match lust::format::parse_byte_range(raw_range) {
-                Ok((start, end)) => {
-                    formatted = lust::format::format_range_with_comments(
-                        &parsed.expressions,
-                        &parsed.comments,
-                        &source,
-                        start,
-                        end,
-                    );
-                }
-                Err(msg) => {
-                    diagnostics.push(Diagnostic::error("LST6001", msg, None));
-                }
-            }
-        } else {
-            formatted =
-                format_program_with_comments(&parsed.expressions, &parsed.comments, &source);
-        }
-        if !diagnostics
-            .iter()
-            .any(|diagnostic| diagnostic.severity == Severity::Error)
-        {
-            changed = formatted != source.text;
-            if write {
-                if let Err(error) = lust::fsutil::write_file_atomic(file, formatted.as_bytes()) {
-                    diagnostics.push(io_diagnostic(file, "write formatted source", &error));
-                }
-            } else {
-                // check is the safe default, even when --check was not supplied.
-                let _ = check;
-                if changed {
-                    diagnostics.push(
-                        Diagnostic::error("LST6001", "file is not in canonical format", None)
-                            .help("run lust fmt --write"),
-                    );
+        match format_parsed_source(&source, &parsed, range) {
+            Ok(out) => {
+                formatted = out;
+                changed = formatted != source.text;
+                if write {
+                    if let Err(error) = lust::fsutil::write_file_atomic(file, formatted.as_bytes())
+                    {
+                        diagnostics.push(io_diagnostic(file, "write formatted source", &error));
+                    }
+                } else {
+                    let _ = check;
+                    if changed {
+                        diagnostics.push(
+                            Diagnostic::error("LST6001", "file is not in canonical format", None)
+                                .help("run lust fmt --write"),
+                        );
+                    }
                 }
             }
+            Err(diag) => diagnostics.push(diag),
         }
     }
     extra.insert("changed".to_owned(), json!(changed));

@@ -38,6 +38,9 @@ Constructors:
 - `(vec T)` — owned vector
 - `(hashmap K V)` — owned hash map (`std::collections::HashMap`)
 - `(hashset T)` — owned hash set (`std::collections::HashSet`)
+- `(tuple A B ...)` — first-class heterogeneous tuple (arity >= 2), constructed with `(tuple ...)`, projected with `tuple-get`, and destructured in bindings or `match`
+- `(array T N)` — fixed-size contiguous array (`[T; N]`) for exact layout, GPU data, and C ABIs
+- `(future T)` — asynchronous computation produced by `defasync` or async externs
 - `(plist T)` / `(pvec T)` / `(pmap K V)` / `(pset T)` — opt-in demand-emitted persistent immutable collections (`Rc` structural sharing; see below)
 - `(iter T)` — lazy zero-allocation generator/iterator returned by `(defgen ...)`
 - `(rc T)` — shared immutable ownership (`std::rc::Rc`)
@@ -49,6 +52,7 @@ Constructors:
 - `(mutref T)` — mutable reference
 - `(Name T ...)` — an instantiated generic struct or enum type
 - `(fn (T ...) R)` — a closure type with parameter types `T ...` and return type `R`
+- `(dyn Trait)` — a trait object type, valid behind `(ref (dyn Trait))` and `(mutref (dyn Trait))`
 
 Function parameters, return types, struct fields, and let bindings are explicitly annotated, with local bidirectional inference for generic calls, bare-parameter closures in expected function contexts, and variant shorthand. Integer literals default to `i64` and float literals to `f64` when no expected type constrains them.
 
@@ -197,7 +201,7 @@ Owned `string` is the idiomatic error type for composable Lust programs because 
 
 ## User-defined traits
 
-Traits define named interfaces with static dispatch. A trait is a collection of method signatures; an impl provides the behavior for one type:
+Traits define named interfaces. Dispatch is static when the receiver is a concrete type or a bounded type parameter; `(dyn Trait)` objects use ordinary Rust vtable dispatch:
 
 ```lisp
 (deftrait Measurable
@@ -213,20 +217,21 @@ Traits define named interfaces with static dispatch. A trait is a collection of 
 
 Rules:
 
-- `deftrait` takes an UpperCamelCase name (optionally after `pub`) followed by associated type declarations `(type AssocName)` and method declarations of shape `(name ((param Type) ...) ReturnType [body ...])`. Omitting the body declares a required method; supplying body expressions declares a default method that can call sibling methods on `Self`. Inside trait and generic signatures, project an associated type as `(assoc T AssocName)` — or `(assoc T TraitName AssocName)` when two bounds declare the same associated type name.
-- every method must take at least one parameter, and the first must be the receiver of type exactly `Self`, `(ref Self)`, or `(mutref Self)`. `Self` is the only type parameter in scope inside a trait. Dispatch resolves statically from the receiver type.
-- `impl` forms are `(impl TraitName for TypeName (type AssocName Type) ... (name ((param Type) ...) ReturnType body ...) ...)`. The implementing type must be a concrete struct or enum, every declared associated type must be defined exactly once, the impl signature must match the trait exactly with `Self` and associated types substituted (impls may write either the concrete type or `(assoc Self AssocName)`), every required method must be implemented exactly once (default methods may be omitted or overridden), and no extra items are allowed.
-- trait methods are invoked with ordinary function-call syntax: `(area (ref circle))`. Receivers pass explicitly — `(ref x)` for `(ref Self)`, `(mutref x)` for `(mutref Self)`, or the value itself for by-value receivers — consistent with the language's explicit reference discipline.
-- traits share the value namespace with functions; method names must be unique across a module's functions, traits, and methods. Trait methods are not first-class values.
-- user trait names are valid bounds on function type parameters: `(defn total-area ((T Measurable)) ...)`. Inside the generic function, calling the trait method requires the bound — the checker reports the missing bound with the exact declaration syntax. Unlike the builtin marker traits, user trait bounds do not propagate structurally through `(vec T)` or user types: Rust only implements a trait for the types that declare it. Calling a generic function returning `(assoc T AssocName)` at a concrete type normalizes the projection straight to the impl's concrete type.
-- visibility follows the function discipline: `pub` traits are visible across modules, private traits are module-local. Trait methods resolve with module qualification exactly like functions. Impls may appear in any module that can see both the trait and the type.
-- rename covers trait methods transactionally: renaming `trait/Name/method/method-name` rewrites the trait declaration, every impl, and every call site across the project in one patch operation.
+- `deftrait` accepts `pub?` and either a bare UpperCamelCase name or generic parameters: `(deftrait (Tag T) ...)`, including bounded parameters such as `(deftrait (Convert (T Clone)) ...)`. Optional supertraits are declared with `(super Trait1 Trait2 ...)`; associated types use `(type AssocName)` or a defaulted `(type AssocName DefaultType)`. Method declarations have shape `(name ((param Type) ...) ReturnType [body ...])`; omitting the body declares a required method, while supplying body expressions declares an overridable default method that may call sibling methods on `Self`.
+- Every method must take at least one parameter, and the first must be the receiver of type exactly `Self`, `(ref Self)`, or `(mutref Self)`. Receivers pass explicitly at call sites (`(ref x)`, `(mutref x)`, or the value itself), preserving Lust's visible ownership discipline. `Self` and the trait's declared type parameters are in scope inside method signatures and default bodies.
+- Trait `impl` forms cover monomorphic and generic implementations: `(impl TraitName for TypeName ...)`, `(impl (Tag i64) for User ...)`, `(impl (T) Named for (Wrap T) ...)`, and bounded generic impls such as `(impl ((T Display)) (Tag string) for (Wrap T) ...)`. Inherent impls use `(impl Type ...)` or generic `(impl (T ...) (Type T ...) ...)` and emit Rust `impl Type` blocks. Local traits may also be implemented for `defopaque` foreign types.
+- The implementing type is a struct, enum, or declared opaque alias visible in the program. Every required associated type must be defined exactly once unless the trait supplies a default; method signatures must match the trait exactly after substituting `Self`, trait type arguments, and associated types; every required method must be implemented exactly once; default methods may be omitted or overridden; and no extra items are allowed.
+- Trait methods are invoked with ordinary function-call syntax: `(area (ref circle))`. Methods are not first-class values. Inherent methods dispatch statically as `Type::method(...)`; trait calls through concrete/generic receivers emit static dispatch, while calls through `(ref (dyn Trait))` or `(mutref (dyn Trait))` dispatch through the vtable.
+- User trait names are valid bounds on function type parameters: `(defn total-area ((T Measurable)) ...)`. Supertrait bounds are checked transitively. Unlike builtin marker traits, user trait bounds do not propagate structurally through `(vec T)` or user types: Rust only implements a trait for the types that declare it. Calling a generic function returning `(assoc T AssocName)` at a concrete type normalizes the projection straight to the impl's concrete type.
+- `(dyn Trait)` is written behind references, for example `(ref (dyn Named))` or `(mutref (dyn Named))`. Concrete references coerce into trait-object references in let annotations, return positions, function results, and monomorphic call arguments when an impl is registered; object-safety and lifetime rules remain rustc-enforced.
+- Visibility follows the function discipline: `pub` traits are visible across modules, private traits are module-local. Trait methods resolve with module qualification exactly like functions. Impls may appear in any module that can see both the trait and the type.
+- Rename covers traits, trait methods, associated types, and impl methods transactionally across the project.
 
 Limitations, deliberately:
 
-- the receiver is the only dispatch input; multi-parameter methods type-check their remaining arguments ordinarily
-- because root linking compiles as one crate, orphan rules are vacuous
-- generic traits, generic `impl`s, supertraits, default associated types, inherent `impl`, and `(dyn Trait)` objects are all supported (see the `v4.0` trait expansion section below)
+- The receiver is the only dispatch input; remaining method arguments type-check ordinarily and do not participate in multimethod dispatch.
+- Higher-kinded type parameters, variance controls, and first-class trait-method values are not supported.
+- Trait objects exist only behind references, not as owned bare `(dyn Trait)` values; rustc remains the authority for object safety, lifetimes, and aliasing.
 
 ## Top-level forms
 
@@ -339,12 +344,20 @@ scripts = ["src/host.js"]
 assets = ["assets/tone.wav"]
 ```
 
+A multi-package workspace root may instead consist only of:
+
+```toml
+[workspace]
+members = ["app", "corelib"]
+```
+
 - `[package]` — `name` (the output binary is `target/lust/<name>`), `version`, and `entry`, the program's root source file. Without an `entry` key the resolution order is `src/main.lust`, `main.lust`, `src/lib.lust`, `lib.lust`.
 - `[build]` — `edition` (default `"2024"`, the Rust edition of the generated crate), `release` (optimized build), optional `target` default triple, and `rustc_version`, a substring pin checked against the active toolchain so version-sensitive programs fail loudly (`LST6021`) rather than miscompiling.
 - `[dependencies]` — Lust package aliases. `path` entries name a package directory (or, unversioned, a standalone `.lust` file); `registry` entries resolve `<registry>/<name>/<semver-version>/` in a local directory registry and require a semver `version` requirement; `git` entries accept a local path or `https://` URL plus optional `rev` or `tag` (default `HEAD`). Optional semver requirements are checked for versioned path/git packages. `(mod util)` inside the dependent resolves the dependency's own manifest entry as a module, and its subdirectory modules are reachable as `(mod util/internal)`. Dependency modules share the whole-program single-crate compilation — there is no separate compilation boundary, so the dependency graph is source composition, not linking.
 - `[crates]` — Rust Cargo dependencies using Cargo-like version/path/git sources plus optional `features` and `default-features` (default true). Lust generates a temporary Cargo project, merges crates required by transitive Lust packages into one canonical graph, unions features for identical sources, ORs `default-features` across edges like Cargo feature unification, rejects conflicting sources and unsupported keys, and invokes `cargo check`/`cargo build` directly (no manual `.rlib` paths). Path crates are normalized against the manifest that declared them. Generated browser wasm cdylib release profiles use fat LTO, one codegen unit, and symbol stripping; this trades link time for substantially smaller/faster wasm payloads while sharing dependency compilation through one Cargo target cache. Native release builds keep Cargo's standard profile unless a future project-level profile surface customizes it.
 - `[web]` — package-relative `.js`/`.mjs` scripts and arbitrary asset files copied into browser bundles under the same relative paths. Absolute paths, parent traversal, duplicates (including script/asset cross-collisions and generated bundle filenames), and special characters are rejected.
-- `[extern]` — the legacy single prebuilt `.rlib` mechanism, still supported for native interop but not inside versioned dependencies; `[crates]` is the v3 path.
+- `[extern]` — the legacy single prebuilt `.rlib` mechanism, still supported for native interop but not inside versioned dependencies; `[crates]` is the current Cargo-graph path.
+- `[workspace]` — `members` is a deterministic list of package directories relative to the workspace root. `lust check WORKSPACE [--member NAME]` checks every member (or one member by package name/path) and reports a per-member summary; `lust tree`, `lust outdated`, and `lust audit` aggregate workspace packages. Workspace roots are orchestration manifests, not a separate compilation boundary: `build`/`run` still target a concrete package or source entry.
 
 ### `lust.lock` and reproducibility
 
@@ -369,7 +382,7 @@ The TOML surface is parsed with the real `toml` crate for inline tables/arrays p
 - Optional/default and rest parameters on `defn`: `(name Type default)` declares an optional parameter whose default expression compiles inside a chained forwarding wrapper in the defining module (so earlier parameters are in scope, module-private helpers stay private across imports, and defaults evaluate lazily only when omitted; required parameters cannot follow optional ones, `LST2003`). `(& name (vec T))` as the final parameter packs trailing call arguments (including generics and boxed `fn` values) into an explicit `(vec T)`; default and rest parameters compose cleanly (`(defn join-opt ((sep str ",") (& parts (vec str))) ...)`), keep full TCO on the base function, and hide synthetic wrappers from `inspect` so `rename` rewrites `function/<name>` cleanly
 - `(define name Type init)` / `(define mut name Type init)` / `(define (name (param Type) ...) ReturnType body ...)` — internal Scheme-style definitions valid inside block sequences (`defn`, `fn`, `let`, `let*`, `letrec`, `do`, `while`, `for`, `match` arm, `case` clause); must be followed by at least one expression in the same block (`LST3003`). Consecutive value `define`s lower to `let`, and consecutive function `define`s lower to `letrec` (enabling mutual recursion, capture forwarding, and proper tail-call lowering). Top-level `define` is rejected (`LST2001` pointing to `defn`)
 - `(case expr ((datum ...) body ...) ... (else body ...))` — literal-dispatch shorthand lowered directly to `match` (supports integer, string, char, and bool literal datums; rejects empty datum lists with `LST3003` and non-literal/float datums with `LST3031`)
-- `(letrec ((name ((param Type) ...) ReturnType body ...) ...) body ...)` — local recursive and mutually-recursive helper functions lowered to Rust inner `fn` items with zero heap allocation; all binding names are in scope across every binding body and the `letrec` body. Outer locals captured by a binding are passed explicitly (by value for scalars/`str`/shared refs, `&T` for non-Copy reads, `&mut T` for mutated places, `&mut *T` reborrow for immutable `(mutref T)`, and `&LustLrFnN` for unboxed closures/function params), closed transitively across sibling calls and keyed by unique binding id so arbitrary lexical shadowing stays exact. Each binding introduces its own `return`/`try` boundary and resets loop depth (`break`/`continue` cannot cross it). Local `letrec` names are call-position only in v2.0 (`LST3001` in value position)
+- `(letrec ((name ((param Type) ...) ReturnType body ...) ...) body ...)` — local recursive and mutually-recursive helper functions lowered to Rust inner `fn` items with zero heap allocation; all binding names are in scope across every binding body and the `letrec` body. Outer locals captured by a binding are passed explicitly (by value for scalars/`str`/shared refs, `&T` for non-Copy reads, `&mut T` for mutated places, `&mut *T` reborrow for immutable `(mutref T)`, and `&LustLrFnN` for unboxed closures/function params), closed transitively across sibling calls and keyed by unique binding id so arbitrary lexical shadowing stays exact. Each binding introduces its own `return`/`try` boundary and resets loop depth (`break`/`continue` cannot cross it). Local `letrec` names are first-class function values: value-position references lower to closure wrappers forwarding to the inner recursive function while preserving captures and recursion
 - Proper tail-call lowering: self-tail-recursive `defn` and `letrec` functions lower to zero-allocation `loop`/`continue` with simultaneous temporary evaluation (and shadow-safe alpha-renaming for mutated parameters), and mutually tail-recursive SCCs (size >= 2 with matching return types, lifetimes, and type parameters) lower to a module-/block-local `enum LustTcoStateN` dispatcher loop with thin original-signature wrappers. Functions with unnameable/mutref parameter updates or non-parameter borrow arguments fall back transparently to ordinary recursion so `rustc` safety is preserved
 - `(set! place expr)` where place is a mutable variable, `(field place name)`, `(at place index)`, or `(deref mutable-reference)`
 - `(if condition then else)` — both branches required
@@ -379,10 +392,12 @@ The TOML surface is parsed with the real `toml` crate for inline tables/arrays p
 - `(return expr)` / `(return)`
 - `(try result-expr)` — unwrap the Ok value or return the Err early from the enclosing `Result`-returning function; see Result and error handling
 - `break`, `continue`, `pass`
-- `(vector T element ...)`
-- `(len vector-or-string)` — also extends to hash maps and hash sets as the entry count
+- `(vector T element ...)` / `(vector T)` — owned vector construction (the empty form requires an explicit element type)
+- `(tuple element ...)` — heterogeneous tuple construction; `(tuple-get tuple index)` projects a literal index, and tuple patterns destructure in bindings/`match`
+- `(array T element ...)` / `(array-repeat T value N)` — fixed-size arrays; `(array-len a)`, `(array-get a i)`, `(array-set! place i value)`, `(array-to-vec a)` expose exact layout without hidden conversion
+- `(len vector-or-string)` — vector element count or string byte length; also extends to hash maps and hash sets as the entry count
 - `(at vector index)` — copy element types only when read as a value; usable as a mutable assignment place for any element type
-- `(at-ref vector index)` — shared reference to an element
+- `(at-ref vector index)` / `(at-mut vector-place index)` — shared or mutable reference to an element
 - `(push! mutable-vector-place value)`
 - `(pop! mutable-vector-place)` — remove and return the last element; panics on empty, mirroring `at` out-of-bounds semantics
 - `(swap! mutable-vector-place index index)` — exchange two elements in place; the only way to reorder non-copy elements, mirroring `Vec::swap`
@@ -403,16 +418,17 @@ The TOML surface is parsed with the real `toml` crate for inline tables/arrays p
 - `(rc value)`, `(rc-mut value)`, `(arc value)`, `(arc-mut value)` — shared-ownership construction; see shared ownership and threads
 - `(with-ref cell f)`, `(with-mut cell f)`, `(rc-set! cell value)` — scoped rc-mut access
 - `(with-lock cell f)`, `(arc-set! cell value)` — scoped mutex access
-- `(thread-spawn f)`, `(thread-join handle)` — thread lifecycle; see threads
+- `(thread-spawn f)`, `(thread-scope f ...)`, `(thread-join handle)`, `(thread-finished? (ref handle))` — thread lifecycle and scoped native threads; see threads
 - `(open-reader path)`, `(open-writer path)`, `(open-appender path)`, `(stdin-reader)` — stream construction
 - `(read-line! rdr)`, `(read-rest! rdr)`, `(write-string! wtr s)`, `(write-line! wtr s)`, `(flush! wtr)` — streaming mutations; see streaming I/O
 - `(assert bool-expr)`, `(panic display-expr)`
-- arithmetic `+ - * / %`
-- comparison `= != < <= > >=`
+- arithmetic `+ - * / %` (variadic, with single-evaluation ownership-safe temporaries)
+- comparison `= != < <= > >=`; chained `=`, `<`, `<=`, `>`, `>=` accept 3+ operands, while `!=` remains binary
 - boolean `and or not`
-- numeric `sqrt`
+- numeric `sqrt`, trigonometric/exponential/rounding/min/max/clamp/lerp helpers, bitwise and explicit wrapping/saturating/checked integer operations (see target/layout primitives below)
 - `(fn ((name Type) ...) body ...)` — a closure literal; `(fn move ((name Type) ...) body ...)` captures by move; `(fn ((name Type) ...) -> Type body ...)` annotates the return type explicitly
 - `(f arg ...)` where `f` is any expression of `(fn ...)` type — a variable, field access, or closure literal
+- `(await future)` inside `defasync`; `(block-on future)` on native targets and `(spawn-local future)` on the browser bindgen ABI; `(async-select f1 f2)` and `(async-timeout f ms)` compose futures across native/wasm targets
 
 ### Strings
 
@@ -428,7 +444,8 @@ Strings are UTF-8 byte sequences, so character access is always explicit — nev
 
 - `'a'` — char literals, including Unicode (`'é'`) and the escapes `'\\n'`, `'\\r'`, `'\\t'`, `'\\0'`, `'\\\\'`, `'\\''`; a char is a Unicode scalar value, mirroring Rust's `char`: copy, ordered, displayable
 - `(chars s)` — the character vector `(vec char)` of a string, collected eagerly; character positions are vector positions thereafter, with ordinary `at`/`len`/iteration
-- `(len s)` on a string remains the **byte** length — `len` of `(chars s)` is the character count; the distinction is deliberate and visible
+- `(char-len s)` — the Unicode scalar count directly; this is the coherent position unit for `slice` and `index-of` on strings
+- `(len s)` on a string remains the **byte** length — never use it as a character count; the distinction is deliberate and visible
 - `(digit? c)`, `(alphabetic? c)`, `(whitespace? c)` — classification, mirroring `char::is_ascii_digit` / `is_alphabetic` / `is_whitespace`
 - `(push! string-place c)` — append a char to an owned string place, mirroring `String::push`; the accumulation primitive for lexers, with the same mutability rules as vector `push!`
 - chars compare with `=` and ordering operators, print through `println`/`fmt`, and convert with `(string c)`; char literal patterns work in `match` — including or-patterns — and require a catch-all for exhaustiveness, as integer patterns do
@@ -816,58 +833,54 @@ The frontend rejects obvious immutable/shared-reference mutation and rustc remai
 
 ## Enums and matching
 
-`defenum` defines a Rust-style tuple enum, optionally parameterized as described in Generics. Variants are UpperCamelCase and may have zero or more typed positional fields:
+`defenum` defines a Rust-style enum, optionally generic or lifetime-parameterized. Variants are UpperCamelCase and may be unit variants, positional/tuple variants, or struct variants with named fields:
 
 ```lisp
-(defenum Maybe
-  (None)
-  (Some i64))
+(defenum Shape
+  (Circle (radius f64))       ;; struct variant
+  (Rect f64 f64)              ;; positional variant
+  (Dot))                      ;; unit variant
 
-(defn unwrap-or ((value Maybe) (default i64)) i64
-  (match value
-    ((Some x) x)
-    ((None) default)))
+(defn area ((s (ref Shape))) f64
+  (match s
+    ((Circle (radius r)) (* (pi) (* r r)))
+    ((Rect w h) (* w h))
+    ((Dot) 0.0)))
 ```
 
-Construction is explicit and type-scoped: `(make Maybe (Some 1))` or `(make Maybe (None))`.
+Mixing named and positional fields inside one variant is rejected (`LST2003`). Construction is explicit with `(make Shape (Circle (radius 2.0)))` / `(make Shape (Rect 3.0 4.0))`, or shorthand in call position as `(Circle (radius 2.0))` / `(Rect 3.0 4.0)`; generic arguments infer from payloads and expected-type context with the same local-inference boundaries as generic calls. Constructor sites participate in `inspect` and graph-aware rename.
 
-`match` is an expression. Patterns are recursive and type-directed. A pattern may be:
+`match` is an expression whose arms are `((pattern) body ...)`; an arm may add a boolean guard as `(pattern when guard body ...)`. Patterns are recursive and type-directed:
 
-- a binding or `_`, matching any value at that position
-- `(Variant pattern ...)` for constructor matching; constructor patterns must belong to the enum type expected at that position
-- an integer, string, or boolean literal, matching by value (`0`, `"world"`, `true`); float literals are refused because their equality semantics surprise in pattern position — use a guard with an explicit comparison instead
-- `(or pattern pattern ...)`, sharing one arm across alternatives; every alternative must bind the same names, so `(or (Some x) (Other x))` is valid but `(or 0 n)` is not
+- bindings and `_` wildcards
+- integer, char, string, and boolean literals (float literals are rejected; use a guard when floating-point tolerance semantics are intended)
+- positional enum variants such as `(Some x)` and nested constructors
+- struct-variant patterns such as `(Circle (radius r))`, `(Rect (w width) (h height))`, and `(Circle ..)` for ignored remaining fields
+- struct patterns such as `(Point x y)`, `(Point (x 0) ..)`, and nested field patterns
+- `(tuple pat ...)` and `(array pat ...)` destructuring
+- exclusive/inclusive integer and char ranges `(range lo hi)` / `(range= lo hi)`
+- `(or pattern pattern ...)`, where every alternative must bind the same names with the same types
 
-An arm may carry a guard: `(pattern when guard-expression body ...)`. The guard must be boolean, may use the pattern's bindings, and makes the arm conditional — guards never count toward exhaustiveness, and a guarded catch-all does not end reachability.
+Scrutinees may be owned or behind arbitrary `ref`/`mutref`/`rc` layers. Matching peels the layers type-directedly; if any layer is shared or `rc`, bindings are shared references, while an all-`mutref` chain can bind mutable references. Match bindings are immutable unless a mutable reference itself provides mutation through `deref`/`set!`.
 
-Scalar scrutinees (bool, str, integers, floats) match directly; enum scrutinees may be owned or behind one reference. Bool is a two-constructor type: `(true ...)` and `(false ...)` together are exhaustive without a catch-all. Infinite types like integers and strings always require a final catch-all arm.
+Exhaustiveness is checked with a constructor matrix rather than textual arm counting. Bool patterns `true` and `false` are exhaustive together; irrefutable struct, tuple, and array patterns are exhaustive by shape; integers, chars, strings, ranges, and open constructor spaces require a catch-all. Guards never count toward coverage because they can fail at runtime. Missing coverage reports a concrete witness such as `false` or `(Single (None))`; non-exhaustive struct matches report `LST3029`. Duplicate bindings, malformed patterns, and unreachable arms after a catch-all are frontend errors. A repeated literal arm is accepted as redundant rather than an error: the first matching arm wins.
 
-Every value must be covered. The frontend uses a constructor-matrix exhaustiveness check, so complementary nested patterns such as `(Pair (Some x) (Some y))` followed by `(Pair _ _)` are understood precisely, and or-patterns expand into the matrix at every level. Incomplete coverage reports a concrete witness such as `(Single (None))` or `false`. Duplicate bindings and unreachable arms after a catch-all are frontend errors. Redundant literal arms (a repeated literal already covered) are accepted; the first matching arm wins. The scrutinee may be an owned enum, `(ref enum-value)`, or `(mutref enum-value)` (including nested reference/`rc` layers); bindings through references are `(ref field-type)` or `(mutref field-type)` respectively. Match bindings are immutable.
-
-Example reference match:
-
-```lisp
-(defn read-or ((value (ref Maybe)) (default i64)) i64
-  (match value
-    ((Some x) (deref x))
-    ((None) default)))
-```
-
-Nested example:
+Examples:
 
 ```lisp
-(defenum Response
-  (Empty)
-  (Single Maybe)
-  (Pair Maybe Maybe))
+(match point
+  ((Point (x 0) (y 0)) "origin")
+  ((Point (x 0) ..) "y axis")
+  ((Point x y) "inside"))
 
-(defn score ((response Response)) i64
-  (match response
-    ((Empty) -1)
-    ((Single (Some x)) x)
-    ((Single (None)) 0)
-    ((Pair (Some x) (Some y)) (+ x y))
-    ((Pair _ _) 9)))
+(match value
+  ((range 0 9) "digit")
+  ((range= 10 19) "teen")
+  (_ "other"))
+
+(match response
+  ((Some (Ok x)) x)
+  ((or (Some (Err _)) (None)) 0))
 ```
 
 ## Macros
@@ -900,8 +913,8 @@ Template macros are **hygienic** over lexical bindings: before `unquote`/`unquot
 
 Current limitations:
 
-- templates are data substitution, not arbitrary compile-time programs
-- recursive macros are rejected by a recursion depth limit (128)
+- `defmacro` templates are data substitution; use sandboxed `defproc` when compile-time computation is required
+- recursive macro expansion is capped at 128 expansion levels, and recursive `defproc` evaluation additionally shares the 10,000-step sandbox budget
 
 ## Ownership semantics
 
@@ -961,7 +974,7 @@ Code families:
 
 The JSON envelope `schemaVersion` (`1`), MCP protocol version (`2025-06-18`), required envelope fields (`schemaVersion`, `tool`, `command`, `ok`, `diagnostics`), and the diagnostic code registry (`DIAGNOSTIC_CODES` in `src/diagnostic.rs`, also served at `diagnosticRegistry` in `lust guide --json`) are **frozen** as of `v1.0.0`. Additive optional fields remain compatible within `schemaVersion: 1`; breaking changes require incrementing `SCHEMA_VERSION`. A unit test scans `src/` so every emitted `LSTxxxx` code is guaranteed to be registered.
 
-The `lust` package version in `Cargo.toml` follows SemVer 2.0.0 (`MAJOR.MINOR.PATCH`) independently of `SCHEMA_VERSION` and `MCP_PROTOCOL_VERSION`: breaking language/CLI/code changes require a major bump, backwards-compatible additions a minor bump, and fixes/docs a patch bump. `scripts/generate_banner.lust` derives `assets/banner.svg`'s version pill from `Cargo.toml` and `ROADMAP.md` (currently `v5.0` after completion of the v5 milestone), validated by `./verify`.
+The `lust` package version in `Cargo.toml` follows SemVer 2.0.0 (`MAJOR.MINOR.PATCH`) independently of `SCHEMA_VERSION` and `MCP_PROTOCOL_VERSION`: breaking language/CLI/code changes require a major bump, backwards-compatible additions a minor bump, and fixes/docs a patch bump. `scripts/generate_banner.lust` derives `assets/banner.svg`'s version pill from `Cargo.toml` and `ROADMAP.md` (currently `v6.0-dev` while the additive v6 milestone remains open), validated by `./verify`.
 
 ## Repair semantics
 
@@ -981,28 +994,34 @@ Rust postfix suggestions are not inserted literally into Lisp source. In particu
 
 ## Inspection
 
-`lust inspect FILE --json` emits:
+`lust inspect FILE --json` emits the resolved multi-file graph:
 
 - definitions with stable intra-file ids such as `function/fib`, `function/fib/param/n`, and `function/main/local/x@123`
-- references classified as `read`, `write`, or `call`
-- owner ids, target ids, inferred/static types, and exact spans
+- references classified as `read`, `write`, `call`, type/member resolution, and macro/fn-value positions where applicable
+- owner ids, target ids, inferred/static types, exact spans, signatures, inferred transitive `effects`, and advisory `ownershipHints`
 - `nameSpan` on definitions: the exact identifier token, precise enough for graph-aware rename; call references likewise span exactly the callee symbol
 
-Path-based `id`s are stable within one inspected file revision for `patch`/`rename`; `inspect --json` definitions also carry additive `contentHash` (SHA-256 hex) and `persistentId` (`<kind>:<first-16-hex>`) fields.
+Path-based `id`s are stable within one inspected file revision for `patch`/`rename`. Definitions also carry additive `contentHash` (SHA-256 hex of the definition source slice) and `persistentId` (`<kind>:<first-16-hex>`) fields; `persistentId` survives surrounding edits but changes when the definition text itself changes.
+
+Full graphs are intentionally exact rather than small. For bounded agent context, additive filters slice the same schema: `--summary` (top-level signatures/effects/hints without raw references), `--no-refs`, `--kind`, `--file-filter`, `--symbol`, `--callers`, `--callees`, `--effects-only`, `--hints-only`, and `--max-items N` (with `totalDefinitions`, `totalReferences`, and `truncated` metadata).
 
 ## Patch transactions
 
-`lust patch FILE [--ops PATCH.json|-] [--dry-run] [--require-clean] [--frontend-only] [--json]` applies a versioned JSON patch document atomically. With `--ops` omitted the document is read from stdin; `lust mcp` exposes the same engine as the `patch` tool. Graph-aware `rename` covers functions (including `defextern`, multi-arity, default/rest, and `fn-value` sites), `const`, `trait`, `impl-method`, `letrec` functions, parameters, locals, match/for bindings, structs, enums, fields (including destructuring patterns), variants, variant fields, trait methods, trait associated types (declaration, `impl` `(type ...)`, and `(assoc ...)` projections), and lifetime parameters (`struct/.../lifetime/...`, `enum/.../lifetime/...`, `function/.../lifetime/...`; rejects `'static`, `'_'`, and non-lifetime names with `LST8009`). Structural operations `convert-to-ref` and `extract-function` rewrite parameter ownership annotations and hoist expressions atomically.
+`lust patch FILE [--ops PATCH.json|-] [--dry-run] [--require-clean] [--frontend-only] [--json]` applies a versioned JSON patch document atomically. With `--ops` omitted the document is read from stdin; `lust mcp` exposes the same engine as the `patch` tool. Graph-aware `rename` accepts either a path-based `id` or a content-hashed `persistentId` and covers functions (including `defextern`, multi-arity, default/rest, and `fn-value` sites), `const`, `trait`, `impl-method`, `letrec` functions, parameters, locals, match/for bindings, structs, enums, fields (including destructuring patterns), variants, variant fields, trait methods, trait associated types (declaration, `impl` `(type ...)`, and `(assoc ...)` projections), and lifetime parameters (`struct/.../lifetime/...`, `enum/.../lifetime/...`, `function/.../lifetime/...`; rejects `'static`, `'_'`, and non-lifetime names with `LST8009`). Structural operations include `convert-to-ref` (owned parameter to shared borrow), `extract-function` (hoist an expression into a verified helper), `apply-hint` (apply exact `ownershipHints` edits by `fixId`), and `change-signature` (append typed parameters with defaults and update every call site across the project).
 
 `lust emit FILE --source-map OUT.json` and `lust build FILE --source-map OUT.json` emit a `schemaVersion: 1` source map linking every generated `.rs` segment (root and per-module) back to `.lust` files, lines, columns, and byte spans. `lust map-trace --map MAP.json [--trace FILE] [--json]` remaps Rust panic, DWARF, and PDB stack frames (`file.rs:LINE:COL` / `file.rs:LINE`) from a file or stdin back to `.lust:LINE:COL`.
 
-`lust lsp` runs a Content-Length framed Language Server Protocol server over stdio built directly on `compile_project_path_with_overlay`, `inspect_program`, `format_program_with_comments`, `effects`, `ownership`, `lexer`, and `patch_source` with zero external LSP dependencies. Capabilities: incremental ranged `textDocumentSync: 2` (`publishDiagnostics` on open/change/save/close), `hover`, `definition`, `references`, `documentSymbol`, `workspace/symbol`, `completion`, `signatureHelp`, `codeAction` (diagnostic/`LST3502` quickfixes and `ownershipHints`), `inlayHint` (inferred `effects` and ownership hints), `semanticTokens/full`, `documentFormatting`, and `prepareRename`/`rename` (returning multi-file `WorkspaceEdit`s verified by the graph patch engine).
+`lust lsp` runs a Content-Length framed Language Server Protocol server over stdio built directly on `compile_project_path_with_overlay`, `inspect_program`, `format_program_with_comments`, `effects`, `ownership`, `lexer`, and `patch_source` with zero external LSP dependencies. Capabilities: incremental ranged `textDocumentSync: 2` (`publishDiagnostics` on open/change/save/close), `hover`, `definition`, `references`, `documentSymbol`, `workspace/symbol`, `completion`, `signatureHelp`, `codeAction` (diagnostic/`LST3502` quickfixes plus exact `ownershipHints` `WorkspaceEdit`s), `inlayHint` (inferred `effects` and ownership hints), `semanticTokens/full`, `documentFormatting`, and `prepareRename`/`rename` (returning multi-file `WorkspaceEdit`s verified by the graph patch engine).
 
 `lust repl [--load FILE] [--json]` starts an interactive session compiling forms against a warm `.lust-cache` directory with persistent history (`LUST_REPL_HISTORY` / `$XDG_STATE_HOME/lust/repl_history` / `$HOME/.lust_history`, capped at 1000 lines). Top-level definitions (`defn`, `defstruct`, `defenum`, `deftrait`, `impl`, `defmacro`, `defextern`, `mod`, `deftest`) validate transactionally before joining the session (failures roll back without poisoning state); expressions infer their exact type, run natively, and print `=> value :: Type`. Meta-commands: `:load FILE` (skips `main`), `:type EXPR`, `:expand FORM`, `:rust EXPR`, `:effects [EXPR]`, `:hints`, `:doc NAME`, `:history`, `:defs`, `:clear`, `:help`, `:quit`. `--json` emits one `schemaVersion: 1` JSON object per line (`command: "repl"`).
 
-`lust test [PATH] [--filter SUBSTR] [--seed N] [--no-doc] [--parallel|--jobs N] [--snapshot|--update-snapshots] [--bench] [--bench-iters N] [--json]` discovers and executes `(deftest name body ...)` suites and fenced ```` ```lust ```` doc-tests extracted from `;`/`;;` comments (skipping `target/` and hidden directories) with per-test `catch_unwind` isolation, optional parallel workers preserving file order, `__snapshots__/` stdout verification, release micro-benchmark timing (`suiteBestMs` and additive `bench` metadata), `LUST_TEST_RESULTS` JSONL reporting, and `schemaVersion: 1` summary output (`passed`, `failed`, `skipped`, `durationMs`, `tests`, `diagnostics`). Property-based testing helpers (`prop-check`, `prop-int`, `prop-bool`, `prop-string`) use a demand-emitted deterministic SplitMix64 PRNG seeded by `--seed` / `LUST_PROP_SEED` and panic with the failing trial and seed on counterexamples. `deftest` forms are type-checked during normal `lust check`/`lust build`, emit `#[allow(dead_code)]`, are reserved against macro shadowing (`LST4006`), and appear with `kind: "test"` in `inspect`.
+`lust test [PATH] [--filter SUBSTR] [--seed N] [--no-doc] [--target TRIPLE] [--parallel|--jobs N] [--snapshot|--update-snapshots] [--bench] [--bench-iters N] [--json]` discovers and executes `(deftest name body ...)` suites and fenced ```` ```lust ```` doc-tests extracted from `;`/`;;` comments (skipping `target/` and hidden directories) with per-test `catch_unwind` isolation, optional parallel workers preserving file order, `__snapshots__/` stdout verification, release micro-benchmark timing (`suiteBestMs` and additive `bench` metadata), `LUST_TEST_RESULTS` JSONL reporting, and `schemaVersion: 1` summary output (`passed`, `failed`, `skipped`, `durationMs`, `tests`, `diagnostics`). Property-based testing helpers (`prop-check`, `prop-int`, `prop-bool`, `prop-string`) use a demand-emitted deterministic SplitMix64 PRNG seeded by `--seed` / `LUST_PROP_SEED` and panic with the failing trial and seed on counterexamples. `deftest` forms are type-checked during normal `lust check`/`lust build`, emit `#[allow(dead_code)]`, are reserved against macro shadowing (`LST4006`), and appear with `kind: "test"` in `inspect`.
 
-`lust cache [status|prune|clear|export|import] [BUNDLE] [--dir DIR] [--max-entries N] [--json]` inspects (including `incrementalDb` hit/miss and `rlibCount`/`rlibBytes` stats), prunes (oldest-first across root entries and `rlibs/`), clears (`.ok`, `.bin`, `.rlib`, and stale `.tmp.*`), exports, or imports deterministic `LUSTCACHE1` offline cache bundles (sorted entries, per-entry SHA-256 integrity checks, unsafe-name rejection, atomic staging) in `LUST_CACHE_DIR` / `target/lust/.lust-cache` without touching unrelated files.
+`lust explain CODE [--json]` looks up any registered `LSTxxxx` diagnostic and common remapped rustc ownership/trait codes (`E0382`, `E0499`, `E0502`, `E0505`, `E0506`, `E0507`, `E0597`, `E0373`, `E0716`, `E0277`), returning cause, Lust-vocabulary repair advice, and a minimal `.lust` example. Unknown or unregistered codes fail with structured error JSON rather than guessing.
+
+`lust doc [PATH] [-o DIR|FILE] [--json]` generates deterministic Markdown API documentation from checked definitions: public shape, signatures, inferred effects, and doc-comments, excluding compiler-prelude boilerplate. `lust watch [PATH] [--test] [--interval-ms N] [--once] [--json]` polls `.lust`, `.wgsl`, and `lust.toml` inputs without external dependencies and reruns check or test on changes.
+
+`lust cache [status|prune|clear|export|import] [BUNDLE] [--dir DIR] [--max-entries N] [--json]` inspects (including `incrementalDb` per-run/cumulative `.rlib` hit/miss and `rlibCount`/`rlibBytes` stats), prunes (oldest-first across root entries and `rlibs/`), clears (`.ok`, `.bin`, `.rlib`, and stale `.tmp.*`), exports, or imports deterministic `LUSTCACHE1` offline cache bundles (root entries plus `rlibs/*.rlib`, sorted entries, per-entry SHA-256 integrity checks, unsafe-name/traversal rejection, atomic staging) in `LUST_CACHE_DIR` / `target/lust/.lust-cache` without touching unrelated files.
 
 ```json
 {
@@ -1015,7 +1034,9 @@ Path-based `id`s are stable within one inspected file revision for `patch`/`rena
     {"op": "insert-definition", "text": "(defn foo () unit pass)", "after": "function/main"},
     {"op": "replace-definition", "id": "function/foo", "text": "(defn foo () unit pass)"},
     {"op": "delete-definition", "id": "function/foo"},
-    {"op": "rename", "id": "function/foo", "newName": "bar"}
+    {"op": "rename", "id": "function/foo", "newName": "bar"},
+    {"op": "apply-hint", "fixId": "prefix-unused-dead"},
+    {"op": "change-signature", "id": "function/foo", "appendParams": [{"name": "extra", "type": "i64", "default": "0"}]}
   ]
 }
 ```
@@ -1042,7 +1063,7 @@ Graph-aware operations:
 - definition ids follow inspect's scheme: `function/<name>`, `struct/<Name>`, `enum/<Name>`, `macro/<name>`, resolved against the parsed surface syntax so they work even when the program does not type-check
 - `insert-definition` adds blank-line separation automatically; position defaults to end of file, or use `before`/`after` with a definition id
 - `delete-definition` consumes separation whitespace so the result stays conventionally formatted
-- `rename` rewrites the definition token and every reference whose resolved inspect target is the id — shadowing is respected because resolution is scope-aware. Renameable kinds: functions, `letrec` functions, parameters, local/match/for bindings, structs, enums, struct fields, enum variants, trait methods, and trait associated types. New names are validated per kind: UpperCamelCase for types/variants, value identifiers otherwise. Type-level rename is **type-directed** — field and variant references resolve against the receiver/scrutinee type, so two structs sharing a field name (or two enums sharing a variant name) rename independently. Type references cover every position where type syntax appears: parameter/return/let/for annotations, struct fields, variant payloads, `make` type arguments, `as` casts, and `vector` element types, including inside macro arguments and user macro templates.
+- `rename` rewrites the definition token and every reference whose resolved inspect target is the id or `persistentId` — shadowing is respected because resolution is scope-aware. Renameable kinds: functions, consts, traits, impl methods, `letrec` functions, parameters, local/match/for bindings, structs, enums, struct fields, enum variants, variant fields, trait methods, trait associated types, and lifetime parameters. New names are validated per kind: UpperCamelCase for types/variants, value identifiers otherwise. Type-level rename is **type-directed** — field and variant references resolve against the receiver/scrutinee type, so two structs sharing a field name (or two enums sharing a variant name) rename independently. Type references cover every position where type syntax appears: parameter/return/let/for annotations, struct fields, variant payloads, `make` type arguments, `as` casts, and `vector` element types, including inside macro arguments and user macro templates.
 - rename is **self-verifying**: every rewrite target must slice exactly to the old symbol text. Expansion keeps natural spans, so references inside macro arguments rewrite the invocation and references inside user templates rewrite the defmacro; references inside *prelude* template expansions are retargeted to invocation spans and therefore fail the slice check, refusing the rename with `LST8008` rather than corrupting source
 - rename requires a frontend-clean original (`LST8011` otherwise); definition operations require only a parse-clean original; raw span operations tolerate any content
 
@@ -1117,21 +1138,23 @@ Nested bidirectional inference: `check_variant_shorthand` propagates expected en
 
 Trait objects and generic traits/impls: `(dyn Trait)` (behind `(ref (dyn Trait))` / `(mutref (dyn Trait))`) lowers to Rust `dyn Trait` with vtable dispatch through `Trait::method(...)` and implicit ref coercion in `let`, `return`, function results, and monomorphic call arguments when an impl is registered. `deftrait` accepts generic parameters `(deftrait (Name T (U Bound) ...) ...)`, and `impl` accepts optional type parameters, trait type arguments, and generic target types (`(impl (T ...) Trait|(Trait A...) for Type|(Type A...) ...)` and inherent `(impl (T ...) (Type T ...) ...)`).
 
-`inspect --json` definitions carry additive `contentHash` (SHA-256 hex of the definition's source slice) and `persistentId` (`<kind>:<first-16-hex>`) fields alongside the existing path-based `id` used by `patch`/`rename`. `lust mcp` exposes 15 tools (`check`, `inspect`, `expand`, `emit`, `build`, `fix`, `run`, `patch`, `fmt`, `test`, `new`, `cache`, `registry`, `map-trace`, `guide`), with `test`/`new`/`cache`/`registry`/`map-trace` and `build` (`web=true`) delegating to the exact CLI `--json` contract via isolated subprocess execution with dedicated stdin writer threads so stdout remains pure JSON-RPC and large stdin cannot deadlock.
+`inspect --json` definitions carry additive `contentHash` (SHA-256 hex of the definition's source slice) and `persistentId` (`<kind>:<first-16-hex>`) fields alongside the existing path-based `id` used by `patch`/`rename`. `lust mcp` exposes 23 tools: the original build/edit surface (`check`, `inspect`, `expand`, `emit`, `build`, `fix`, `run`, `patch`, `fmt`, `test`, `new`, `cache`, `registry`, `map-trace`, `guide`) plus compact in-process queries (`symbol`, `references`, `callers`, `callees`, `explain`, `tree`, `outdated`, `audit`). Long-running or artifact-producing tools still isolate subprocess execution with dedicated stdin writer threads so stdout remains pure JSON-RPC and large stdin cannot deadlock.
 
 Effect and capability tracking (`src/effects.rs`): the compiler infers transitive effects (`pure`, `io`, `fs`, `net`, `thread`, `gpu`) for every function via fixed-point call-graph propagation and surfaces them additively as `"effects": [...]` on `inspect --json` definitions. Functions may declare an optional `(effects pure | io fs net thread gpu ...)` clause immediately before the body; exceeding the declared boundary or naming an unknown effect reports `LST3044`.
 
 Ownership hints (`src/ownership.rs`): `inspect --json` exposes additive `ownershipHints` recommending `(ref T)` for non-public owned parameters that are only borrowed or inspected, and flagging redundant `(clone expr)` on concrete `Copy` scalars. Redundant scalar clones also emit warning `LST3502` with a `behavior-preserving` `remove-redundant-clone` fix executable via `lust fix`.
 
-Incremental fingerprint database (`src/db.rs`): content-addressed per-module and per-definition SHA-256 records persisted atomically in `incremental-db.json` inside the cache directory, with diffing over unchanged, changed, and removed modules. Local registries accept an optional `index.json` discovery catalog (built via `packages::build_registry_index`): `resolve_registry` enforces yank flags and SHA-256 integrity recorded in `index.json` (`LST6025`).
+Incremental fingerprint database (`src/db.rs`): content-addressed per-module and per-definition SHA-256 records persist atomically inside the cache directory. Records are keyed per canonical project entry as `incremental-db-<hash>.json` so alternating projects do not overwrite each other; the latest snapshot is also mirrored to `incremental-db.json` for the compact `lust cache status --json` summary. Diffing reports unchanged, changed, and removed modules and drives `.rlib` preservation. Local registries accept an optional `index.json` discovery catalog (built via `packages::build_registry_index`): `resolve_registry` enforces yank flags and SHA-256 integrity recorded in `index.json` (`LST6025`).
 
 Cooperative concurrency (`std/concurrency.lust`): provides `CancelToken` (`cancel-token`, `clone-token`, `cancel!`, `cancelled?`, `check-cancelled` over `(arc-mut bool)`), `join-all!` (joins every handle in `(vec (thread T))` in order, returning the first panic message if any thread panicked), monotonic deadline helpers (`deadline-from-now`, `deadline-remaining`, `deadline-exceeded?`, `check-deadline`), `poll-until`, `join-timeout-ms`, and `select-first` built on the `thread-finished?` (`JoinHandle::is_finished`) builtin. `lust cache status --json` includes additive `incrementalDb` module/definition counts.
 
 WebGPU 3D/robustness (`host/lust-wgpu` + `std/wgpu.lust`): `request_device` registers `on_uncaptured_error` and `set_device_lost_callback` surfacing straight into `last_error()`. `destroy-device` drops the surface/target and calls `device.destroy()`. `create-pipeline-3d` configures `strip_index_format` (`0=None`, `1=Uint32`, `2=Uint16`), `cull_mode`, `front_face`, blend mode (`replace`/`alpha`/`additive`/`multiply`), depth format (`Depth32Float`/`Depth24Plus`), depth write/compare, and MSAA `sample_count` (`1` or `4`); `create-depth-texture`, `create-render-target-rgba8`, `create-storage-texture-rgba8`, `begin-target-frame` (multi-pass `LoadOp::Load` + optional depth attachment), `draw-indirect`, and `draw-indexed-indirect` extend the host without breaking existing 2D/compute signatures. `create-depth-stencil-texture` (`Depth24PlusStencil8` with `stencil_ops` enabled automatically in `begin-target-frame`), `create-texture-rgba8-mipmapped` (checked multi-level upload), `create-bind-group-layout` / `create-bind-group-explicit` / `destroy-bind-group-layout`, and feature-gated `create-timestamp-query-set` / `write-timestamp` / `destroy-query-set` complete the 3D/multi-pass WebGPU surface. `host/lust-wgpu::init_surface` accepts any `Into<wgpu::SurfaceTarget<'static>>` (such as `Arc<winit::window::Window>`), sharing the same `DeviceState`, pipelines, and `std/wgpu.lust` API across desktop and browser without forcing a windowing crate dependency on headless builds.
 
-`backend::compile_cached_rlib` compiles standalone Rust library modules (leaf modules without `crate::`/`super::` references) into content-addressed `.rlib` artifacts under `<cache_dir>/rlibs/`, reusing cached artifacts on exact `(version, rustc, target, crate_name, source)` hash hits, recording `rlibHits`/`rlibMisses` in `incremental-db.json`, and reporting `rlibCount`/`rlibBytes` in `lust cache status --json` (`cache prune`/`clear` manage `<cache_dir>/rlibs/` alongside root cache entries). `lust registry index DIR [-o PATH] [--json]` generates deterministic `index.json` catalogs atomically, `lust registry fetch URL_OR_PATH [-o PATH] [--json]` fetches static-HTTP/file catalogs with offline cache fallback under `<cache_dir>/registry-index-cache/`, and `packages::cache_verified_package` snapshots verified package directories under `<cache_dir>/packages/` with a `.verified` SHA-256 sentinel. `[workspace] members = [...]` manifests are supported by `lust tree`, `lust outdated`, and `lust audit`. Compile-time WGSL evaluation remains on external `.wgsl` validated by `naga` (`LST6027`) plus `std/wgsl.lust` rather than adding a redundant compiler-native WGSL translator.
+`backend::compile_cached_rlib` compiles standalone Rust library modules (leaf modules without `crate::`/`super::` references) into content-addressed `.rlib` artifacts under `<cache_dir>/rlibs/`, reusing cached artifacts on exact `(version, rustc, target, crate_name, source)` hash hits, recording per-run `rlibHits`/`rlibMisses` and cumulative `totalRlibHits`/`totalRlibMisses` in the per-project incremental DB, and reporting `rlibCount`/`rlibBytes` in `lust cache status --json` (`cache prune`/`clear` manage `<cache_dir>/rlibs/` alongside root cache entries; `LUSTCACHE1` bundles round-trip `rlibs/*.rlib` with traversal checks). `lust registry index DIR [-o PATH] [--json]` generates deterministic `index.json` catalogs atomically, `lust registry fetch URL_OR_PATH [-o PATH] [--json]` fetches static-HTTP/file catalogs with offline cache fallback under `<cache_dir>/registry-index-cache/`, and `packages::cache_verified_package` snapshots verified package directories under `<cache_dir>/packages/` with a `.verified` SHA-256 sentinel. `[workspace] members = [...]` manifests are supported by `lust tree`, `lust outdated`, and `lust audit`. Compile-time WGSL evaluation remains on external `.wgsl` validated by `naga` (`LST6027`) plus `std/wgsl.lust` rather than adding a redundant compiler-native WGSL translator.
 
 `v5.0` additions: variadic chained comparisons (`=`, `<`, `<=`, `>`, `>=`) lower through single-evaluation ownership-safe temporaries (`!=` remains strictly binary via `LST3003`); `read-bytes` (`EFFECT_FS`, `LST6028` on browser) and `mono-time-ns` (`EFFECT_IO`) back pure-Lust tooling (`scripts/*.lust`); native `thread-scope` (`std::thread::scope` borrowing without `move`/`'static`, `LST6028` on browser), typed `mpsc`/`oneshot` channels in `std/concurrency.lust`, and cross-target zero-`unsafe` `async-select`/`async-timeout` extend concurrency; `src/effects.rs` propagates effects through trait/`dyn Trait`/default methods, `FnValue`, and `Print`/`Stream` operands; `src/ownership.rs` adds `mutref-param`, `unused-let`, `dead-defn`, and `redundant-lifetime` hints; `host/lust-wgpu` and `std/wgpu.lust` add explicit `pipeline_layout` handles, MSAA resolve-target passes, `frame_set_viewport`, `frame_set_scissor_rect`, `frame_set_stencil_reference`, `resolve_query_set` (`KIND_QUERY_RESOLVE = 5`), `write_texture_region`, and `copy_texture_to_texture`; `host/lust-game` adds `audio_set_voice_gain`, `request_fullscreen`, `exit_fullscreen`, `request_pointer_lock`, and `exit_pointer_lock`, paired with `fixed-alpha` and `InputRecorder` in `std/game.lust`; and `std/math.lust` completes the 3D helper set (`mat4-look-at`, `mat4-ortho`, `mat4-scale`, `mat4-from-quat`, `mat4-transpose`, `mat4-transform-vec4`, `mat4-inverse`, `quat-mul`, `quat-slerp`, `vec3-lerp`, `lerp-f32`, `clamp-f32`).
+
+`v6.0-dev` additions: context-efficient `inspect` slicing (`--summary`, `--symbol`, `--callers`, `--callees`, `--effects-only`, `--hints-only`, `--max-items`, and file/kind filters), filtered `guide --section`/`--lookup`, `lust explain` for registered Lust and remapped rustc codes, Lust-vocabulary ownership help appended to rustc backend diagnostics, exact `TextEdit`s/`fixId`s on actionable `ownershipHints` wired into LSP `codeAction`, 23-tool MCP with compact in-process graph/explain queries, workspace-aware `lust check --member`, directory/stdin formatting, `patch` `persistentId` targeting plus `apply-hint` and `change-signature`, per-project incremental DB files, `.rlib` inclusion in offline cache bundles, `lust doc`, `lust watch`, and live Chromium coverage for `examples/webgpu_3d/`.
 
 ### Browser build and serve pipeline
 
@@ -1180,11 +1203,11 @@ Extern functions can be generic and can declare external Rust trait bounds (`(ru
 
 ### `std/game.lust` and `host/lust-game`
 
-`std/game.lust` provides the browser game platform layer: persistent `requestAnimationFrame` loop registration, fixed-timestep accumulator helpers, edge-aware keyboard input, mouse/pointer/multi-touch state, gamepad polling, canvas size/origin/CSS/DPR tracking (batched into one DOM layout read per `canvas-size` call), status/title control, Web Audio beep/decode/play/stop handles plus explicit decoded-buffer teardown (`destroy-audio`) and autoplay-policy resume on real input gestures, async byte `fetch`, and input-frame edge clearing. Host failures are explicit through `last-error` or wrapper panics — no hidden global game object or GC.
+`std/game.lust` provides the browser game platform layer: persistent `requestAnimationFrame` loop registration, fixed-timestep accumulator helpers plus render interpolation (`fixed-alpha`), edge-aware keyboard input, mouse/pointer/multi-touch state, gamepad polling, deterministic `InputRecorder` helpers, canvas size/origin/CSS/DPR tracking (batched into one DOM layout read per `canvas-size` call), status/title control, fullscreen and pointer-lock requests/exits, Web Audio beep/decode/play/stop/per-voice-gain handles plus explicit decoded-buffer teardown (`destroy-audio`) and autoplay-policy resume on real input gestures, async byte `fetch`, and input-frame edge clearing. Host failures are explicit through `last-error` or wrapper panics — no hidden global game object or GC.
 
 Profiler hooks are machine-first: `performance-mark` and `performance-measure` call the browser Performance API, `frame-stats-json` reports frame count, callback CPU milliseconds (last/average/worst), presentation intervals, and exact wasm linear-memory footprint/delta/peak, and `memory-stats-json` reports current linear-memory bytes/pages. Memory numbers measure allocation pressure and footprint growth; they are not fabricated live-allocation counts because Rust allocators may retain pages.
 
-`examples/webgpu_game/` dogfoods the platform as a playable game with fixed-timestep simulation, keyboard/pointer/gamepad merging, procedural sprite texture/sampler, instanced custom WGSL rendering, decoded looping audio, bundled assets, resize/DPR handling, pause/restart input, and deterministic native/browser checksum oracles. `examples/webgpu_compute/` dogfoods storage-buffer compute dispatch and typed readback. Both are built in release mode with `lust build --web --locked` in the browser smoke.
+`examples/webgpu_game/` dogfoods the platform as a playable game with fixed-timestep simulation, keyboard/pointer/gamepad merging, procedural sprite texture/sampler, instanced custom WGSL rendering, decoded looping audio, bundled assets, resize/DPR handling, pause/restart input, and deterministic native/browser checksum oracles. `examples/webgpu_compute/` dogfoods storage-buffer compute dispatch and typed readback. `examples/webgpu_3d/` dogfoods explicit pipeline/bind-group layouts, depth, back-face culling, mipmaps, and 3D math in a live Chromium smoke oracle. All are built in release mode with `lust build --web --locked` in the browser smoke.
 
 ## Hardened execution, paths, and reproducibility
 
@@ -1197,7 +1220,7 @@ Profiler hooks are machine-first: `performance-mark` and `performance-measure` c
 
 `lust mcp` runs a Model Context Protocol server over the stdio binding: newline-delimited JSON-RPC 2.0, one message per line, no embedded newlines, nothing but protocol messages on stdout. Protocol version `2025-06-18`. EOF on stdin shuts the server down; the server is sequential.
 
-Tools: `check` (supports optional `target`, `frontendOnly`), `inspect` (includes `persistentId`, `contentHash`, `effects`, `ownershipHints`), `expand` (resolves package directories via `manifest::resolve_entry` and parses once), `emit` (supports optional `target`, `lib`), `build` (supports optional `target`, `output`, `release`, `lib`, `web`, `locked`), `fix`, `run`, `patch` (requires array `operations`), `fmt` (single parse, atomic `write_file_atomic`, optional `range`), `test` (optional `filter`, `target`, `parallel`, `jobs`, `snapshot`, `updateSnapshots`, `bench`, `benchIters`), `new`, `cache` (`status`/`prune`/`clear`/`export`/`import`, optional `dir`/`maxEntries`, `destructiveHint: true`), `registry` (`index`/`fetch`, `dir`, optional `output`), `map-trace`, and `guide`. Every tool validates argument types strictly (`-32602` on wrong types, non-array `operations`, empty strings, or negative `maxEntries`/`jobs`/`benchIters`) and declares MCP `annotations` (`readOnlyHint`, `destructiveHint`).
+Tools (**23** total): `check` (optional `target`, `frontendOnly`), `inspect` (full graph or compact filtered slices; includes `persistentId`, `contentHash`, `effects`, `ownershipHints`), `expand`, `emit` (optional `target`, `lib`), `build` (optional `target`, `output`, `release`, `lib`, `web`, `locked`), `fix`, `run`, `patch` (requires array `operations`, optional `baseSha256`), `fmt` (optional byte `range`, atomic write), `test` (optional `filter`, `target`, `parallel`, `jobs`, `snapshot`, `updateSnapshots`, `bench`, `benchIters`), `new`, `cache` (`status`/`prune`/`clear`/`export`/`import`, optional `dir`/`maxEntries`, `destructiveHint: true`), `registry` (`index`/`fetch`, `dir`, optional `output`), `map-trace`, `guide` (optional `section`/`lookup`), and the compact query tools `symbol`, `references`, `callers`, `callees`, `explain`, `tree`, `outdated`, `audit`. Every tool validates argument types strictly (`-32602` on wrong types, non-array `operations`, empty strings, or negative `maxEntries`/`jobs`/`benchIters`) and declares MCP `annotations` (`readOnlyHint`, `destructiveHint`). Symbol/reference/callgraph and explain queries run in-process rather than shelling back out to the CLI.
 
 `run` and subprocess-backed tools share `run_command_with_stdin`: optional `stdin` is written on a dedicated thread (avoiding >64 KiB pipe deadlocks and ignoring only `BrokenPipe`), and when omitted `stdin` is bound to `Stdio::null()` so child processes can never consume or stall the MCP JSON-RPC transport.
 
@@ -1207,7 +1230,7 @@ Tool-level failures (compile errors, invalid patches, missing files) arrive as `
 
 ## Canonical formatting
 
-The formatter emits one canonical parentheses-only layout (and supports `--range START:END` to format only intersecting top-level forms while leaving surrounding bytes untouched). It understands special forms including `defn`, `defasync`, `defgen`, `defexport`, `(effects ...)` headers, `defstruct`, `defenum` (including `pub` header placement and multi-line struct variants), `deftype`, `defconst`, `deftrait`, `impl`, `defmacro`, `defsyntax`, `defproc`, `deftest`, `cfg`, `cfg-if`, `let`, `let*`, `letrec`, `define` function form, `if`, `while`, `for`, `do`, `unwind-protect`, `match`, `case`, and `quasiquote`. `fmt --write` writes atomically and preserves comments in every position:
+The formatter emits one canonical parentheses-only layout for a file, a recursively discovered directory tree (`lust fmt DIR`, skipping hidden directories and `target/`), or standard input (`lust fmt --stdin` / `lust fmt -`). `--range START:END` formats only intersecting top-level forms while leaving surrounding bytes untouched. It understands special forms including `defn`, `defasync`, `defgen`, `defexport`, `(effects ...)` headers, `defstruct`, `defenum` (including `pub` header placement and multi-line struct variants), `deftype`, `defconst`, `deftrait`, `impl`, `defmacro`, `defsyntax`, `defproc`, `deftest`, `cfg`, `cfg-if`, `let`, `let*`, `letrec`, `define` function form, `if`, `while`, `for`, `do`, `unwind-protect`, `match`, `case`, and `quasiquote`. `fmt --write` writes atomically and preserves comments in every position:
 
 - whole-line comments take their own line at the indentation of the position they precede
 - trailing comments append to the line they follow, and force the next item onto a fresh line

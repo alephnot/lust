@@ -681,17 +681,23 @@ fn handle_references(state: &LspState, params: &Value) -> Value {
         return json!([]);
     };
     let mut locations = Vec::new();
+    let mut indices: HashMap<String, LineIndex<'_>> = HashMap::new();
+    let mut push_loc = |file: String, span: Span| {
+        let index = indices
+            .entry(file.clone())
+            .or_insert_with(|| LineIndex::new(text_for(state, &result, &file)));
+        locations.push(json!({
+            "uri": path_to_uri(Path::new(&file)),
+            "range": index.range_json(span),
+        }));
+    };
     if include_decl && let Some(def) = inspection.definitions.iter().find(|d| d.id == target_id) {
         let file = if def.file.is_empty() {
             path.display().to_string()
         } else {
             def.file.clone()
         };
-        let text = text_for(state, &result, &file);
-        locations.push(json!({
-            "uri": path_to_uri(Path::new(&file)),
-            "range": span_to_range(text, def.name_span.unwrap_or(def.span)),
-        }));
+        push_loc(file, def.name_span.unwrap_or(def.span));
     }
     for r in &inspection.references {
         if r.target.as_deref() == Some(target_id) {
@@ -700,11 +706,7 @@ fn handle_references(state: &LspState, params: &Value) -> Value {
             } else {
                 r.file.clone()
             };
-            let text = text_for(state, &result, &file);
-            locations.push(json!({
-                "uri": path_to_uri(Path::new(&file)),
-                "range": span_to_range(text, r.span),
-            }));
+            push_loc(file, r.span);
         }
     }
     Value::Array(locations)
@@ -1242,6 +1244,7 @@ fn handle_code_action(state: &LspState, params: &Value) -> Value {
         .unwrap_or(text.len());
     let path_str = path.display().to_string();
     let result = compile_with_state(state, &path, false);
+    let line_index = LineIndex::new(&text);
     let mut actions = Vec::new();
     for diag in &result.diagnostics {
         if let Some(span) = diag.span
@@ -1258,15 +1261,30 @@ fn handle_code_action(state: &LspState, params: &Value) -> Value {
                 .iter()
                 .map(|e| {
                     json!({
-                        "range": span_to_range(&text, Span::new(e.start, e.end)),
+                        "range": line_index.range_json(Span::new(e.start, e.end)),
                         "newText": e.replacement,
                     })
                 })
                 .collect();
+            let diag_range = diag
+                .span
+                .map(|s| line_index.range_json(s))
+                .unwrap_or_else(|| json!({ "start": { "line": 0, "character": 0 }, "end": { "line": 0, "character": 0 } }));
+            let severity = match diag.severity {
+                Severity::Error => 1,
+                Severity::Warning => 2,
+                Severity::Note => 3,
+            };
             actions.push(json!({
                 "title": format!("{} ({})", fix.summary, diag.code),
                 "kind": "quickfix",
-                "diagnostics": [diagnostic_to_lsp(diag, &text)],
+                "diagnostics": [{
+                    "range": diag_range,
+                    "severity": severity,
+                    "code": diag.code,
+                    "source": "lust",
+                    "message": diag.message,
+                }],
                 "edit": { "changes": { uri: edits } },
             }));
         }
@@ -1290,7 +1308,7 @@ fn handle_code_action(state: &LspState, params: &Value) -> Value {
                     .iter()
                     .map(|e| {
                         json!({
-                            "range": span_to_range(&text, Span::new(e.start, e.end)),
+                            "range": line_index.range_json(Span::new(e.start, e.end)),
                             "newText": e.replacement,
                         })
                     })

@@ -1,6 +1,6 @@
 # Lust Roadmap
 
-Grounded path from **`v0.1.0`** through **`v1.0.0`**, **`v2.0`**, **`v3.0`** (browser WebGPU games), **`v4.0`** (language completeness, modular architecture, and 3D host), and **`v5.0`** (incremental `.rlib` caching, full LSP/formatter, higher-order effects, scoped async, workspaces/registry fetch, fuzzing, zero `include!` splits, `examples/webgpu_3d`, and docs). `Cargo.toml` follows SemVer 2.0.0 (currently `1.0.0` for the frozen `v1.0` contract); section headings below track milestone series, and `scripts/generate_banner.lust` automatically derives the `assets/banner.svg` pill (`v5.0`) from `Cargo.toml` and these checklists. All `v0.2.x`–`v5.0` milestones are complete and verified on `master`.
+Grounded path from **`v0.1.0`** through **`v1.0.0`**, **`v2.0`**, **`v3.0`** (browser WebGPU games), **`v4.0`** (language completeness, modular architecture, and 3D host), **`v5.0`** (incremental `.rlib` caching, full LSP/formatter, higher-order effects, scoped async, workspaces/registry fetch, fuzzing, zero `include!` splits, `examples/webgpu_3d`, and docs), and the in-progress **`v6.0`** agent-scale tooling series. `Cargo.toml` follows SemVer 2.0.0 (currently `1.0.0` for the frozen `v1.0` contract); section headings below track milestone series, and `scripts/generate_banner.lust` automatically derives the `assets/banner.svg` pill (currently `v6.0-dev`) from `Cargo.toml` and these checklists. All `v0.2.x`–`v5.0` milestones are complete and verified on `master`.
 
 ## `v0.2.x` — Compiler & Tooling Foundation
 
@@ -128,7 +128,7 @@ Goal: author, type-check, bundle, and run real 60 FPS **WebGPU games in the brow
 
 ## `v4.0` — Language Completeness, Modular Architecture & 3D WebGPU
 
-Triaged from the post-v3.0 language audit. Every item preserves Lust's core contract: explicit types and costs, zero hidden GC, Rust as the memory/ownership/codegen authority, and versioned machine-readable diagnostics. The 7 open `v2.0` Language & Compiler Architecture items above are sequenced into P1/P2 below.
+Triaged from the post-v3.0 language audit. Every item preserves Lust's core contract: explicit types and costs, zero hidden GC, Rust as the memory/ownership/codegen authority, and versioned machine-readable diagnostics. The then-open `v2.0` Language & Compiler Architecture items above were sequenced into P1/P2 below and are now complete.
 
 ### P0 — Missing Core Primitives & Everyday Ergonomics (high leverage, low risk)
 
@@ -223,7 +223,7 @@ Goal: eliminate the concrete friction a coding agent hits today when reading, ed
 ### Agent Design Constraints (for subsequent sessions)
 
 - **Additive contracts only**: new CLI flags, `inspect` query options, MCP tools, and diagnostic fields must stay backwards-compatible under `schemaVersion: 1`.
-- **Context budget is a first-class metric**: measured today, `lust inspect examples/webgpu_game --json` emits **`2,277,703` bytes (~570k tokens)**, `lust inspect examples/logtool --json` emits **`119,524` bytes (~30k tokens)**, and `lust guide --json` emits **`53,445` bytes (~13k tokens)**.
+- **Context budget is a first-class metric**: measured during scaffolding, `lust inspect examples/webgpu_game --json` emitted **~2.3 MB (hundreds of thousands of tokens)**, `lust inspect examples/logtool --json` emitted **~119 KB (~30k tokens)**, and `lust guide --json` emitted **~54 KB (~13k tokens)**.
 - **Never guess ownership fixes**: every auto-applied edit must pass full frontend + `rustc` verification; backend ownership suggestions remain `manual-review` unless explicitly requested (`--apply-reviewed` or explicit `fix-id`).
 - **Keep zero Python**: any new verification or benchmark helper is written in pure Lust under `scripts/` or Rust.
 - **Recommended tranche order**: P0 (context slicing + `guide --section` + `explain`) -> P0 (`persistentId` + ownership `TextEdit`s + rustc E-code guidance) -> P1 (MCP query tools + workspace check/build/fmt/test) -> P2 (remaining patch refactors + scoped per-project `IncrementalDb` + cache/bundle parity) -> P3 (browser smoke for `webgpu_3d`, format-only sweep, `lust doc` + `lust watch`, optional online `web-sys` pan/clipboard/resize).
@@ -245,7 +245,8 @@ Goal: eliminate the concrete friction a coding agent hits today when reading, ed
 
 ### P2 — Structural Refactoring, Per-Project Cache Isolation & Verification Depth
 
-- [ ] Close remaining `src/patch.rs` `LST8007` gaps & refactors: `rename` for `defmacro`/`defsyntax`/`defproc` and `deftype` aliases (emitting symbol-graph entries in `src/inspect.rs`), shorthand struct/variant-pattern rename expansion (`(Circle radius)` -> `(Circle (rad radius))`), plus `inline-function` and `change-signature` (adding/reordering parameters and updating call sites atomically). *Done when*: multi-file tests verify clean rewrites and atomic `LST8013` rollback on conflict.
+- [x] `change-signature` structural patch op: append typed parameters with defaults and update every call site across the project atomically (verified end-to-end).
+- [ ] Close remaining `src/patch.rs` `LST8007` gaps & refactors: `rename` for `defmacro`/`defsyntax`/`defproc` and `deftype` aliases (emitting symbol-graph entries in `src/inspect.rs`), shorthand struct/variant-pattern rename expansion (`(Circle radius)` -> `(Circle (rad radius))`), plus `inline-function`. *Done when*: multi-file tests verify clean rewrites and atomic `LST8013` rollback on conflict.
 - [x] Per-project `IncrementalDb` keying & accurate `.rlib` telemetry (`src/db.rs`, `src/cli/driver.rs`, `src/cli/mod.rs`): key DB files by canonical root-path hash (`incremental-db-<hash>.json`) instead of overwriting one global DB across alternating projects, and track both per-run `rlibHits`/`rlibMisses` and cumulative `totalRlibHits`/`totalRlibMisses`. *Done when*: alternating `lust check` between two projects preserves independent DB records and `.rlib` hit rates without overwriting.
 - [x] `LUSTCACHE1` bundle parity (`src/backend.rs`): include `rlibs/*.rlib` in `lust cache export`/`import` with strict path-safety validation (`rlibs/` prefix only, no traversal) and report `rlibCount` via `CacheStats`. *Done when*: round-tripping an offline bundle between two cache dirs preserves both root entries and `.rlib` cache hits.
 - [x] Deeper fuzzing (`tests/fuzz_and_mutation.rs`): extended deterministic fuzzer with trait/`thread-scope` samples, `patch` rollback invariants (`LST8002` stale `baseSha256` and overlapping-edit rollback), and 100 syntax-corruption rounds. *Note*: further splitting of `check.rs`/`codegen.rs`/`tests/end_to_end.rs` remains optional ongoing hygiene.

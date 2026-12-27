@@ -28,9 +28,9 @@ Zero-dependency Content-Length stdio server supporting incremental ranged
 ## Context-Efficient Agent Loop
 
 1. **Discover cheaply**: use `lust guide --section <sec>` / `--lookup <term>`
-   (`< 4 KB`) instead of dumping the full 53 KB guide.
+   (`< 4 KB`) instead of dumping the full ~54 KB guide.
 2. **Inspect cheaply**: use `lust inspect FILE --summary --file-filter <pkg>`
-   (`8.2 KB` vs `2.26 MB` full on `examples/webgpu_game`), or `--symbol`,
+   (roughly `11 KB` vs `~2.3 MB` full on `examples/webgpu_game`; exact sizes drift with the example), or `--symbol`,
    `--callers`, `--callees`, `--effects-only`, `--hints-only`, `--max-items N`.
 3. **Explain failures**: run `lust explain LSTxxxx` or `lust explain E0382` for
    Lust-vocabulary repair examples; `lust check` also appends Lust syntax help

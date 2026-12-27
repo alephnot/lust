@@ -115,7 +115,7 @@ fn initialize_result() -> Value {
             "version": env!("CARGO_PKG_VERSION"),
         },
         "instructions": concat!(
-            "Lust compiler tools (contract v1.0.0, frozen schemaVersion=1, 15 tools). ",
+            "Lust compiler tools (contract v1.0.0, frozen schemaVersion=1, 23 tools). ",
             "Spans are UTF-8 byte offsets. Typical loop: inspect (includes persistentId, ",
             "contentHash, effects, and ownershipHints) or check a file/project, apply ",
             "mechanical/behavior-preserving repairs with fix or exact transactional edits ",

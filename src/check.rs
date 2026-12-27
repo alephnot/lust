@@ -4657,9 +4657,9 @@ impl Checker {
         }
     }
 
-    /// Parse `(deftrait Name (method ((param Type) ...) ReturnType [body ...]) ...)`.
-    /// `Self` is the only type parameter in scope; every method must take a
-    /// `Self` receiver as its first parameter.
+    /// Parse `(deftrait pub? Name|(Name T ...) items ...)`.
+    /// `Self` plus the declared trait type parameters are in scope; every
+    /// method must take a `Self` receiver as its first parameter.
     fn parse_trait(
         &mut self,
         expression: &Expr,
@@ -4671,7 +4671,7 @@ impl Checker {
             self.diagnostics.push(
                 Diagnostic::error("LST2033", "malformed deftrait", Some(expression.span))
                     .expected(
-                        "(deftrait Name (method ((param Type) ...) ReturnType [body ...]) ...)",
+                        "(deftrait pub? Name|(Name T ...) (super ...)? (type Assoc [Default])? (method ((param Type) ...) ReturnType [body ...]) ...)",
                     )
                     .help("a trait requires at least one method declaration"),
             );

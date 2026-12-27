@@ -13,6 +13,8 @@
 //! - `[web]`: browser bundle extras — `scripts = ["src/host.js"]` loaded
 //!   before `loader.js`, and `assets = ["assets/audio.wav"]` copied verbatim
 //!   into `lust build --web` output for async fetch/decoding
+//! - `[workspace]`: multi-package roots — `members = ["app", "corelib"]`,
+//!   consumed by workspace-aware check/tree/outdated/audit commands
 //!
 //! Dependency *entries* are parsed here; versioned graph resolution,
 //! registries, git checkouts, and `lust.lock` live in `crate::packages`.

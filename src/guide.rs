@@ -23,7 +23,7 @@ pub fn guide_json() -> Value {
                 "Rust performs final type, borrow, ownership, and optimization checking"
             ],
             "commands": {
-                "check": "parse, macro-expand, type-check, compile metadata through rustc/Cargo for native or wasm targets, and report normalized diagnostics",
+                "check": "parse, macro-expand, type-check, compile metadata through rustc/Cargo for native or wasm targets, and report normalized diagnostics; workspace roots check every member or one --member",
                 "expand": "print macro-expanded Lust source (accepts a file or package directory)",
                 "emit": "print or write generated Rust source (--lib exports pub items as pub Rust; --target selects ABI; --source-map emits .rs -> .lust mappings)",
                 "build": "build a native binary, wasm artifact, linkable Rust .rlib, Cargo crate graph, or self-contained --web browser bundle (--locked enforces lust.lock)",
@@ -32,17 +32,22 @@ pub fn guide_json() -> Value {
                 "new": "scaffold a binary, library, or self-contained runnable WebGPU triangle package",
                 "test": "run deftest suites, property tests, and fenced doc-tests (--parallel/--jobs N, --snapshot/--update-snapshots, --bench) for native or wasm targets",
                 "repl": "incremental transactional compilation REPL with persistent history and :history/:effects/:hints/:expand/:type/:doc commands",
-                "cache": "inspect (with incrementalDb hit/miss and .rlib stats), prune, clear, or export/import SHA-256-verified compiler cache entries",
+                "cache": "inspect (with per-project incrementalDb hit/miss and .rlib stats), prune, clear, or export/import SHA-256-verified compiler cache bundles including rlibs/",
                 "registry": "build deterministic index.json catalogs (index) or fetch static-HTTP catalogs with offline cache fallback (fetch)",
                 "tree": "print resolved package or [workspace] dependency trees",
                 "outdated": "report registry dependencies with newer non-yanked versions",
                 "audit": "verify lust.lock integrity, yanked registry packages, and unpinned git HEAD deps",
                 "lsp": "run the stdio LSP server (incremental didChange, completion, signatureHelp, codeAction, inlayHint, semanticTokens, workspace/symbol, hover, definition, refs, rename, fmt)",
                 "map-trace": "remap Rust panic/DWARF/PDB frames through source maps to .lust positions",
-                "fmt": "check or rewrite canonical formatting (--range START:END formats intersecting top-level forms only)",
+                "fmt": "check or rewrite canonical formatting for files, directory trees, or stdin (--range START:END formats intersecting top-level forms only)",
                 "fix": "apply mechanical fixes, selected --fix-id repairs, or reviewed rustc translations, then verify the repaired source",
-                "inspect": "emit resolved definitions and references with source spans, types, owners, and stable intra-file ids",
-                "guide": "emit this versioned machine-readable language guide"
+                "inspect": "emit resolved definitions and references with source spans, types, owners, path ids, persistentId/contentHash, effects, and ownershipHints; use summary/symbol/callers/callees/effects/hints/max-items filters for bounded context",
+                "patch": "apply atomic multi-file byte/definition transactions, graph-aware rename by id or persistentId, convert-to-ref, extract-function, apply-hint, and change-signature with verificationOk/patchedSha256 chaining",
+                "explain": "explain registered LSTxxxx diagnostics and common remapped rustc ownership/trait codes with Lust-vocabulary causes, advice, and examples",
+                "doc": "generate deterministic Markdown API documentation from signatures, inferred effects, and doc-comments",
+                "watch": "poll .lust/.wgsl/lust.toml changes and re-run check or test (--once for CI-style single passes)",
+                "mcp": "run the 23-tool stdio Model Context Protocol server",
+                "guide": "emit this versioned machine-readable language guide, optionally filtered with --section or --lookup"
             },
             "jsonEnvelope": {
                 "schemaVersion": crate::diagnostic::SCHEMA_VERSION,
@@ -253,7 +258,7 @@ pub fn guide_json() -> Value {
                 "insert-definition": "{\"op\": \"insert-definition\", \"text\": \"(defn ...)\", \"after\": \"function/name\"}; before/after optional, defaults to end of file; blank-line separation is added automatically",
                 "replace-definition": "{\"op\": \"replace-definition\", \"id\": \"function/name\", \"text\": \"(defn ...)\"}; exact replacement of the top-level form",
                 "delete-definition": "{\"op\": \"delete-definition\", \"id\": \"function/name\"}; consumes separation whitespace cleanly",
-                "rename": "{\"op\": \"rename\", \"id\": \"function/name\", \"newName\": \"other\"}; graph-aware: rewrites the definition token plus every reference whose inspect target is the id, with correct shadowing semantics; cross-file references rewrite in their own files as one rolled-back transaction",
+                "rename": "{\"op\": \"rename\", \"id\": \"function/name\", \"newName\": \"other\"}; the id may be a path id or persistentId. Graph-aware: rewrites the definition token plus every reference whose inspect target is the id, with correct shadowing semantics; cross-file references rewrite in their own files as one rolled-back transaction",
                 "convert-to-ref": "{\"op\": \"convert-to-ref\", \"id\": \"function/name\", \"param\": \"s\"}; rewrites an owned parameter annotation (s T) into (s (ref T))",
                 "extract-function": "{\"op\": \"extract-function\", \"span\": {\"startByte\": 0, \"endByte\": 12}, \"name\": \"helper\", \"params\": [{\"name\": \"x\", \"type\": \"i64\"}], \"returnType\": \"i64\"}; hoists the selected expression above its enclosing top-level form and replaces the site with a call",
                 "apply-hint": "{\"op\": \"apply-hint\", \"fixId\": \"prefix-unused-dead\"}; applies an ownershipHints TextEdit atomically",
@@ -265,7 +270,7 @@ pub fn guide_json() -> Value {
                 "type references cover parameter/return/let/for annotations, struct fields, variant payloads, make type arguments, as casts, and vector element types",
                 "new names are validated per kind: UpperCamelCase for types/variants, value identifiers otherwise",
                 "rename is refused when any reference span does not slice exactly to the symbol (rare since expansion keeps natural spans; prelude-template references cannot occur in practice)",
-                "definition ids come from inspect: function/<name>, struct/<Name>, enum/<Name>, macro/<name>, trait/<Name>, trait/<Name>/method/<method-name>, trait/<Name>/assoc/<AssocName>",
+                "definition ids come from inspect: function/<name>, struct/<Name>, enum/<Name>, macro/<name>, trait/<Name>, trait/<Name>/method/<method-name>, trait/<Name>/assoc/<AssocName>; persistentId is a content-hashed alternative stable across surrounding edits but not across edits to the definition text itself",
                 "the patched source is recompiled; read diagnostics and verificationOk in the response",
                 "chain transactions by passing patchedSha256 as the next baseSha256"
             ],
@@ -308,8 +313,9 @@ pub fn guide_json() -> Value {
             "v2.0 Scheme nice-to-haves: all shipped (letrec, proper tail-call lowering, let*, case, internal define, first-class defn values, destructuring, multi-arity defn, optional/default/rest params, dynamic-wind/unwind-protect, numeric tower, lust repl, value-level quasiquote/sexpr, plist/pvec/pmap/pset, defsyntax syntax-rules, defgen/yield generators, condition/restart conventions, defproc procedural macros)",
             "v2.0 tooling: all shipped (header-comment special-form formatting, lust cache CLI + offline bundle export/import, assoc-type projection / defextern / lifetime rename, lust test runner + property-based/doc-test helpers, lust lsp server, --source-map + lust map-trace)",
             "v3.0 WebGPU browser games: all shipped and browser-verified (versioned packages + lust.lock, Cargo-backed [crates], conditional target compilation, wasm32-unknown-unknown + lust build --web / lust serve, expanded defextern + #[repr(C)] + (array T N) + async/await, f32 math & vector/matrix stdlib, naga-validated WGSL + std/wgsl.lust fragment builders, std/wgpu.lust, std/game.lust, examples/webgpu_game and examples/webgpu_compute, headless-Chromium render/compute/input/panic/reload/compositor oracles)",
-            "v4.0 P0-P3: all shipped (bitwise/overflow/euclid/float ops, collections/at-mut/UTF-8, defconst/deftype, tuples/struct updates, rich match patterns & deep ref matching, bidirectional inference, generic/super/dyn traits & inherent impls, closure return/try & with-context, first-class letrec, generic/lifetime defgen + try/letrec, enum struct variants, richer defexport, recursive defproc & defsyntax fragments, effect inference & (effects ...) LST3044, ownership hints & LST3502 clone repair, std/concurrency.lust + thread-finished?, 15-tool lust mcp & persistent inspect IDs, IncrementalDb + compile_cached_rlib, lust registry index + cache_verified_package, compiler submodule extraction, 3D/multi-pass WebGPU host + init_surface); hosted external registry servers remain out-of-repo infrastructure",
-            "v5.0 P0-P3: all shipped (zero-Python pure-Lust verify/banner/bench/compositor tools, incremental .rlib hit/miss/prune stats, host/lust-wgpu pipeline layouts/MSAA resolve/viewport/scissor/stencil/query-resolve/texture-copy, std/math.lust 3D helpers, variadic chained comparisons, upgraded lust lsp with incremental sync/completion/signatureHelp/codeAction/inlayHint/semanticTokens/workspaceSymbol, expanded formatter + --range, higher-order effects & deeper ownership hints, thread-scope + mpsc/oneshot + async-select/async-timeout, REPL history/:effects/:hints/:doc, parallel/snapshot/--bench lust test, zero include! splits in src/, const/trait/impl-method rename + convert-to-ref + extract-function, [workspace] + registry fetch + tree/outdated/audit, 500-seed fuzzer & mutation tests, macOS/Windows CI matrix, bench --history, examples/webgpu_3d, examples/desktop_game, host/lust-game polish, CHANGELOG.md & docs/)"
+            "v4.0 P0-P3: all shipped (bitwise/overflow/euclid/float ops, collections/at-mut/UTF-8, defconst/deftype, tuples/struct updates, rich match patterns & deep ref matching, bidirectional inference, generic/super/dyn traits & inherent impls, closure return/try & with-context, first-class letrec, generic/lifetime defgen + try/letrec, enum struct variants, richer defexport, recursive defproc & defsyntax fragments, effect inference & (effects ...) LST3044, ownership hints & LST3502 clone repair, std/concurrency.lust + thread-finished?, then-15-tool lust mcp & persistent inspect IDs, IncrementalDb + compile_cached_rlib, lust registry index + cache_verified_package, compiler submodule extraction, 3D/multi-pass WebGPU host + init_surface); hosted external registry servers remain out-of-repo infrastructure",
+            "v5.0 P0-P3: all shipped (zero-Python pure-Lust verify/banner/bench/compositor tools, incremental .rlib hit/miss/prune stats, host/lust-wgpu pipeline layouts/MSAA resolve/viewport/scissor/stencil/query-resolve/texture-copy, std/math.lust 3D helpers, variadic chained comparisons, upgraded lust lsp with incremental sync/completion/signatureHelp/codeAction/inlayHint/semanticTokens/workspaceSymbol, expanded formatter + --range, higher-order effects & deeper ownership hints, thread-scope + mpsc/oneshot + async-select/async-timeout, REPL history/:effects/:hints/:doc, parallel/snapshot/--bench lust test, zero include! splits in src/, const/trait/impl-method rename + convert-to-ref + extract-function, [workspace] + registry fetch + tree/outdated/audit, 500-seed fuzzer & mutation tests, macOS/Windows CI matrix, bench --history, examples/webgpu_3d, examples/desktop_game, host/lust-game polish, CHANGELOG.md & docs/)",
+            "v6.0-dev P0/P1 complete and P2/P3 mostly shipped: sliced inspect, filtered guide, lust explain, Lust-vocabulary rustc ownership help, actionable ownershipHint edits, 23-tool MCP (symbol/references/callers/callees/explain/tree/outdated/audit), workspace check --member, directory/stdin fmt, patch persistentId/apply-hint/change-signature, per-project IncrementalDb keying, LUSTCACHE1 rlibs/ parity, lust doc, lust watch, canonical repo format sweep, and live webgpu_3d Chromium smoke"
         ]
     })
 }

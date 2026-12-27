@@ -5286,7 +5286,7 @@ fn char_literals_and_classification() {
 fn chars_len_counts_characters_while_string_len_counts_bytes() {
     // the byte/char distinction is honest and deliberate: len on a string
     // is the UTF-8 byte length, mirroring Rust; character counting goes
-    // through chars explicitly
+    // through char-len or an explicit chars vector
     let temp = tempfile::tempdir().unwrap();
     let fixture = temp.path().join("width.lust");
     write(
@@ -16202,7 +16202,7 @@ fn v4_p2_mcp_parity_and_persistent_inspect_ids() {
         "persistentId must remain stable across line shifts"
     );
 
-    // MCP exposes test, new, cache, and map-trace alongside the original 10 tools.
+    // MCP exposes the full 23-tool surface, including test, new, cache, registry, and map-trace.
     let new_dir = dir.join("mcp_new_proj");
     let mut child = Command::new(env!("CARGO_BIN_EXE_lust"))
         .arg("mcp")
@@ -16585,7 +16585,7 @@ fn v4_registry_index_cli_and_incremental_db_multifile() {
         true
     );
 
-    // 2. Multi-file check writes exact per-module hashes & defs into incremental-db.json.
+    // 2. Multi-file check writes exact per-module hashes & defs into the per-project DB and mirrors the latest summary to incremental-db.json.
     let proj = dir.join("mf");
     fs::create_dir_all(&proj).unwrap();
     write(

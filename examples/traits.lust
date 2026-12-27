@@ -1,4 +1,5 @@
-;; User-defined traits: named interfaces with static dispatch.
+;; User-defined traits: named interfaces with static dispatch in concrete or
+;; generic positions (and vtable dispatch when using (ref (dyn Trait))).
 ;; A trait declares method signatures; each method's first parameter is the
 ;; Self receiver. Impls provide the behavior per type, and generic functions
 ;; bounded by the trait dispatch over any implementing type.

@@ -110,7 +110,7 @@ contexts, closure `return`/`try`, `with-context`, recursive `defproc`,
 `defexport js|c`, enum struct variants, first-class `letrec` values, generator
 `try`/`letrec`, supertraits, default associated types, inherent `impl`, generic
 traits/impls, `dyn Trait`, `effects` (`LST3044`), ownership hints (`LST3502`),
-`IncrementalDb`, `lust registry index`, `std/concurrency.lust`, 15-tool MCP
+`IncrementalDb`, `lust registry index`, `std/concurrency.lust`, then-15-tool MCP
 parity, and 3D/multi-pass/surface `host/lust-wgpu`.
 
 ## `v0.2.x` – `v3.0`
@@ -125,4 +125,4 @@ validation, `examples/logtool`, `examples/webgpu_game`, and
 
 No breaking changes to `SCHEMA_VERSION` (`1`), `MCP_PROTOCOL_VERSION`
 (`"2025-06-18"`), CLI contracts, or registered `LSTxxxx` diagnostic codes were
-introduced in `v4.0` or `v5.0`. `Cargo.toml` therefore remains at `1.0.0`.
+introduced in `v4.0`, `v5.0`, or `v6.0-dev`. `Cargo.toml` therefore remains at `1.0.0`.
