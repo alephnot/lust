@@ -133,13 +133,13 @@ Bounds enable operations that otherwise refuse type parameters:
 
 Capabilities propagate through composite types the way Rust's derived implementations do: `(vec T)` is `Clone` when `T` is, and `(Maybe T)` is `PartialEq` when `T` is. Shared references are always `Clone`/`Copy` regardless of their target. Calls that pass the caller's own type parameters into a bounded generic are validated at the instantiation site — the caller must declare at least the callee's bounds — so bound errors surface as frontend `LST3034` diagnostics with the declaration syntax in the help text rather than as remapped rustc errors.
 
-v0 limits:
+Core generic limits:
 
 - bounds exist only on function type parameters, not on struct/enum definitions; generated data types already derive every supported trait, and conditional-impl rejection is deferred to rustc
 - `PartialEq`/`PartialOrd` are the practical requirements; `Eq`/`Ord` act as shorthands implying the weaker traits
-- user-defined traits are non-generic and impls target concrete types only; there are no higher-kinded type parameters, associated types, variance controls, or user-written lifetimes/higher-ranked lifetime bounds
+- higher-kinded type parameters and variance controls are not supported (generic traits, supertraits, default/associated types, `dyn Trait`, inherent impls, and explicit lifetimes *are* supported — see Trait expansion below)
 
-v0 generics are Rust-like parametric generics, not full type inference or trait polymorphism:
+Generics are Rust-like parametric generics with local bidirectional inference:
 
 - struct/enum type parameters must occur in at least one field (`LST2023`), and function type parameters must occur in the value-parameter or return signature (`LST2026`)
 - missing or incorrect type arguments are frontend errors (`LST2022`/`LST2021`)
@@ -180,7 +180,7 @@ The compiler injects one shared generic enum before user code:
     (make (Result i64 string) (Ok (try (parse-int (trim text)))))))
 ```
 
-When the operand is `(Result ok err)`, `try` evaluates to the `ok` value on success. On failure it returns early from the enclosing function, rebuilding the error at that function's own `Result` instantiation. The enclosing function must return a `Result`, and its error type must be exactly the operand's error type. The Ok types may differ — that is the normal propagation case, as above. There is no implicit error conversion in v0; convert deliberately with `match` when two error types differ.
+When the operand is `(Result ok err)`, `try` evaluates to the `ok` value on success. On failure it returns early from the enclosing function, rebuilding the error at that function's own `Result` instantiation. The enclosing function must return a `Result`, and its error type must be exactly the operand's error type. The Ok types may differ — that is the normal propagation case, as above. There is no implicit error conversion; convert deliberately with `(try expr map-err-fn)`, `map-error`, or `match` when two error types differ.
 
 When the operand is `(Maybe T)`, `try` evaluates to the `T` value for `Some` and returns `None` early from the enclosing function, which must return a `(Maybe U)`. Mixing `Result` and `Maybe` inside `try` is a frontend `LST3037` error suggesting `(ok expr)` or `(ok-or expr err)`.
 
@@ -193,7 +193,7 @@ Two prelude macros provide the deliberate panic boundary useful in scripts:
 
 These are conveniences, not the primary error strategy. Real programs should handle errors with `match` or propagate them with `try`; panic remains the correct boundary for unrecoverable invariant violations, indexing mistakes, empty `pop!`, failed assertions, and script-style `unwrap`/`expect`.
 
-Owned `string` is the idiomatic error type for composable v0 programs because the fallible builtins produce owned error strings and `try` requires exact error-type matches. Other error types are valid; propagation still requires exact matches.
+Owned `string` is the idiomatic error type for composable Lust programs because the fallible builtins produce owned error strings and `try` requires exact error-type matches. Other error types are valid; propagation still requires exact matches.
 
 ## User-defined traits
 
@@ -224,9 +224,9 @@ Rules:
 
 Limitations, deliberately:
 
-- no generic traits, no impls for generic type instantiations, no supertraits, or trait objects — each requires coherence design over type parameters that is not yet designed
 - the receiver is the only dispatch input; multi-parameter methods type-check their remaining arguments ordinarily
-- because everything compiles as one crate, orphan rules are vacuous
+- because root linking compiles as one crate, orphan rules are vacuous
+- generic traits, generic `impl`s, supertraits, default associated types, inherent `impl`, and `(dyn Trait)` objects are all supported (see the `v4.0` trait expansion section below)
 
 ## Top-level forms
 
@@ -375,7 +375,7 @@ The TOML surface is parsed with the real `toml` crate for inline tables/arrays p
 - `(if condition then else)` — both branches required
 - `(while condition body ...)`
 - `(for ((name Type) iterable) body ...)` or `(for ((mut name Type) iterable) body ...)`
-- `(range lo hi)` — a half-open integer range `[lo, hi)`, the numeric iteration value: `(for ((i i64) (range 0 10)) ...)` replaces counter-increment while loops. Both bounds unify to one integer type with inference converging as in arithmetic — `(range 0 (len xs))` counts in usize, so loop variables index vectors with no conversion ceremony. Empty when `lo >= hi` (descending counts are empty too), matching Rust exactly; negative bounds count upward through zero. Ranges are internal-only values in v0: valid as `for` iterables and printable through Debug, but `(range T)` cannot be written in type annotations, so they cannot be stored or passed
+- `(range lo hi)` — a half-open integer range `[lo, hi)`, the numeric iteration value: `(for ((i i64) (range 0 10)) ...)` replaces counter-increment while loops. Both bounds unify to one integer type with inference converging as in arithmetic — `(range 0 (len xs))` counts in usize, so loop variables index vectors with no conversion ceremony. Empty when `lo >= hi` (descending counts are empty too), matching Rust exactly; negative bounds count upward through zero. Ranges are internal-only values: valid as `for` iterables and printable through Debug, but `(range T)` cannot be written in type annotations, so they cannot be stored or passed
 - `(return expr)` / `(return)`
 - `(try result-expr)` — unwrap the Ok value or return the Err early from the enclosing `Result`-returning function; see Result and error handling
 - `break`, `continue`, `pass`
@@ -604,7 +604,7 @@ The combinator names resolve in the fallback chain, after everything user-define
 
 ### Shared ownership: `(rc T)`
 
-`(rc value)` moves a value into shared ownership, mirroring `std::rc::Rc` — the second indirection primitive after `vec`, and the first that *shares*. v0 is immutable sharing, deliberately: contents are read-only, so cycles cannot even be constructed and every shared structure is a DAG or tree. `(clone x)` on an rc is the refcount bump — correct shallow semantics fall out of `.clone()` being exactly that in Rust, so no machinery pretends otherwise. rc types are owned values rather than references: no lifetimes, `'static`, valid directly in named-type fields (though `(rc (ref T))` inside remains rejected with everything else reference-shaped). Single-threaded: `Rc` is neither `Send` nor `Sync`, so an rc captured into a thread closure fails to compile — rustc reports it as the `Send` violation it is, and `(arc T)` is the thread-safe counterpart.
+`(rc value)` moves a value into shared ownership, mirroring `std::rc::Rc` — the second indirection primitive after `vec`, and the first that *shares*. `(rc T)` itself is immutable sharing (use `(rc-mut T)` for single-threaded interior mutability via `Rc<RefCell<T>>`), so bare `rc` contents are read-only and cycles require `rc-mut`. `(clone x)` on an rc is the refcount bump — correct shallow semantics fall out of `.clone()` being exactly that in Rust, so no machinery pretends otherwise. rc types are owned values rather than references: no lifetimes, `'static`, valid directly in named-type fields (though `(rc (ref T))` without an explicit lifetime remains rejected). Single-threaded: `Rc` is neither `Send` nor `Sync`, so an rc captured into a thread closure fails to compile — rustc reports it as the `Send` violation it is, and `(arc T)` is the thread-safe counterpart.
 
 Direct recursion through rc is finite-sized — linked lists, trees, and DAGs become expressible with sharing, the shape vector indirection cannot provide:
 
@@ -758,7 +758,7 @@ Closure types may nest freely: in struct fields, enum variants, vector elements,
 - defn parameter and return positions emit `impl Fn`, keeping borrow-capturing closures zero-cost at call boundaries
 - every other position — storage, closure parameters and returns, vector elements — is boxed `Box<dyn Fn>`, and the compiler inserts boxing coercions where unboxed values flow into boxed positions
 
-Borrowing closure signatures receive Rust higher-ranked lifetimes. For example, `(fn (str str) str)` emits a `for<'a>`-style callable whose output borrow is tied conservatively to its visible input borrows; `(fn () str)` is static because no input can supply a borrow. This is part of the erased-lifetime model rather than user-visible lifetime syntax. When such closures are boxed, emission uses small generic coercion helpers because rustc often cannot infer higher-ranked closure signatures through a direct `Box::new` cast. The consequence is a deliberate v0 boundary: a closure cannot return a borrow captured from its environment — only one derived from its own call inputs, or a `'static` literal. No erased-lifetime signature can express capture-tied returns, so rustc rejects the shape.
+Borrowing closure signatures receive Rust higher-ranked lifetimes. For example, `(fn (str str) str)` emits a `for<'a>`-style callable whose output borrow is tied conservatively to its visible input borrows; `(fn () str)` is static because no input can supply a borrow. This is part of the erased-lifetime model rather than user-visible lifetime syntax. When such closures are boxed, emission uses small generic coercion helpers because rustc often cannot infer higher-ranked closure signatures through a direct `Box::new` cast. Consequently, a closure cannot return a borrow captured from its environment — only one derived from its own call inputs, or a `'static` literal. No erased-lifetime signature can express capture-tied returns, so rustc rejects the shape.
 
 The boxing is mostly invisible: constructing with a closure literal just writes the literal, values move out of storage through field access and match bindings, and shared references to stored closures are callable directly. Because boxed closures are trait objects, they are neither `Clone` nor `Debug` nor `PartialEq`; structs and enums storing closures derive nothing.
 
@@ -778,11 +778,11 @@ The boxing is mostly invisible: constructing with a closure literal just writes 
 
 Branching joins unify representation automatically: `if`/`match` arms of function type box every unboxed branch, since distinct closure literals never share a Rust type. Currying works through boxed returns: `(fn ((x i64)) (fn move ((y i64)) (+ x y)))` is a closure returning a closure.
 
-v0 limits, enforced as frontend `LST2031`/`LST3012` diagnostics or rustc remapping:
+Closure limits, enforced as frontend `LST2031`/`LST3012` diagnostics or rustc remapping:
 
-- defn *parameters* of function type may enter storage directly: the checker marks any parameter that flows into a boxed position (including through `let` aliases and forwarding calls to other functions that store it), and emission adds `+ 'static` to that parameter's `impl Fn` bound. Non-storing parameters keep bare `impl Fn`, so borrow-capturing closures remain zero-cost. Trait impl methods still refuse storing function parameters (`LST2031`) because their signatures must match the trait verbatim
+- defn *parameters* of function type may enter storage directly: the checker marks any parameter that flows into a boxed position (including through `let` aliases and forwarding calls to other functions that store it), and emission adds `+ 'static` to that parameter's `impl Fn` bound. Non-storing parameters keep bare `impl Fn`, so borrow-capturing closures remain zero-cost. Trait impl methods still refuse storing function parameters (`LST2031`) unless declared with the explicit `static` marker
 - stored closures must satisfy the boxed `'static` object lifetime: captures must move or be owned. rustc reports escapes with a suggestion to write `(fn move ...)`
-- `return` and `try` are not supported inside closure bodies; the final expression is the value
+- `return` and `try` require an explicit `-> ReturnType` annotation on the closure (unannotated closures still reject early return with `LST3012`)
 - a function-typed local variable shadows a same-named function in callee position; non-function variables do not
 
 ## Iteration
@@ -918,7 +918,7 @@ Costs are explicit:
 
 - values are moved by default
 - `(clone expr)` is the visible copying operation
-- `(at xs i)` copies only copyable elements in v0
+- `(at xs i)` copies only `Copy` elements; use `at-ref` / `at-mut` for non-`Copy` elements
 - `(clone (at-ref xs i))` expresses an intentional clone of borrowed vector data
 
 The frontend catches language-shape errors early, but rustc remains the authority for ownership and borrow correctness.
@@ -988,7 +988,7 @@ Rust postfix suggestions are not inserted literally into Lisp source. In particu
 - owner ids, target ids, inferred/static types, and exact spans
 - `nameSpan` on definitions: the exact identifier token, precise enough for graph-aware rename; call references likewise span exactly the callee symbol
 
-Ids are stable within one inspected file revision, but they are not yet content hashes and should not be treated as globally durable across edits.
+Path-based `id`s are stable within one inspected file revision for `patch`/`rename`; `inspect --json` definitions also carry additive `contentHash` (SHA-256 hex) and `persistentId` (`<kind>:<first-16-hex>`) fields.
 
 ## Patch transactions
 

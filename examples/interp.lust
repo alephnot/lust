@@ -10,7 +10,7 @@
 ;;   - lexical environments are persistent shared lists built on rc:
 ;;     capturing is one reference-count bump, extending is one allocation
 ;;     that shares the parent chain, and nothing is ever deep-copied.
-;;     Immutability is what makes the sharing sound — v0 rc has no
+;;     Immutability is what makes the sharing sound — bare (rc T) has no
 ;;     interior mutability, so cycles cannot even be constructed
 ;;   - builtins are named values rather than stored closures, because
 ;;     stored closures are not Clone and lookup must clone values out

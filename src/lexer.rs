@@ -167,7 +167,7 @@ pub fn lex(source: &str) -> (Vec<Token>, Vec<Diagnostic>, Vec<Comment>) {
                                 "unsupported reader character '\''",
                                 Some(Span::new(start, start + 1)),
                             )
-                            .help("Lust uses explicit forms such as quasiquote/unquote; reader quote is not part of v0 syntax, and char literals need a closing apostrophe"),
+                            .help("Lust uses explicit forms such as quasiquote/unquote; reader quote is not part of Lust syntax, and char literals need a closing apostrophe"),
                         );
                         index += 1;
                     }
@@ -181,7 +181,7 @@ pub fn lex(source: &str) -> (Vec<Token>, Vec<Diagnostic>, Vec<Comment>) {
                         format!("unsupported reader character '{}'", byte as char),
                         Some(span),
                     )
-                    .help("Lust uses explicit forms such as quasiquote/unquote; braces and reader quote are not part of v0 syntax"),
+                    .help("Lust uses explicit forms such as quasiquote/unquote; braces and reader quote are not part of Lust syntax"),
                 );
                 index += 1;
             }

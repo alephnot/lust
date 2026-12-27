@@ -3963,8 +3963,7 @@ impl Emitter {
 
     /// Emit a standard-library builtin. String receivers emit as method
     /// calls, which auto-borrow in Rust — operands are never consumed.
-    /// Text-constructing results are owned; the v0 stdlib does not expose
-    /// substring-style borrowing results. I/O and parsing operations bind borrowed operands
+    /// Text-constructing results are owned; `slice` borrows without copying. I/O and parsing operations bind borrowed operands
     /// into temporaries so they evaluate once and can appear in error text.
     fn emit_builtin(&mut self, op: crate::typed::BuiltinOp, args: &[TypedExpr]) {
         use crate::typed::BuiltinOp::*;
@@ -5096,8 +5095,7 @@ impl Emitter {
             }
             TypedExprKind::MapInsert { map, key, value } => {
                 // HashMap::insert returns the evicted value as an Option;
-                // v0 discards it deliberately — statement-level replacement
-                // matches Rust's own default of ignoring the return.
+                // statement-level replacement matches Rust's default of ignoring the return.
                 self.write("{ let _ = (");
                 self.emit_expr(map);
                 self.write(").insert(");
@@ -5156,7 +5154,7 @@ impl Emitter {
                 self.write(")");
             }
             TypedExprKind::SetInsert { set, element } => {
-                // HashSet::insert reports novelty as a bool; v0 discards it
+                // HashSet::insert reports novelty as a bool; discarded here
                 // for symmetry with map insertion — test membership first
                 // when dedup detection is the point.
                 self.write("{ let _ = (");

@@ -62,9 +62,8 @@ pub fn check_modules_with_options(
     Checker::new(options).check_modules(modules)
 }
 
-/// Canonical registry key for a definition: root-module definitions stay
-/// The traits v0 understands as bounds. Each gates concrete operations in
-/// the language; rustc remains the authority on instantiation validity.
+/// Builtin traits Lust understands as bounds. Each gates concrete operations
+/// in the language; rustc remains the authority on instantiation validity.
 const KNOWN_TRAITS: &[&str] = &[
     "Clone",
     "Copy",
@@ -17341,8 +17340,7 @@ impl Checker {
     /// Check a standard-library builtin form. All string operations accept
     /// str, string, or a reference of either — emission is method-call
     /// style, which auto-borrows in Rust, so receivers are never consumed.
-    /// Text-constructing results are owned; the v0 stdlib does not expose
-    /// substring-style borrowing results.
+    /// Text-constructing results are owned; `slice` borrows without copying.
     fn check_builtin(
         &mut self,
         expression: &Expr,
