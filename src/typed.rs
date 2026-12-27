@@ -1267,6 +1267,7 @@ pub enum TypedExprKind {
     /// result: `(Result T string)`, where the Err carries the panic payload
     /// text when the thread panicked.
     ThreadJoin(Box<TypedExpr>),
+    ThreadFinished(Box<TypedExpr>),
     /// Empty hash map construction `(hashmap K V)` — the type arguments are
     /// part of the form, so no inference is needed.
     HashMapNew,

@@ -34,6 +34,8 @@ pub fn cache_command(
     let mut payload = match action {
         "status" => {
             let stats = lust::backend::cache_stats(&cache_dir);
+            let db = lust::db::IncrementalDb::load(&cache_dir);
+            let db_defs: usize = db.modules.values().map(|m| m.defs.len()).sum();
             json!({
                 "schemaVersion": lust::diagnostic::SCHEMA_VERSION,
                 "tool": { "name": "lust", "version": env!("CARGO_PKG_VERSION") },
@@ -47,6 +49,10 @@ pub fn cache_command(
                 "binCount": stats.bin_count,
                 "totalBytes": stats.total_bytes,
                 "maxEntries": stats.max_entries,
+                "incrementalDb": {
+                    "modules": db.modules.len(),
+                    "definitions": db_defs,
+                },
             })
         }
         "prune" => {

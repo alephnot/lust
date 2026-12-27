@@ -91,6 +91,7 @@ fn collect_direct_effects(expr: &TypedExpr, effects: &mut u8, callees: &mut Hash
             collect_direct_effects(inner, effects, callees);
         }
         TypedExprKind::ThreadJoin(inner)
+        | TypedExprKind::ThreadFinished(inner)
         | TypedExprKind::ArcNew(inner)
         | TypedExprKind::ArcMutNew(inner)
         | TypedExprKind::SpawnLocal(inner)

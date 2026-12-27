@@ -326,7 +326,8 @@ fn collect_redundant_clones(
         | TypedExprKind::Print { expr: inner, .. }
         | TypedExprKind::Return(Some(inner))
         | TypedExprKind::Pop { vector: inner }
-        | TypedExprKind::Sort { vector: inner } => {
+        | TypedExprKind::Sort { vector: inner }
+        | TypedExprKind::ThreadFinished(inner) => {
             collect_redundant_clones(inner, file, fn_key, hints, diagnostics);
         }
         TypedExprKind::Try {

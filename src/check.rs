@@ -7521,6 +7521,7 @@ impl Checker {
                     | "sleep-ms"
                     | "thread-spawn"
                     | "thread-join"
+                    | "thread-finished?"
             )
         {
             let browser_help = match head {
@@ -7624,6 +7625,7 @@ impl Checker {
             "with-lock" => self.check_arc_with(expression, args, env),
             "thread-spawn" => self.check_spawn(expression, args, env),
             "thread-join" => self.check_join(expression, args, env),
+            "thread-finished?" => self.check_thread_finished(expression, args, env),
             "hashmap" => self.check_hashmap_new(expression, args, env),
             "hashset" => self.check_hashset_new(expression, args, env),
             "map-insert!" => self.check_map_insert(expression, args, env),
@@ -16805,6 +16807,38 @@ impl Checker {
         }
     }
 
+    fn check_thread_finished(
+        &mut self,
+        expression: &Expr,
+        args: &[Expr],
+        env: &mut Env,
+    ) -> TypedExpr {
+        if args.len() != 1 {
+            return self.arity_error(expression, "thread-finished?", 1, args.len());
+        }
+        let handle = self.check_expr(&args[0], env, None);
+        let ok = matches!(peel_references(&handle.ty), Type::Thread(_) | Type::Error);
+        if !ok {
+            self.diagnostics.push(
+                Diagnostic::error(
+                    "LST3004",
+                    format!(
+                        "thread-finished? expects a (ref (thread T)) or (thread T), found {}",
+                        handle.ty
+                    ),
+                    Some(args[0].span),
+                )
+                .help("pass (ref handle) so the handle is not consumed"),
+            );
+            return TypedExpr::error(expression.span);
+        }
+        TypedExpr {
+            kind: TypedExprKind::ThreadFinished(Box::new(handle)),
+            ty: Type::Bool,
+            span: expression.span,
+        }
+    }
+
     /// `(read-line! rdr)` / `(read-rest! rdr)` / `(write-string! wtr s)` /
     /// `(write-line! wtr s)` / `(flush! wtr)` — streaming mutations in the
     /// `push!` place discipline: the handle is an operand place because
@@ -21628,7 +21662,7 @@ fn default_inference(expression: &mut TypedExpr) {
         TypedExprKind::ThreadSpawn(closure) => {
             default_inference(closure);
         }
-        TypedExprKind::ThreadJoin(handle) => {
+        TypedExprKind::ThreadJoin(handle) | TypedExprKind::ThreadFinished(handle) => {
             default_inference(handle);
         }
         TypedExprKind::Stream {
@@ -22100,6 +22134,7 @@ fn walk_expr_captures(expr: &TypedExpr, local_scope: &HashSet<String>, ctx: &mut
         | TypedExprKind::ArcMutNew(inner)
         | TypedExprKind::ThreadSpawn(inner)
         | TypedExprKind::ThreadJoin(inner)
+        | TypedExprKind::ThreadFinished(inner)
         | TypedExprKind::Field { base: inner, .. }
         | TypedExprKind::Cast { base: inner, .. }
         | TypedExprKind::Print { expr: inner, .. }
@@ -22595,6 +22630,7 @@ fn collect_expr_type_and_lifetime_refs(
         | TypedExprKind::ArcMutNew(operand)
         | TypedExprKind::ThreadSpawn(operand)
         | TypedExprKind::ThreadJoin(operand)
+        | TypedExprKind::ThreadFinished(operand)
         | TypedExprKind::Field { base: operand, .. }
         | TypedExprKind::Ref { base: operand, .. }
         | TypedExprKind::Print { expr: operand, .. }

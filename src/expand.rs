@@ -3175,6 +3175,7 @@ fn is_reserved_form(name: &str) -> bool {
             | "with-lock"
             | "thread-spawn"
             | "thread-join"
+            | "thread-finished?"
             | "read-line!"
             | "read-rest!"
             | "write-string!"

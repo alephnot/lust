@@ -6927,6 +6927,11 @@ impl Emitter {
                 self.write(&payload);
                 self.write(" { (__lust_f)() } })");
             }
+            TypedExprKind::ThreadFinished(handle) => {
+                self.write("(");
+                self.emit_expr(handle);
+                self.write(").is_finished()");
+            }
             TypedExprKind::ThreadJoin(handle) => {
                 // join consumes the handle — emission passes the operand
                 // directly, so rustc's move enforcement is the ownership

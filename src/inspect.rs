@@ -1242,7 +1242,7 @@ fn inspect_expr(
         TypedExprKind::ThreadSpawn(closure) => {
             inspect_expr(closure, owner, file, scopes, inspection);
         }
-        TypedExprKind::ThreadJoin(handle) => {
+        TypedExprKind::ThreadJoin(handle) | TypedExprKind::ThreadFinished(handle) => {
             inspect_expr(handle, owner, file, scopes, inspection);
         }
         TypedExprKind::Stream {

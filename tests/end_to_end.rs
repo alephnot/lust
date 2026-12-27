@@ -16420,6 +16420,19 @@ fn v4_p2_structured_concurrency_stdlib() {
       ((Ok vals)
        (assert (= (len vals) 3))
        (assert (= (+ (at vals 0) (+ (at vals 1) (at vals 2))) 42)))
+      ((Err msg) (panic msg))))
+  (let ((fast (thread i64) (thread-spawn (fn move () 99)))
+        (slow (thread i64) (thread-spawn (fn move () (sleep-ms 60) 7))))
+    (match (concurrency/join-timeout-ms fast 500 1)
+      ((Ok v) (assert (= v 99)))
+      ((Err msg) (panic msg)))
+    (match (concurrency/join-timeout-ms slow 5 1)
+      ((Ok _) (panic "expected timeout"))
+      ((Err msg) (assert (= (ref msg) "deadline exceeded")))))
+  (let ((a (thread i64) (thread-spawn (fn move () (sleep-ms 40) 1)))
+        (b (thread i64) (thread-spawn (fn move () 2))))
+    (match (concurrency/select-first a b 1)
+      ((Ok v) (assert (= v 2)))
       ((Err msg) (panic msg)))))
 "#,
     );
@@ -16429,5 +16442,11 @@ fn v4_p2_structured_concurrency_stdlib() {
         "stdout: {}\nstderr: {}",
         String::from_utf8_lossy(&run.stdout),
         String::from_utf8_lossy(&run.stderr)
+    );
+    let cache_j = json_stdout(&run_lust(&["cache", "status", "--json"], dir));
+    assert!(cache_j["incrementalDb"]["modules"].is_u64(), "{cache_j}");
+    assert!(
+        cache_j["incrementalDb"]["definitions"].is_u64(),
+        "{cache_j}"
     );
 }
