@@ -18583,6 +18583,8 @@ fn v6_ownership_mutref_place_mutation_and_apply_hint_disambiguation() {
         &file,
         r#"(defstruct State (n i64))
 
+(defenum Opt (Some i64) (None))
+
 (defn bump-state ((s (mutref State))) unit
   (set! (field (deref s) n) (+ (field (deref s) n) 1)))
 
@@ -18592,6 +18594,17 @@ fn v6_ownership_mutref_place_mutation_and_apply_hint_disambiguation() {
 (defn clear-items ((xs (mutref (vec i64)))) unit
   (vec-clear! (deref xs)))
 
+(defn bump-match ((opt (mutref Opt))) unit
+  (match opt
+    ((Some x) (set! (deref x) (+ (deref x) 1)))
+    ((None) pass)))
+
+(defn sq ((x f64)) f64
+  (* x x))
+
+(defn hyp ((a f64) (b f64)) f64
+  (sqrt (+ (sq a) (sq b))))
+
 (defn read-a ((s (mutref State))) i64
   (field (deref s) n))
 
@@ -18600,10 +18613,13 @@ fn v6_ownership_mutref_place_mutation_and_apply_hint_disambiguation() {
 
 (defn main () unit
   (let ((mut st State (make State (n 0)))
-        (mut xs (vec i64) (vector i64)))
+        (mut xs (vec i64) (vector i64))
+        (mut opt Opt (Some 1)))
     (bump-state (mutref st))
     (push-item (mutref xs) 1)
     (clear-items (mutref xs))
+    (bump-match (mutref opt))
+    (println (hyp 3.0 4.0))
     (println (+ (read-a (mutref st)) (read-b (mutref st))))))
 "#,
     )
@@ -18619,6 +18635,7 @@ fn v6_ownership_mutref_place_mutation_and_apply_hint_disambiguation() {
         "function/bump-state",
         "function/push-item",
         "function/clear-items",
+        "function/bump-match",
     ] {
         assert!(
             !hints
@@ -18627,6 +18644,12 @@ fn v6_ownership_mutref_place_mutation_and_apply_hint_disambiguation() {
             "false-positive mutref-param on {mutating}: {hints:?}"
         );
     }
+    assert!(
+        !hints
+            .iter()
+            .any(|h| h["function"] == "function/sq" && h["kind"] == "dead-defn"),
+        "false-positive dead-defn on function/sq inside sqrt: {hints:?}"
+    );
     for readonly in ["function/read-a", "function/read-b"] {
         assert!(
             hints

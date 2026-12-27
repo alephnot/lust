@@ -64,6 +64,57 @@ fn fn_id(root: &str, func: &CheckedFunction) -> String {
     }
 }
 
+fn expr_root_is_var(expr: &TypedExpr, target: &str) -> bool {
+    match &expr.kind {
+        TypedExprKind::Variable(name) => name == target,
+        TypedExprKind::Deref(inner)
+        | TypedExprKind::Field { base: inner, .. }
+        | TypedExprKind::Ref { base: inner, .. } => expr_root_is_var(inner, target),
+        TypedExprKind::Index { vector, .. }
+        | TypedExprKind::IndexRef { vector, .. }
+        | TypedExprKind::IndexMut { vector, .. }
+        | TypedExprKind::ArrayGet { array: vector, .. } => expr_root_is_var(vector, target),
+        _ => false,
+    }
+}
+
+fn collect_mutref_pattern_bindings<'a>(
+    pattern: &'a crate::typed::TypedPattern,
+    out: &mut Vec<&'a str>,
+) {
+    match pattern {
+        crate::typed::TypedPattern::Binding(b) => {
+            if matches!(b.ty.strip_lifetimes(), Type::Ref { mutable: true, .. }) {
+                out.push(b.name.as_str());
+            }
+        }
+        crate::typed::TypedPattern::Variant { fields, .. }
+        | crate::typed::TypedPattern::Tuple {
+            elements: fields, ..
+        }
+        | crate::typed::TypedPattern::Array {
+            elements: fields, ..
+        } => {
+            for f in fields {
+                collect_mutref_pattern_bindings(f, out);
+            }
+        }
+        crate::typed::TypedPattern::Struct { fields, .. } => {
+            for (_, f) in fields {
+                collect_mutref_pattern_bindings(f, out);
+            }
+        }
+        crate::typed::TypedPattern::Or { patterns, .. } => {
+            if let Some(first) = patterns.first() {
+                collect_mutref_pattern_bindings(first, out);
+            }
+        }
+        crate::typed::TypedPattern::Wildcard { .. }
+        | crate::typed::TypedPattern::Literal { .. }
+        | crate::typed::TypedPattern::Range { .. } => {}
+    }
+}
+
 /// Mark the root variable of a mutating place (`(set! (field (deref p) f) ...)`,
 /// `(push! (deref v) ...)`, `(vec-clear! (deref v))`, etc.) as mutated without
 /// flipping `under_borrow` to `true` while peeling `Field`/`Deref`/`Index`.
@@ -298,10 +349,26 @@ fn scan_param_uses(
             }
         }
         TypedExprKind::Match { scrutinee, arms } => {
+            let mut_scrutinee = expr_root_is_var(scrutinee, param)
+                && matches!(
+                    scrutinee.ty.strip_lifetimes(),
+                    Type::Ref { mutable: true, .. }
+                );
             scan_param_uses(scrutinee, param, true, moved_or_mutated, borrowed_or_read);
             for arm in arms {
                 if let Some(guard) = &arm.guard {
                     scan_param_uses(guard, param, false, moved_or_mutated, borrowed_or_read);
+                }
+                if mut_scrutinee && !*moved_or_mutated {
+                    let mut bindings = Vec::new();
+                    collect_mutref_pattern_bindings(&arm.pattern, &mut bindings);
+                    for bname in bindings {
+                        let mut dummy_read = false;
+                        scan_param_uses(&arm.body, bname, false, moved_or_mutated, &mut dummy_read);
+                        if *moved_or_mutated {
+                            break;
+                        }
+                    }
                 }
                 scan_param_uses(&arm.body, param, false, moved_or_mutated, borrowed_or_read);
             }
@@ -766,7 +833,9 @@ fn collect_called_functions(expr: &TypedExpr, out: &mut HashSet<String>) {
         | TypedExprKind::LetrecCall { args: items, .. }
         | TypedExprKind::NumericTower { args: items, .. }
         | TypedExprKind::SExprOp { args: items, .. }
-        | TypedExprKind::Persistent { args: items, .. } => {
+        | TypedExprKind::Persistent { args: items, .. }
+        | TypedExprKind::Prop { args: items, .. }
+        | TypedExprKind::ThreadScope(items) => {
             for item in items {
                 collect_called_functions(item, out);
             }
@@ -891,11 +960,6 @@ fn collect_called_functions(expr: &TypedExpr, out: &mut HashSet<String>) {
         | TypedExprKind::StrBorrowCoerce { expr: body }
         | TypedExprKind::IndexCoerce { expr: body }
         | TypedExprKind::ToString(body) => collect_called_functions(body, out),
-        TypedExprKind::ThreadScope(thunks) => {
-            for thunk in thunks {
-                collect_called_functions(thunk, out);
-            }
-        }
         TypedExprKind::AsyncSelect { first, second } => {
             collect_called_functions(first, out);
             collect_called_functions(second, out);
@@ -929,7 +993,104 @@ fn collect_called_functions(expr: &TypedExpr, out: &mut HashSet<String>) {
                 collect_called_functions(op, out);
             }
         }
-        _ => {}
+        TypedExprKind::Sqrt(body)
+        | TypedExprKind::ArrayLen(body)
+        | TypedExprKind::ArrayToVec(body)
+        | TypedExprKind::ArrayRepeat { value: body, .. }
+        | TypedExprKind::ToLeBytes(body) => collect_called_functions(body, out),
+        TypedExprKind::IndexRef {
+            vector: a,
+            index: b,
+        }
+        | TypedExprKind::IndexMut {
+            vector: a,
+            index: b,
+        }
+        | TypedExprKind::ArrayGet { array: a, index: b }
+        | TypedExprKind::UnwindProtect {
+            body: a,
+            cleanup: b,
+        }
+        | TypedExprKind::Range { lo: a, hi: b }
+        | TypedExprKind::MapGet { map: a, key: b, .. }
+        | TypedExprKind::MapContains { map: a, key: b }
+        | TypedExprKind::MapRemove { map: a, key: b }
+        | TypedExprKind::SetInsert { set: a, element: b }
+        | TypedExprKind::SetRemove { set: a, element: b }
+        | TypedExprKind::OrRecover {
+            result: a,
+            handler: b,
+        }
+        | TypedExprKind::CondErr {
+            kind: a,
+            message: b,
+        } => {
+            collect_called_functions(a, out);
+            collect_called_functions(b, out);
+        }
+        TypedExprKind::Swap {
+            vector: a,
+            first: b,
+            second: c,
+        }
+        | TypedExprKind::ArraySet {
+            array: a,
+            index: b,
+            value: c,
+        }
+        | TypedExprKind::MapInsert {
+            map: a,
+            key: b,
+            value: c,
+        }
+        | TypedExprKind::DynamicWind {
+            before: a,
+            thunk: b,
+            after: c,
+        }
+        | TypedExprKind::WithRestarts {
+            max_retries: a,
+            action: b,
+            handler: c,
+        } => {
+            collect_called_functions(a, out);
+            collect_called_functions(b, out);
+            collect_called_functions(c, out);
+        }
+        TypedExprKind::SExprQuote(tmpl) => collect_sexpr_template_calls(tmpl, out),
+        TypedExprKind::Variable(_)
+        | TypedExprKind::Integer(_)
+        | TypedExprKind::Float(_)
+        | TypedExprKind::Bool(_)
+        | TypedExprKind::Char(_)
+        | TypedExprKind::String(_)
+        | TypedExprKind::Pass
+        | TypedExprKind::Const(_)
+        | TypedExprKind::Break
+        | TypedExprKind::Continue
+        | TypedExprKind::SizeOf(_)
+        | TypedExprKind::AlignOf(_)
+        | TypedExprKind::IncludeBytes { .. }
+        | TypedExprKind::IncludeStr(_)
+        | TypedExprKind::HashMapNew
+        | TypedExprKind::HashSetNew
+        | TypedExprKind::Return(None) => {}
+    }
+}
+
+fn collect_sexpr_template_calls(tmpl: &crate::typed::SExprTemplate, out: &mut HashSet<String>) {
+    if let crate::typed::SExprTemplate::List(items) = tmpl {
+        for item in items {
+            match item {
+                crate::typed::SExprTemplateItem::Item(inner) => {
+                    collect_sexpr_template_calls(inner, out);
+                }
+                crate::typed::SExprTemplateItem::Unquote(expr)
+                | crate::typed::SExprTemplateItem::Splice(expr) => {
+                    collect_called_functions(expr, out);
+                }
+            }
+        }
     }
 }
 
