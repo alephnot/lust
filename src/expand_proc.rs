@@ -1,3 +1,5 @@
+use super::*;
+
 const MAX_PROC_CALL_DEPTH: usize = 128;
 
 thread_local! {
@@ -25,7 +27,7 @@ impl Drop for ProcDepthGuard {
     }
 }
 
-fn eval_proc_expr(
+pub(super) fn eval_proc_expr(
     expr: &Expr,
     env: &HashMap<String, Expr>,
     macros: &HashMap<String, MacroDef>,
@@ -772,7 +774,7 @@ fn proc_expr_eq(a: &Expr, b: &Expr) -> bool {
     }
 }
 
-fn eval_proc_quasi(
+pub(super) fn eval_proc_quasi(
     expr: &Expr,
     env: &HashMap<String, Expr>,
     macros: &HashMap<String, MacroDef>,

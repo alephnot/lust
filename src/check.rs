@@ -20335,7 +20335,10 @@ fn fn_value_is_boxed(expression: &TypedExpr, env: &Env) -> bool {
     }
 }
 
-include!("check_analysis.rs");
+#[path = "check_analysis.rs"]
+mod check_analysis;
+use self::check_analysis::*;
+pub use self::check_analysis::{rust_type_ident, rust_value_ident};
 
 #[cfg(test)]
 #[path = "check_tests.rs"]

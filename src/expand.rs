@@ -898,7 +898,9 @@ fn proc_expect_arity(
     false
 }
 
-include!("expand_proc.rs");
+#[path = "expand_proc.rs"]
+mod expand_proc;
+use self::expand_proc::eval_proc_expr;
 
 fn compile_syn_pat(
     expr: &Expr,

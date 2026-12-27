@@ -1,10 +1,12 @@
+use super::*;
+
 /// Insert a Box::new coercion around a function-typed value when it is not
 /// already boxed, recursing into tail positions of branches and sequences so
 /// the conversion lands exactly on the producing expression. When a
 /// function-typed `defn` parameter flows into storage, mark that parameter
 /// so emission adds `+ 'static` to its `impl Fn` bound (impl methods still
 /// report `LST2031` because their signatures must match the trait verbatim).
-fn box_coerce(
+pub(super) fn box_coerce(
     expression: &mut TypedExpr,
     env: &Env,
     stored_fn_params: &mut [bool],
@@ -97,7 +99,7 @@ fn box_coerce(
 /// canonical module of the reference site; empty means the single-file crate
 /// root, where all references are local.
 #[allow(clippy::too_many_arguments)]
-fn validate_named_type_usage_in(
+pub(super) fn validate_named_type_usage_in(
     ty: &Type,
     span: Span,
     structs: &HashMap<String, CheckedStruct>,
@@ -496,7 +498,7 @@ fn validate_named_type_usage_in(
     }
 }
 
-fn infer_type_arguments(
+pub(super) fn infer_type_arguments(
     parameter_type: &Type,
     actual_type: &Type,
     substitutions: &mut HashMap<String, Type>,
@@ -697,7 +699,7 @@ fn infer_type_arguments(
     }
 }
 
-fn instantiate_type_arguments(
+pub(super) fn instantiate_type_arguments(
     type_params: &[CheckedTypeParam],
     type_args: &[Type],
 ) -> HashMap<String, Type> {
@@ -713,7 +715,7 @@ fn instantiate_type_arguments(
         .collect()
 }
 
-fn visit_type_node(
+pub(super) fn visit_type_node(
     node: &str,
     edges: &HashMap<String, Vec<(String, Span)>>,
     states: &mut HashMap<String, u8>,
@@ -759,7 +761,7 @@ fn unguarded_rows(arms: &[TypedMatchArm]) -> Vec<Vec<TypedPattern>> {
         .collect()
 }
 
-fn patterns_are_exhaustive(
+pub(super) fn patterns_are_exhaustive(
     arms: &[TypedMatchArm],
     scrutinee_type: &Type,
     enums: &HashMap<String, CheckedEnum>,
@@ -772,7 +774,7 @@ fn patterns_are_exhaustive(
     )
 }
 
-fn missing_pattern_witness(
+pub(super) fn missing_pattern_witness(
     arms: &[TypedMatchArm],
     scrutinee_type: &Type,
     enums: &HashMap<String, CheckedEnum>,
@@ -1025,7 +1027,7 @@ fn missing_matrix_witness(
 
 /// Variant constructors appearing anywhere in a pattern, including inside
 /// or-alternatives, for missing-variant reporting.
-fn represented_variants(pattern: &TypedPattern) -> Vec<String> {
+pub(super) fn represented_variants(pattern: &TypedPattern) -> Vec<String> {
     match pattern {
         TypedPattern::Variant {
             variant, fields, ..
@@ -1105,7 +1107,7 @@ fn specialize_pattern_matrix(
     specialized_matrix
 }
 
-fn numeric_unify(left: &Type, right: &Type) -> Option<Type> {
+pub(super) fn numeric_unify(left: &Type, right: &Type) -> Option<Type> {
     let unified = unify(left, right)?;
     if unified.is_numeric() || unified.is_infer_numeric() || unified == Type::Error {
         Some(unified)
@@ -1114,7 +1116,7 @@ fn numeric_unify(left: &Type, right: &Type) -> Option<Type> {
     }
 }
 
-fn unify_or_report(
+pub(super) fn unify_or_report(
     diagnostics: &mut Vec<Diagnostic>,
     actual: &Type,
     expected: &Type,
@@ -1148,7 +1150,7 @@ fn unify_or_report(
     }
 }
 
-fn vector_element_type(ty: &Type) -> Option<Type> {
+pub(super) fn vector_element_type(ty: &Type) -> Option<Type> {
     match ty {
         Type::Vec(inner) => Some((**inner).clone()),
         Type::Ref { inner, .. } | Type::Lifetime { inner, .. } => vector_element_type(inner),
@@ -1159,7 +1161,7 @@ fn vector_element_type(ty: &Type) -> Option<Type> {
 /// Key and value types of a hashmap behind any reference layers. Method-call
 /// emission auto-derefs receivers, so lookup and mutation forms alike can
 /// peel uniformly; mutability validation happens separately at each form.
-fn hashmap_parts(ty: &Type) -> Option<(Type, Type)> {
+pub(super) fn hashmap_parts(ty: &Type) -> Option<(Type, Type)> {
     match ty {
         Type::HashMap(key, value) => Some(((**key).clone(), (**value).clone())),
         Type::Ref { inner, .. } | Type::Lifetime { inner, .. } => hashmap_parts(inner),
@@ -1167,7 +1169,7 @@ fn hashmap_parts(ty: &Type) -> Option<(Type, Type)> {
     }
 }
 
-fn hashset_element(ty: &Type) -> Option<Type> {
+pub(super) fn hashset_element(ty: &Type) -> Option<Type> {
     match ty {
         Type::HashSet(inner) => Some((**inner).clone()),
         Type::Ref { inner, .. } | Type::Lifetime { inner, .. } => hashset_element(inner),
@@ -1175,7 +1177,7 @@ fn hashset_element(ty: &Type) -> Option<Type> {
     }
 }
 
-fn iteration_item_type(ty: &Type) -> Option<Type> {
+pub(super) fn iteration_item_type(ty: &Type) -> Option<Type> {
     match ty {
         Type::Vec(inner) | Type::Array(inner, _) => Some((**inner).clone()),
         Type::Range(inner) | Type::Iter(inner) => Some((**inner).clone()),
@@ -1218,7 +1220,7 @@ fn iteration_item_type(ty: &Type) -> Option<Type> {
     }
 }
 
-fn is_sequence_like(ty: &Type) -> bool {
+pub(super) fn is_sequence_like(ty: &Type) -> bool {
     match ty {
         Type::Vec(_)
         | Type::Array(..)
@@ -1231,7 +1233,7 @@ fn is_sequence_like(ty: &Type) -> bool {
     }
 }
 
-fn peel_references(ty: &Type) -> Type {
+pub(super) fn peel_references(ty: &Type) -> Type {
     match ty {
         Type::Ref { inner, .. } | Type::Lifetime { inner, .. } => peel_references(inner),
         other => other.clone(),
@@ -1242,7 +1244,7 @@ fn peel_references(ty: &Type) -> Type {
 /// ownership alike. Read paths (field access) treat both uniformly because
 /// Rust autoderef does; ownership-sensitive paths keep using peel_references,
 /// which deliberately stops at rc since an rc is an owned value, not a borrow.
-fn peel_read_indirections(ty: &Type) -> Type {
+pub(super) fn peel_read_indirections(ty: &Type) -> Type {
     match ty {
         Type::Ref { inner, .. } | Type::Lifetime { inner, .. } => peel_read_indirections(inner),
         Type::Rc(inner) => peel_read_indirections(inner),
@@ -1251,7 +1253,7 @@ fn peel_read_indirections(ty: &Type) -> Type {
     }
 }
 
-fn rc_mut_inner(ty: &Type) -> Option<Type> {
+pub(super) fn rc_mut_inner(ty: &Type) -> Option<Type> {
     match ty {
         Type::RcMut(inner) => Some((**inner).clone()),
         Type::Ref { inner, .. } | Type::Lifetime { inner, .. } => rc_mut_inner(inner),
@@ -1259,7 +1261,7 @@ fn rc_mut_inner(ty: &Type) -> Option<Type> {
     }
 }
 
-fn arc_mut_inner(ty: &Type) -> Option<Type> {
+pub(super) fn arc_mut_inner(ty: &Type) -> Option<Type> {
     match ty {
         Type::ArcMut(inner) => Some((**inner).clone()),
         Type::Ref { inner, .. } | Type::Lifetime { inner, .. } => arc_mut_inner(inner),
@@ -1269,7 +1271,7 @@ fn arc_mut_inner(ty: &Type) -> Option<Type> {
 
 /// Replace bare `Self` symbols with the implementing type's simple name
 /// across an impl item syntax tree.
-fn substitute_self_expr(expr: &Expr, type_simple: &str) -> Expr {
+pub(super) fn substitute_self_expr(expr: &Expr, type_simple: &str) -> Expr {
     match &expr.kind {
         crate::ast::ExprKind::Symbol(symbol) if symbol == "Self" => {
             Expr::symbol(type_simple, expr.span)
@@ -1289,7 +1291,7 @@ fn substitute_self_expr(expr: &Expr, type_simple: &str) -> Expr {
 
 /// Substitute the trait `Self` type parameter with a concrete type,
 /// recursively through composite types.
-fn substitute_self(ty: &Type, concrete: &Type) -> Type {
+pub(super) fn substitute_self(ty: &Type, concrete: &Type) -> Type {
     match ty {
         Type::Param(name) if name == "Self" => concrete.clone(),
         Type::Vec(inner) => Type::Vec(Box::new(substitute_self(inner, concrete))),
@@ -1363,7 +1365,7 @@ fn substitute_self(ty: &Type, concrete: &Type) -> Type {
     }
 }
 
-fn force_type(expression: &mut TypedExpr, target: &Type) {
+pub(super) fn force_type(expression: &mut TypedExpr, target: &Type) {
     if matches!(expression.ty, Type::InferInt) && target.is_integer()
         || matches!(expression.ty, Type::InferFloat) && target.is_float()
     {
@@ -1455,7 +1457,7 @@ fn force_type(expression: &mut TypedExpr, target: &Type) {
     }
 }
 
-fn default_inference(expression: &mut TypedExpr) {
+pub(super) fn default_inference(expression: &mut TypedExpr) {
     if matches!(expression.ty, Type::InferInt) {
         expression.ty = Type::I64;
     } else if matches!(expression.ty, Type::InferFloat) {
@@ -1795,7 +1797,7 @@ fn default_inference(expression: &mut TypedExpr) {
     }
 }
 
-fn determine_capture_mode(var_info: &VarInfo, mutated: bool) -> CaptureMode {
+pub(super) fn determine_capture_mode(var_info: &VarInfo, mutated: bool) -> CaptureMode {
     let stripped = var_info.ty.strip_lifetimes();
     if matches!(stripped, Type::Ref { mutable: true, .. }) && !var_info.mutable {
         return CaptureMode::ReborrowMut;
@@ -1834,13 +1836,13 @@ fn determine_capture_mode(var_info: &VarInfo, mutated: bool) -> CaptureMode {
     }
 }
 
-struct CaptureCtx<'a> {
-    current_letrec_id: usize,
-    outer_locals_by_id: &'a HashMap<usize, (String, VarInfo)>,
-    outer_locals_by_name: &'a HashMap<String, usize>,
-    outer_letrec_captures: &'a HashMap<(usize, usize), Vec<LetrecCapture>>,
-    captures: &'a mut HashMap<usize, bool>,
-    sibling_deps: &'a mut HashSet<usize>,
+pub(super) struct CaptureCtx<'a> {
+    pub(super) current_letrec_id: usize,
+    pub(super) outer_locals_by_id: &'a HashMap<usize, (String, VarInfo)>,
+    pub(super) outer_locals_by_name: &'a HashMap<String, usize>,
+    pub(super) outer_letrec_captures: &'a HashMap<(usize, usize), Vec<LetrecCapture>>,
+    pub(super) captures: &'a mut HashMap<usize, bool>,
+    pub(super) sibling_deps: &'a mut HashSet<usize>,
 }
 
 fn record_capture(var_id: usize, mutated: bool, ctx: &mut CaptureCtx<'_>) {
@@ -1903,7 +1905,11 @@ fn collect_pattern_binding_names(pattern: &TypedPattern, out: &mut Vec<String>) 
     }
 }
 
-fn walk_expr_captures(expr: &TypedExpr, local_scope: &HashSet<String>, ctx: &mut CaptureCtx<'_>) {
+pub(super) fn walk_expr_captures(
+    expr: &TypedExpr,
+    local_scope: &HashSet<String>,
+    ctx: &mut CaptureCtx<'_>,
+) {
     match &expr.kind {
         TypedExprKind::Integer(_)
         | TypedExprKind::Float(_)
@@ -2340,7 +2346,7 @@ fn collect_pattern_type_and_lifetime_refs(
     }
 }
 
-fn collect_expr_type_and_lifetime_refs(
+pub(super) fn collect_expr_type_and_lifetime_refs(
     expr: &TypedExpr,
     type_params: &mut Vec<String>,
     lifetimes: &mut Vec<String>,
@@ -2741,7 +2747,10 @@ fn collect_expr_type_and_lifetime_refs(
     }
 }
 
-fn validate_format_template(template: &str, argument_count: usize) -> Result<(), String> {
+pub(super) fn validate_format_template(
+    template: &str,
+    argument_count: usize,
+) -> Result<(), String> {
     let mut implicit = 0usize;
     let mut chars = template.chars().peekable();
     while let Some(character) = chars.next() {
