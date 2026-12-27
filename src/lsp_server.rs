@@ -34,6 +34,7 @@ struct CachedParsed {
     revision: u64,
     source: Arc<SourceFile>,
     parsed: Arc<lust::parser::Parsed>,
+    line_starts: Arc<Vec<usize>>,
 }
 
 #[derive(Default)]
@@ -53,16 +54,30 @@ impl LspState {
     }
 }
 
-fn parsed_for(
-    state: &LspState,
-    path: &Path,
-) -> Option<(Arc<SourceFile>, Arc<lust::parser::Parsed>)> {
+fn compute_line_starts(text: &str) -> Vec<usize> {
+    let mut starts = vec![0usize];
+    for (idx, b) in text.bytes().enumerate() {
+        if b == b'\n' {
+            starts.push(idx + 1);
+        }
+    }
+    starts
+}
+
+type ParsedEntry = (Arc<SourceFile>, Arc<lust::parser::Parsed>, Arc<Vec<usize>>);
+
+fn parsed_with_lines_for(state: &LspState, path: &Path) -> Option<ParsedEntry> {
     if let Some(entry) = state.parsed_cache.borrow().get(path)
         && entry.revision == state.revision
     {
-        return Some((Arc::clone(&entry.source), Arc::clone(&entry.parsed)));
+        return Some((
+            Arc::clone(&entry.source),
+            Arc::clone(&entry.parsed),
+            Arc::clone(&entry.line_starts),
+        ));
     }
     let text = doc_text(state, path)?;
+    let line_starts = Arc::new(compute_line_starts(&text));
     let source = Arc::new(SourceFile::new(path.display().to_string(), text));
     let parsed = Arc::new(parse_source(&source));
     state.parsed_cache.borrow_mut().insert(
@@ -71,9 +86,17 @@ fn parsed_for(
             revision: state.revision,
             source: Arc::clone(&source),
             parsed: Arc::clone(&parsed),
+            line_starts: Arc::clone(&line_starts),
         },
     );
-    Some((source, parsed))
+    Some((source, parsed, line_starts))
+}
+
+fn parsed_for(
+    state: &LspState,
+    path: &Path,
+) -> Option<(Arc<SourceFile>, Arc<lust::parser::Parsed>)> {
+    parsed_with_lines_for(state, path).map(|(s, p, _)| (s, p))
 }
 
 pub fn serve() -> ExitCode {
@@ -116,7 +139,12 @@ pub fn serve() -> ExitCode {
                                 "tokenTypes": SEMANTIC_TOKEN_TYPES,
                                 "tokenModifiers": SEMANTIC_TOKEN_MODIFIERS
                             },
-                            "full": true
+                            "full": true,
+                            "range": true
+                        },
+                        "documentLinkProvider": { "resolveProvider": false },
+                        "executeCommandProvider": {
+                            "commands": ["lust.applyAllHints", "lust.applyHint"]
                         },
                         "documentHighlightProvider": true,
                         "foldingRangeProvider": true,
@@ -259,6 +287,24 @@ pub fn serve() -> ExitCode {
             "textDocument/semanticTokens/full" => {
                 if let Some(id) = id {
                     let result = handle_semantic_tokens(&state, &params);
+                    let _ = write_response(&mut writer, id, result);
+                }
+            }
+            "textDocument/semanticTokens/range" => {
+                if let Some(id) = id {
+                    let result = handle_semantic_tokens_range(&state, &params);
+                    let _ = write_response(&mut writer, id, result);
+                }
+            }
+            "textDocument/documentLink" => {
+                if let Some(id) = id {
+                    let result = handle_document_link(&state, &params);
+                    let _ = write_response(&mut writer, id, result);
+                }
+            }
+            "workspace/executeCommand" => {
+                if let Some(id) = id {
+                    let result = handle_execute_command(&mut state, &params);
                     let _ = write_response(&mut writer, id, result);
                 }
             }
@@ -471,13 +517,17 @@ struct LineIndex<'a> {
 
 impl<'a> LineIndex<'a> {
     fn new(text: &'a str) -> Self {
-        let mut starts = vec![0usize];
-        for (idx, b) in text.bytes().enumerate() {
-            if b == b'\n' {
-                starts.push(idx + 1);
-            }
+        Self {
+            text,
+            starts: compute_line_starts(text),
         }
-        Self { text, starts }
+    }
+
+    fn from_cached(text: &'a str, starts: &[usize]) -> Self {
+        Self {
+            text,
+            starts: starts.to_vec(),
+        }
     }
 
     fn pos_pair(&self, offset: usize) -> (u64, u64) {
@@ -1577,16 +1627,29 @@ fn handle_inlay_hints(state: &LspState, params: &Value) -> Value {
 }
 
 fn handle_semantic_tokens(state: &LspState, params: &Value) -> Value {
+    semantic_tokens_for(state, params, None)
+}
+
+fn handle_semantic_tokens_range(state: &LspState, params: &Value) -> Value {
+    let range = params
+        .pointer("/range/start/line")
+        .and_then(Value::as_u64)
+        .zip(params.pointer("/range/end/line").and_then(Value::as_u64));
+    semantic_tokens_for(state, params, range)
+}
+
+fn semantic_tokens_for(state: &LspState, params: &Value, line_range: Option<(u64, u64)>) -> Value {
     let Some(uri) = params.pointer("/textDocument/uri").and_then(Value::as_str) else {
         return json!({ "data": [] });
     };
     let Some(path) = uri_to_path(uri) else {
         return json!({ "data": [] });
     };
-    let Some(text) = doc_text(state, &path) else {
+    let Some((sf, _parsed, starts)) = parsed_with_lines_for(state, &path) else {
         return json!({ "data": [] });
     };
-    let (tokens, _, comments) = lust::lexer::lex(&text);
+    let text = &sf.text;
+    let (tokens, _, comments) = lust::lexer::lex(text);
     let (_result, inspection) = compile_and_inspect(state, &path, false);
     let mut def_kinds: HashMap<(usize, usize), (u32, u32)> = HashMap::new();
     let mut ref_kinds: HashMap<(usize, usize), (u32, u32)> = HashMap::new();
@@ -1623,7 +1686,7 @@ fn handle_semantic_tokens(state: &LspState, params: &Value) -> Value {
             ref_kinds.insert((r.span.start, r.span.end), (ty, 0));
         }
     }
-    let line_index = LineIndex::new(&text);
+    let line_index = LineIndex::from_cached(text, &starts);
     let mut raw: Vec<(u64, u64, u64, u32, u32)> = Vec::new();
     for tok in &tokens {
         let (tok_type, tok_mods) = match &tok.kind {
@@ -1665,6 +1728,9 @@ fn handle_semantic_tokens(state: &LspState, params: &Value) -> Value {
         }
     }
     raw.sort_by_key(|(line, col, _, _, _)| (*line, *col));
+    if let Some((start_line, end_line)) = line_range {
+        raw.retain(|(line, _, _, _, _)| *line >= start_line && *line <= end_line);
+    }
     let mut data: Vec<u64> = Vec::with_capacity(raw.len() * 5);
     let mut prev_line = 0u64;
     let mut prev_col = 0u64;
@@ -1789,10 +1855,10 @@ fn handle_folding_range(state: &LspState, params: &Value) -> Value {
     let Some(path) = uri_to_path(uri) else {
         return json!([]);
     };
-    let Some((sf, parsed)) = parsed_for(state, &path) else {
+    let Some((sf, parsed, starts)) = parsed_with_lines_for(state, &path) else {
         return json!([]);
     };
-    let index = LineIndex::new(&sf.text);
+    let index = LineIndex::from_cached(&sf.text, &starts);
     let mut ranges = Vec::new();
     fn collect(expr: &lust::ast::Expr, index: &LineIndex<'_>, out: &mut Vec<Value>) {
         if let Some(items) = expr.as_list() {
@@ -1823,7 +1889,7 @@ fn handle_selection_range(state: &LspState, params: &Value) -> Value {
     let Some(path) = uri_to_path(uri) else {
         return json!([]);
     };
-    let Some((sf, parsed)) = parsed_for(state, &path) else {
+    let Some((sf, parsed, starts)) = parsed_with_lines_for(state, &path) else {
         return json!([]);
     };
     let text = &sf.text;
@@ -1832,7 +1898,7 @@ fn handle_selection_range(state: &LspState, params: &Value) -> Value {
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
-    let index = LineIndex::new(text);
+    let index = LineIndex::from_cached(text, &starts);
     fn collect_chain(expr: &lust::ast::Expr, byte: usize, out: &mut Vec<Span>) {
         if expr.span.start <= byte && byte <= expr.span.end {
             out.push(expr.span);
@@ -2168,4 +2234,144 @@ fn handle_code_lens(state: &LspState, params: &Value) -> Value {
         }));
     }
     Value::Array(lenses)
+}
+
+fn handle_document_link(state: &LspState, params: &Value) -> Value {
+    let Some(uri) = params.pointer("/textDocument/uri").and_then(Value::as_str) else {
+        return json!([]);
+    };
+    let Some(path) = uri_to_path(uri) else {
+        return json!([]);
+    };
+    let Some((sf, parsed, starts)) = parsed_with_lines_for(state, &path) else {
+        return json!([]);
+    };
+    let base_dir = path.parent().unwrap_or_else(|| Path::new("."));
+    let index = LineIndex::from_cached(&sf.text, &starts);
+    let mut links = Vec::new();
+    fn visit(
+        expr: &lust::ast::Expr,
+        base_dir: &Path,
+        index: &LineIndex<'_>,
+        links: &mut Vec<Value>,
+    ) {
+        let Some(items) = expr.as_list() else {
+            return;
+        };
+        match items.first().and_then(lust::ast::Expr::as_symbol) {
+            Some("mod") if items.len() >= 2 => {
+                if let Some(name) = items[1].as_symbol() {
+                    let cand1 = base_dir.join(format!("{name}.lust"));
+                    let cand2 = base_dir.join(name).join("mod.lust");
+                    let target = if cand1.is_file() {
+                        Some(cand1)
+                    } else if cand2.is_file() {
+                        Some(cand2)
+                    } else {
+                        None
+                    };
+                    if let Some(target) = target {
+                        links.push(json!({
+                            "range": index.range_json(items[1].span),
+                            "target": path_to_uri(&target),
+                        }));
+                    }
+                }
+            }
+            Some("include-str") | Some("include-bytes") if items.len() == 2 => {
+                if let lust::ast::ExprKind::String(rel) = &items[1].kind {
+                    let target = base_dir.join(rel);
+                    if target.is_file() {
+                        links.push(json!({
+                            "range": index.range_json(items[1].span),
+                            "target": path_to_uri(&target),
+                        }));
+                    }
+                }
+            }
+            _ => {}
+        }
+        for item in items {
+            visit(item, base_dir, index, links);
+        }
+    }
+    for expr in &parsed.expressions {
+        visit(expr, base_dir, &index, &mut links);
+    }
+    Value::Array(links)
+}
+
+fn handle_execute_command(state: &mut LspState, params: &Value) -> Value {
+    let command = params.get("command").and_then(Value::as_str).unwrap_or("");
+    let args = params
+        .get("arguments")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let Some(uri) = args.first().and_then(Value::as_str) else {
+        return json!({ "ok": false, "error": "missing document URI" });
+    };
+    let Some(path) = uri_to_path(uri) else {
+        return json!({ "ok": false, "error": "invalid document URI" });
+    };
+    let Some(text) = doc_text(state, &path) else {
+        return json!({ "ok": false, "error": "document not found" });
+    };
+    let ops: Vec<Value> = match command {
+        "lust.applyHint" => {
+            let Some(fix_id) = args.get(1).and_then(Value::as_str) else {
+                return json!({ "ok": false, "error": "missing fixId" });
+            };
+            let mut op = json!({ "op": "apply-hint", "fixId": fix_id });
+            if let Some(func) = args.get(2).and_then(Value::as_str) {
+                op["function"] = json!(func);
+            }
+            vec![op]
+        }
+        "lust.applyAllHints" => {
+            let (_, Some(inspection)) = compile_and_inspect(state, &path, false) else {
+                return json!({ "ok": false, "error": "compile failed" });
+            };
+            let mut out = Vec::new();
+            let mut seen = std::collections::HashSet::new();
+            for h in &inspection.ownership_hints {
+                if matches!(
+                    h.kind,
+                    "unused-let" | "redundant-clone" | "redundant-lifetime" | "dead-defn"
+                ) && let Some(fid) = &h.fix_id
+                    && seen.insert((h.function_id.clone(), fid.clone()))
+                {
+                    out.push(json!({
+                        "op": "apply-hint",
+                        "fixId": fid,
+                        "function": h.function_id,
+                    }));
+                }
+            }
+            out
+        }
+        other => return json!({ "ok": false, "error": format!("unknown command '{other}'") }),
+    };
+    if ops.is_empty() {
+        return json!({ "ok": true, "appliedEdits": 0 });
+    }
+    let doc_val = json!({ "schemaVersion": 1, "operations": ops });
+    let Some(doc) = lust::patch::parse_patch_document(&doc_val).0 else {
+        return json!({ "ok": false, "error": "invalid patch document" });
+    };
+    let outcome = lust::patch::patch_source(&path.display().to_string(), &text, &doc);
+    let clean = outcome.compile.as_ref().is_none_or(|c| !c.has_errors())
+        && !outcome
+            .diagnostics
+            .iter()
+            .any(|d| d.severity == Severity::Error);
+    if clean
+        && let Some(patched) = outcome.patched_text
+        && lust::fsutil::write_file_atomic(&path, patched.as_bytes()).is_ok()
+    {
+        state.docs.insert(path, patched);
+        state.invalidate();
+        return json!({ "ok": true, "appliedEdits": outcome.resolved_edits.len() });
+    }
+    json!({ "ok": false, "appliedEdits": 0 })
 }

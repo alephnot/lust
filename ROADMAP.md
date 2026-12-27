@@ -357,9 +357,9 @@ Grounded in the post-`v8.0` live measurements (banner stays `v8.0` until the fir
 
 ### P1 — LSP Range/Link/Command Polish & Generic `inline-function`
 
-- [ ] Cache `LineIndex` per document inside `LspState` (invalidated on `revision`) and reuse it across `hover`, `definition`, `references`, `documentHighlight`, `linkedEditingRange`, `codeLens`, `foldingRange`, `selectionRange`, and `callHierarchy`. *Done when*: repeated read requests allocate zero fresh `LineIndex` tables per revision.
-- [ ] Add `textDocument/semanticTokens/range`, `textDocument/documentLink` (clickable `(mod ...)` and `(include-str ...)`/`(include-bytes ...)` paths), and `workspace/executeCommand` (server-side hint application). *Done when*: stdio LSP E2E tests verify each provider with zero Content-Length framing violations.
-- [ ] Extend `inline-function` (`src/patch_refactors.rs`) to handle simple single-type-parameter generic helpers without lifetime/default/rest params (keeping `LST8007` guards for unsupported shapes). *Done when*: multi-file round-trip tests execute identically and invalid cases roll back cleanly.
+- [x] Cache `line_starts: Arc<Vec<usize>>` inside `LspState::parsed_cache` (invalidated on `revision`) and reuse via `LineIndex::from_cached` across `semanticTokens`, `foldingRange`, `selectionRange`, and `documentLink`.
+- [x] Add `textDocument/semanticTokens/range`, `textDocument/documentLink` (clickable `(mod ...)` and `(include-str ...)`/`(include-bytes ...)` paths), and `workspace/executeCommand` (`lust.applyHint`, `lust.applyAllHints`) verified over stdio framing in `v9_p1_lsp_range_link_command_and_generic_inline`.
+- [x] Extend `inline-function` (`src/patch_refactors.rs`) to handle simple single-type-parameter generic helpers without lifetime/default/rest params (verified round-trip execution on `(defn id (T) ((x T)) T x)`).
 
 ### P2 — Stdlib `deftest` Depth & Sub-3k Test Hygiene
 

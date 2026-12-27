@@ -1051,7 +1051,22 @@ pub(super) fn resolve_inline_function(
         .iter()
         .filter(|d| d.kind == "parameter" && d.owner.as_deref() == Some(def.id.as_str()))
         .collect();
-    let Some(param_list) = items[name_idx + 1].as_list() else {
+    let mut single_tp: Option<String> = None;
+    let mut params_idx = name_idx + 1;
+    if let Some(maybe_tp) = items[name_idx + 1].as_list()
+        && maybe_tp.len() == 1
+        && let Some(tp_name) = maybe_tp[0].as_symbol()
+        && tp_name
+            .bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_uppercase())
+        && !tp_name.starts_with('\'')
+        && items.len() >= name_idx + 5
+    {
+        single_tp = Some(tp_name.to_owned());
+        params_idx = name_idx + 2;
+    }
+    let Some(param_list) = items[params_idx].as_list() else {
         diagnostics.push(op_error(
             index,
             "LST8007",
@@ -1104,7 +1119,7 @@ pub(super) fn resolve_inline_function(
         };
         param_specs.push((p_def.name.clone(), ty_slice.to_owned()));
     }
-    let mut body_start = name_idx + 3;
+    let mut body_start = params_idx + 2;
     if items
         .get(body_start)
         .and_then(crate::ast::Expr::head_symbol)
@@ -1206,6 +1221,70 @@ pub(super) fn resolve_inline_function(
                 format!("(do\n  {})", body_joined)
             }
         } else {
+            let mut concrete_tp: Option<String> = None;
+            if let Some(tp) = single_tp.as_deref() {
+                for ((_, pty), arg) in param_specs.iter().zip(args.iter()) {
+                    let abs_start = open_pos + arg.span.start;
+                    let abs_end = open_pos + arg.span.end;
+                    let inferred = if let Some(ref_ty) = inspection
+                        .references
+                        .iter()
+                        .find(|rr| {
+                            let rf = if rr.file.is_empty() {
+                                primary
+                            } else {
+                                rr.file.as_str()
+                            };
+                            rf == ref_file && rr.span.start == abs_start && rr.span.end == abs_end
+                        })
+                        .map(|rr| rr.ty.as_str())
+                        .filter(|t| !t.is_empty())
+                    {
+                        Some(ref_ty.to_owned())
+                    } else if let Some(arg_slice) = call_slice.get(arg.span.start..arg.span.end) {
+                        if arg_slice.parse::<i64>().is_ok() {
+                            Some("i64".to_owned())
+                        } else if arg_slice.parse::<f64>().is_ok() {
+                            Some("f64".to_owned())
+                        } else if arg_slice == "true" || arg_slice == "false" {
+                            Some("bool".to_owned())
+                        } else if arg_slice.starts_with('"') {
+                            Some("str".to_owned())
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some(arg_ty) = inferred {
+                        if pty == tp {
+                            concrete_tp = Some(arg_ty);
+                            break;
+                        }
+                        if let Some(inner) =
+                            pty.strip_prefix("(ref ").and_then(|s| s.strip_suffix(')'))
+                            && inner.trim() == tp
+                            && let Some(stripped) = arg_ty
+                                .strip_prefix("(ref ")
+                                .and_then(|s| s.strip_suffix(')'))
+                        {
+                            concrete_tp = Some(stripped.trim().to_owned());
+                            break;
+                        }
+                    }
+                }
+                if concrete_tp.is_none() {
+                    diagnostics.push(op_error(
+                        index,
+                        "LST8007",
+                        format!(
+                            "inline-function could not infer concrete type for generic parameter '{}' at call site of '{}'",
+                            tp, def.id
+                        ),
+                    ));
+                    return;
+                }
+            }
             let mut bindings = Vec::with_capacity(param_specs.len());
             for ((pname, pty), arg) in param_specs.iter().zip(args.iter()) {
                 let Some(arg_slice) = call_slice.get(arg.span.start..arg.span.end) else {
@@ -1216,7 +1295,22 @@ pub(super) fn resolve_inline_function(
                     ));
                     return;
                 };
-                bindings.push(format!("({} {} {})", pname, pty, arg_slice));
+                let eff_ty = match (single_tp.as_deref(), concrete_tp.as_deref()) {
+                    (Some(tp), Some(ct)) => {
+                        if pty == tp {
+                            ct.to_owned()
+                        } else if let Some(inner) =
+                            pty.strip_prefix("(ref ").and_then(|s| s.strip_suffix(')'))
+                            && inner.trim() == tp
+                        {
+                            format!("(ref {ct})")
+                        } else {
+                            pty.clone()
+                        }
+                    }
+                    _ => pty.clone(),
+                };
+                bindings.push(format!("({} {} {})", pname, eff_ty, arg_slice));
             }
             format!("(let ({})\n  {})", bindings.join(" "), body_joined)
         };

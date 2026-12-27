@@ -4836,7 +4836,7 @@ fn v6_p2_inline_function_and_guards() {
     let orig = r#"(defn rec ((n i64)) i64
   (if (<= n 0) 0 (rec (- n 1))))
 
-(defn gen (T) ((x T)) T x)
+(defn gen (T U) ((x T) (y U)) T x)
 
 (defn cb ((x i64)) i64 (+ x 1))
 
@@ -4844,7 +4844,7 @@ fn v6_p2_inline_function_and_guards() {
 
 (defn main () unit
   (println (rec 1))
-  (println (gen 2))
+  (println (gen 2 3))
   (println (apply-cb cb 3)))
 "#;
     fs::write(&guarded, orig).unwrap();
@@ -6458,4 +6458,168 @@ fn v9_p0_separate_lib_wasm_and_mcp_parity() {
     let sc3 = &lines[3]["result"]["structuredContent"];
     assert_eq!(sc3["ok"], true, "{sc3}");
     assert_eq!(sc3["separate"], true, "{sc3}");
+}
+
+#[test]
+fn v9_p1_lsp_range_link_command_and_generic_inline() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::process::Stdio;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::write(root.join("helper.lust"), "(defn pub h () i64 1)\n").unwrap();
+    let file = root.join("main.lust");
+    let src =
+        "(mod helper)\n\n(defn dead-fn () i64 9)\n\n(defn main () unit\n  (println (helper/h)))\n";
+    fs::write(&file, src).unwrap();
+    let uri = format!("file://{}", file.display());
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_lust"))
+        .arg("lsp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut reader = BufReader::new(child.stdout.take().unwrap());
+    let send = |stdin: &mut std::process::ChildStdin, msg: &Value| {
+        let body = serde_json::to_vec(msg).unwrap();
+        write!(stdin, "Content-Length: {}\r\n\r\n", body.len()).unwrap();
+        stdin.write_all(&body).unwrap();
+        stdin.flush().unwrap();
+    };
+    let recv_id = |reader: &mut BufReader<std::process::ChildStdout>, want_id: i64| -> Value {
+        loop {
+            let mut len = 0usize;
+            loop {
+                let mut line = String::new();
+                assert!(reader.read_line(&mut line).unwrap() > 0);
+                let t = line.trim();
+                if t.is_empty() {
+                    break;
+                }
+                if let Some(v) = t.strip_prefix("Content-Length:") {
+                    len = v.trim().parse().unwrap();
+                }
+            }
+            let mut buf = vec![0u8; len];
+            reader.read_exact(&mut buf).unwrap();
+            let v: Value = serde_json::from_slice(&buf).unwrap();
+            if v.get("id").and_then(Value::as_i64) == Some(want_id) {
+                return v;
+            }
+        }
+    };
+
+    send(
+        &mut stdin,
+        &json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} }),
+    );
+    let caps = recv_id(&mut reader, 1)["result"]["capabilities"].clone();
+    assert_eq!(caps["semanticTokensProvider"]["range"], true);
+    assert_eq!(caps["documentLinkProvider"]["resolveProvider"], false);
+    assert!(
+        caps["executeCommandProvider"]["commands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c == "lust.applyAllHints")
+    );
+
+    send(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didOpen",
+            "params": { "textDocument": { "uri": uri, "languageId": "lust", "version": 1, "text": src } }
+        }),
+    );
+    send(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0", "id": 2, "method": "textDocument/semanticTokens/range",
+            "params": { "textDocument": { "uri": uri }, "range": { "start": { "line": 4, "character": 0 }, "end": { "line": 5, "character": 22 } } }
+        }),
+    );
+    let st = recv_id(&mut reader, 2);
+    assert!(!st["result"]["data"].as_array().unwrap().is_empty(), "{st}");
+
+    send(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0", "id": 3, "method": "textDocument/documentLink",
+            "params": { "textDocument": { "uri": uri } }
+        }),
+    );
+    let links = recv_id(&mut reader, 3);
+    assert!(
+        links["result"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|l| l["target"]
+                .as_str()
+                .is_some_and(|t| t.ends_with("helper.lust"))),
+        "{links}"
+    );
+
+    send(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0", "id": 4, "method": "workspace/executeCommand",
+            "params": { "command": "lust.applyAllHints", "arguments": [uri] }
+        }),
+    );
+    let exec = recv_id(&mut reader, 4);
+    assert_eq!(exec["result"]["ok"], true, "{exec}");
+    assert!(!fs::read_to_string(&file).unwrap().contains("dead-fn"));
+
+    send(
+        &mut stdin,
+        &json!({ "jsonrpc": "2.0", "id": 5, "method": "shutdown", "params": {} }),
+    );
+    let _ = recv_id(&mut reader, 5);
+    send(
+        &mut stdin,
+        &json!({ "jsonrpc": "2.0", "method": "exit", "params": {} }),
+    );
+    assert!(child.wait().unwrap().success());
+
+    // Generic single-type-parameter inline-function.
+    let gf = root.join("gen_inline.lust");
+    fs::write(
+        &gf,
+        "(defn id (T) ((x T)) T x)\n(defn main () unit\n  (println (id 42)))\n",
+    )
+    .unwrap();
+    let ops = root.join("inline_ops.json");
+    fs::write(
+        &ops,
+        json!({
+            "schemaVersion": 1,
+            "operations": [{ "op": "inline-function", "id": "function/id", "removeDef": true }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let patched = json_stdout(&run_lust(
+        &[
+            "patch",
+            gf.to_str().unwrap(),
+            "--ops",
+            ops.to_str().unwrap(),
+            "--require-clean",
+            "--json",
+        ],
+        root,
+    ));
+    assert_eq!(patched["ok"], true, "{patched}");
+    assert_eq!(patched["verificationOk"], true, "{patched}");
+    let run = run_lust(&["run", gf.to_str().unwrap()], root);
+    assert!(
+        run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&run.stdout), "42\n");
 }
