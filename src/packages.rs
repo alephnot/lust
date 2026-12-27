@@ -226,6 +226,150 @@ struct Resolver {
     cache_root: PathBuf,
 }
 
+/// Build a deterministic `index.json` discovery catalog for a local registry
+/// root (`<registry>/<name>/<semver>/lust.toml`, honoring `yanked` markers).
+pub fn build_registry_index(registry_root: &Path) -> Result<serde_json::Value, Diagnostic> {
+    let root = registry_root.canonicalize().map_err(|error| {
+        Diagnostic::error(
+            "LST6025",
+            format!(
+                "registry path '{}' cannot be resolved: {}",
+                registry_root.display(),
+                error
+            ),
+            None,
+        )
+    })?;
+    let mut packages_map = serde_json::Map::new();
+    let mut pkg_dirs: Vec<(String, PathBuf)> = std::fs::read_dir(&root)
+        .map_err(|error| {
+            Diagnostic::error(
+                "LST6025",
+                format!(
+                    "failed to read registry directory '{}': {}",
+                    root.display(),
+                    error
+                ),
+                None,
+            )
+        })?
+        .flatten()
+        .filter_map(|entry| {
+            let path = entry.path();
+            path.is_dir()
+                .then(|| entry.file_name().to_str().map(|n| (n.to_owned(), path)))
+                .flatten()
+        })
+        .collect();
+    pkg_dirs.sort_by(|a, b| a.0.cmp(&b.0));
+    for (pkg_name, pkg_dir) in pkg_dirs {
+        let mut versions_map = serde_json::Map::new();
+        let mut version_dirs: Vec<(Version, String, PathBuf)> = std::fs::read_dir(&pkg_dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|entry| {
+                let path = entry.path();
+                if !path.is_dir() {
+                    return None;
+                }
+                let raw = entry.file_name().to_str()?.to_owned();
+                let ver = Version::parse(&raw).ok()?;
+                Some((ver, raw, path))
+            })
+            .collect();
+        version_dirs.sort_by(|a, b| a.0.cmp(&b.0));
+        for (_ver, raw_ver, ver_dir) in version_dirs {
+            if !ver_dir.join("lust.toml").is_file() {
+                continue;
+            }
+            let sha256 = package_sha256(&ver_dir)?;
+            let yanked = ver_dir.join("yanked").exists();
+            versions_map.insert(
+                raw_ver.clone(),
+                serde_json::json!({
+                    "sha256": sha256,
+                    "yanked": yanked,
+                    "path": format!("{}/{}", pkg_name, raw_ver),
+                }),
+            );
+        }
+        if !versions_map.is_empty() {
+            packages_map.insert(pkg_name, serde_json::json!({ "versions": versions_map }));
+        }
+    }
+    Ok(serde_json::json!({
+        "schemaVersion": 1,
+        "packages": packages_map,
+    }))
+}
+
+fn check_registry_index_entry(
+    registry_root: &Path,
+    pkg_name: &str,
+    version: &Version,
+    version_dir: &Path,
+) -> Result<(), Diagnostic> {
+    let index_path = registry_root.join("index.json");
+    if !index_path.is_file() {
+        return Ok(());
+    }
+    let raw = std::fs::read_to_string(&index_path).map_err(|error| {
+        Diagnostic::error(
+            "LST6025",
+            format!(
+                "failed to read registry index '{}': {}",
+                index_path.display(),
+                error
+            ),
+            None,
+        )
+    })?;
+    let parsed: serde_json::Value = serde_json::from_str(&raw).map_err(|error| {
+        Diagnostic::error(
+            "LST6025",
+            format!(
+                "invalid registry index '{}': {}",
+                index_path.display(),
+                error
+            ),
+            None,
+        )
+    })?;
+    let ver_str = version.to_string();
+    if let Some(entry) = parsed
+        .get("packages")
+        .and_then(|p| p.get(pkg_name))
+        .and_then(|p| p.get("versions"))
+        .and_then(|v| v.get(&ver_str))
+    {
+        if entry.get("yanked").and_then(serde_json::Value::as_bool) == Some(true) {
+            return Err(Diagnostic::error(
+                "LST6025",
+                format!(
+                    "registry package '{}@{}' is yanked in index.json",
+                    pkg_name, ver_str
+                ),
+                None,
+            ));
+        }
+        if let Some(expected_sha) = entry.get("sha256").and_then(serde_json::Value::as_str) {
+            let actual_sha = package_sha256(version_dir)?;
+            if actual_sha != expected_sha {
+                return Err(Diagnostic::error(
+                    "LST6025",
+                    format!(
+                        "registry integrity mismatch for '{}@{}': index.json expected {}, found {}",
+                        pkg_name, ver_str, expected_sha, actual_sha
+                    ),
+                    None,
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 impl Resolver {
     fn new(manifest: &Manifest) -> Self {
         let canonical_root = manifest
@@ -591,6 +735,7 @@ impl Resolver {
                 None,
             ));
         }
+        check_registry_index_entry(&registry_root, &spec.name, &version, &canonical_dir)?;
         let dep_manifest = load_dep_manifest(&canonical_dir.join("lust.toml"), &spec.name)?;
         verify_registry_identity(&dep_manifest, &spec.name, &version, &canonical_dir)?;
         let entry = dep_entry(&dep_manifest, &canonical_dir, &spec.name)?;
@@ -1349,4 +1494,38 @@ fn io_diag(path: &Path, action: &str, error: &std::io::Error) -> Diagnostic {
         format!("failed to {} '{}': {}", action, path.display(), error),
         None,
     )
+}
+
+#[cfg(test)]
+mod index_tests {
+    use super::*;
+
+    #[test]
+    fn build_and_verify_registry_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let pkg_dir = dir.path().join("demo/1.2.3");
+        std::fs::create_dir_all(pkg_dir.join("src")).unwrap();
+        std::fs::write(
+            pkg_dir.join("lust.toml"),
+            "[package]\nname = \"demo\"\nversion = \"1.2.3\"\nentry = \"src/lib.lust\"\n",
+        )
+        .unwrap();
+        std::fs::write(pkg_dir.join("src/lib.lust"), "(defn pub f () i64 1)\n").unwrap();
+        let index = build_registry_index(dir.path()).unwrap();
+        let ver_entry = &index["packages"]["demo"]["versions"]["1.2.3"];
+        assert_eq!(ver_entry["yanked"], false);
+        let index_path = dir.path().join("index.json");
+        std::fs::write(&index_path, serde_json::to_string_pretty(&index).unwrap()).unwrap();
+        let ver = Version::parse("1.2.3").unwrap();
+        assert!(check_registry_index_entry(dir.path(), "demo", &ver, &pkg_dir).is_ok());
+
+        std::fs::write(pkg_dir.join("src/lib.lust"), "(defn pub f () i64 2)\n").unwrap();
+        let err = check_registry_index_entry(dir.path(), "demo", &ver, &pkg_dir).unwrap_err();
+        assert_eq!(err.code, "LST6025");
+        assert!(
+            err.message.contains("integrity mismatch"),
+            "{}",
+            err.message
+        );
+    }
 }

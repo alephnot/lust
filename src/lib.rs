@@ -6,6 +6,7 @@ pub mod backend;
 pub mod cargo_graph;
 pub mod check;
 pub mod codegen;
+pub mod db;
 pub mod diagnostic;
 pub mod effects;
 pub mod expand;

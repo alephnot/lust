@@ -1121,6 +1121,8 @@ Effect and capability tracking (`src/effects.rs`): the compiler infers transitiv
 
 Ownership hints (`src/ownership.rs`): `inspect --json` exposes additive `ownershipHints` recommending `(ref T)` for non-public owned parameters that are only borrowed or inspected, and flagging redundant `(clone expr)` on concrete `Copy` scalars. Redundant scalar clones also emit warning `LST3502` with a `behavior-preserving` `remove-redundant-clone` fix executable via `lust fix`.
 
+Incremental fingerprint database (`src/db.rs`): content-addressed per-module and per-definition SHA-256 records persisted atomically in `incremental-db.json` inside the cache directory, with diffing over unchanged, changed, and removed modules. Local registries accept an optional `index.json` discovery catalog (built via `packages::build_registry_index`): `resolve_registry` enforces yank flags and SHA-256 integrity recorded in `index.json` (`LST6025`).
+
 ### Browser build and serve pipeline
 
 `lust build --web [-o DIR]` implies `wasm32-unknown-unknown`, validates the wasm magic/version, and emits a self-contained bundle:
