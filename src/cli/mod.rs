@@ -19,6 +19,7 @@ use lust::format::{format_program, format_program_with_comments};
 use lust::inspect::{inspect_program, inspection_json_in};
 use lust::parser::parse_source;
 use serde_json::{Map, Value, json};
+use lust::source::SourceFile;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
@@ -1256,6 +1257,91 @@ pub fn run_command(
     }
 }
 
+fn collect_lust_files(dir: &Path, out: &mut Vec<PathBuf>) -> std::io::Result<()> {
+    let mut entries: Vec<PathBuf> = fs::read_dir(dir)?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .collect();
+    entries.sort();
+    for path in entries {
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if name.starts_with('.') || name == "target" {
+            continue;
+        }
+        if path.is_dir() {
+            collect_lust_files(&path, out)?;
+        } else if path.extension().and_then(|e| e.to_str()) == Some("lust") {
+            out.push(path);
+        }
+    }
+    Ok(())
+}
+
+pub fn fmt_stdin_command(range: Option<&str>, json_output: bool) -> ExitCode {
+    use std::io::Read;
+    let mut text = String::new();
+    if let Err(err) = std::io::stdin().read_to_string(&mut text) {
+        let diag = io_diagnostic(Path::new("<stdin>"), "read stdin", &err);
+        let source = SourceFile::new("<stdin>".to_owned(), String::new());
+        if json_output {
+            print_command_json(
+                "fmt",
+                Path::new("<stdin>"),
+                &source,
+                &[diag],
+                false,
+                Map::new(),
+            );
+        } else {
+            print_human_diagnostics(&source, &[diag]);
+        }
+        return ExitCode::FAILURE;
+    }
+    let source = SourceFile::new("<stdin>".to_owned(), text);
+    let parsed = parse_source(&source);
+    let mut diagnostics = parsed.diagnostics.clone();
+    let mut formatted = String::new();
+    let mut changed = false;
+    if !diagnostics.iter().any(|d| d.severity == Severity::Error) {
+        if let Some(raw_range) = range {
+            match lust::format::parse_byte_range(raw_range) {
+                Ok((start, end)) => {
+                    formatted = lust::format::format_range_with_comments(
+                        &parsed.expressions,
+                        &parsed.comments,
+                        &source,
+                        start,
+                        end,
+                    );
+                }
+                Err(msg) => diagnostics.push(Diagnostic::error("LST6001", msg, None)),
+            }
+        } else {
+            formatted =
+                format_program_with_comments(&parsed.expressions, &parsed.comments, &source);
+        }
+        changed = formatted != source.text;
+    }
+    let ok = !diagnostics.iter().any(|d| d.severity == Severity::Error);
+    if json_output {
+        let mut extra = Map::new();
+        extra.insert("changed".to_owned(), json!(changed));
+        extra.insert("formatted".to_owned(), json!(formatted));
+        print_command_json(
+            "fmt",
+            Path::new("<stdin>"),
+            &source,
+            &diagnostics,
+            ok,
+            extra,
+        );
+    } else if ok {
+        print!("{}", formatted);
+    } else {
+        print_human_diagnostics(&source, &diagnostics);
+    }
+    exit_for(ok)
+}
+
 pub fn fmt_command(
     file: &Path,
     check: bool,
@@ -1263,6 +1349,73 @@ pub fn fmt_command(
     range: Option<&str>,
     json_output: bool,
 ) -> ExitCode {
+    if file.is_dir() {
+        let mut files = Vec::new();
+        if let Err(err) = collect_lust_files(file, &mut files) {
+            let diag = io_diagnostic(file, "discover .lust files", &err);
+            let source = SourceFile::new(file.display().to_string(), String::new());
+            if json_output {
+                print_command_json("fmt", file, &source, &[diag], false, Map::new());
+            } else {
+                print_human_diagnostics(&source, &[diag]);
+            }
+            return ExitCode::FAILURE;
+        }
+        let mut all_ok = true;
+        let mut changed_files = Vec::new();
+        for f in &files {
+            let Ok(text) = fs::read_to_string(f) else {
+                all_ok = false;
+                continue;
+            };
+            let source = SourceFile::new(f.display().to_string(), text);
+            let parsed = parse_source(&source);
+            if parsed
+                .diagnostics
+                .iter()
+                .any(|d| d.severity == Severity::Error)
+            {
+                all_ok = false;
+                continue;
+            }
+            let formatted =
+                format_program_with_comments(&parsed.expressions, &parsed.comments, &source);
+            if formatted != source.text {
+                changed_files.push(f.display().to_string());
+                if write {
+                    if lust::fsutil::write_file_atomic(f, formatted.as_bytes()).is_err() {
+                        all_ok = false;
+                    }
+                } else {
+                    all_ok = false;
+                }
+            }
+        }
+        if json_output {
+            let payload = json!({
+                "schemaVersion": lust::diagnostic::SCHEMA_VERSION,
+                "tool": { "name": "lust", "version": env!("CARGO_PKG_VERSION") },
+                "command": "fmt",
+                "input": file.display().to_string(),
+                "ok": all_ok,
+                "checked": files.len(),
+                "changedFiles": changed_files,
+                "diagnostics": [],
+            });
+            println!("{}", serde_json::to_string_pretty(&payload).expect("json"));
+        } else if !all_ok && !write {
+            for cf in &changed_files {
+                eprintln!("needs fmt: {}", cf);
+            }
+        } else if write {
+            println!(
+                "formatted {} file(s) ({} changed)",
+                files.len(),
+                changed_files.len()
+            );
+        }
+        return exit_for(all_ok);
+    }
     let (source, mut diagnostics, parsed_opt) = match read_source(file) {
         Ok(source) => {
             let parsed = parse_source(&source);

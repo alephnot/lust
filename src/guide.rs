@@ -280,7 +280,7 @@ pub fn guide_json() -> Value {
             "transport": "newline-delimited JSON-RPC 2.0 over stdio (MCP stdio binding); one message per line, no embedded newlines",
             "protocolVersion": crate::diagnostic::MCP_PROTOCOL_VERSION,
             "frozen": true,
-            "tools": ["check", "inspect", "expand", "emit", "build", "fix", "run", "patch", "fmt", "test", "new", "cache", "registry", "map-trace", "guide"],
+            "tools": ["check", "inspect", "expand", "emit", "build", "fix", "run", "patch", "fmt", "test", "new", "cache", "registry", "map-trace", "guide", "symbol", "references", "callers", "callees", "explain", "tree", "outdated", "audit"],
             "notes": [
                 "every tool returns the frozen schemaVersion=1 envelope in both text content and structuredContent (guide returns {ok, guide})",
                 "tool failures (compile errors, missing files, invalid patches) arrive as isError results with diagnostics so agents can self-correct; malformed requests use JSON-RPC codes -32700/-32601/-32602/-32603",

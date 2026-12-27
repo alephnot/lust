@@ -121,13 +121,17 @@ enum Commands {
         #[arg(last = true)]
         program_args: Vec<String>,
     },
-    /// Check or apply canonical formatting
+    /// Check or apply canonical formatting (supports files, directories, and --stdin)
     Fmt {
-        file: PathBuf,
+        /// File, directory, or `-` for stdin (defaults to stdin when --stdin is set)
+        file: Option<PathBuf>,
         #[arg(long)]
         check: bool,
         #[arg(long)]
         write: bool,
+        /// Read Lust source from stdin and write formatted output to stdout
+        #[arg(long)]
+        stdin: bool,
         /// Optional UTF-8 byte range `START:END` (or `START..END`) to format
         #[arg(long)]
         range: Option<String>,
@@ -387,9 +391,17 @@ fn main() -> ExitCode {
             file,
             check,
             write,
+            stdin,
             range,
             json,
-        } => cli::fmt_command(&file, check, write, range.as_deref(), json),
+        } => {
+            if stdin || file.as_deref() == Some(std::path::Path::new("-")) {
+                cli::fmt_stdin_command(range.as_deref(), json)
+            } else {
+                let target = file.unwrap_or_else(|| PathBuf::from("."));
+                cli::fmt_command(&target, check, write, range.as_deref(), json)
+            }
+        }
         Commands::Fix {
             file,
             dry_run,

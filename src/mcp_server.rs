@@ -18,6 +18,7 @@ use crate::cli::patch::patch_execute;
 use lust::diagnostic::{MCP_PROTOCOL_VERSION, SCHEMA_VERSION, Severity};
 use lust::format::{format_program, format_program_with_comments};
 use lust::fsutil::write_file_atomic;
+#[cfg(test)]
 use lust::guide::guide_json;
 use lust::inspect::{inspect_program, inspection_json_in};
 use lust::manifest::resolve_entry;
@@ -143,12 +144,22 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "inspect",
-            "description": "Emit the resolved multi-file definition/reference graph: path-based ids, content-hashed persistentId/contentHash, inferred effects, ownershipHints, signatures, types, and byte-precise spans.",
+            "description": "Emit the resolved multi-file definition/reference graph (or a compact summary/filtered slice): path-based ids, content-hashed persistentId/contentHash, inferred effects, ownershipHints, signatures, types, and spans.",
             "annotations": { "readOnlyHint": true, "destructiveHint": false },
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "path": { "type": "string", "description": "path to the .lust source file, lust.toml, or project directory" }
+                    "path": { "type": "string", "description": "path to the .lust source file, lust.toml, or project directory" },
+                    "summary": { "type": "boolean", "description": "top-level defs with compact loc and hintCount (omits raw references)" },
+                    "noRefs": { "type": "boolean", "description": "omit raw references" },
+                    "kind": { "type": "string", "description": "filter definitions by kind" },
+                    "fileFilter": { "type": "string", "description": "filter by file path substring" },
+                    "symbol": { "type": "string", "description": "filter to id, persistentId, or name" },
+                    "callers": { "type": "string", "description": "return definitions calling id, persistentId, or name" },
+                    "callees": { "type": "string", "description": "return definitions called by id, persistentId, or name" },
+                    "effectsOnly": { "type": "boolean", "description": "return only inferred effects" },
+                    "hintsOnly": { "type": "boolean", "description": "return only ownershipHints" },
+                    "maxItems": { "type": "integer", "minimum": 0, "description": "cap returned array entries" }
                 },
                 "required": ["path"],
             },
@@ -352,11 +363,114 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "guide",
-            "description": "Return the versioned machine-readable Lust language guide, grammar, frozen contract, and diagnostic code registry.",
+            "description": "Return the versioned machine-readable Lust language guide (or a compact section/lookup slice).",
             "annotations": { "readOnlyHint": true, "destructiveHint": false },
             "inputSchema": {
                 "type": "object",
-                "properties": {},
+                "properties": {
+                    "section": { "type": "string", "description": "optional top-level section name" },
+                    "lookup": { "type": "string", "description": "case-insensitive term lookup" }
+                },
+            },
+        },
+        {
+            "name": "symbol",
+            "description": "Look up one symbol by id, persistentId, or name without dumping the full inspect graph.",
+            "annotations": { "readOnlyHint": true, "destructiveHint": false },
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "path to file, lust.toml, or project directory" },
+                    "query": { "type": "string", "description": "symbol id, persistentId, or name" }
+                },
+                "required": ["path", "query"],
+            },
+        },
+        {
+            "name": "references",
+            "description": "Return references targeting a symbol id, persistentId, or name.",
+            "annotations": { "readOnlyHint": true, "destructiveHint": false },
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "path to file, lust.toml, or project directory" },
+                    "query": { "type": "string", "description": "symbol id, persistentId, or name" }
+                },
+                "required": ["path", "query"],
+            },
+        },
+        {
+            "name": "callers",
+            "description": "Return definitions that call the given symbol id, persistentId, or name.",
+            "annotations": { "readOnlyHint": true, "destructiveHint": false },
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "path to file, lust.toml, or project directory" },
+                    "query": { "type": "string", "description": "symbol id, persistentId, or name" }
+                },
+                "required": ["path", "query"],
+            },
+        },
+        {
+            "name": "callees",
+            "description": "Return definitions called by the given symbol id, persistentId, or name.",
+            "annotations": { "readOnlyHint": true, "destructiveHint": false },
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "path to file, lust.toml, or project directory" },
+                    "query": { "type": "string", "description": "symbol id, persistentId, or name" }
+                },
+                "required": ["path", "query"],
+            },
+        },
+        {
+            "name": "explain",
+            "description": "Explain a Lust LSTxxxx diagnostic code or common remapped rustc E-code.",
+            "annotations": { "readOnlyHint": true, "destructiveHint": false },
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "code": { "type": "string", "description": "LSTxxxx or rustc E-code (e.g. LST3044, E0382)" }
+                },
+                "required": ["code"],
+            },
+        },
+        {
+            "name": "tree",
+            "description": "Inspect the resolved dependency tree for a package or [workspace].",
+            "annotations": { "readOnlyHint": true, "destructiveHint": false },
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "path to package or workspace directory" }
+                },
+                "required": ["path"],
+            },
+        },
+        {
+            "name": "outdated",
+            "description": "Report registry dependencies with newer non-yanked versions available.",
+            "annotations": { "readOnlyHint": true, "destructiveHint": false },
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "path to package or workspace directory" }
+                },
+                "required": ["path"],
+            },
+        },
+        {
+            "name": "audit",
+            "description": "Audit lust.lock integrity, yanked registry packages, and unpinned git HEAD dependencies.",
+            "annotations": { "readOnlyHint": true, "destructiveHint": false },
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "path to package or workspace directory" }
+                },
+                "required": ["path"],
             },
         },
     ])
@@ -396,7 +510,51 @@ fn call_tool(params: &Value) -> Result<Value, (i64, String)> {
         "cache" => cache_tool(arguments)?,
         "registry" => registry_tool(arguments)?,
         "map-trace" => map_trace_tool(arguments)?,
-        "guide" => (json!({ "ok": true, "guide": guide_json() }), true),
+        "guide" => guide_tool(arguments)?,
+        "symbol" => inspect_query_tool(arguments, "symbol", true, false, false)?,
+        "references" => inspect_query_tool(arguments, "references", false, false, false)?,
+        "callers" => inspect_query_tool(arguments, "callers", false, true, false)?,
+        "callees" => inspect_query_tool(arguments, "callees", false, false, true)?,
+        "explain" => {
+            let code = required_str(arguments, "code", "explain")?;
+            run_self_json(
+                &["explain".to_owned(), code.to_owned(), "--json".to_owned()],
+                None,
+            )?
+        }
+        "tree" => {
+            let path = required_path(arguments)?;
+            run_self_json(
+                &[
+                    "tree".to_owned(),
+                    path.display().to_string(),
+                    "--json".to_owned(),
+                ],
+                None,
+            )?
+        }
+        "outdated" => {
+            let path = required_path(arguments)?;
+            run_self_json(
+                &[
+                    "outdated".to_owned(),
+                    path.display().to_string(),
+                    "--json".to_owned(),
+                ],
+                None,
+            )?
+        }
+        "audit" => {
+            let path = required_path(arguments)?;
+            run_self_json(
+                &[
+                    "audit".to_owned(),
+                    path.display().to_string(),
+                    "--json".to_owned(),
+                ],
+                None,
+            )?
+        }
         other => return Err((-32602, format!("unknown tool: {}", other))),
     };
 
@@ -584,12 +742,105 @@ fn inspect_tool(arguments: &Map<String, Value>) -> ToolResult {
         && let Some(checked) = &result.checked
     {
         let inspection = inspect_program(&checked.program);
-        if let Value::Object(graph) = inspection_json_in(&result.files, &result.source, &inspection)
-        {
+        let raw = inspection_json_in(&result.files, &result.source, &inspection);
+        let max_items = match arguments.get("maxItems") {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(v.as_u64().ok_or((
+                -32602,
+                "inspect \"maxItems\" must be a non-negative integer".to_owned(),
+            ))? as usize),
+        };
+        let filter = lust::inspect::InspectFilter {
+            summary: optional_bool(arguments, "summary", "inspect")?,
+            no_refs: optional_bool(arguments, "noRefs", "inspect")?,
+            kind: optional_str(arguments, "kind", "inspect")?.map(str::to_owned),
+            file: optional_str(arguments, "fileFilter", "inspect")?.map(str::to_owned),
+            symbol: optional_str(arguments, "symbol", "inspect")?.map(str::to_owned),
+            callers: optional_str(arguments, "callers", "inspect")?.map(str::to_owned),
+            callees: optional_str(arguments, "callees", "inspect")?.map(str::to_owned),
+            effects_only: optional_bool(arguments, "effectsOnly", "inspect")?,
+            hints_only: optional_bool(arguments, "hintsOnly", "inspect")?,
+            max_items,
+        };
+        let filtered = lust::inspect::filter_inspection_json(raw, &filter);
+        if let Value::Object(graph) = filtered {
             extra.extend(graph);
         }
     }
     Ok(result_envelope("inspect", &file, &result, extra))
+}
+
+fn guide_tool(arguments: &Map<String, Value>) -> ToolResult {
+    let section = optional_str(arguments, "section", "guide")?;
+    let lookup = optional_str(arguments, "lookup", "guide")?;
+    match lust::guide::guide_filtered(section, lookup) {
+        Ok(value) => Ok((json!({ "ok": true, "guide": value }), true)),
+        Err(msg) => Ok((
+            json!({
+                "schemaVersion": SCHEMA_VERSION,
+                "tool": { "name": "lust", "version": env!("CARGO_PKG_VERSION") },
+                "command": "guide",
+                "ok": false,
+                "diagnostics": [{ "severity": "error", "code": "LST0001", "message": msg }],
+            }),
+            false,
+        )),
+    }
+}
+
+fn inspect_query_tool(
+    arguments: &Map<String, Value>,
+    tool: &str,
+    no_refs: bool,
+    callers: bool,
+    callees: bool,
+) -> ToolResult {
+    let file = required_path(arguments)?;
+    let query = required_str(arguments, "query", tool)?;
+    let mut args = vec!["inspect".to_owned(), file.display().to_string()];
+    if callers {
+        args.push("--callers".to_owned());
+        args.push(query.to_owned());
+    } else if callees {
+        args.push("--callees".to_owned());
+        args.push(query.to_owned());
+    } else {
+        args.push("--symbol".to_owned());
+        args.push(query.to_owned());
+        if no_refs {
+            args.push("--no-refs".to_owned());
+        }
+    }
+    args.push("--json".to_owned());
+    let (mut val, ok) = run_self_json(&args, None)?;
+    if let Some(obj) = val.as_object_mut() {
+        obj.remove("ownershipHints");
+        if tool == "references" {
+            obj.remove("definitions");
+        } else if (callers || callees)
+            && let Some(defs) = obj.get("definitions").and_then(Value::as_array)
+        {
+            let compact: Vec<Value> = defs
+                .iter()
+                .map(|d| {
+                    let mut item = serde_json::Map::new();
+                    item.insert("id".to_owned(), d["id"].clone());
+                    item.insert("kind".to_owned(), d["kind"].clone());
+                    if let Some(eff) = d.get("effects") {
+                        item.insert("effects".to_owned(), eff.clone());
+                    }
+                    if let (Some(p), Some(l)) =
+                        (d["span"]["path"].as_str(), d["span"]["line"].as_u64())
+                    {
+                        item.insert("loc".to_owned(), json!(format!("{}:{}", p, l)));
+                    }
+                    Value::Object(item)
+                })
+                .collect();
+            obj.insert("definitions".to_owned(), Value::Array(compact));
+        }
+    }
+    Ok((val, ok))
 }
 
 fn expand_tool(arguments: &Map<String, Value>) -> ToolResult {
@@ -1078,7 +1329,7 @@ mod tests {
         assert_eq!(bad_reg["error"]["code"], -32602);
 
         let tools = tool_definitions();
-        assert_eq!(tools.as_array().unwrap().len(), 15);
+        assert_eq!(tools.as_array().unwrap().len(), 23);
         let mcp_names: Vec<&str> = tools
             .as_array()
             .unwrap()

@@ -16247,13 +16247,27 @@ fn v4_p2_mcp_parity_and_persistent_inspect_ids() {
         .iter()
         .map(|t| t["name"].as_str().unwrap())
         .collect();
-    for expected in ["test", "new", "cache", "registry", "map-trace"] {
+    for expected in [
+        "test",
+        "new",
+        "cache",
+        "registry",
+        "map-trace",
+        "symbol",
+        "references",
+        "callers",
+        "callees",
+        "explain",
+        "tree",
+        "outdated",
+        "audit",
+    ] {
         assert!(
             tool_names.contains(&expected),
             "missing {expected} in {tool_names:?}"
         );
     }
-    assert_eq!(tool_names.len(), 15, "{tool_names:?}");
+    assert_eq!(tool_names.len(), 23, "{tool_names:?}");
     assert_eq!(lines[1]["result"]["isError"], false, "{:?}", lines[1]);
     assert_eq!(lines[2]["result"]["isError"], false, "{:?}", lines[2]);
     assert_eq!(lines[3]["result"]["isError"], false, "{:?}", lines[3]);
@@ -17900,4 +17914,76 @@ fn v6_p0_backend_ownership_help_and_actionable_hints() {
             "missing TextEdit on {kind}: {hit}"
         );
     }
+}
+
+#[test]
+fn v6_p1_mcp_query_tools_and_fmt_dir_stdin() {
+    use std::io::Write;
+    let dir = tempfile::tempdir().unwrap();
+    let proj = dir.path();
+
+    let fmt_dir = json_stdout(&run_lust(
+        &["fmt", "std", "--check", "--json"],
+        Path::new(env!("CARGO_MANIFEST_DIR")),
+    ));
+    assert_eq!(fmt_dir["ok"], true, "{fmt_dir}");
+    assert_eq!(fmt_dir["checked"], 6, "{fmt_dir}");
+
+    let mut fmt_child = Command::new(env!("CARGO_BIN_EXE_lust"))
+        .args(["fmt", "--stdin"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    fmt_child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(b"(defn   main () unit   (println  \"ok\"))\n")
+        .unwrap();
+    let fmt_out = fmt_child.wait_with_output().unwrap();
+    assert!(fmt_out.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&fmt_out.stdout),
+        "(defn main () unit\n  (println \"ok\"))\n"
+    );
+
+    let session = [
+        json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"symbol","arguments":{"path":"examples/webgpu_game","query":"step-game"}}}).to_string(),
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"callers","arguments":{"path":"examples/webgpu_game","query":"step-game"}}}).to_string(),
+        json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"callees","arguments":{"path":"examples/webgpu_game","query":"step-game"}}}).to_string(),
+        json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"explain","arguments":{"code":"E0382"}}}).to_string(),
+        json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"tree","arguments":{"path":"examples/logtool"}}}).to_string(),
+        json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"guide","arguments":{"section":"mcp"}}}).to_string(),
+    ]
+    .join("\n")
+        + "\n";
+    let mut mcp = Command::new(env!("CARGO_BIN_EXE_lust"))
+        .arg("mcp")
+        .current_dir(Path::new(env!("CARGO_MANIFEST_DIR")))
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    mcp.stdin
+        .as_mut()
+        .unwrap()
+        .write_all(session.as_bytes())
+        .unwrap();
+    drop(mcp.stdin.take());
+    let mcp_out = mcp.wait_with_output().unwrap();
+    assert!(mcp_out.status.success());
+    let responses: Vec<Value> = String::from_utf8_lossy(&mcp_out.stdout)
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(responses.len(), 6, "{responses:?}");
+    for r in &responses {
+        assert_eq!(r["result"]["isError"], false, "{r}");
+        assert!(
+            r["result"]["structuredContent"].to_string().len() < 10_000,
+            "MCP query tool exceeded 10KB: {r}"
+        );
+    }
+    let _ = proj;
 }
