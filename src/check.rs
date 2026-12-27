@@ -287,6 +287,38 @@ fn ffi_scalar_type(ty: &Type) -> bool {
     )
 }
 
+fn is_numeric_export_scalar(ty: &Type) -> bool {
+    matches!(
+        ty.strip_lifetimes(),
+        Type::I8
+            | Type::I16
+            | Type::I32
+            | Type::I64
+            | Type::Isize
+            | Type::U8
+            | Type::U16
+            | Type::U32
+            | Type::U64
+            | Type::Usize
+            | Type::F32
+            | Type::F64
+    )
+}
+
+fn js_export_type_ok(ty: &Type, is_param: bool) -> bool {
+    match ty.strip_lifetimes() {
+        Type::Unit | Type::Bool | Type::Char | Type::String | Type::Error => true,
+        Type::Str => is_param,
+        Type::Vec(inner) => is_numeric_export_scalar(&inner),
+        other => is_numeric_export_scalar(&other),
+    }
+}
+
+fn c_export_scalar_ok(ty: &Type) -> bool {
+    matches!(ty.strip_lifetimes(), Type::Unit | Type::Bool | Type::Error)
+        || is_numeric_export_scalar(ty)
+}
+
 /// Rewrite user-type references inside a parsed type to canonical qualified
 /// form: bare capitalized names refer to the current module's own types,
 /// while already-qualified names pass through. Type parameters are
@@ -1073,6 +1105,14 @@ impl Checker {
                     Some("defgen") => {
                         if let Some(sig) = self.parse_defgen(expression) {
                             let key = canonical_key(&root, &module.name, &sig.name);
+                            if !sig.lifetimes.is_empty() {
+                                self.record_item_lifetimes(
+                                    expression,
+                                    &format!("function/{}", key),
+                                    &module.name,
+                                    &sig.lifetimes,
+                                );
+                            }
                             if !value_names.insert(key.clone()) {
                                 self.diagnostics.push(Diagnostic::error(
                                     "LST2005",
@@ -1238,6 +1278,7 @@ impl Checker {
         // Impl validation pass: traits and types are fully registered now,
         // so impls validate in any definition order.
         self.validate_layout_attrs();
+        self.validate_defexport_signatures();
         for module in modules {
             let batch = self.diagnostics.len();
             self.current_module = module.name.clone();
@@ -4376,132 +4417,32 @@ impl Checker {
         if items.len() < 5 {
             self.diagnostics.push(
                 Diagnostic::error("LST2003", "malformed defgen", Some(expression.span))
-                    .expected("(defgen pub? name ((param Type) ...) ElemType body ...)"),
+                    .expected("(defgen pub? name [(T ...)] ((param Type) ...) ElemType body ...)"),
             );
             return None;
         }
-        let public = items[1].is_symbol("pub");
-        let name_index = if public { 2 } else { 1 };
-        if public && items.len() < 6 {
+        // Synthesize a `defn` header so generics, lifetimes, trait bounds,
+        // `pub`, and parameter validation are shared with ordinary functions.
+        let mut defn_items = Vec::with_capacity(items.len());
+        defn_items.push(Expr::symbol("defn", items[0].span));
+        defn_items.extend_from_slice(&items[1..]);
+        let mut defn_expr = Expr::new(ExprKind::List(defn_items), expression.span);
+        defn_expr.provenance = expression.provenance.clone();
+        let (mut sig, wrappers) = self.parse_defn_with_defaults(&defn_expr)?;
+        if !wrappers.is_empty() || sig.rest_elem_type.is_some() {
             self.diagnostics.push(
-                Diagnostic::error("LST2003", "malformed defgen", Some(expression.span))
-                    .expected("(defgen pub name ((param Type) ...) ElemType body ...)"),
+                Diagnostic::error(
+                    "LST2003",
+                    "defgen does not support default or rest parameters",
+                    Some(expression.span),
+                )
+                .help("declare one generator per arity"),
             );
-            return None;
         }
-        let Some(name) = items[name_index].as_symbol().map(str::to_owned) else {
-            self.diagnostics.push(Diagnostic::error(
-                "LST2008",
-                "generator name must be a symbol",
-                Some(items[name_index].span),
-            ));
-            return None;
-        };
-        if !is_value_ident(&name) {
-            self.diagnostics.push(Diagnostic::error(
-                "LST2008",
-                format!("invalid generator name '{}'", name),
-                Some(items[name_index].span),
-            ));
-            return None;
-        }
-        let params_expr = &items[name_index + 1];
-        let Some(param_list) = params_expr.as_list() else {
-            self.diagnostics.push(Diagnostic::error(
-                "LST2003",
-                "defgen parameter list must be a list",
-                Some(params_expr.span),
-            ));
-            return None;
-        };
-        let mut params = Vec::new();
-        let mut seen = HashSet::new();
-        for param_expr in param_list {
-            let Some(parts) = param_expr.as_list() else {
-                self.diagnostics.push(Diagnostic::error(
-                    "LST2003",
-                    "defgen parameter must be (name Type)",
-                    Some(param_expr.span),
-                ));
-                continue;
-            };
-            if parts.len() != 2 {
-                self.diagnostics.push(Diagnostic::error(
-                    "LST2003",
-                    "defgen parameter must be (name Type)",
-                    Some(param_expr.span),
-                ));
-                continue;
-            }
-            let Some(param_name) = parts[0].as_symbol().map(str::to_owned) else {
-                self.diagnostics.push(Diagnostic::error(
-                    "LST2033",
-                    "parameter name must be a symbol",
-                    Some(parts[0].span),
-                ));
-                continue;
-            };
-            if !seen.insert(param_name.clone()) {
-                self.diagnostics.push(Diagnostic::error(
-                    "LST2009",
-                    format!("duplicate parameter '{}'", param_name),
-                    Some(parts[0].span),
-                ));
-                continue;
-            }
-            let ref_start = self.type_references.len();
-            match parse_type_with_refs(&parts[1], &mut self.type_references) {
-                Ok(ty) => {
-                    self.canonicalize_refs(ref_start, &[]);
-                    let root = self.root_module.clone();
-                    let module = self.current_module.clone();
-                    params.push(CheckedParam {
-                        name: param_name,
-                        var_id: 0,
-                        name_span: parts[0].span,
-                        type_span: parts[1].span,
-                        ty: canonicalize_type(&ty, &root, &module),
-                        static_fn: false,
-                        span: param_expr.span,
-                    });
-                }
-                Err(diag) => self.diagnostics.push(diag),
-            }
-        }
-        let elem_expr = &items[name_index + 2];
-        let ref_start = self.type_references.len();
-        let elem_ty = match parse_type_with_refs(elem_expr, &mut self.type_references) {
-            Ok(ty) => {
-                self.canonicalize_refs(ref_start, &[]);
-                let root = self.root_module.clone();
-                let module = self.current_module.clone();
-                canonicalize_type(&ty, &root, &module)
-            }
-            Err(diag) => {
-                self.diagnostics.push(diag);
-                Type::Error
-            }
-        };
-        Some(FunctionSig {
-            name,
-            name_span: items[name_index].span,
-            module: self.current_module.clone(),
-            public,
-            lifetimes: Vec::new(),
-            type_params: Vec::new(),
-            params,
-            rest_elem_type: None,
-            return_type: Type::Iter(Box::new(elem_ty.clone())),
-            body: items[name_index + 3..].to_vec(),
-            extern_spec: None,
-            export_kind: None,
-            async_fn: false,
-            overload_group: None,
-            overload_wrapper: false,
-            is_test: false,
-            gen_elem_type: Some(elem_ty),
-            span: expression.span,
-        })
+        let elem_ty = sig.return_type.clone();
+        sig.gen_elem_type = Some(elem_ty.clone());
+        sig.return_type = Type::Iter(Box::new(elem_ty));
+        Some(sig)
     }
 
     fn parse_deftest(&mut self, expression: &Expr) -> Option<FunctionSig> {
@@ -5442,28 +5383,9 @@ impl Checker {
                 Some(expression.span),
             ));
         }
-        for param in &signature.params {
-            if !ffi_scalar_type(&param.ty) {
-                self.diagnostics.push(Diagnostic::error(
-                    "LST2050",
-                    format!(
-                        "defexport parameter '{}' must be i32, u32, f32, f64, or unit, found {}",
-                        param.name, param.ty
-                    ),
-                    Some(param.type_span),
-                ));
-            }
-        }
-        if !ffi_scalar_type(&signature.return_type) {
-            self.diagnostics.push(Diagnostic::error(
-                "LST2050",
-                format!(
-                    "defexport return type must be i32, u32, f32, f64, or unit, found {}",
-                    signature.return_type
-                ),
-                Some(expression.span),
-            ));
-        }
+        // Defer exact type validation to `validate_defexport_signatures` so
+        // `deftype` aliases and `#[repr(C)]` structs declared later in the
+        // module graph are already resolved.
         if kind == ExportKind::Js && self.browser_abi != BrowserAbi::Bindgen {
             self.diagnostics.push(
                 Diagnostic::error(
@@ -5477,6 +5399,106 @@ impl Checker {
         signature.export_kind = Some(kind);
         signature.public = true;
         Some(signature)
+    }
+
+    fn validate_defexport_signatures(&mut self) {
+        struct ExportInfo {
+            kind: ExportKind,
+            params: Vec<(String, Type, Span)>,
+            ret: Type,
+            span: Span,
+        }
+        let exports: Vec<ExportInfo> = self
+            .functions
+            .values()
+            .filter_map(|sig| {
+                sig.export_kind.map(|kind| ExportInfo {
+                    kind,
+                    params: sig
+                        .params
+                        .iter()
+                        .map(|p| (p.name.clone(), p.ty.clone(), p.type_span))
+                        .collect(),
+                    ret: sig.return_type.clone(),
+                    span: sig.span,
+                })
+            })
+            .collect();
+        for ExportInfo {
+            kind,
+            params,
+            ret,
+            span,
+        } in exports
+        {
+            let is_c_repr_struct = |ty: &Type| match ty.strip_lifetimes() {
+                Type::Struct(name) => self.structs.get(&name).is_some_and(|s| {
+                    s.repr.is_some() && s.type_params.is_empty() && s.lifetimes.is_empty()
+                }),
+                _ => false,
+            };
+            match kind {
+                ExportKind::Js => {
+                    for (name, ty, pspan) in params {
+                        if !js_export_type_ok(&ty, true) {
+                            self.diagnostics.push(
+                                Diagnostic::error(
+                                    "LST2050",
+                                    format!(
+                                        "defexport js parameter '{}' must be a numeric scalar, bool, char, unit, str, string, or scalar (vec T), found {}",
+                                        name, ty
+                                    ),
+                                    Some(pspan),
+                                ),
+                            );
+                        }
+                    }
+                    if !js_export_type_ok(&ret, false) {
+                        self.diagnostics.push(
+                            Diagnostic::error(
+                                "LST2050",
+                                format!(
+                                    "defexport js return type must be a numeric scalar, bool, char, unit, string, or scalar (vec T), found {}",
+                                    ret
+                                ),
+                                Some(span),
+                            )
+                            .help("borrowed str cannot be returned from js exports; return owned string"),
+                        );
+                    }
+                }
+                ExportKind::C => {
+                    for (name, ty, pspan) in params {
+                        if !c_export_scalar_ok(&ty) && !is_c_repr_struct(&ty) {
+                            self.diagnostics.push(
+                                Diagnostic::error(
+                                    "LST2050",
+                                    format!(
+                                        "defexport c parameter '{}' must be a scalar, bool, unit, or concrete (repr C)/(repr transparent) struct, found {}",
+                                        name, ty
+                                    ),
+                                    Some(pspan),
+                                )
+                                .help("extern \"C\" has no stable ABI for string/vec; use a (repr C) struct or defexport js"),
+                            );
+                        }
+                    }
+                    if !c_export_scalar_ok(&ret) && !is_c_repr_struct(&ret) {
+                        self.diagnostics.push(
+                            Diagnostic::error(
+                                "LST2050",
+                                format!(
+                                    "defexport c return type must be a scalar, bool, unit, or concrete (repr C)/(repr transparent) struct, found {}",
+                                    ret
+                                ),
+                                Some(span),
+                            )
+                            .help("extern \"C\" has no stable ABI for string/vec; use a (repr C) struct or defexport js"),
+                        );
+                    }
+                }
+            }
+        }
     }
 
     fn parse_deftype(&mut self, expression: &Expr) -> Option<crate::typed::CheckedTypeAlias> {

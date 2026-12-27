@@ -1103,6 +1103,8 @@ Bidirectional inference and error-handling extensions: comparisons propagate con
 
 Macro expressiveness: `defproc` bodies may invoke themselves recursively or call sibling `defproc` helpers while sharing the same 10,000-step cap and a 128-level call-depth cap (`LST4004`). `defsyntax` pattern variables accept optional fragment specifiers `x:ident` (symbols), `x:expr` (non-empty expressions), and `x:ty` (validated by `types::parse_type`), binding `x` in the template and rejecting unknown specifiers with `LST4001`.
 
+`defgen` shares `defn`'s header parser, supporting optional lifetime parameters, generic type parameters, and trait bounds (lowered directly onto the emitted `LustGenN<...>` struct and `Iterator` impl). `defexport js` accepts numeric scalars, `bool`, `char`, `unit`, borrowed `str` parameters, owned `string`, and scalar `(vec T)` (rejecting borrowed `str` returns with `LST2050`); `defexport c` accepts numeric scalars, `bool`, `unit`, and concrete `(repr C)` / `(repr transparent)` structs (validated in a late pass after alias and layout resolution).
+
 ### Browser build and serve pipeline
 
 `lust build --web [-o DIR]` implies `wasm32-unknown-unknown`, validates the wasm magic/version, and emits a self-contained bundle:

@@ -15722,3 +15722,105 @@ fn v4_p1_defproc_recursion_and_defsyntax_fragments() {
         "{lp_j}"
     );
 }
+
+#[test]
+fn v4_p1_generic_defgen_and_richer_defexport() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+
+    let source = dir.join("p1_gen_exp.lust");
+    write(
+        &source,
+        r#"(defstruct Vec2 (repr C) (derive Copy)
+  (x f32)
+  (y f32))
+
+(deftype Point2 Vec2)
+
+(defexport c add-vec2 ((a Point2) (b Point2)) Point2
+  (make Point2
+    (x (+ (field a x) (field b x)))
+    (y (+ (field a y) (field b y)))))
+
+(defgen repeat-val ((T Clone)) ((val T) (count i64)) T
+  (let ((mut i i64 0))
+    (while (< i count)
+      (yield (clone val))
+      (set! i (+ i 1)))))
+
+(defgen yield-str ('a) ((s (str 'a))) (str 'a)
+  (yield s))
+
+(defn main () unit
+  (let ((mut sum i64 0))
+    (for ((x i64) (repeat-val 7 4))
+      (set! sum (+ sum x)))
+    (assert (= sum 28)))
+  (let ((mut words (vec string) (vector string)))
+    (for ((w str) (yield-str "hello"))
+      (push! words w))
+    (assert (= (len words) 1))
+    (assert (= (ref (at-ref words 0)) "hello")))
+  (let ((v Vec2 (add-vec2 (make Vec2 (x 1.0) (y 2.0)) (make Vec2 (x 3.0) (y 4.0)))))
+    (assert (= (field v x) 4.0))
+    (assert (= (field v y) 6.0))))
+"#,
+    );
+    let run = run_lust(&["run", source.to_str().unwrap()], dir);
+    assert!(
+        run.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr)
+    );
+
+    // defexport js accepts str params, string, and byte vecs under wasm-bindgen; rejects str returns.
+    let js_pkg = dir.join("js_pkg");
+    fs::create_dir_all(js_pkg.join("src")).unwrap();
+    write(
+        &js_pkg.join("lust.toml"),
+        "[package]\nname = \"js_pkg\"\nentry = \"src/main.lust\"\n\n[crates]\nwasm-bindgen = \"=0.2.105\"\n",
+    );
+    write(
+        &js_pkg.join("src/main.lust"),
+        "(defexport js greet ((name str)) string (fmt \"hi {}\" name))\n(defexport js invert ((bytes (vec u8))) (vec u8) bytes)\n(defn main () unit pass)\n",
+    );
+    let js_j = json_stdout(&run_lust(
+        &[
+            "check",
+            js_pkg.to_str().unwrap(),
+            "--target",
+            "wasm32-unknown-unknown",
+            "--frontend-only",
+            "--json",
+        ],
+        dir,
+    ));
+    assert!(
+        js_j["ok"] == true && js_j["diagnostics"].as_array().unwrap().is_empty(),
+        "defexport js should accept str/string/(vec u8): {js_j}"
+    );
+
+    let bad_c = dir.join("bad_c.lust");
+    write(
+        &bad_c,
+        "(defstruct NonC (x i64))\n(defexport c take-nonc ((p NonC)) i32 0)\n(defn main () unit pass)\n",
+    );
+    let bad_cj = json_stdout(&run_lust(
+        &[
+            "check",
+            bad_c.to_str().unwrap(),
+            "--frontend-only",
+            "--json",
+        ],
+        dir,
+    ));
+    assert!(
+        bad_cj["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["code"] == "LST2050"),
+        "{bad_cj}"
+    );
+}

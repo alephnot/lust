@@ -145,9 +145,9 @@ Triaged from the post-v3.0 language audit. Every item preserves Lust's core cont
 - [ ] Richer bidirectional generic and closure inference (comparison operand propagation and unannotated closure params under expected `(fn ...)` are shipped; nested generic/return-only inference reductions remain)
 - [ ] Trait system expansion: generic traits, generic `impl`s (`LST2037`), supertraits, trait objects (`dyn Trait`), default associated types, inherent `impl Type` methods, and `+ 'static` bounds on trait method closure parameters (`LST2031`)
 - [ ] Closures and `try` ergonomics (early `return`/`try` inside `-> ReturnType`-annotated closures, `(try expr map-err-fn)`, and `(with-context res msg)` are shipped; first-class `letrec` function values (`LST3001`) remain)
-- [ ] Generic and lifetime-parameterized generators (`defgen`), plus `try` and nested `letrec` support inside generator state machines
+- [ ] Generic and lifetime-parameterized generators (`defgen` generics/lifetimes/bounds shipped; `try` and nested `letrec` inside generator state machines remain)
 - [ ] Enum struct variants (`(Variant (field Type) ...)`) with exhaustive matching and type-directed `rename`
-- [ ] Richer `defexport js|c` signatures (UTF-8 strings, byte slices/buffers, and `#[repr(C)]` structs beyond concrete `i32`/`u32`/`f32`/`f64`/`unit`)
+- [x] Richer `defexport js|c` signatures (`defexport js`: numeric scalars, `bool`, `char`, `unit`, `str` params, `string`, scalar `(vec T)`; `defexport c`: numeric scalars, `bool`, `unit`, concrete `(repr C)`/`(repr transparent)` structs)
 - [x] Macro expressiveness: allow `defproc` to invoke sibling/recursive pure helper procs within the step cap, and extend `defsyntax` with optional fragment specifiers (`x:ident`, `x:expr`, `x:ty`)
 
 ### P2 — Compiler Architecture, Safety Metadata & Ecosystem Scale

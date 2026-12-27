@@ -3851,8 +3851,24 @@ fn emit_generator(emitter: &mut Emitter, func: &CheckedFunction, elem_ty: &Type)
     } else {
         ""
     };
+    let type_params_decl = generic_params_with_lifetimes(&func.lifetimes, &func.type_params, false);
+    let mut impl_args: Vec<String> = func
+        .lifetimes
+        .iter()
+        .map(|lt| crate::types::rust_lifetime_ident(lt))
+        .collect();
+    impl_args.extend(func.type_params.iter().map(|p| rust_type_ident(&p.name)));
+    let type_args = if impl_args.is_empty() {
+        String::new()
+    } else {
+        format!("<{}>", impl_args.join(", "))
+    };
+    let struct_ty = format!("{}{}", struct_name, type_args);
     emitter.writeln("#[allow(dead_code)]");
-    emitter.writeln(&format!("{}struct {} {{", vis, struct_name));
+    emitter.writeln(&format!(
+        "{}struct {}{} {{",
+        vis, struct_name, type_params_decl
+    ));
     emitter.writeln("    __lust_state: usize,");
     for (field, ty) in &param_fields {
         emitter.writeln(&format!("    {}: {},", field, ty.rust_name()));
@@ -3862,8 +3878,8 @@ fn emit_generator(emitter: &mut Emitter, func: &CheckedFunction, elem_ty: &Type)
     }
     emitter.writeln("}");
     emitter.writeln(&format!(
-        "#[allow(dead_code)]\nimpl std::iter::Iterator for {} {{",
-        struct_name
+        "#[allow(dead_code)]\nimpl{} std::iter::Iterator for {} {{",
+        type_params_decl, struct_ty
     ));
     emitter.writeln(&format!("    type Item = {};", elem_ty.rust_name()));
     emitter.writeln(&format!(
@@ -3887,11 +3903,12 @@ fn emit_generator(emitter: &mut Emitter, func: &CheckedFunction, elem_ty: &Type)
         .collect();
     emitter.writeln("#[allow(dead_code)]");
     emitter.writeln(&format!(
-        "{}fn {}({}) -> {} {{",
+        "{}fn {}{}({}) -> {} {{",
         vis,
         rust_value_ident(&func.name),
+        type_params_decl,
         fn_params.join(", "),
-        struct_name
+        struct_ty
     ));
     emitter.writeln(&format!("    {} {{", struct_name));
     emitter.writeln("        __lust_state: 0,");

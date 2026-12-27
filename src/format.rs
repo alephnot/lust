@@ -422,16 +422,15 @@ fn fn_header_body_start(head: &str, items: &[Expr]) -> Option<usize> {
     if items.len() < 5 + base {
         return None;
     }
-    let has_type_params = head != "defgen"
-        && items
-            .get(2 + base)
-            .and_then(Expr::as_list)
-            .is_some_and(|parameters| {
-                !parameters.is_empty()
-                    && parameters
-                        .iter()
-                        .all(|parameter| parameter.as_symbol().is_some())
-            });
+    let has_type_params = items
+        .get(2 + base)
+        .and_then(Expr::as_list)
+        .is_some_and(|parameters| {
+            !parameters.is_empty()
+                && parameters
+                    .iter()
+                    .all(|parameter| parameter.as_symbol().is_some())
+        });
     let param_index = 2 + base + usize::from(has_type_params);
     let body_index = param_index + 2;
     (items.len() > body_index).then_some(body_index)
