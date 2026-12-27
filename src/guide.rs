@@ -24,7 +24,7 @@ pub fn guide_json() -> Value {
             ],
             "commands": {
                 "check": "parse, macro-expand, type-check, compile metadata through rustc/Cargo for native or wasm targets, and report normalized diagnostics",
-                "expand": "print macro-expanded Lust source",
+                "expand": "print macro-expanded Lust source (accepts a file or package directory)",
                 "emit": "print or write generated Rust source (--lib exports pub items as pub Rust; --target selects ABI; --source-map emits .rs -> .lust mappings)",
                 "build": "build a native binary, wasm artifact, linkable Rust .rlib, Cargo crate graph, or self-contained --web browser bundle (--locked enforces lust.lock)",
                 "run": "build and execute a native program",
@@ -250,7 +250,7 @@ pub fn guide_json() -> Value {
                 "type references cover parameter/return/let/for annotations, struct fields, variant payloads, make type arguments, as casts, and vector element types",
                 "new names are validated per kind: UpperCamelCase for types/variants, value identifiers otherwise",
                 "rename is refused when any reference span does not slice exactly to the symbol (rare since expansion keeps natural spans; prelude-template references cannot occur in practice)",
-                "definition ids come from inspect: function/<name>, struct/<Name>, enum/<Name>, macro/<name>",
+                "definition ids come from inspect: function/<name>, struct/<Name>, enum/<Name>, macro/<name>, trait/<Name>, trait/<Name>/method/<method-name>, trait/<Name>/assoc/<AssocName>",
                 "the patched source is recompiled; read diagnostics and verificationOk in the response",
                 "chain transactions by passing patchedSha256 as the next baseSha256"
             ],
