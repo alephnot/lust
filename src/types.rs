@@ -134,6 +134,7 @@ pub enum Type {
     },
     /// A monomorphic user-defined struct or enum.
     Struct(String),
+    DynTrait(String),
     /// An instantiated user-defined generic struct or enum.
     Generic {
         name: String,
@@ -250,6 +251,7 @@ impl Type {
             | Type::Iter(_)
             | Type::Future(_)
             | Type::Struct(_)
+            | Type::DynTrait(_)
             | Type::Generic { .. }
             | Type::LifetimeApp { .. }
             | Type::Param(_)
@@ -461,6 +463,7 @@ impl Type {
                 }
             }
             Type::Struct(name) => crate::ident::rust_type_path(name),
+            Type::DynTrait(name) => format!("dyn {}", crate::ident::rust_type_path(name)),
             Type::Generic { name, args } => format!(
                 "{}<{}>",
                 crate::ident::rust_type_path(name),
@@ -681,6 +684,7 @@ impl Type {
                 }
             }
             Type::Struct(name) => name.clone(),
+            Type::DynTrait(name) => format!("(dyn {})", name),
             Type::Generic { name, args } => format!(
                 "({} {})",
                 name,
@@ -1195,6 +1199,24 @@ pub fn parse_type_with_refs(expr: &Expr, refs: &mut Vec<TypeNameRef>) -> Result<
                     }),
                     _ => unreachable!(),
                 };
+            }
+            if head == "dyn" {
+                if items.len() != 2 {
+                    return Err(invalid_type(expr));
+                }
+                let Some(trait_name) = items[1].as_symbol() else {
+                    return Err(invalid_type(expr));
+                };
+                if !is_type_name(trait_name) {
+                    return Err(invalid_type(expr));
+                }
+                refs.push(TypeNameRef {
+                    name: trait_name.to_owned(),
+                    span: items[1].span,
+                    module: String::new(),
+                    assoc_proj: None,
+                });
+                return Ok(Type::DynTrait(trait_name.to_owned()));
             }
             if head == "array" {
                 if items.len() != 3 {

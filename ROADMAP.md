@@ -143,7 +143,7 @@ Triaged from the post-v3.0 language audit. Every item preserves Lust's core cont
 ### P1 — Type System, Generics, Closures & FFI Depth (medium risk)
 
 - [x] Richer bidirectional generic and closure inference (comparison operand propagation, unannotated closure params under expected `(fn ...)`, nested variant-shorthand expected propagation, and 2-pass bidirectional generic call inference)
-- [ ] Trait system expansion (supertraits `(super ...)`, default associated types `(type Name Default)`, inherent `impl Type` methods, and `+ 'static` closure params `(name (fn ...) static)` shipped; generic traits, generic `impl`s (`LST2037`), and `dyn Trait` remain)
+- [x] Trait system expansion: generic traits `(deftrait (Name T ...) ...)`, generic `impl`s `(impl (T ...) Trait for (Type T ...) ...)`, supertraits `(super ...)`, trait objects `(dyn Trait)`, default associated types `(type Name Default)`, inherent `impl Type` methods, and `+ 'static` closure params `(name (fn ...) static)`
 - [x] Closures and `try` ergonomics: early `return`/`try` inside `-> ReturnType`-annotated closures, `(try expr map-err-fn)`, `(with-context res msg)`, and first-class `letrec` function values
 - [x] Generic and lifetime-parameterized generators (`defgen`), plus `try` (on `Result`/`Maybe`-yielding generators) and non-yielding nested `letrec` inside generator state machines
 - [x] Enum struct variants (`(Variant (field Type) ...)`) with shorthand/`make` construction, named/`..` pattern matching, exhaustiveness, and `variant-field` `inspect`/type-directed `rename`

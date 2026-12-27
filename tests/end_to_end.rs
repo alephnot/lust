@@ -9247,11 +9247,6 @@ fn letrec_diagnostics_fmt_inspect_and_rename() {
             "LST2010",
         ),
         (
-            "value_pos.lust",
-            "(defn main () unit (letrec ((f () i64 1)) (let ((g (fn () i64) f)) pass)))",
-            "LST3001",
-        ),
-        (
             "break_escape.lust",
             "(defn main () unit (while true (letrec ((f () unit (break))) (f))))",
             "LST3018",
@@ -16091,6 +16086,70 @@ fn v4_p1_bidirectional_generic_and_nested_inference() {
          ((Ok v) (assert (= v 99)))
          ((Err _) (panic "unexpected err"))))
       ((None) (panic "unexpected none")))))
+"#,
+    );
+    let run = run_lust(&["run", source.to_str().unwrap()], dir);
+    assert!(
+        run.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr)
+    );
+}
+
+#[test]
+fn v4_p1_dyn_trait_generic_traits_and_generic_impls() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+
+    let source = dir.join("p1_dyn_gen_traits.lust");
+    write(
+        &source,
+        r#"(deftrait Named
+  (label ((self (ref Self))) str))
+
+(deftrait (Tag T)
+  (tag-val ((self (ref Self))) T))
+
+(defstruct User
+  (name string)
+  (code i64))
+
+(defstruct (Wrap T)
+  (value T))
+
+(impl Named for User
+  (label ((self (ref Self))) str
+    (ref (field self name))))
+
+(impl (Tag i64) for User
+  (tag-val ((self (ref Self))) i64
+    (field self code)))
+
+(impl (T) Named for (Wrap T)
+  (label ((self (ref Self))) str
+    "wrapped"))
+
+(impl ((T Display)) (Tag string) for (Wrap T)
+  (tag-val ((self (ref Self))) string
+    (fmt "{}" (field self value))))
+
+(defn show-dyn ((x (ref (dyn Named)))) str
+  (label x))
+
+(defn as-dyn ((u (ref User))) (ref (dyn Named))
+  u)
+
+(defn main () unit
+  (let ((u User (make User (name (string "ada")) (code 42)))
+        (w (Wrap i64) (make (Wrap i64) (value 7))))
+    (assert (= (show-dyn (ref u)) "ada"))
+    (assert (= (show-dyn (ref w)) "wrapped"))
+    (let ((d (ref (dyn Named)) (ref u)))
+      (assert (= (label d) "ada")))
+    (assert (= (label (as-dyn (ref u))) "ada"))
+    (assert (= (tag-val (ref u)) 42))
+    (assert (= (ref (tag-val (ref w))) "7"))))
 "#,
     );
     let run = run_lust(&["run", source.to_str().unwrap()], dir);

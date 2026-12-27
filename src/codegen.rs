@@ -3224,6 +3224,22 @@ fn emit_enum(
     emitter.writeln("");
 }
 
+fn trait_self_receiver(ty: &Type, input_mode: RustLifetimeMode) -> Option<String> {
+    match ty.strip_lifetimes() {
+        Type::Ref { mutable, inner } if matches!(inner.strip_lifetimes(), Type::Param(name) if name == "Self") => {
+            Some(match (input_mode, mutable) {
+                (RustLifetimeMode::Elided, false) => "&self".to_owned(),
+                (RustLifetimeMode::Elided, true) => "&mut self".to_owned(),
+                (RustLifetimeMode::Unified(lt), false) => format!("&{} self", lt),
+                (RustLifetimeMode::Unified(lt), true) => format!("&{} mut self", lt),
+                (RustLifetimeMode::Static, false) => "&'static self".to_owned(),
+                (RustLifetimeMode::Static, true) => "&'static mut self".to_owned(),
+            })
+        }
+        _ => None,
+    }
+}
+
 fn emit_trait(emitter: &mut Emitter, trait_def: &crate::typed::CheckedTrait) {
     let super_clause = if trait_def.supertraits.is_empty() {
         String::new()
@@ -3239,9 +3255,10 @@ fn emit_trait(emitter: &mut Emitter, trait_def: &crate::typed::CheckedTrait) {
         )
     };
     emitter.writeln(&format!(
-        "{}trait {}{} {{",
+        "{}trait {}{}{} {{",
         vis_prefix(trait_def.public, emitter.export_pub),
         rust_type_ident(&trait_def.name),
+        generic_params_with_lifetimes(&[], &trait_def.type_params, false),
         super_clause
     ));
     emitter.indent += 1;
@@ -3262,9 +3279,17 @@ fn emit_trait(emitter: &mut Emitter, trait_def: &crate::typed::CheckedTrait) {
                 ""
             }
         ));
+        let mut self_rename: Option<String> = None;
         for (index, param) in method.params.iter().enumerate() {
             if index > 0 {
                 emitter.write(", ");
+            }
+            if index == 0
+                && let Some(recv) = trait_self_receiver(&param.ty, input_mode.clone())
+            {
+                self_rename = Some(param.name.clone());
+                emitter.write(&recv);
+                continue;
             }
             let mut rendered = param.ty.rust_impl_fn_name_with_lifetime(input_mode.clone());
             if param.static_fn {
@@ -3278,7 +3303,15 @@ fn emit_trait(emitter: &mut Emitter, trait_def: &crate::typed::CheckedTrait) {
                 method.return_type.rust_impl_fn_name_with_lifetime(lifetime)
             ));
             emitter.indent += 1;
-            emitter.emit_function_body(body);
+            if let Some(name) = self_rename {
+                emitter
+                    .local_renames
+                    .push(HashMap::from([(name, "self".to_owned())]));
+                emitter.emit_function_body(body);
+                emitter.local_renames.pop();
+            } else {
+                emitter.emit_function_body(body);
+            }
             emitter.indent -= 1;
             emitter.write_indent();
             emitter.writeln("}");
@@ -3299,13 +3332,41 @@ fn emit_impl(
     impl_def: &crate::typed::CheckedImpl,
     trait_def: Option<&crate::typed::CheckedTrait>,
 ) {
-    if impl_def.trait_name.is_empty() {
-        emitter.writeln(&format!("impl {} {{", rust_type_path(&impl_def.type_name)));
+    let impl_generics = generic_params_with_lifetimes(&[], &impl_def.type_params, false);
+    let target_ty = if impl_def.type_args.is_empty() {
+        rust_type_path(&impl_def.type_name)
     } else {
+        format!(
+            "{}<{}>",
+            rust_type_path(&impl_def.type_name),
+            impl_def
+                .type_args
+                .iter()
+                .map(|a| a.rust_name_with_lifetime(RustLifetimeMode::Static))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+    };
+    if impl_def.trait_name.is_empty() {
+        emitter.writeln(&format!("impl{} {} {{", impl_generics, target_ty));
+    } else {
+        let trait_ty = if impl_def.trait_args.is_empty() {
+            rust_type_path(&impl_def.trait_name)
+        } else {
+            format!(
+                "{}<{}>",
+                rust_type_path(&impl_def.trait_name),
+                impl_def
+                    .trait_args
+                    .iter()
+                    .map(|a| a.rust_name_with_lifetime(RustLifetimeMode::Static))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        };
         emitter.writeln(&format!(
-            "impl {} for {} {{",
-            rust_type_path(&impl_def.trait_name),
-            rust_type_path(&impl_def.type_name)
+            "impl{} {} for {} {{",
+            impl_generics, trait_ty, target_ty
         ));
     }
     emitter.indent += 1;
@@ -3352,9 +3413,18 @@ fn emit_impl(
                 ""
             }
         ));
+        let mut self_rename: Option<String> = None;
         for (index, param) in method.params.iter().enumerate() {
             if index > 0 {
                 emitter.write(", ");
+            }
+            if index == 0
+                && let Some(declared) = declared_method
+                && let Some(recv) = trait_self_receiver(&declared.params[0].ty, input_mode.clone())
+            {
+                self_rename = Some(param.name.clone());
+                emitter.write_spanned(&recv, param.name_span);
+                continue;
             }
             emitter.write_spanned(&rust_value_ident(&param.name), param.name_span);
             emitter.write(": ");
@@ -3368,7 +3438,15 @@ fn emit_impl(
         emitter.write(&method.return_type.rust_impl_fn_name_with_lifetime(lifetime));
         emitter.writeln(" {");
         emitter.indent += 1;
-        emitter.emit_function_body(&method.body);
+        if let Some(name) = self_rename {
+            emitter
+                .local_renames
+                .push(HashMap::from([(name, "self".to_owned())]));
+            emitter.emit_function_body(&method.body);
+            emitter.local_renames.pop();
+        } else {
+            emitter.emit_function_body(&method.body);
+        }
         emitter.indent -= 1;
         emitter.writeln("}");
     }
@@ -8080,6 +8158,14 @@ impl Emitter {
             .var_rust_names
             .get(&cap.var_id)
             .cloned()
+            .or_else(|| {
+                self.local_renames.iter().rev().find_map(|scope| {
+                    scope
+                        .get(&cap.name)
+                        .filter(|r| r.as_str() == "self")
+                        .cloned()
+                })
+            })
             .unwrap_or_else(|| rust_value_ident(&cap.name));
         match cap.mode {
             CaptureMode::ByValue => local_ident,

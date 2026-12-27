@@ -338,6 +338,7 @@ fn canonicalize_type(ty: &Type, root: &str, module: &str) -> Type {
     };
     match ty {
         Type::Struct(name) => Type::Struct(canonical_name(name)),
+        Type::DynTrait(name) => Type::DynTrait(canonical_name(name)),
         Type::Vec(inner) => Type::Vec(Box::new(canonicalize_type(inner, root, module))),
         Type::Rc(inner) => Type::Rc(Box::new(canonicalize_type(inner, root, module))),
         Type::RcMut(inner) => Type::RcMut(Box::new(canonicalize_type(inner, root, module))),
@@ -539,7 +540,10 @@ impl Env {
 #[derive(Clone)]
 struct PendingImpl {
     trait_key: String,
+    trait_args: Vec<Type>,
     type_key: String,
+    type_params: Vec<CheckedTypeParam>,
+    type_args: Vec<Type>,
     module: String,
     assoc_types: Vec<crate::typed::CheckedImplAssocType>,
     method_exprs: Vec<Expr>,
@@ -585,7 +589,8 @@ struct Checker {
     /// Canonical method key (module/method) → (canonical trait key, method index).
     trait_methods: HashMap<String, (String, usize)>,
     /// (canonical trait key, canonical type key) pairs that have an impl.
-    impl_registry: HashSet<(String, String)>,
+    /// (canonical trait key, canonical type key, trait args, type args).
+    impl_registry: HashSet<(String, String, Vec<Type>, Vec<Type>)>,
     /// (canonical trait key, canonical type key, assoc name) -> concrete type.
     impl_assoc_types: HashMap<(String, String, String), Type>,
     /// Parsed impl forms awaiting body checking, in module order.
@@ -3806,8 +3811,102 @@ impl Checker {
         false
     }
 
-    /// Validate an `(impl Trait for Type (method ...) ...)` or inherent
-    /// `(impl Type (method ...) ...)` form after registration.
+    fn has_impl(&self, trait_key: &str, type_key: &str) -> bool {
+        self.impl_registry
+            .iter()
+            .any(|(tk, tyk, _, _)| tk == trait_key && tyk == type_key)
+    }
+
+    fn dyn_ref_matches(&self, actual: &Type, expected: &Type) -> bool {
+        match (actual.strip_lifetimes(), expected.strip_lifetimes()) {
+            (
+                Type::Ref {
+                    mutable: am,
+                    inner: ai,
+                },
+                Type::Ref {
+                    mutable: em,
+                    inner: ei,
+                },
+            ) if !em || am => match ei.as_ref() {
+                Type::DynTrait(trait_name) => {
+                    let trait_key = self
+                        .resolve_trait_key(trait_name)
+                        .unwrap_or_else(|| trait_name.clone());
+                    let concrete_key = match ai.as_ref() {
+                        Type::Struct(k) => Some(k.as_str()),
+                        Type::Generic { name, .. } => Some(name.as_str()),
+                        _ => None,
+                    };
+                    concrete_key.is_some_and(|k| self.has_impl(&trait_key, k))
+                }
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
+    fn resolve_type_key_in_impl(&self, type_name: &str) -> Option<String> {
+        let root = &self.root_module;
+        let module = &self.current_module;
+        let candidate = canonical_key(root, module, type_name);
+        if self.structs.contains_key(&candidate) || self.enums.contains_key(&candidate) {
+            return Some(candidate);
+        }
+        if !type_name.contains('/') {
+            let root_key = canonical_key(root, root, type_name);
+            if self.structs.contains_key(&root_key) || self.enums.contains_key(&root_key) {
+                return Some(root_key);
+            }
+            for import in &self.current_imports {
+                let imported = format!("{}/{}", import, type_name);
+                if self.structs.contains_key(&imported) || self.enums.contains_key(&imported) {
+                    return Some(imported);
+                }
+            }
+        }
+        if self.structs.contains_key(type_name) || self.enums.contains_key(type_name) {
+            return Some(type_name.to_owned());
+        }
+        None
+    }
+
+    fn parse_impl_type_head(
+        &mut self,
+        expr: &Expr,
+        type_param_names: &[String],
+    ) -> Option<(String, Vec<Type>)> {
+        if let Some(name) = expr.as_symbol() {
+            let key = self.resolve_type_key_in_impl(name)?;
+            return Some((key, Vec::new()));
+        }
+        let items = expr.as_list()?;
+        let head = items.first()?.as_symbol()?;
+        let key = self.resolve_type_key_in_impl(head)?;
+        let mut args = Vec::with_capacity(items.len() - 1);
+        for arg_expr in &items[1..] {
+            let ref_start = self.type_references.len();
+            match parse_type_with_refs(arg_expr, &mut self.type_references) {
+                Ok(ty) => {
+                    self.canonicalize_refs(ref_start, type_param_names);
+                    let qualified = qualify_type_params(&ty, type_param_names);
+                    args.push(canonicalize_type(
+                        &qualified,
+                        &self.root_module,
+                        &self.current_module,
+                    ));
+                }
+                Err(diag) => {
+                    self.diagnostics.push(diag);
+                    args.push(Type::Error);
+                }
+            }
+        }
+        Some((key, args))
+    }
+
+    /// Validate an `(impl [(T ...)] Trait|(Trait A...) for Type|(Type A...) ...)`
+    /// or inherent `(impl [(T ...)] Type|(Type A...) ...)` form after registration.
     fn validate_impl_form(&mut self, expression: &Expr) {
         let Some(items) = expression.as_list() else {
             return;
@@ -3815,99 +3914,131 @@ impl Checker {
         let malformed = |checker: &mut Self| {
             checker.diagnostics.push(
                 Diagnostic::error("LST2035", "malformed impl", Some(expression.span))
-                    .expected("(impl TraitName for TypeName (method ...) ...) or (impl TypeName (method ...) ...)")
+                    .expected("(impl [(T ...)] TraitName for TypeName (method ...) ...) or (impl [(T ...)] TypeName (method ...) ...)")
             );
         };
-        let is_inherent = items.len() >= 3 && items.get(2).and_then(Expr::as_symbol) != Some("for");
-        let (trait_name, trait_key, type_expr_index, body_start) = if is_inherent {
-            (String::new(), String::new(), 1, 2)
+        if items.len() < 3 {
+            malformed(self);
+            return;
+        }
+        // Detect optional leading type-parameter list `(T (U Bound) ...)`:
+        // it is a list whose elements are all bare symbols or 2-item `(T Bound)`
+        // lists, and it precedes either `Trait for Type` or `Type (method ...)`.
+        let looks_like_type_params = |expr: &Expr| -> bool {
+            let Some(list) = expr.as_list() else {
+                return false;
+            };
+            !list.is_empty()
+                && list.iter().all(|e| {
+                    is_type_param_entry(e) && e.as_symbol().is_some_and(is_type_name)
+                        || e.as_list().is_some_and(|p| {
+                            p.len() == 2
+                                && p[0].as_symbol().is_some_and(is_type_name)
+                                && p[1].as_symbol().is_some()
+                        })
+                })
+        };
+        let mut cursor = 1usize;
+        let impl_type_params = if items.len() >= 4
+            && items[1].as_list().is_some()
+            && looks_like_type_params(&items[1])
+            && (items.get(3).is_some_and(|e| e.is_symbol("for"))
+                || items
+                    .get(2)
+                    .and_then(Expr::as_symbol)
+                    .is_some_and(|s| self.resolve_type_key_in_impl(s).is_some())
+                || items
+                    .get(2)
+                    .and_then(Expr::as_list)
+                    .and_then(|l| l.first())
+                    .and_then(Expr::as_symbol)
+                    .is_some_and(|s| self.resolve_type_key_in_impl(s).is_some()))
+        {
+            cursor = 2;
+            self.parse_function_type_params(&items[1]).1
         } else {
-            if items.len() < 4 || items.get(2).and_then(Expr::as_symbol) != Some("for") {
+            Vec::new()
+        };
+        let type_param_names: Vec<String> =
+            impl_type_params.iter().map(|p| p.name.clone()).collect();
+        let is_inherent = items.get(cursor + 1).and_then(Expr::as_symbol) != Some("for");
+        let (trait_name, trait_key, trait_args, type_expr_index, body_start) = if is_inherent {
+            (String::new(), String::new(), Vec::new(), cursor, cursor + 1)
+        } else {
+            if items.len() <= cursor + 2 {
                 malformed(self);
                 return;
             }
-            let Some(trait_name) = items[1].as_symbol().map(str::to_owned) else {
-                malformed(self);
-                return;
-            };
-            let Some(trait_key) = self.resolve_trait_key(&trait_name) else {
+            let trait_expr = &items[cursor];
+            let (raw_trait_name, trait_arg_exprs): (String, &[Expr]) =
+                if let Some(sym) = trait_expr.as_symbol() {
+                    (sym.to_owned(), &[])
+                } else if let Some(list) = trait_expr.as_list()
+                    && let Some(sym) = list.first().and_then(Expr::as_symbol)
+                {
+                    (sym.to_owned(), &list[1..])
+                } else {
+                    malformed(self);
+                    return;
+                };
+            let Some(trait_key) = self.resolve_trait_key(&raw_trait_name) else {
                 self.diagnostics.push(
                     Diagnostic::error(
                         "LST2036",
-                        format!("unknown trait '{}'", trait_name),
-                        Some(items[1].span),
+                        format!("unknown trait '{}'", raw_trait_name),
+                        Some(trait_expr.span),
                     )
                     .help("traits must be defined with deftrait before they can be implemented"),
                 );
                 return;
             };
-            (trait_name, trait_key, 3, 4)
-        };
-        // The implementing type: a simple defined struct or enum.
-        let Some(type_name) = items[type_expr_index].as_symbol().map(str::to_owned) else {
-            if items[type_expr_index].as_list().is_some() {
-                self.diagnostics.push(
-                    Diagnostic::error(
-                        "LST2037",
-                        "impls for generic type instantiations are not yet supported",
-                        Some(items[type_expr_index].span),
-                    )
-                    .help("implement traits for the concrete named type itself; generic implementations require coherence rules over type parameters that are not yet designed"),
-                );
-            } else {
-                malformed(self);
-            }
-            return;
-        };
-        let root = self.root_module.clone();
-        let module = self.current_module.clone();
-        let type_key = {
-            let candidate = canonical_key(&root, &module, &type_name);
-            if self.structs.contains_key(&candidate) || self.enums.contains_key(&candidate) {
-                candidate
-            } else if !type_name.contains('/') {
-                let root_key = canonical_key(&root, &root, &type_name);
-                if self.structs.contains_key(&root_key) || self.enums.contains_key(&root_key) {
-                    root_key
-                } else {
-                    let mut found = None;
-                    for import in &self.current_imports {
-                        let imported = format!("{}/{}", import, type_name);
-                        if self.structs.contains_key(&imported)
-                            || self.enums.contains_key(&imported)
-                        {
-                            found = Some(imported);
-                            break;
-                        }
-                    }
-                    if let Some(found) = found {
-                        found
-                    } else if self.structs.contains_key(&type_name)
-                        || self.enums.contains_key(&type_name)
-                    {
-                        type_name.clone()
-                    } else {
-                        self.diagnostics.push(Diagnostic::error(
-                            "LST2036",
-                            format!("unknown type '{}' in impl", type_name),
-                            Some(items[type_expr_index].span),
+            let mut trait_args = Vec::with_capacity(trait_arg_exprs.len());
+            for arg_expr in trait_arg_exprs {
+                let ref_start = self.type_references.len();
+                match parse_type_with_refs(arg_expr, &mut self.type_references) {
+                    Ok(ty) => {
+                        self.canonicalize_refs(ref_start, &type_param_names);
+                        let qualified = qualify_type_params(&ty, &type_param_names);
+                        trait_args.push(canonicalize_type(
+                            &qualified,
+                            &self.root_module,
+                            &self.current_module,
                         ));
-                        return;
+                    }
+                    Err(diag) => {
+                        self.diagnostics.push(diag);
+                        trait_args.push(Type::Error);
                     }
                 }
-            } else if self.structs.contains_key(&type_name) || self.enums.contains_key(&type_name) {
-                type_name.clone()
-            } else {
-                self.diagnostics.push(Diagnostic::error(
-                    "LST2036",
-                    format!("unknown type '{}' in impl", type_name),
-                    Some(items[type_expr_index].span),
-                ));
-                return;
             }
+            (
+                raw_trait_name,
+                trait_key,
+                trait_args,
+                cursor + 2,
+                cursor + 3,
+            )
         };
+        let Some((type_key, type_args)) =
+            self.parse_impl_type_head(&items[type_expr_index], &type_param_names)
+        else {
+            self.diagnostics.push(Diagnostic::error(
+                "LST2036",
+                "unknown or malformed implementing type in impl",
+                Some(items[type_expr_index].span),
+            ));
+            return;
+        };
+        let type_name = type_key.rsplit('/').next().unwrap_or(&type_key).to_owned();
+        let root = self.root_module.clone();
+        let module = self.current_module.clone();
         if !is_inherent {
-            let pair = (trait_key.clone(), type_key.clone());
+            let pair = (
+                trait_key.clone(),
+                type_key.clone(),
+                trait_args.clone(),
+                type_args.clone(),
+            );
             if !self.impl_registry.insert(pair) {
                 self.diagnostics.push(
                     Diagnostic::error(
@@ -3918,7 +4049,7 @@ impl Checker {
                         ),
                         Some(expression.span),
                     )
-                    .help("each trait may be implemented at most once per type"),
+                    .help("each trait instantiation may be implemented at most once per type instantiation"),
                 );
                 return;
             }
@@ -4084,7 +4215,10 @@ impl Checker {
         }
         self.pending_impls.push(PendingImpl {
             trait_key,
+            trait_args,
             type_key,
+            type_params: impl_type_params,
+            type_args,
             module: self.current_module.clone(),
             assoc_types,
             method_exprs,
@@ -4106,6 +4240,23 @@ impl Checker {
         );
         let method_exprs = pending.method_exprs.clone();
         let type_simple = type_key.rsplit('/').next().unwrap_or(&type_key).to_owned();
+        let saved_type_params = std::mem::replace(
+            &mut self.current_type_params,
+            pending.type_params.iter().map(|p| p.name.clone()).collect(),
+        );
+        let saved_type_bounds = std::mem::replace(
+            &mut self.current_type_bounds,
+            pending
+                .type_params
+                .iter()
+                .map(|p| {
+                    (
+                        p.name.clone(),
+                        p.bounds.iter().map(|b| b.name.clone()).collect(),
+                    )
+                })
+                .collect(),
+        );
         if trait_key.is_empty() {
             let mut methods = Vec::new();
             for method_expr in &method_exprs {
@@ -4150,17 +4301,84 @@ impl Checker {
                     methods.push(checked);
                 }
             }
+            self.current_type_params = saved_type_params;
+            self.current_type_bounds = saved_type_bounds;
             return Some(CheckedImpl {
                 trait_name: String::new(),
+                trait_args: Vec::new(),
                 type_name: type_key,
+                type_params: pending.type_params,
+                type_args: pending.type_args,
                 module,
                 assoc_types: Vec::new(),
                 methods,
                 span,
             });
         }
-        let trait_def = self.traits.get(&trait_key).cloned()?;
-        let concrete = Type::Struct(type_key.clone());
+        let Some(trait_def) = self.traits.get(&trait_key).cloned() else {
+            self.current_type_params = saved_type_params;
+            self.current_type_bounds = saved_type_bounds;
+            return None;
+        };
+        let concrete = if pending.type_args.is_empty() {
+            Type::Struct(type_key.clone())
+        } else {
+            Type::Generic {
+                name: type_key.clone(),
+                args: pending.type_args.clone(),
+            }
+        };
+        let trait_subst: HashMap<String, Type> = trait_def
+            .type_params
+            .iter()
+            .zip(pending.trait_args.iter())
+            .map(|(tp, arg)| (tp.name.clone(), arg.clone()))
+            .collect();
+        let type_to_expr = |ty: &Type, sp: Span| -> Expr {
+            fn go(ty: &Type, sp: Span) -> Expr {
+                match ty {
+                    Type::Generic { name, args } => {
+                        let simple = name.rsplit('/').next().unwrap_or(name);
+                        let mut list = vec![Expr::symbol(simple, sp)];
+                        for a in args {
+                            list.push(go(a, sp));
+                        }
+                        Expr::new(crate::ast::ExprKind::List(list), sp)
+                    }
+                    Type::Struct(name) => {
+                        let simple = name.rsplit('/').next().unwrap_or(name);
+                        Expr::symbol(simple, sp)
+                    }
+                    Type::Param(name) => Expr::symbol(name, sp),
+                    other => Expr::symbol(other.language_name(), sp),
+                }
+            }
+            go(ty, sp)
+        };
+        let self_ty_expr = type_to_expr(&concrete, span);
+        fn subst_self_expr_node(expr: &Expr, replacement: &Expr) -> Expr {
+            match &expr.kind {
+                crate::ast::ExprKind::Symbol(sym) if sym == "Self" => {
+                    let mut cloned = replacement.clone();
+                    cloned.span = expr.span;
+                    cloned
+                }
+                crate::ast::ExprKind::List(items) => {
+                    let mut out = Expr::new(
+                        crate::ast::ExprKind::List(
+                            items
+                                .iter()
+                                .map(|item| subst_self_expr_node(item, replacement))
+                                .collect(),
+                        ),
+                        expr.span,
+                    );
+                    out.provenance = expr.provenance.clone();
+                    out
+                }
+                _ => expr.clone(),
+            }
+        }
         let mut methods = Vec::new();
         let mut covered: HashSet<String> = HashSet::new();
         for method_expr in &method_exprs {
@@ -4220,8 +4438,7 @@ impl Checker {
             // names the implementing type inside impl methods, as in Rust;
             // substitute it at the syntax level — value identifiers are
             // lowercase, so a bare Self symbol is unambiguously the type.
-            let type_simple = type_key.rsplit('/').next().unwrap_or(&type_key).to_owned();
-            let substituted_form = substitute_self_expr(method_expr, &type_simple);
+            let substituted_form = subst_self_expr_node(method_expr, &self_ty_expr);
             let substituted_items = substituted_form.as_list().expect("list preserved");
             let mut defn_items = vec![
                 Expr::symbol("defn", method_expr.span),
@@ -4234,6 +4451,41 @@ impl Checker {
             let Some(mut signature) = self.parse_function_signature(&defn_expr) else {
                 continue;
             };
+            // Qualify impl-level generic type parameters inside parsed method
+            // signatures (parse_function_signature sees only method-local params).
+            let impl_tp_names: Vec<String> =
+                pending.type_params.iter().map(|p| p.name.clone()).collect();
+            if !impl_tp_names.is_empty() {
+                let reparse_ty = |ty: &Type| -> Type {
+                    fn dequal(ty: &Type, names: &[String]) -> Type {
+                        match ty {
+                            Type::Struct(name) => {
+                                let simple = name.rsplit('/').next().unwrap_or(name);
+                                if names.iter().any(|n| n == simple) {
+                                    Type::Param(simple.to_owned())
+                                } else {
+                                    ty.clone()
+                                }
+                            }
+                            Type::Generic { name, args } => Type::Generic {
+                                name: name.clone(),
+                                args: args.iter().map(|a| dequal(a, names)).collect(),
+                            },
+                            Type::Ref { mutable, inner } => Type::Ref {
+                                mutable: *mutable,
+                                inner: Box::new(dequal(inner, names)),
+                            },
+                            Type::Vec(inner) => Type::Vec(Box::new(dequal(inner, names))),
+                            _ => ty.clone(),
+                        }
+                    }
+                    dequal(ty, &impl_tp_names)
+                };
+                for param in &mut signature.params {
+                    param.ty = reparse_ty(&param.ty);
+                }
+                signature.return_type = reparse_ty(&signature.return_type);
+            }
             // Normalize associated type projections on both sides so impls may
             // write either the concrete type or (assoc Self Item).
             for param in &mut signature.params {
@@ -4244,15 +4496,20 @@ impl Checker {
             let expected_params: Vec<Type> = declared
                 .params
                 .iter()
-                .map(|param| self.normalize_assoc_type(&substitute_self(&param.ty, &concrete)))
+                .map(|param| {
+                    let sub_trait = substitute_type(&param.ty, &trait_subst);
+                    self.normalize_assoc_type(&substitute_self(&sub_trait, &concrete))
+                })
                 .collect();
             let actual_params: Vec<Type> = signature
                 .params
                 .iter()
                 .map(|param| param.ty.clone())
                 .collect();
-            let expected_return =
-                self.normalize_assoc_type(&substitute_self(&declared.return_type, &concrete));
+            let expected_return = self.normalize_assoc_type(&substitute_self(
+                &substitute_type(&declared.return_type, &trait_subst),
+                &concrete,
+            ));
             if actual_params != expected_params || signature.return_type != expected_return {
                 self.diagnostics.push(
                     Diagnostic::error(
@@ -4305,9 +4562,14 @@ impl Checker {
                 );
             }
         }
+        self.current_type_params = saved_type_params;
+        self.current_type_bounds = saved_type_bounds;
         Some(CheckedImpl {
             trait_name: trait_key,
+            trait_args: pending.trait_args,
             type_name: type_key,
+            type_params: pending.type_params,
+            type_args: pending.type_args,
             module,
             assoc_types: pending.assoc_types,
             methods,
@@ -4404,10 +4666,47 @@ impl Checker {
             );
             return None;
         }
-        let Some(name) = items[1 + base].as_symbol().map(str::to_owned) else {
+        let (name, name_span, trait_type_params) = if let Some(sym) = items[1 + base].as_symbol() {
+            (sym.to_owned(), items[1 + base].span, Vec::new())
+        } else if let Some(list) = items[1 + base].as_list()
+            && !list.is_empty()
+            && let Some(sym) = list[0].as_symbol()
+        {
+            let mut tps = Vec::new();
+            for tp_expr in &list[1..] {
+                if let Some(tp_name) = tp_expr.as_symbol() {
+                    tps.push(CheckedTypeParam {
+                        name: tp_name.to_owned(),
+                        bounds: Vec::new(),
+                        span: tp_expr.span,
+                    });
+                } else if let Some(parts) = tp_expr.as_list()
+                    && parts.len() == 2
+                    && let Some(tp_name) = parts[0].as_symbol()
+                    && let Some(bound_name) = parts[1].as_symbol()
+                {
+                    tps.push(CheckedTypeParam {
+                        name: tp_name.to_owned(),
+                        bounds: vec![crate::typed::CheckedBound {
+                            name: bound_name.to_owned(),
+                            span: parts[1].span,
+                            external: false,
+                        }],
+                        span: tp_expr.span,
+                    });
+                } else {
+                    self.diagnostics.push(Diagnostic::error(
+                        "LST2033",
+                        "malformed trait type parameter",
+                        Some(tp_expr.span),
+                    ));
+                }
+            }
+            (sym.to_owned(), list[0].span, tps)
+        } else {
             self.diagnostics.push(Diagnostic::error(
                 "LST2033",
-                "trait name must be a symbol",
+                "trait name must be a symbol or (Name T ...)",
                 items.get(1 + base).map(|item| item.span),
             ));
             return None;
@@ -4417,21 +4716,21 @@ impl Checker {
                 Diagnostic::error(
                     "LST2033",
                     format!("invalid trait name '{}'", name),
-                    Some(items[1 + base].span),
+                    Some(name_span),
                 )
                 .help("use ASCII UpperCamelCase, as for struct and enum names"),
             );
             return None;
         }
-        let name_span = items[1 + base].span;
         let mut supertraits = Vec::new();
         let mut assoc_types = Vec::new();
         let mut seen_assoc = HashSet::new();
         let mut methods = Vec::new();
         let mut defaults = Vec::new();
         let mut seen_methods = HashSet::new();
-        let saved_params =
-            std::mem::replace(&mut self.current_type_params, vec!["Self".to_owned()]);
+        let mut scope_params = vec!["Self".to_owned()];
+        scope_params.extend(trait_type_params.iter().map(|tp| tp.name.clone()));
+        let saved_params = std::mem::replace(&mut self.current_type_params, scope_params);
         for method_expr in &items[2 + base..] {
             let Some(method_items) = method_expr.as_list() else {
                 self.diagnostics.push(Diagnostic::error(
@@ -4501,8 +4800,9 @@ impl Checker {
                     let ref_start = self.type_references.len();
                     match parse_type_with_refs(def_expr, &mut self.type_references) {
                         Ok(ty) => {
-                            self.canonicalize_refs(ref_start, &["Self".to_owned()]);
-                            let qualified = qualify_type_params(&ty, &["Self".to_owned()]);
+                            let scope = self.current_type_params.clone();
+                            self.canonicalize_refs(ref_start, &scope);
+                            let qualified = qualify_type_params(&ty, &scope);
                             Some(canonicalize_type(
                                 &qualified,
                                 &self.root_module,
@@ -4567,8 +4867,9 @@ impl Checker {
             let return_type =
                 match parse_type_with_refs(&method_items[2], &mut self.type_references) {
                     Ok(ty) => {
-                        self.canonicalize_refs(ref_start, &["Self".to_owned()]);
-                        let qualified = qualify_type_params(&ty, &["Self".to_owned()]);
+                        let scope = self.current_type_params.clone();
+                        self.canonicalize_refs(ref_start, &scope);
+                        let qualified = qualify_type_params(&ty, &scope);
                         let root = self.root_module.clone();
                         let module = self.current_module.clone();
                         Some(canonicalize_type(&qualified, &root, &module))
@@ -4612,6 +4913,7 @@ impl Checker {
                 name_span,
                 module: self.current_module.clone(),
                 public,
+                type_params: trait_type_params,
                 supertraits,
                 assoc_types,
                 methods,
@@ -4687,8 +4989,9 @@ impl Checker {
             let ref_start = self.type_references.len();
             match parse_type_with_refs(&parts[1], &mut self.type_references) {
                 Ok(ty) => {
-                    self.canonicalize_refs(ref_start, &["Self".to_owned()]);
-                    let qualified = qualify_type_params(&ty, &["Self".to_owned()]);
+                    let scope = self.current_type_params.clone();
+                    self.canonicalize_refs(ref_start, &scope);
+                    let qualified = qualify_type_params(&ty, &scope);
                     let root = self.root_module.clone();
                     let module = self.current_module.clone();
                     params.push(CheckedParam {
@@ -6655,7 +6958,10 @@ impl Checker {
         let mut trait_defs = self.traits.values().collect::<Vec<_>>();
         trait_defs.sort_by_key(|definition| definition.span.start);
         for trait_def in trait_defs {
-            let local_type_params: HashSet<String> = ["Self".to_owned()].into_iter().collect();
+            let mut local_type_params: HashSet<String> = ["Self".to_owned()].into_iter().collect();
+            for tp in &trait_def.type_params {
+                local_type_params.insert(tp.name.clone());
+            }
             let mut batch = Vec::new();
             for method in &trait_def.methods {
                 for param in &method.params {
@@ -6829,18 +7135,20 @@ impl Checker {
             Some(&expected_body_ty),
             signature.span,
         );
-        unify_or_report(
-            &mut self.diagnostics,
-            &body.ty,
-            &expected_body_ty,
-            body.span,
-            if signature.gen_elem_type.is_some() {
-                "generator body"
-            } else {
-                "function result"
-            },
-        );
-        force_type(&mut body, &expected_body_ty);
+        if !self.dyn_ref_matches(&body.ty, &expected_body_ty) {
+            unify_or_report(
+                &mut self.diagnostics,
+                &body.ty,
+                &expected_body_ty,
+                body.span,
+                if signature.gen_elem_type.is_some() {
+                    "generator body"
+                } else {
+                    "function result"
+                },
+            );
+            force_type(&mut body, &expected_body_ty);
+        }
         default_inference(&mut body);
         self.current_return = None;
         self.current_yield_type = None;
@@ -7780,14 +8088,16 @@ impl Checker {
                 }
             };
             let mut value = self.check_expr(&parts[offset + 2], env, Some(&declared));
-            unify_or_report(
-                &mut self.diagnostics,
-                &value.ty,
-                &declared,
-                parts[offset + 2].span,
-                &format!("{} initializer", form_name),
-            );
-            force_type(&mut value, &declared);
+            if !self.dyn_ref_matches(&value.ty, &declared) {
+                unify_or_report(
+                    &mut self.diagnostics,
+                    &value.ty,
+                    &declared,
+                    parts[offset + 2].span,
+                    &format!("{} initializer", form_name),
+                );
+                force_type(&mut value, &declared);
+            }
             default_inference(&mut value);
             let temp_var_id = self.alloc_var_id();
             let temp_name = format!("__lust_d_{}", temp_var_id);
@@ -7846,14 +8156,16 @@ impl Checker {
             }
         };
         let mut value = self.check_expr(&parts[offset + 2], env, Some(&declared));
-        unify_or_report(
-            &mut self.diagnostics,
-            &value.ty,
-            &declared,
-            parts[offset + 2].span,
-            &format!("{} initializer", form_name),
-        );
-        force_type(&mut value, &declared);
+        if !self.dyn_ref_matches(&value.ty, &declared) {
+            unify_or_report(
+                &mut self.diagnostics,
+                &value.ty,
+                &declared,
+                parts[offset + 2].span,
+                &format!("{} initializer", form_name),
+            );
+            force_type(&mut value, &declared);
+        }
         default_inference(&mut value);
         let fn_boxed = fn_value_is_boxed(&value, env);
         let fn_generic_param = if matches!(declared, Type::Fn { .. }) {
@@ -11713,14 +12025,16 @@ impl Checker {
             None
         } else {
             let mut typed = self.check_expr(&args[0], env, Some(&return_type));
-            unify_or_report(
-                &mut self.diagnostics,
-                &typed.ty,
-                &return_type,
-                args[0].span,
-                "return value",
-            );
-            force_type(&mut typed, &return_type);
+            if !self.dyn_ref_matches(&typed.ty, &return_type) {
+                unify_or_report(
+                    &mut self.diagnostics,
+                    &typed.ty,
+                    &return_type,
+                    args[0].span,
+                    "return value",
+                );
+                force_type(&mut typed, &return_type);
+            }
             default_inference(&mut typed);
             Some(Box::new(typed))
         };
@@ -18659,13 +18973,14 @@ impl Checker {
         let witness_key = match &witness {
             Type::Struct(key) => Some(key.clone()),
             Type::Generic { name, .. } => Some(name.clone()),
+            Type::DynTrait(key) => Some(key.clone()),
             Type::Param(_) => None,
             other => {
                 self.diagnostics.push(
                     Diagnostic::error(
                         "LST2042",
                         format!(
-                            "trait method '{}' requires a user-defined type or type parameter receiver; found {}",
+                            "trait method '{}' requires a user-defined type, dyn trait, or type parameter receiver; found {}",
                             declared.name, other
                         ),
                         Some(args[0].span),
@@ -18675,12 +18990,63 @@ impl Checker {
                 return TypedExpr::error(expression.span);
             }
         };
+        // Resolve trait type-parameter substitution when the impl supplies concrete trait args.
+        let mut trait_subst: HashMap<String, Type> = HashMap::new();
+        if let Some(trait_def) = self.traits.get(trait_key)
+            && !trait_def.type_params.is_empty()
+            && let Some(key) = &witness_key
+            && let Some((_, _, targs, _)) = self
+                .impl_registry
+                .iter()
+                .find(|(tk, tyk, _, _)| tk == trait_key && tyk == key)
+        {
+            for (tp, arg) in trait_def.type_params.iter().zip(targs.iter()) {
+                trait_subst.insert(tp.name.clone(), arg.clone());
+            }
+        }
         let substituted: Vec<Type> = declared
             .params
             .iter()
-            .map(|param| self.normalize_assoc_type(&substitute_self(&param.ty, &witness)))
+            .map(|param| {
+                let st = substitute_type(&param.ty, &trait_subst);
+                self.normalize_assoc_type(&substitute_self(&st, &witness))
+            })
             .collect();
         match &witness {
+            Type::DynTrait(dyn_key) => {
+                let dyn_resolved = self
+                    .resolve_trait_key(dyn_key)
+                    .unwrap_or_else(|| dyn_key.clone());
+                let simple = trait_key.rsplit('/').next().unwrap_or(trait_key);
+                let mut ok = dyn_resolved == *trait_key;
+                if !ok {
+                    let mut stack = self
+                        .traits
+                        .get(&dyn_resolved)
+                        .map(|td| td.supertraits.clone())
+                        .unwrap_or_default();
+                    while let Some(sup) = stack.pop() {
+                        if sup == *trait_key || sup.rsplit('/').next() == Some(simple) {
+                            ok = true;
+                            break;
+                        }
+                        if let Some(td) = self.traits.get(&sup) {
+                            stack.extend(td.supertraits.iter().cloned());
+                        }
+                    }
+                }
+                if !ok {
+                    self.diagnostics.push(Diagnostic::error(
+                        "LST2042",
+                        format!(
+                            "dyn trait '{}' does not satisfy trait '{}'",
+                            dyn_key, simple
+                        ),
+                        Some(args[0].span),
+                    ));
+                    return TypedExpr::error(expression.span);
+                }
+            }
             Type::Param(param_name) => {
                 let simple = trait_key.rsplit('/').next().unwrap_or(trait_key);
                 let has_bound = self.has_trait_bound_or_super(param_name, trait_key);
@@ -18704,10 +19070,7 @@ impl Checker {
             }
             _ => {
                 let key = witness_key.expect("concrete witness");
-                if !self
-                    .impl_registry
-                    .contains(&(trait_key.to_owned(), key.clone()))
-                {
+                if !self.has_impl(trait_key, &key) {
                     let simple = trait_key.rsplit('/').next().unwrap_or(trait_key);
                     let type_simple = key.rsplit('/').next().unwrap_or(&key);
                     self.diagnostics.push(
@@ -18746,7 +19109,10 @@ impl Checker {
                 args: typed_args,
                 through_trait: Some(trait_key.to_owned()),
             },
-            ty: self.normalize_assoc_type(&substitute_self(&declared.return_type, &witness)),
+            ty: self.normalize_assoc_type(&substitute_self(
+                &substitute_type(&declared.return_type, &trait_subst),
+                &witness,
+            )),
             span: expression.span,
         }
     }
@@ -18984,14 +19350,16 @@ impl Checker {
             for (index, argument) in args.iter().take(fixed_count).enumerate() {
                 if let Some(param) = signature.params.get(index) {
                     let mut typed = self.check_expr(argument, env, Some(&param.ty));
-                    unify_or_report(
-                        &mut self.diagnostics,
-                        &typed.ty,
-                        &param.ty,
-                        argument.span,
-                        "function argument",
-                    );
-                    force_type(&mut typed, &param.ty);
+                    if !self.dyn_ref_matches(&typed.ty, &param.ty) {
+                        unify_or_report(
+                            &mut self.diagnostics,
+                            &typed.ty,
+                            &param.ty,
+                            argument.span,
+                            "function argument",
+                        );
+                        force_type(&mut typed, &param.ty);
+                    }
                     default_inference(&mut typed);
                     if let TypedExprKind::Variable(var_name) = &typed.kind
                         && let Some(caller_param) =

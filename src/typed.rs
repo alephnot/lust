@@ -239,6 +239,7 @@ pub struct CheckedTrait {
     /// Simple name of the defining module; the root module uses its file stem.
     pub module: String,
     pub public: bool,
+    pub type_params: Vec<CheckedTypeParam>,
     pub supertraits: Vec<String>,
     pub assoc_types: Vec<CheckedTraitAssocType>,
     pub methods: Vec<CheckedTraitMethod>,
@@ -261,7 +262,10 @@ pub struct CheckedTraitMethod {
 #[derive(Clone, Debug)]
 pub struct CheckedImpl {
     pub trait_name: String,
+    pub trait_args: Vec<Type>,
     pub type_name: String,
+    pub type_params: Vec<CheckedTypeParam>,
+    pub type_args: Vec<Type>,
     /// Simple name of the module the impl form appears in.
     pub module: String,
     pub assoc_types: Vec<CheckedImplAssocType>,

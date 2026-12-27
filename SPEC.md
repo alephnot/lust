@@ -1113,6 +1113,8 @@ Trait expansion: `deftrait` supports supertraits `(super Trait1 Trait2 ...)` (re
 
 Nested bidirectional inference: `check_variant_shorthand` propagates expected enum type arguments into payload expressions (supporting nested shorthand such as `(Some (None))` and `(Some (Ok 42))`), and generic function calls run a 2-pass check that seeds substitutions from the expected return type and non-deferred arguments before checking bare-parameter closures and shorthand variant constructors (supporting calls such as `(apply-to 41 (fn (n) (+ n 1)))` and `(id-fn (None))`).
 
+Trait objects and generic traits/impls: `(dyn Trait)` (behind `(ref (dyn Trait))` / `(mutref (dyn Trait))`) lowers to Rust `dyn Trait` with vtable dispatch through `Trait::method(...)` and implicit ref coercion in `let`, `return`, function results, and monomorphic call arguments when an impl is registered. `deftrait` accepts generic parameters `(deftrait (Name T (U Bound) ...) ...)`, and `impl` accepts optional type parameters, trait type arguments, and generic target types (`(impl (T ...) Trait|(Trait A...) for Type|(Type A...) ...)` and inherent `(impl (T ...) (Type T ...) ...)`).
+
 ### Browser build and serve pipeline
 
 `lust build --web [-o DIR]` implies `wasm32-unknown-unknown`, validates the wasm magic/version, and emits a self-contained bundle:
