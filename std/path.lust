@@ -25,3 +25,10 @@
       (assert (has-ext? (ref joined) "lust"))
       (assert (not (has-ext? (ref joined) "rs")))
       (assert (= (base-name (ref joined)) "c.lust")))))
+
+(deftest path-helpers-edge-cases
+  (let ((empty (vec string) (vector string)))
+    (assert (= (join-all (ref empty)) ""))
+    (assert (not (has-ext? "Makefile" "lust")))
+    (assert (= (base-name "single.txt") "single.txt"))
+    (assert (= (base-name "/") "/"))))

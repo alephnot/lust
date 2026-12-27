@@ -37,3 +37,9 @@
       (assert (= (len pos) 2))
       (assert (= (at-ref pos 0) "fast"))
       (assert (= (at-ref pos 1) "in.lust")))))
+
+(deftest args-helpers-edge-cases
+  (let ((argv (vec string) (vector string (string "prog") (string "--tail"))))
+    (assert (has-flag? (ref argv) "--tail"))
+    (assert (match (flag-value (ref argv) "--tail") ((None) true) ((Some _) false)))
+    (assert (= (len (positionals (ref argv))) 0))))

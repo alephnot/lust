@@ -1,0 +1,73 @@
+;; Pure-Lust monotonic durations and stopwatch helpers.
+(defstruct pub Duration
+  (derive Copy)
+  (ns i64))
+
+(defstruct pub Stopwatch
+  (start-ns i64))
+
+(defn pub duration-from-ns ((ns i64)) Duration
+  (make Duration (ns ns)))
+
+(defn pub duration-from-ms ((ms i64)) Duration
+  (make Duration (ns (* ms 1000000))))
+
+(defn pub duration-from-secs ((secs f64)) Duration
+  (make Duration (ns (as (* secs 1000000000.0) i64))))
+
+(defn pub duration-to-ns ((d Duration)) i64
+  (field d ns))
+
+(defn pub duration-to-ms ((d Duration)) f64
+  (/ (as (field d ns) f64) 1000000.0))
+
+(defn pub duration-to-secs ((d Duration)) f64
+  (/ (as (field d ns) f64) 1000000000.0))
+
+(defn pub duration-add ((a Duration) (b Duration)) Duration
+  (make Duration (ns (+ (field a ns) (field b ns)))))
+
+(defn pub duration-sub ((a Duration) (b Duration)) Duration
+  (let ((diff i64 (- (field a ns) (field b ns))))
+    (make Duration (ns (if (< diff 0) 0 diff)))))
+
+(defn pub format-duration ((d Duration)) string
+  (let ((ns i64 (field d ns)))
+    (if (>= ns 1000000000)
+      (fmt "{}s" (/ (as ns f64) 1000000000.0))
+      (if (>= ns 1000000)
+        (fmt "{}ms" (/ (as ns f64) 1000000.0))
+        (if (>= ns 1000)
+          (fmt "{}us" (/ (as ns f64) 1000.0))
+          (fmt "{}ns" ns))))))
+
+(defn pub stopwatch-start () Stopwatch
+  (make Stopwatch (start-ns (mono-time-ns))))
+
+(defn pub stopwatch-elapsed ((sw (ref Stopwatch))) Duration
+  (let ((now i64 (mono-time-ns)) (diff i64 (- now (field (deref sw) start-ns))))
+    (make Duration (ns (if (< diff 0) 0 diff)))))
+
+(defn pub stopwatch-reset! ((sw (mutref Stopwatch))) unit
+  (set! (field (deref sw) start-ns) (mono-time-ns)))
+
+(deftest time-duration-conversions-and-format
+  (let ((a Duration (duration-from-ms 250)) (b Duration (duration-from-secs 1.5)))
+    (assert (= (duration-to-ns a) 250000000))
+    (assert (= (duration-to-ms a) 250.0))
+    (assert (= (duration-to-secs b) 1.5))
+    (let ((sum Duration (duration-add a b)))
+      (assert (= (duration-to-ms sum) 1750.0))
+      (assert (= (format-duration sum) "1.75s")))
+    (assert (= (duration-to-ns (duration-sub a b)) 0))
+    (assert (= (format-duration (duration-from-ns 42)) "42ns"))
+    (assert (= (format-duration (duration-from-ns 5000)) "5us"))
+    (assert (= (format-duration (duration-from-ms 12)) "12ms"))))
+
+(deftest time-stopwatch-monotonic
+  (let ((mut sw Stopwatch (stopwatch-start)))
+    (let ((d1 Duration (stopwatch-elapsed (ref sw))))
+      (assert (>= (duration-to-ns d1) 0))
+      (stopwatch-reset! (mutref sw))
+      (let ((d2 Duration (stopwatch-elapsed (ref sw))))
+        (assert (>= (duration-to-ns d2) 0))))))

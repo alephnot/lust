@@ -378,6 +378,32 @@
     ((JNull) true)
     (_ false)))
 
+(defn hex-digit ((n u8)) u8
+  (if (< n 10)
+    (+ 48 n)
+    (+ 87 n)))
+
+(defn pub j-null () Json
+  (JNull))
+
+(defn pub j-bool ((b bool)) Json
+  (JBool b))
+
+(defn pub j-num ((n f64)) Json
+  (JNum n))
+
+(defn pub j-str ((s str)) Json
+  (JStr (string s)))
+
+(defn pub keys ((obj (ref Json))) (vec string)
+  (let ((mut out (vec string) (vector string)))
+    (match obj
+      ((JObj entries)
+        (for ((entry (ref (Pair string Json))) entries)
+          (push! out (clone (field (deref entry) first)))))
+      (_ pass))
+    out))
+
 (defn pub quote-str ((s str)) string
   (let ((bs (vec u8) (str-as-bytes s)) (mut out (vec u8) (vector u8)))
     (push! out 34)
@@ -387,15 +413,114 @@
           (match b
             (34 (do (push! out 92) (push! out 34)))
             (92 (do (push! out 92) (push! out 92)))
+            (8 (do (push! out 92) (push! out 98)))
+            (12 (do (push! out 92) (push! out 102)))
             (10 (do (push! out 92) (push! out 110)))
             (13 (do (push! out 92) (push! out 114)))
             (9 (do (push! out 92) (push! out 116)))
-            (_ (push! out b))))
+            (_
+              (if (< b 32)
+                (do
+                  (push! out 92)
+                  (push! out 117)
+                  (push! out 48)
+                  (push! out 48)
+                  (push! out (hex-digit (shr b (as 4 u8))))
+                  (push! out (hex-digit (bit-and b 15))))
+                (push! out b)))))
         (set! i (+ i 1))))
     (push! out 34)
     (match (from-utf8 out)
       ((Ok text) text)
       ((Err _) (string "\"\"")))))
+
+(defn format-json-num ((n f64)) string
+  (if (is-finite? n)
+    (fmt "{}" n)
+    (string "null")))
+
+(defn push-indent ((out (mutref string)) (depth usize)) unit
+  (let ((mut i usize 0))
+    (while (< i depth)
+      (push! (deref out) ' ')
+      (push! (deref out) ' ')
+      (set! i (+ i 1)))))
+
+(defn write-json ((val (ref Json)) (out (mutref string))) unit
+  (match val
+    ((JNull) (set! (deref out) (fmt "{}null" (deref out))))
+    ((JBool b)
+      (set! (deref out)
+        (if (deref b)
+          (fmt "{}true" (deref out))
+          (fmt "{}false" (deref out)))))
+    ((JNum n)
+      (let ((s string (format-json-num (deref n))))
+        (set! (deref out) (fmt "{}{}" (deref out) (ref s)))))
+    ((JStr s)
+      (let ((q string (quote-str (ref (deref s)))))
+        (set! (deref out) (fmt "{}{}" (deref out) (ref q)))))
+    ((JArr items) (push! (deref out) '[')
+      (let ((mut i usize 0))
+        (while (< i (len (deref items)))
+          (when (> i 0) (push! (deref out) ','))
+          (write-json (at-ref (deref items) i) out)
+          (set! i (+ i 1)))) (push! (deref out) ']'))
+    ((JObj entries) (push! (deref out) '{')
+      (let ((mut i usize 0))
+        (while (< i (len (deref entries)))
+          (when (> i 0) (push! (deref out) ','))
+          (let ((pair (ref (Pair string Json)) (at-ref (deref entries) i)))
+            (let ((q string (quote-str (ref (field (deref pair) first)))))
+              (set! (deref out) (fmt "{}{}:" (deref out) (ref q))))
+            (write-json (ref (field (deref pair) second)) out))
+          (set! i (+ i 1)))) (push! (deref out) '}'))))
+
+(defn write-json-pretty ((val (ref Json)) (out (mutref string)) (depth usize)) unit
+  (match val
+    ((JArr items)
+      (if (= (len (deref items)) 0)
+        (set! (deref out) (fmt "{}[]" (deref out)))
+        (do
+          (set! (deref out) (fmt "{}[\n" (deref out)))
+          (let ((mut i usize 0))
+            (while (< i (len (deref items)))
+              (when (> i 0) (set! (deref out) (fmt "{},\n" (deref out))))
+              (push-indent out (+ depth 1))
+              (write-json-pretty (at-ref (deref items) i) out (+ depth 1))
+              (set! i (+ i 1))))
+          (push! (deref out) '\n')
+          (push-indent out depth)
+          (push! (deref out) ']'))))
+    ((JObj entries)
+      (if (= (len (deref entries)) 0)
+        (set! (deref out) (fmt "{}{}" (deref out) "{}"))
+        (do
+          (push! (deref out) '{')
+          (push! (deref out) '\n')
+          (let ((mut i usize 0))
+            (while (< i (len (deref entries)))
+              (when (> i 0) (push! (deref out) ',') (push! (deref out) '\n'))
+              (push-indent out (+ depth 1))
+              (let ((pair (ref (Pair string Json)) (at-ref (deref entries) i)))
+                (let ((q string (quote-str (ref (field (deref pair) first)))))
+                  (set! (deref out) (fmt "{}{}: " (deref out) (ref q))))
+                (write-json-pretty (ref (field (deref pair) second)) out (+ depth 1)))
+              (set! i (+ i 1))))
+          (push! (deref out) '\n')
+          (push-indent out depth)
+          (push! (deref out) '}'))))
+    (_ (write-json val out))))
+
+(defn pub stringify ((val (ref Json))) string
+  (let ((mut out string (string "")))
+    (write-json val (mutref out))
+    out))
+
+(defn pub stringify-pretty ((val (ref Json))) string
+  (let ((mut out string (string "")))
+    (write-json-pretty val (mutref out) 0)
+    out))
 
 (deftest json-parse-roundtrip
   (let
@@ -420,8 +545,42 @@
     (assert
       (match (get (ref doc) "s")
         ((Some v) (match (as-str v) ((Some s) (= s "hi\n")) ((None) false)))
-        ((None) false)))))
+        ((None) false)))
+    (let ((ks (vec string) (keys (ref doc))))
+      (assert (= (len ks) 4)))
+    (let ((encoded string (stringify (ref doc))) (reparsed Json (unwrap (parse (ref encoded)))))
+      (assert
+        (match (get (ref reparsed) "s")
+          ((Some v) (match (as-str v) ((Some s) (= s "hi\n")) ((None) false)))
+          ((None) false)))
+      (assert
+        (match (get (ref reparsed) "n")
+          ((Some v) (match (as-i64 v) ((Some n) (= n 42)) ((None) false)))
+          ((None) false))))
+    (let ((pretty string (stringify-pretty (ref doc))))
+      (assert (contains (ref pretty) "\n  \"ok\": true")))))
+
+(deftest json-constructors-and-escape-prop
+  (assert (is-null? (ref (j-null))))
+  (assert (match (as-bool (ref (j-bool true))) ((Some b) b) ((None) false)))
+  (assert (match (as-f64 (ref (j-num 3.5))) ((Some n) (= n 3.5)) ((None) false)))
+  (assert (= (stringify (ref (j-str "a\"b\\c\n\t"))) "\"a\\\"b\\\\c\\n\\t\""))
+  (prop-check "json-str-roundtrip" 50
+    (fn ((seed u64))
+      (let ((raw string (prop-string seed 24)))
+        (let ((encoded string (stringify (ref (j-str (ref raw))))))
+          (match (parse (ref encoded))
+            ((Ok parsed)
+              (match (as-str (ref parsed))
+                ((Some out) (= (deref out) raw))
+                ((None) false)))
+            ((Err _) false)))))))
 
 (deftest json-rejects-malformed
-  (let ((bad string (string "{unterminated")))
-    (assert (match (parse (ref bad)) ((Err _) true) ((Ok _) false)))))
+  (let
+    ((bad1 string (string "{unterminated")) (bad2 string (string "[1,2,]"))
+      (bad3 string (string "\"\\uD800\"")) (bad4 string (string "\"\\u12\"")))
+    (assert (match (parse (ref bad1)) ((Err _) true) ((Ok _) false)))
+    (assert (match (parse (ref bad2)) ((Err _) true) ((Ok _) false)))
+    (assert (match (parse (ref bad3)) ((Err _) true) ((Ok _) false)))
+    (assert (match (parse (ref bad4)) ((Err _) true) ((Ok _) false)))))

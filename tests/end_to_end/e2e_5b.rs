@@ -2107,7 +2107,7 @@ fn v6_p1_mcp_query_tools_and_fmt_dir_stdin() {
         Path::new(env!("CARGO_MANIFEST_DIR")),
     ));
     assert_eq!(fmt_dir["ok"], true, "{fmt_dir}");
-    assert_eq!(fmt_dir["checked"], 9, "{fmt_dir}");
+    assert_eq!(fmt_dir["checked"], 12, "{fmt_dir}");
 
     let mut fmt_child = Command::new(env!("CARGO_BIN_EXE_lust"))
         .args(["fmt", "--stdin"])

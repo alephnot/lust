@@ -1,0 +1,65 @@
+;; Pure-Lust everyday file I/O helpers built on core streaming and fs builtins.
+(defn pub read-or ((path str) (fallback str)) string
+  (match (read-file path)
+    ((Ok text) text)
+    ((Err _) (string fallback))))
+
+(defn pub read-lines ((path str)) (Result (vec string) string)
+  (let ((text string (try (read-file path))))
+    (Ok (lines (ref text)))))
+
+(defn pub read-non-empty-lines ((path str)) (Result (vec string) string)
+  (let ((text string (try (read-file path))) (mut out (vec string) (vector string)))
+    (for ((line string) (lines (ref text)))
+      (when (> (len (trim (ref line))) 0) (push! out line)))
+    (Ok out)))
+
+(defn pub write-lines ((path str) (items (ref (vec string)))) (Result unit string)
+  (let ((joined string (join (deref items) "\n")))
+    (write-file path (ref joined))))
+
+(defn pub ensure-parent-dir ((path str)) (Result unit string)
+  (match (path-parent path)
+    ((Some parent)
+      (if (> (len (ref parent)) 0)
+        (create-dir-all (ref parent))
+        (Ok pass)))
+    ((None) (Ok pass))))
+
+(defn pub append-line ((path str) (line str)) (Result unit string)
+  (let ((mut w writer (try (open-appender path))))
+    (try (write-line! w line))
+    (flush! w)))
+
+(defn pub copy-file ((src str) (dst str)) (Result unit string)
+  (let ((bytes (vec u8) (try (read-bytes src))))
+    (try (ensure-parent-dir dst))
+    (let ((text string (try (from-utf8 bytes))))
+      (write-file dst (ref text)))))
+
+(deftest io-read-write-lines-and-append
+  (let ((dir string (fmt "/tmp/lust-std-io-{}" (mono-time-ns))))
+    (let ((file string (path-join (ref dir) "sub/data.txt")))
+      (let ((_r unit (unwrap (ensure-parent-dir (ref file)))))
+        (let ((items (vec string) (vector string (string "alpha") (string "") (string "beta"))))
+          (let ((_w unit (unwrap (write-lines (ref file) (ref items)))))
+            (let ((_a unit (unwrap (append-line (ref file) "gamma"))))
+              (let ((all (vec string) (unwrap (read-lines (ref file)))))
+                (assert (= (len all) 3))
+                (assert (= (at-ref all 0) "alpha"))
+                (assert (= (at-ref all 1) "")))
+              (let ((ne (vec string) (unwrap (read-non-empty-lines (ref file)))))
+                (assert (= (len ne) 2))
+                (assert (= (at-ref ne 0) "alpha"))
+                (assert (= (at-ref ne 1) "betagamma")))
+              (let ((copy string (path-join (ref dir) "sub/copy.txt")))
+                (let ((_c unit (unwrap (copy-file (ref file) (ref copy)))))
+                  (assert (= (read-or (ref copy) "nope") "alpha\n\nbetagamma\n"))))
+              (let ((_rm unit (unwrap (remove-file (ref file)))))
+                (assert (not (file-exists? (ref file))))
+                (assert (= (read-or (ref file) "fallback") "fallback"))))))))))
+
+(deftest io-missing-file-returns-err
+  (let ((missing string (fmt "/tmp/lust-std-io-missing-{}" (mono-time-ns))))
+    (assert (match (read-lines (ref missing)) ((Err _) true) ((Ok _) false)))
+    (assert (= (read-or (ref missing) "default") "default"))))

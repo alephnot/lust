@@ -176,3 +176,12 @@
       (assert (match (oneshot-send! (ref tx) 77) ((Ok _) true) ((Err _) false)))
       (assert (match (oneshot-send! (ref tx) 88) ((Err _) true) ((Ok _) false)))
       (assert (match (oneshot-try-recv! (ref rx)) ((Some v) (= v 77)) ((None) false))))))
+
+(deftest mpsc-channel-fifo-order
+  (let ((ch (Pair (Sender i64) (Receiver i64)) (mpsc-channel)))
+    (let ((tx (Sender i64) (field ch first)) (rx (Receiver i64) (field ch second)))
+      (assert (match (channel-send! (ref tx) 10) ((Ok _) true) ((Err _) false)))
+      (assert (match (channel-send! (ref tx) 20) ((Ok _) true) ((Err _) false)))
+      (assert (match (channel-try-recv! (ref rx)) ((Some v) (= v 10)) ((None) false)))
+      (assert (match (channel-try-recv! (ref rx)) ((Some v) (= v 20)) ((None) false)))
+      (assert (match (channel-try-recv! (ref rx)) ((None) true) ((Some _) false))))))

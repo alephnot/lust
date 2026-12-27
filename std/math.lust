@@ -310,3 +310,11 @@
       (assert (= (field p y) 4.0))
       (assert (= (field p z) 5.0)))
     (assert (= (clamp-f32 5.0 0.0 1.0) 1.0))))
+
+(deftest math-vectors-and-projections
+  (let ((v Vec3 (vec3 3.0 4.0 0.0)))
+    (assert (= (vec3-dot v v) 25.0))
+    (assert (< (abs (- (vec3-len v) 5.0)) 0.0001)))
+  (let ((ortho Mat4 (mat4-ortho -1.0 1.0 -1.0 1.0 0.1 10.0)))
+    (assert (= (array-get (field ortho cols) 15) 1.0)))
+  (assert (= (clamp-f32 -2.0 0.0 1.0) 0.0)))

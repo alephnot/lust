@@ -65,3 +65,14 @@
         (assert (= (field e2 generation) (+ (field e1 generation) 1)))
         (assert (is-alive (ref w) e2))
         (assert (not (is-alive (ref w) e1)))))))
+
+(deftest ecs-out-of-bounds-and-multi-entity
+  (let ((mut w World (world-new)))
+    (let ((stale Entity (make Entity (index 99) (generation 0))))
+      (assert (not (is-alive (ref w) stale)))
+      (assert (not (despawn! (mutref w) stale))))
+    (let ((a Entity (spawn! (mutref w))) (b Entity (spawn! (mutref w))))
+      (assert (= (alive-count (ref w)) 2))
+      (assert (despawn! (mutref w) a))
+      (assert (= (alive-count (ref w)) 1))
+      (assert (is-alive (ref w) b)))))
