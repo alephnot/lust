@@ -142,7 +142,7 @@ Triaged from the post-v3.0 language audit. Every item preserves Lust's core cont
 
 ### P1 — Type System, Generics, Closures & FFI Depth (medium risk)
 
-- [ ] Richer bidirectional generic and closure inference (comparison operand propagation and unannotated closure params under expected `(fn ...)` are shipped; nested generic/return-only inference reductions remain)
+- [x] Richer bidirectional generic and closure inference (comparison operand propagation, unannotated closure params under expected `(fn ...)`, nested variant-shorthand expected propagation, and 2-pass bidirectional generic call inference)
 - [ ] Trait system expansion (supertraits `(super ...)`, default associated types `(type Name Default)`, inherent `impl Type` methods, and `+ 'static` closure params `(name (fn ...) static)` shipped; generic traits, generic `impl`s (`LST2037`), and `dyn Trait` remain)
 - [x] Closures and `try` ergonomics: early `return`/`try` inside `-> ReturnType`-annotated closures, `(try expr map-err-fn)`, `(with-context res msg)`, and first-class `letrec` function values
 - [x] Generic and lifetime-parameterized generators (`defgen`), plus `try` (on `Result`/`Maybe`-yielding generators) and non-yielding nested `letrec` inside generator state machines

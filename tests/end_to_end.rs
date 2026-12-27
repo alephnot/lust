@@ -16063,3 +16063,41 @@ fn v4_p1_traits_supertraits_defaults_inherent_and_static() {
         String::from_utf8_lossy(&run.stderr)
     );
 }
+
+#[test]
+fn v4_p1_bidirectional_generic_and_nested_inference() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+
+    let source = dir.join("p1_bidir.lust");
+    write(
+        &source,
+        r#"(defn apply-to (T U) ((x T) (f (fn (T) U))) U
+  (f x))
+
+(defn id-val (T) ((x T)) T
+  x)
+
+(defn main () unit
+  (assert (= (apply-to 41 (fn (n) (+ n 1))) 42))
+  (let ((nested-none (Maybe (Maybe i64)) (Some (None)))
+        (nested-ok (Maybe (Result i64 string)) (Some (Ok 99)))
+        (via-id (Maybe i64) (id-val (None))))
+    (assert (= nested-none (Some (None))))
+    (assert (= via-id (None)))
+    (match nested-ok
+      ((Some inner)
+       (match inner
+         ((Ok v) (assert (= v 99)))
+         ((Err _) (panic "unexpected err"))))
+      ((None) (panic "unexpected none")))))
+"#,
+    );
+    let run = run_lust(&["run", source.to_str().unwrap()], dir);
+    assert!(
+        run.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr)
+    );
+}

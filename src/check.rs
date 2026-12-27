@@ -15601,19 +15601,6 @@ impl Checker {
                 .actual(payload_exprs.len().to_string()),
             );
         }
-        let mut typed_payloads = Vec::new();
-        for payload in payload_exprs {
-            typed_payloads.push(self.check_expr(payload, env, None));
-        }
-        let mut substitutions = HashMap::new();
-        for (index, typed) in typed_payloads.iter().enumerate() {
-            if let Some(field) = variant.fields.get(index) {
-                infer_type_arguments(&field.ty, &typed.ty, &mut substitutions);
-            }
-        }
-        // Unsolved parameters may still be pinned by the surrounding type
-        // context: inferring the enum's own parameter pattern against the
-        // expected type is the same backpropagation generic calls use.
         let enum_pattern = if enum_def.type_params.is_empty() {
             Type::Struct(enum_key.clone())
         } else {
@@ -15626,6 +15613,31 @@ impl Checker {
                     .collect(),
             }
         };
+        let mut expected_subs = HashMap::new();
+        if let Some(expected_type) = expected {
+            let before = expected_subs.clone();
+            if !infer_type_arguments(&enum_pattern, expected_type, &mut expected_subs) {
+                expected_subs = before;
+            }
+        }
+        let mut typed_payloads = Vec::new();
+        for (index, payload) in payload_exprs.iter().enumerate() {
+            let field_hint = variant.fields.get(index).and_then(|field| {
+                let candidate = substitute_type(&field.ty, &expected_subs);
+                (!contains_type_param(&candidate) && !matches!(candidate, Type::Error))
+                    .then_some(candidate)
+            });
+            typed_payloads.push(self.check_expr(payload, env, field_hint.as_ref()));
+        }
+        let mut substitutions = HashMap::new();
+        for (index, typed) in typed_payloads.iter().enumerate() {
+            if let Some(field) = variant.fields.get(index) {
+                infer_type_arguments(&field.ty, &typed.ty, &mut substitutions);
+            }
+        }
+        // Unsolved parameters may still be pinned by the surrounding type
+        // context: inferring the enum's own parameter pattern against the
+        // expected type is the same backpropagation generic calls use.
         if let Some(expected_type) = expected {
             let before = substitutions.clone();
             if !infer_type_arguments(&enum_pattern, expected_type, &mut substitutions) {
@@ -19047,11 +19059,81 @@ impl Checker {
             };
         }
 
-        let mut typed_args = Vec::new();
-        for argument in args {
-            let typed = self.check_expr(argument, env, None);
-            typed_args.push(typed);
+        let mut prelim_subs = HashMap::new();
+        if let Some(expected_type) = expected {
+            let before = prelim_subs.clone();
+            if !infer_type_arguments(
+                &signature.call_return_type(),
+                expected_type,
+                &mut prelim_subs,
+            ) {
+                prelim_subs = before;
+            }
         }
+        let is_deferred_arg = |expr: &Expr| -> bool {
+            let Some(items) = expr.as_list() else {
+                return false;
+            };
+            let Some(head) = items.first().and_then(Expr::as_symbol) else {
+                return false;
+            };
+            if is_type_name(head) {
+                return true;
+            }
+            if head == "fn" {
+                let params_idx = if items.get(1).is_some_and(|e| e.is_symbol("move")) {
+                    2
+                } else {
+                    1
+                };
+                if let Some(params) = items.get(params_idx).and_then(Expr::as_list) {
+                    return params.iter().any(|p| p.as_symbol().is_some());
+                }
+            }
+            false
+        };
+        let mut typed_slots: Vec<Option<TypedExpr>> = vec![None; args.len()];
+        let mut deferred_indices = Vec::new();
+        for (index, argument) in args.iter().enumerate() {
+            if is_deferred_arg(argument) {
+                deferred_indices.push(index);
+                continue;
+            }
+            let param_ty_opt = if index < fixed_count {
+                signature.params.get(index).map(|p| &p.ty)
+            } else {
+                rest_elem_type.as_ref()
+            };
+            let hint = param_ty_opt.and_then(|param_ty| {
+                let sub = substitute_type(param_ty, &prelim_subs);
+                (!contains_type_param(&sub) && !matches!(sub, Type::Error)).then_some(sub)
+            });
+            let typed = self.check_expr(argument, env, hint.as_ref());
+            if let Some(param_ty) = param_ty_opt {
+                let before = prelim_subs.clone();
+                if !infer_type_arguments(param_ty, &typed.ty, &mut prelim_subs) {
+                    prelim_subs = before;
+                }
+            }
+            typed_slots[index] = Some(typed);
+        }
+        for index in deferred_indices {
+            let param_ty_opt = if index < fixed_count {
+                signature.params.get(index).map(|p| &p.ty)
+            } else {
+                rest_elem_type.as_ref()
+            };
+            let hint = param_ty_opt.map(|param_ty| substitute_type(param_ty, &prelim_subs));
+            let typed = self.check_expr(&args[index], env, hint.as_ref());
+            if let Some(param_ty) = param_ty_opt {
+                let before = prelim_subs.clone();
+                if !infer_type_arguments(param_ty, &typed.ty, &mut prelim_subs) {
+                    prelim_subs = before;
+                }
+            }
+            typed_slots[index] = Some(typed);
+        }
+        let mut typed_args: Vec<TypedExpr> = typed_slots.into_iter().flatten().collect();
 
         let mut substitutions = HashMap::new();
         let mut inference_failed = false;

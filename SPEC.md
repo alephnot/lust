@@ -1111,6 +1111,8 @@ Local `letrec` bindings are first-class function values: referencing a `letrec` 
 
 Trait expansion: `deftrait` supports supertraits `(super Trait1 Trait2 ...)` (resolved after registration, emitted as Rust trait bounds, and checked transitively for bounded generic calls), default associated types `(type Assoc DefaultType)` (automatically filled into `impl`s that omit them on stable Rust), and explicit `+ 'static` closure parameters `(cb (fn ...) static)` (lifting `LST2031` when storing trait-method closures). Inherent `(impl Type (method ...))` blocks emit `impl Type { ... }` and dispatch statically via `Type::method(...)`.
 
+Nested bidirectional inference: `check_variant_shorthand` propagates expected enum type arguments into payload expressions (supporting nested shorthand such as `(Some (None))` and `(Some (Ok 42))`), and generic function calls run a 2-pass check that seeds substitutions from the expected return type and non-deferred arguments before checking bare-parameter closures and shorthand variant constructors (supporting calls such as `(apply-to 41 (fn (n) (+ n 1)))` and `(id-fn (None))`).
+
 ### Browser build and serve pipeline
 
 `lust build --web [-o DIR]` implies `wasm32-unknown-unknown`, validates the wasm magic/version, and emits a self-contained bundle:
