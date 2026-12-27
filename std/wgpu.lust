@@ -18,6 +18,7 @@
 (defstruct pub Texture (derive Copy) (id u32))
 (defstruct pub Sampler (derive Copy) (id u32))
 (defstruct pub BindGroup (derive Copy) (id u32))
+(defstruct pub PipelineLayout (derive Copy) (id u32))
 (defstruct pub Frame (id u32))
 (defstruct pub ComputePass (id u32))
 
@@ -57,7 +58,19 @@
 (defextern raw-destroy-bind-group-layout "lust_wgpu_host::destroy_bind_group_layout" ((handle u32)) bool)
 (defextern raw-create-timestamp-query-set "lust_wgpu_host::create_timestamp_query_set" ((device u32) (count u32)) u32)
 (defextern raw-frame-write-timestamp "lust_wgpu_host::frame_write_timestamp" ((frame u32) (query-set u32) (index u32)) bool)
+(defextern raw-resolve-query-set "lust_wgpu_host::resolve_query_set" ((device u32) (query-set u32) (first-query u32) (query-count u32) (dst-buffer u32) (dst-offset u64)) bool)
 (defextern raw-destroy-query-set "lust_wgpu_host::destroy_query_set" ((handle u32)) bool)
+(defextern raw-create-pipeline-layout "lust_wgpu_host::create_pipeline_layout" ((device u32) (bgls (ref (vec u32)))) u32)
+(defextern raw-destroy-pipeline-layout "lust_wgpu_host::destroy_pipeline_layout" ((handle u32)) bool)
+(defextern raw-create-pipeline-with-layout "lust_wgpu_host::create_pipeline_with_layout" ((device u32) (shader u32) (pipeline-layout u32) (vs-entry str) (fs-entry str) (layout (ref (vec u32))) (topology u32) (strip-index-format u32) (cull-mode u32) (front-face u32) (blend-mode u32) (depth-format u32) (depth-write bool) (depth-compare u32) (sample-count u32)) u32)
+(defextern raw-create-compute-pipeline-with-layout "lust_wgpu_host::create_compute_pipeline_with_layout" ((device u32) (shader u32) (pipeline-layout u32) (entry-point str)) u32)
+(defextern raw-frame-begin-target-resolve "lust_wgpu_host::frame_begin_target_resolve" ((device u32) (color-tex u32) (resolve-tex u32) (depth-tex u32) (r f32) (g f32) (b f32) (a f32) (clear-depth f32) (load-existing bool)) u32)
+(defextern raw-frame-begin-msaa "lust_wgpu_host::frame_begin_msaa" ((device u32) (msaa-tex u32) (depth-tex u32) (offscreen bool) (r f32) (g f32) (b f32) (a f32) (clear-depth f32)) u32)
+(defextern raw-frame-set-viewport "lust_wgpu_host::frame_set_viewport" ((frame u32) (x f32) (y f32) (width f32) (height f32) (min-depth f32) (max-depth f32)) bool)
+(defextern raw-frame-set-scissor-rect "lust_wgpu_host::frame_set_scissor_rect" ((frame u32) (x u32) (y u32) (width u32) (height u32)) bool)
+(defextern raw-frame-set-stencil-reference "lust_wgpu_host::frame_set_stencil_reference" ((frame u32) (reference u32)) bool)
+(defextern raw-write-texture-region "lust_wgpu_host::write_texture_region" ((device u32) (texture u32) (mip-level u32) (x u32) (y u32) (width u32) (height u32) (data (ref (vec u8)))) bool)
+(defextern raw-copy-texture-to-texture "lust_wgpu_host::copy_texture_to_texture" ((device u32) (src-tex u32) (src-mip u32) (src-x u32) (src-y u32) (dst-tex u32) (dst-mip u32) (dst-x u32) (dst-y u32) (width u32) (height u32)) bool)
 (defextern raw-compute-begin "lust_wgpu_host::compute_begin" ((device u32)) u32)
 (defextern raw-compute-set-pipeline "lust_wgpu_host::compute_set_pipeline" ((pass u32) (pipeline u32)) bool)
 (defextern raw-compute-set-bind-group "lust_wgpu_host::compute_set_bind_group" ((pass u32) (index u32) (group u32)) bool)
@@ -85,6 +98,7 @@
 (defn pub buffer-kind-index () u32 2)
 (defn pub buffer-kind-uniform () u32 3)
 (defn pub buffer-kind-storage () u32 4)
+(defn pub buffer-kind-query-resolve () u32 5)
 
 (defn pub topology-triangle-list () u32 0)
 (defn pub topology-triangle-strip () u32 1)
@@ -339,6 +353,47 @@
 
 (defn pub destroy-query-set ((handle u32)) bool
   (raw-destroy-query-set handle))
+
+(defn pub resolve-query-set ((device Device) (query-set u32) (first-query u32) (query-count u32) (dst-buffer Buffer) (dst-offset u64)) bool
+  (raw-resolve-query-set (field device id) query-set first-query query-count (field dst-buffer id) dst-offset))
+
+(defn pub create-pipeline-layout ((device Device) (bgls (ref (vec u32)))) PipelineLayout
+  (let ((id u32 (raw-create-pipeline-layout (field device id) bgls)))
+    (make PipelineLayout (id (handle-or-panic id "create-pipeline-layout")))))
+
+(defn pub destroy-pipeline-layout ((layout PipelineLayout)) bool
+  (raw-destroy-pipeline-layout (field layout id)))
+
+(defn pub create-pipeline-with-layout ((device Device) (shader Shader) (pipeline-layout PipelineLayout) (vs-entry str) (fs-entry str) (layout (ref (vec u32))) (topology u32) (strip-index-format u32) (cull-mode u32) (front-face u32) (blend-mode u32) (depth-format u32) (depth-write bool) (depth-compare u32) (sample-count u32)) Pipeline
+  (let ((id u32 (raw-create-pipeline-with-layout (field device id) (field shader id) (field pipeline-layout id) vs-entry fs-entry layout topology strip-index-format cull-mode front-face blend-mode depth-format depth-write depth-compare sample-count)))
+    (make Pipeline (id (handle-or-panic id "create-pipeline-with-layout")))))
+
+(defn pub create-compute-pipeline-with-layout ((device Device) (shader Shader) (pipeline-layout PipelineLayout) (entry-point str)) ComputePipeline
+  (let ((id u32 (raw-create-compute-pipeline-with-layout (field device id) (field shader id) (field pipeline-layout id) entry-point)))
+    (make ComputePipeline (id (handle-or-panic id "create-compute-pipeline-with-layout")))))
+
+(defn pub begin-target-frame-resolve ((device Device) (color-tex Texture) (resolve-tex Texture) (depth-tex u32) (r f32) (g f32) (b f32) (a f32) (clear-depth f32) (load-existing bool)) Frame
+  (let ((id u32 (raw-frame-begin-target-resolve (field device id) (field color-tex id) (field resolve-tex id) depth-tex r g b a clear-depth load-existing)))
+    (make Frame (id (handle-or-panic id "begin-target-frame-resolve")))))
+
+(defn pub begin-msaa-frame ((device Device) (msaa-tex Texture) (depth-tex u32) (offscreen bool) (r f32) (g f32) (b f32) (a f32) (clear-depth f32)) Frame
+  (let ((id u32 (raw-frame-begin-msaa (field device id) (field msaa-tex id) depth-tex offscreen r g b a clear-depth)))
+    (make Frame (id (handle-or-panic id "begin-msaa-frame")))))
+
+(defn pub set-viewport ((frame (mutref Frame)) (x f32) (y f32) (width f32) (height f32) (min-depth f32) (max-depth f32)) bool
+  (raw-frame-set-viewport (field (deref frame) id) x y width height min-depth max-depth))
+
+(defn pub set-scissor-rect ((frame (mutref Frame)) (x u32) (y u32) (width u32) (height u32)) bool
+  (raw-frame-set-scissor-rect (field (deref frame) id) x y width height))
+
+(defn pub set-stencil-reference ((frame (mutref Frame)) (reference u32)) bool
+  (raw-frame-set-stencil-reference (field (deref frame) id) reference))
+
+(defn pub write-texture-region ((device Device) (texture Texture) (mip-level u32) (x u32) (y u32) (width u32) (height u32) (data (ref (vec u8)))) bool
+  (raw-write-texture-region (field device id) (field texture id) mip-level x y width height data))
+
+(defn pub copy-texture-to-texture ((device Device) (src-tex Texture) (src-mip u32) (src-x u32) (src-y u32) (dst-tex Texture) (dst-mip u32) (dst-x u32) (dst-y u32) (width u32) (height u32)) bool
+  (raw-copy-texture-to-texture (field device id) (field src-tex id) src-mip src-x src-y (field dst-tex id) dst-mip dst-x dst-y width height))
 
 (cfg native
   (defn pub readback-checksum ((device Device)) u64

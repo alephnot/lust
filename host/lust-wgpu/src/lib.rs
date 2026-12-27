@@ -16,6 +16,7 @@ const KIND_VERTEX: u32 = 1;
 const KIND_INDEX: u32 = 2;
 const KIND_UNIFORM: u32 = 3;
 const KIND_STORAGE: u32 = 4;
+const KIND_QUERY_RESOLVE: u32 = 5;
 
 struct DeviceState {
     device: wgpu::Device,
@@ -62,6 +63,7 @@ struct Tables {
     samplers: HashMap<u32, wgpu::Sampler>,
     bind_groups: HashMap<u32, wgpu::BindGroup>,
     bind_group_layouts: HashMap<u32, wgpu::BindGroupLayout>,
+    pipeline_layouts: HashMap<u32, wgpu::PipelineLayout>,
     query_sets: HashMap<u32, wgpu::QuerySet>,
     frames: HashMap<u32, FrameState>,
     compute_passes: HashMap<u32, ComputeState>,
@@ -94,6 +96,7 @@ fn handle_in_use(tables: &Tables, handle: u32) -> bool {
         || tables.samplers.contains_key(&handle)
         || tables.bind_groups.contains_key(&handle)
         || tables.bind_group_layouts.contains_key(&handle)
+        || tables.pipeline_layouts.contains_key(&handle)
         || tables.query_sets.contains_key(&handle)
         || tables.frames.contains_key(&handle)
         || tables.compute_passes.contains_key(&handle)
@@ -195,6 +198,12 @@ pub fn destroy_bind_group(handle: u32) -> bool {
 pub fn destroy_bind_group_layout(handle: u32) -> bool {
     destroy_resource(handle, "bind group layout", |tables| {
         tables.bind_group_layouts.remove(&handle).is_some()
+    })
+}
+
+pub fn destroy_pipeline_layout(handle: u32) -> bool {
+    destroy_resource(handle, "pipeline layout", |tables| {
+        tables.pipeline_layouts.remove(&handle).is_some()
     })
 }
 
@@ -602,6 +611,7 @@ fn buffer_usage(kind: u32) -> Option<wgpu::BufferUsages> {
         KIND_INDEX => wgpu::BufferUsages::INDEX,
         KIND_UNIFORM => wgpu::BufferUsages::UNIFORM,
         KIND_STORAGE => wgpu::BufferUsages::STORAGE,
+        KIND_QUERY_RESOLVE => wgpu::BufferUsages::QUERY_RESOLVE,
         _ => return None,
     };
     Some(base | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC)
@@ -754,7 +764,9 @@ pub fn create_texture_rgba8(device_id: u32, width: u32, height: u32, data: &[u8]
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
         format: wgpu::TextureFormat::Rgba8UnormSrgb,
-        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING
+            | wgpu::TextureUsages::COPY_DST
+            | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
     });
     queue.write_texture(
@@ -948,7 +960,9 @@ pub fn create_texture_rgba8_mipmapped(
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
         format: wgpu::TextureFormat::Rgba8UnormSrgb,
-        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING
+            | wgpu::TextureUsages::COPY_DST
+            | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
     });
     let mut offset = 0usize;
@@ -1130,7 +1144,285 @@ pub fn frame_write_timestamp(frame_id: u32, query_set_id: u32, index: u32) -> bo
     ok
 }
 
-/// Create a depth attachment texture (`depth_format`: 1 = Depth32Float, 2 = Depth24Plus).
+/// Resolve timestamp queries `[first_query, first_query + query_count)` into
+/// `dst_buffer_id` (created with `KIND_QUERY_RESOLVE = 5`) at 256-byte-aligned `dst_offset`.
+pub fn resolve_query_set(
+    device_id: u32,
+    query_set_id: u32,
+    first_query: u32,
+    query_count: u32,
+    dst_buffer_id: u32,
+    dst_offset: u64,
+) -> bool {
+    if query_count == 0 {
+        set_error("resolve_query_set requires query_count > 0");
+        return false;
+    }
+    if !dst_offset.is_multiple_of(wgpu::QUERY_RESOLVE_BUFFER_ALIGNMENT) {
+        set_error(format!(
+            "resolve_query_set dst_offset {dst_offset} is not {}-byte aligned",
+            wgpu::QUERY_RESOLVE_BUFFER_ALIGNMENT
+        ));
+        return false;
+    }
+    let Some((device, queue, _)) = device_parts(device_id) else {
+        set_error(format!("invalid device handle {device_id}"));
+        return false;
+    };
+    let Some(query_set) = with_tables(|tables| tables.query_sets.get(&query_set_id).cloned())
+    else {
+        set_error(format!("invalid query set handle {query_set_id}"));
+        return false;
+    };
+    let Some(dst_buffer) = with_tables(|tables| tables.buffers.get(&dst_buffer_id).cloned()) else {
+        set_error(format!("invalid buffer handle {dst_buffer_id}"));
+        return false;
+    };
+    let Some(byte_len) = u64::from(query_count).checked_mul(8) else {
+        set_error("resolve_query_set byte length overflow");
+        return false;
+    };
+    let Some(end) = dst_offset.checked_add(byte_len) else {
+        set_error("resolve_query_set destination offset overflow");
+        return false;
+    };
+    if end > dst_buffer.size() {
+        set_error(format!(
+            "resolve_query_set overruns buffer {dst_buffer_id}: end {end} exceeds capacity {}",
+            dst_buffer.size()
+        ));
+        return false;
+    }
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("lust-resolve-query-encoder"),
+    });
+    encoder.resolve_query_set(
+        &query_set,
+        first_query..first_query.saturating_add(query_count),
+        &dst_buffer,
+        dst_offset,
+    );
+    queue.submit([encoder.finish()]);
+    clear_error();
+    true
+}
+
+fn mip_extent(texture: &wgpu::Texture, mip_level: u32) -> Result<(u32, u32), String> {
+    if mip_level >= texture.mip_level_count() {
+        return Err(format!(
+            "mip level {mip_level} out of range for texture with {} mip level(s)",
+            texture.mip_level_count()
+        ));
+    }
+    let size = texture.size();
+    let w = (size.width >> mip_level.min(31)).max(1);
+    let h = (size.height >> mip_level.min(31)).max(1);
+    Ok((w, h))
+}
+
+/// Write tightly packed RGBA8 pixels into a sub-rectangle of an existing texture.
+#[allow(clippy::too_many_arguments)]
+pub fn write_texture_region(
+    device_id: u32,
+    texture_id: u32,
+    mip_level: u32,
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+    data: &[u8],
+) -> bool {
+    if width == 0 || height == 0 {
+        set_error("write_texture_region requires nonzero width and height");
+        return false;
+    }
+    let expected = u64::from(width) * u64::from(height) * 4;
+    if data.len() as u64 != expected {
+        set_error(format!(
+            "write_texture_region expects width*height*4 bytes ({expected}), found {}",
+            data.len()
+        ));
+        return false;
+    }
+    let Some((_, queue, _)) = device_parts(device_id) else {
+        set_error(format!("invalid device handle {device_id}"));
+        return false;
+    };
+    let Some(texture) =
+        with_tables(|tables| tables.textures.get(&texture_id).map(|t| t.texture.clone()))
+    else {
+        set_error(format!("invalid texture handle {texture_id}"));
+        return false;
+    };
+    let (mw, mh) = match mip_extent(&texture, mip_level) {
+        Ok(dims) => dims,
+        Err(error) => {
+            set_error(error);
+            return false;
+        }
+    };
+    if x.saturating_add(width) > mw || y.saturating_add(height) > mh {
+        set_error(format!(
+            "write_texture_region ({x},{y} {width}x{height}) exceeds mip {mip_level} bounds {mw}x{mh}"
+        ));
+        return false;
+    }
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture: &texture,
+            mip_level,
+            origin: wgpu::Origin3d { x, y, z: 0 },
+            aspect: wgpu::TextureAspect::All,
+        },
+        data,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(width * 4),
+            rows_per_image: Some(height),
+        },
+        wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+    );
+    clear_error();
+    true
+}
+
+/// Copy a 2D pixel rectangle between two GPU textures.
+#[allow(clippy::too_many_arguments)]
+pub fn copy_texture_to_texture(
+    device_id: u32,
+    src_texture_id: u32,
+    src_mip: u32,
+    src_x: u32,
+    src_y: u32,
+    dst_texture_id: u32,
+    dst_mip: u32,
+    dst_x: u32,
+    dst_y: u32,
+    width: u32,
+    height: u32,
+) -> bool {
+    if width == 0 || height == 0 {
+        set_error("copy_texture_to_texture requires nonzero width and height");
+        return false;
+    }
+    let Some((device, queue, _)) = device_parts(device_id) else {
+        set_error(format!("invalid device handle {device_id}"));
+        return false;
+    };
+    let textures = with_tables(|tables| {
+        let src = tables.textures.get(&src_texture_id)?.texture.clone();
+        let dst = tables.textures.get(&dst_texture_id)?.texture.clone();
+        Some((src, dst))
+    });
+    let Some((src, dst)) = textures else {
+        set_error(format!(
+            "invalid source/destination texture handles ({src_texture_id}, {dst_texture_id})"
+        ));
+        return false;
+    };
+    let (sw, sh) = match mip_extent(&src, src_mip) {
+        Ok(dims) => dims,
+        Err(error) => {
+            set_error(format!("source {error}"));
+            return false;
+        }
+    };
+    let (dw, dh) = match mip_extent(&dst, dst_mip) {
+        Ok(dims) => dims,
+        Err(error) => {
+            set_error(format!("destination {error}"));
+            return false;
+        }
+    };
+    if src_x.saturating_add(width) > sw || src_y.saturating_add(height) > sh {
+        set_error(format!(
+            "copy_texture_to_texture source region ({src_x},{src_y} {width}x{height}) exceeds mip {src_mip} bounds {sw}x{sh}"
+        ));
+        return false;
+    }
+    if dst_x.saturating_add(width) > dw || dst_y.saturating_add(height) > dh {
+        set_error(format!(
+            "copy_texture_to_texture destination region ({dst_x},{dst_y} {width}x{height}) exceeds mip {dst_mip} bounds {dw}x{dh}"
+        ));
+        return false;
+    }
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("lust-copy-texture-encoder"),
+    });
+    encoder.copy_texture_to_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture: &src,
+            mip_level: src_mip,
+            origin: wgpu::Origin3d {
+                x: src_x,
+                y: src_y,
+                z: 0,
+            },
+            aspect: wgpu::TextureAspect::All,
+        },
+        wgpu::TexelCopyTextureInfo {
+            texture: &dst,
+            mip_level: dst_mip,
+            origin: wgpu::Origin3d {
+                x: dst_x,
+                y: dst_y,
+                z: 0,
+            },
+            aspect: wgpu::TextureAspect::All,
+        },
+        wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+    );
+    queue.submit([encoder.finish()]);
+    clear_error();
+    true
+}
+
+/// Create an explicit pipeline layout from an ordered slice of bind-group layout handles.
+pub fn create_pipeline_layout(device_id: u32, bind_group_layout_ids: &[u32]) -> u32 {
+    let Some((device, _, _)) = device_parts(device_id) else {
+        set_error(format!("invalid device handle {device_id}"));
+        return 0;
+    };
+    let resolved = with_tables(|tables| -> Result<Vec<wgpu::BindGroupLayout>, String> {
+        let mut out = Vec::with_capacity(bind_group_layout_ids.len());
+        for &id in bind_group_layout_ids {
+            let Some(layout) = tables.bind_group_layouts.get(&id).cloned() else {
+                return Err(format!("invalid bind group layout handle {id}"));
+            };
+            out.push(layout);
+        }
+        Ok(out)
+    });
+    let bgls = match resolved {
+        Ok(bgls) => bgls,
+        Err(error) => {
+            set_error(error);
+            return 0;
+        }
+    };
+    let refs: Vec<&wgpu::BindGroupLayout> = bgls.iter().collect();
+    let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("lust-pipeline-layout"),
+        bind_group_layouts: &refs,
+        push_constant_ranges: &[],
+    });
+    clear_error();
+    with_tables(|tables| {
+        let handle = next_handle(tables);
+        tables.pipeline_layouts.insert(handle, layout);
+        handle
+    })
+}
+
+/// Create a depth attachment texture (`depth_format`: 1 = Depth32Float, 2 = Depth24Plus, 3 = Depth24PlusStencil8).
 pub fn create_depth_texture(
     device_id: u32,
     width: u32,
@@ -1145,6 +1437,7 @@ pub fn create_depth_texture(
     let format = match depth_format {
         1 => wgpu::TextureFormat::Depth32Float,
         2 => wgpu::TextureFormat::Depth24Plus,
+        3 => wgpu::TextureFormat::Depth24PlusStencil8,
         other => {
             set_error(format!("unknown depth format {other}"));
             return 0;
@@ -1206,7 +1499,8 @@ pub fn create_render_target_rgba8(
         format,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT
             | wgpu::TextureUsages::TEXTURE_BINDING
-            | wgpu::TextureUsages::COPY_SRC,
+            | wgpu::TextureUsages::COPY_SRC
+            | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
     });
     let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
@@ -1244,7 +1538,8 @@ pub fn create_storage_texture_rgba8(device_id: u32, width: u32, height: u32) -> 
         format: wgpu::TextureFormat::Rgba8Unorm,
         usage: wgpu::TextureUsages::STORAGE_BINDING
             | wgpu::TextureUsages::TEXTURE_BINDING
-            | wgpu::TextureUsages::COPY_SRC,
+            | wgpu::TextureUsages::COPY_SRC
+            | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
     });
     let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
@@ -1301,13 +1596,15 @@ pub fn create_pipeline(
 /// - `cull_mode`: 0 = None, 1 = Front, 2 = Back
 /// - `front_face`: 0 = Ccw, 1 = Cw
 /// - `blend_mode`: 0 = Replace, 1 = AlphaBlending, 2 = Additive, 3 = Multiply
-/// - `depth_format`: 0 = None, 1 = Depth32Float, 2 = Depth24Plus
+/// - `depth_format`: 0 = None, 1 = Depth32Float, 2 = Depth24Plus, 3 = Depth24PlusStencil8
 /// - `depth_compare`: 0 = Always, 1 = Less, 2 = LessEqual, 3 = Greater, 4 = Equal
 /// - `sample_count`: 1 or 4 (MSAA)
+/// - `pipeline_layout_id`: explicit layout handle, or `0` for automatic layout inference
 #[allow(clippy::too_many_arguments)]
-pub fn create_pipeline_3d(
+pub fn create_pipeline_with_layout(
     device_id: u32,
     shader_id: u32,
+    pipeline_layout_id: u32,
     vs_entry: &str,
     fs_entry: &str,
     layout: &[u32],
@@ -1328,6 +1625,19 @@ pub fn create_pipeline_3d(
     let Some(shader) = with_tables(|tables| tables.shaders.get(&shader_id).cloned()) else {
         set_error(format!("invalid shader handle {shader_id}"));
         return 0;
+    };
+    let explicit_layout = if pipeline_layout_id == 0 {
+        None
+    } else {
+        let Some(pl) =
+            with_tables(|tables| tables.pipeline_layouts.get(&pipeline_layout_id).cloned())
+        else {
+            set_error(format!(
+                "invalid pipeline layout handle {pipeline_layout_id}"
+            ));
+            return 0;
+        };
+        Some(pl)
     };
     struct VertexBufferSpec {
         stride: u64,
@@ -1509,6 +1819,13 @@ pub fn create_pipeline_3d(
             stencil: wgpu::StencilState::default(),
             bias: wgpu::DepthBiasState::default(),
         }),
+        3 => Some(wgpu::DepthStencilState {
+            format: wgpu::TextureFormat::Depth24PlusStencil8,
+            depth_write_enabled: depth_write,
+            depth_compare,
+            stencil: wgpu::StencilState::default(),
+            bias: wgpu::DepthBiasState::default(),
+        }),
         other => {
             set_error(format!("unknown depth format {other}"));
             return 0;
@@ -1523,7 +1840,7 @@ pub fn create_pipeline_3d(
     let targets = [color_target];
     let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some("lust-render-pipeline"),
-        layout: None,
+        layout: explicit_layout.as_ref(),
         vertex: wgpu::VertexState {
             module: &shader,
             entry_point: Some(vs_entry),
@@ -1562,8 +1879,50 @@ pub fn create_pipeline_3d(
     })
 }
 
-/// Create a compute pipeline with an automatic bind-group layout.
-pub fn create_compute_pipeline(device_id: u32, shader_id: u32, entry_point: &str) -> u32 {
+/// Create a configurable 3D render pipeline with an automatic bind-group layout.
+#[allow(clippy::too_many_arguments)]
+pub fn create_pipeline_3d(
+    device_id: u32,
+    shader_id: u32,
+    vs_entry: &str,
+    fs_entry: &str,
+    layout: &[u32],
+    topology: u32,
+    strip_index_format_code: u32,
+    cull_mode_code: u32,
+    front_face_code: u32,
+    blend_mode_code: u32,
+    depth_format_code: u32,
+    depth_write: bool,
+    depth_compare_code: u32,
+    sample_count: u32,
+) -> u32 {
+    create_pipeline_with_layout(
+        device_id,
+        shader_id,
+        0,
+        vs_entry,
+        fs_entry,
+        layout,
+        topology,
+        strip_index_format_code,
+        cull_mode_code,
+        front_face_code,
+        blend_mode_code,
+        depth_format_code,
+        depth_write,
+        depth_compare_code,
+        sample_count,
+    )
+}
+
+/// Create a compute pipeline with an explicit `pipeline_layout_id` (`0` selects automatic layout).
+pub fn create_compute_pipeline_with_layout(
+    device_id: u32,
+    shader_id: u32,
+    pipeline_layout_id: u32,
+    entry_point: &str,
+) -> u32 {
     let Some((device, _, _)) = device_parts(device_id) else {
         set_error(format!("invalid device handle {device_id}"));
         return 0;
@@ -1572,13 +1931,26 @@ pub fn create_compute_pipeline(device_id: u32, shader_id: u32, entry_point: &str
         set_error(format!("invalid shader handle {shader_id}"));
         return 0;
     };
+    let explicit_layout = if pipeline_layout_id == 0 {
+        None
+    } else {
+        let Some(pl) =
+            with_tables(|tables| tables.pipeline_layouts.get(&pipeline_layout_id).cloned())
+        else {
+            set_error(format!(
+                "invalid pipeline layout handle {pipeline_layout_id}"
+            ));
+            return 0;
+        };
+        Some(pl)
+    };
     if entry_point.is_empty() {
         set_error("compute pipeline entry point must be nonempty");
         return 0;
     }
     let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
         label: Some("lust-compute-pipeline"),
-        layout: None,
+        layout: explicit_layout.as_ref(),
         module: &shader,
         entry_point: Some(entry_point),
         compilation_options: Default::default(),
@@ -1590,6 +1962,11 @@ pub fn create_compute_pipeline(device_id: u32, shader_id: u32, entry_point: &str
         tables.compute_pipelines.insert(handle, pipeline);
         handle
     })
+}
+
+/// Create a compute pipeline with an automatic bind-group layout.
+pub fn create_compute_pipeline(device_id: u32, shader_id: u32, entry_point: &str) -> u32 {
+    create_compute_pipeline_with_layout(device_id, shader_id, 0, entry_point)
 }
 
 /// Create a bind group for a pipeline's automatic layout. Entries are flat
@@ -1789,12 +2166,14 @@ fn frame_begin_impl(device_id: u32, offscreen: bool, r: f32, g: f32, b: f32, a: 
     })
 }
 
-/// Begin a render pass targeting an explicit color texture (and optional depth
-/// texture when `depth_texture_id != 0`), supporting multi-pass `LoadOp::Load`.
+/// Begin a render pass targeting an explicit color texture with optional MSAA
+/// `resolve_texture_id` (`0` = none) and optional depth/stencil `depth_texture_id`
+/// (`0` = none), supporting multi-pass `LoadOp::Load`.
 #[allow(clippy::too_many_arguments)]
-pub fn frame_begin_target(
+pub fn frame_begin_target_resolve(
     device_id: u32,
     color_texture_id: u32,
+    resolve_texture_id: u32,
     depth_texture_id: u32,
     r: f32,
     g: f32,
@@ -1806,17 +2185,22 @@ pub fn frame_begin_target(
     let parts = with_tables(|tables| {
         let device = tables.devices.get(&device_id)?.device.clone();
         let color_view = tables.textures.get(&color_texture_id)?.view.clone();
+        let resolve_view = if resolve_texture_id == 0 {
+            None
+        } else {
+            Some(tables.textures.get(&resolve_texture_id)?.view.clone())
+        };
         let depth = if depth_texture_id == 0 {
             None
         } else {
             let tex = tables.textures.get(&depth_texture_id)?;
             Some((tex.view.clone(), tex.has_stencil))
         };
-        Some((device, color_view, depth))
+        Some((device, color_view, resolve_view, depth))
     });
-    let Some((device, color_view, depth)) = parts else {
+    let Some((device, color_view, resolve_view, depth)) = parts else {
         set_error(format!(
-            "invalid device/target/depth handles ({device_id}, {color_texture_id}, {depth_texture_id})"
+            "invalid device/target/resolve/depth handles ({device_id}, {color_texture_id}, {resolve_texture_id}, {depth_texture_id})"
         ));
         return 0;
     };
@@ -1863,7 +2247,7 @@ pub fn frame_begin_target(
             label: Some("lust-target-render-pass"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                 view: &color_view,
-                resolve_target: None,
+                resolve_target: resolve_view.as_ref(),
                 ops: color_ops,
                 depth_slice: None,
             })],
@@ -1887,6 +2271,212 @@ pub fn frame_begin_target(
         );
         handle
     })
+}
+
+/// Begin a render pass targeting an explicit color texture (and optional depth
+/// texture when `depth_texture_id != 0`), supporting multi-pass `LoadOp::Load`.
+#[allow(clippy::too_many_arguments)]
+pub fn frame_begin_target(
+    device_id: u32,
+    color_texture_id: u32,
+    depth_texture_id: u32,
+    r: f32,
+    g: f32,
+    b: f32,
+    a: f32,
+    clear_depth: f32,
+    load_existing: bool,
+) -> u32 {
+    frame_begin_target_resolve(
+        device_id,
+        color_texture_id,
+        0,
+        depth_texture_id,
+        r,
+        g,
+        b,
+        a,
+        clear_depth,
+        load_existing,
+    )
+}
+
+/// Begin an MSAA render pass rendering into `msaa_texture_id` and resolving
+/// directly into the device's surface (or offscreen target when `offscreen = true`).
+#[allow(clippy::too_many_arguments)]
+pub fn frame_begin_msaa(
+    device_id: u32,
+    msaa_texture_id: u32,
+    depth_texture_id: u32,
+    offscreen: bool,
+    r: f32,
+    g: f32,
+    b: f32,
+    a: f32,
+    clear_depth: f32,
+) -> u32 {
+    let parts = with_tables(|tables| {
+        let state = tables.devices.get(&device_id)?;
+        let msaa_view = tables.textures.get(&msaa_texture_id)?.view.clone();
+        let depth = if depth_texture_id == 0 {
+            None
+        } else {
+            let tex = tables.textures.get(&depth_texture_id)?;
+            Some((tex.view.clone(), tex.has_stencil))
+        };
+        let (surface_texture, resolve_view) = if !offscreen && let Some(surface) = &state.surface {
+            let texture = match surface.get_current_texture() {
+                Ok(texture) => texture,
+                Err(_) => {
+                    if let Some(config) = &state.surface_config {
+                        surface.configure(&state.device, config);
+                    }
+                    match surface.get_current_texture() {
+                        Ok(texture) => texture,
+                        Err(error) => {
+                            tables.error = format!("surface acquire failed: {error}");
+                            return None;
+                        }
+                    }
+                }
+            };
+            let view = texture
+                .texture
+                .create_view(&wgpu::TextureViewDescriptor::default());
+            (Some(texture), view)
+        } else {
+            (None, state.target_view.clone()?)
+        };
+        Some((
+            state.device.clone(),
+            surface_texture,
+            msaa_view,
+            resolve_view,
+            depth,
+        ))
+    });
+    let Some((device, surface_texture, msaa_view, resolve_view, depth)) = parts else {
+        if last_error().is_empty() {
+            set_error(format!(
+                "invalid device/msaa/depth handles ({device_id}, {msaa_texture_id}, {depth_texture_id})"
+            ));
+        }
+        return 0;
+    };
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("lust-msaa-frame-encoder"),
+    });
+    let depth_stencil_attachment =
+        depth
+            .as_ref()
+            .map(|(dv, has_stencil)| wgpu::RenderPassDepthStencilAttachment {
+                view: dv,
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(clear_depth),
+                    store: wgpu::StoreOp::Store,
+                }),
+                stencil_ops: (*has_stencil).then_some(wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(0),
+                    store: wgpu::StoreOp::Store,
+                }),
+            });
+    let pass = encoder
+        .begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("lust-msaa-render-pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &msaa_view,
+                resolve_target: Some(&resolve_view),
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color {
+                        r: r as f64,
+                        g: g as f64,
+                        b: b as f64,
+                        a: a as f64,
+                    }),
+                    store: wgpu::StoreOp::Discard,
+                },
+                depth_slice: None,
+            })],
+            depth_stencil_attachment,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+        })
+        .forget_lifetime();
+    clear_error();
+    with_tables(|tables| {
+        let handle = next_handle(tables);
+        tables.frames.insert(
+            handle,
+            FrameState {
+                device_id,
+                encoder: Some(encoder),
+                pass: Some(pass),
+                surface_texture,
+                _view: resolve_view,
+            },
+        );
+        handle
+    })
+}
+
+/// Set the active render-pass viewport rectangle and depth range (`0.0..=1.0`).
+pub fn frame_set_viewport(
+    frame_id: u32,
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+    min_depth: f32,
+    max_depth: f32,
+) -> bool {
+    if ![x, y, width, height, min_depth, max_depth]
+        .iter()
+        .all(|v| v.is_finite())
+        || width <= 0.0
+        || height <= 0.0
+        || min_depth < 0.0
+        || max_depth > 1.0
+        || min_depth > max_depth
+    {
+        set_error(
+            "invalid viewport parameters (require finite values, width/height > 0, 0 <= min_depth <= max_depth <= 1)",
+        );
+        return false;
+    }
+    if with_frame_pass(frame_id, |pass| {
+        pass.set_viewport(x, y, width, height, min_depth, max_depth)
+    })
+    .is_none()
+    {
+        set_error(format!("invalid or closed frame handle {frame_id}"));
+        return false;
+    }
+    clear_error();
+    true
+}
+
+/// Set the active render-pass scissor rectangle.
+pub fn frame_set_scissor_rect(frame_id: u32, x: u32, y: u32, width: u32, height: u32) -> bool {
+    if width == 0 || height == 0 {
+        set_error("scissor rectangle requires nonzero width and height");
+        return false;
+    }
+    if with_frame_pass(frame_id, |pass| pass.set_scissor_rect(x, y, width, height)).is_none() {
+        set_error(format!("invalid or closed frame handle {frame_id}"));
+        return false;
+    }
+    clear_error();
+    true
+}
+
+/// Set the active render-pass stencil reference value.
+pub fn frame_set_stencil_reference(frame_id: u32, reference: u32) -> bool {
+    if with_frame_pass(frame_id, |pass| pass.set_stencil_reference(reference)).is_none() {
+        set_error(format!("invalid or closed frame handle {frame_id}"));
+        return false;
+    }
+    clear_error();
+    true
 }
 
 /// Issue an indirect draw call using parameters stored in `buffer_id` at `offset`.
@@ -2670,5 +3260,70 @@ mod tests {
         assert!(!frame_draw_indexed_indirect(999_999, 1, 0));
         assert!(!destroy_bind_group_layout(999_999));
         assert!(!destroy_query_set(999_999));
+    }
+
+    #[test]
+    fn v5_pipeline_layout_resolve_viewport_query_and_texture_validation() {
+        assert_eq!(create_pipeline_layout(999_999, &[]), 0);
+        assert!(!destroy_pipeline_layout(999_999));
+        assert_eq!(
+            create_pipeline_with_layout(
+                999_999,
+                1,
+                2,
+                "vs",
+                "fs",
+                &[],
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                false,
+                0,
+                1
+            ),
+            0
+        );
+        assert_eq!(
+            create_compute_pipeline_with_layout(999_999, 1, 2, "main"),
+            0
+        );
+        assert_eq!(
+            frame_begin_target_resolve(999_999, 1, 2, 0, 0.0, 0.0, 0.0, 1.0, 1.0, false),
+            0
+        );
+        assert_eq!(
+            frame_begin_msaa(999_999, 1, 0, true, 0.0, 0.0, 0.0, 1.0, 1.0),
+            0
+        );
+        assert!(!frame_set_viewport(999_999, 0.0, 0.0, 0.0, 10.0, 0.0, 1.0));
+        assert!(last_error().contains("invalid viewport"));
+        assert!(!frame_set_viewport(999_999, 0.0, 0.0, 10.0, 10.0, 0.8, 0.2));
+        assert!(!frame_set_viewport(999_999, 0.0, 0.0, 10.0, 10.0, 0.0, 1.0));
+        assert!(!frame_set_scissor_rect(999_999, 0, 0, 0, 10));
+        assert!(!frame_set_scissor_rect(999_999, 0, 0, 10, 10));
+        assert!(!frame_set_stencil_reference(999_999, 1));
+        assert!(!resolve_query_set(999_999, 1, 0, 0, 2, 0));
+        assert!(!resolve_query_set(999_999, 1, 0, 2, 2, 8));
+        assert!(last_error().contains("aligned"));
+        assert!(!resolve_query_set(999_999, 1, 0, 2, 2, 0));
+        assert!(!write_texture_region(999_999, 1, 0, 0, 0, 0, 1, &[]));
+        assert!(!write_texture_region(999_999, 1, 0, 0, 0, 2, 2, &[0; 4]));
+        assert!(!copy_texture_to_texture(
+            999_999, 1, 0, 0, 0, 2, 0, 0, 0, 0, 4
+        ));
+        assert!(!copy_texture_to_texture(
+            999_999, 1, 0, 0, 0, 2, 0, 0, 0, 4, 4
+        ));
+        assert_eq!(
+            buffer_usage(KIND_QUERY_RESOLVE),
+            Some(
+                wgpu::BufferUsages::QUERY_RESOLVE
+                    | wgpu::BufferUsages::COPY_DST
+                    | wgpu::BufferUsages::COPY_SRC
+            )
+        );
     }
 }
