@@ -476,3 +476,38 @@ Grounded in live post-`v11.0` measurements:
 - [x] Extend `./bench/run --ide` with MCP `tools/list` + `resources/read` + `batch`, LSP pull-diagnostic `unchanged` latency, and `--max-bytes 4096` token-budget telemetry.
 - [x] Add differential MCP-vs-CLI-vs-LSP parity, `etag` chaining/staleness (`LST8002`), and 20-round MCP/LSP cancellation fuzzing (`v12_p3_cross_protocol_parity_etag_and_cancel_fuzz` in `tests/fuzz_and_mutation.rs`).
 - [x] Sync `SPEC.md`, `docs/agent-workflow.md`, `README.md`, `CHANGELOG.md`, `assets/badges/`, and `src/guide.rs`, regenerate `assets/banner.svg` to `v12.0`, and pass full `./verify`.
+
+## `v13.0` — CI Resilience, Sub-2.5k Architecture, Stdlib Error Depth & Ecosystem Adoption
+
+Planned from live post-`v12.0` measurements (`assets/banner.svg` remains `v12.0` until the first `v13.0` item lands):
+
+- **CI & release baseline**: `v12.0` Release run `52159883827` is **6/6 green** (`.vsix`, Linux x64, Linux `aarch64`, macOS `arm64`+`x64`, Windows x64, publish). `v12.0` CI run `52159881489` passed all Rust/Lust tests (`132` lib, `5` bin, `309` e2e, `7` fuzz, `4` schema, `msrv`, `windows-latest`) while `browser_smoke_test.sh` exited `1` silently 8s after `live reload SSE ok` (no JSON dumped on failure) and `macos-latest` was cancelled while queued.
+- **Architecture baseline (`67,665` LOC in `src/*.rs`)**: two files remain slightly above `2,500` LOC (`src/check_builtins.rs` `2,641`, `src/check_exprs.rs` `2,516`; next largest `src/lsp_server.rs` `2,350`, `src/ownership.rs` `2,196`, `src/inspect.rs` `2,085`).
+- **Stdlib & language baseline**: `14` `std/*.lust` modules (`29` inline `deftest`s); typed error enums exist for `JsonError`, `IoError`, and `CsvError`, while `std/fs.lust`, `std/path.lust`, `std/args.lust`, and `std/concurrency.lust` still return plain `string` errors or booleans. `inline-function` and `change-signature` still guard rest/multi-arity functions with `LST8007`.
+- **Agent & telemetry baseline (`./bench/run --ide`)**: `guide --json` `62,229 B / 3 ms`, `inspect webgpu_game --summary` `117,237 B / 43 ms`, `--hints-only` `1,664 B / 40 ms`, `--max-bytes 4096` `5,819 B / 71 ms`, warm LSP `sym+lens+fold` `2.0 ms`, LSP pull-diagnostic `unchanged` `0.0 ms`, MCP `tools+resource+batch` `74,835 B / 3.9 ms`. Checked-in `bench/results.json` baseline ratios: `1.004x–1.119x`; `lust check` `31.5 / 51.2 / 141.1 ms` (`10 / 100 / 500` fn).
+
+### P0 — Browser Smoke Diagnostics & Cross-Platform CI Reliability
+
+- [ ] Dump failing `browser_smoke.mjs` JSON/stderr tail in `scripts/browser_smoke_test.sh` (with single transient retry for headless SwiftShader/WebGPU startup flakes in Linux CI) so CI failures are immediately diagnosable.
+- [ ] Pin/validate `aarch64-unknown-linux-gnu` release artifacts (e.g. `file` architecture check in `release.yml` and optional `qemu-aarch64` `--version` smoke when available) and document `macos-latest` queue fallback / `workflow_dispatch` retry guidance.
+- [ ] Add automated regression-threshold checks in `.github/workflows/ci.yml` PR benchmark delta reporting (highlighting `> 10%` ratio or latency regressions in `$GITHUB_STEP_SUMMARY`).
+
+### P1 — Sub-2.5k Compiler Hygiene & Performance
+
+- [ ] Split `src/check_builtins.rs` (`2,641` LOC) and `src/check_exprs.rs` (`2,516` LOC) below `2,500` LOC using pure `#[path]` submodules (zero `include!`).
+- [ ] Add optional `cargo-fuzz` / libFuzzer targets (`fuzz/`) for lexer, parser, formatter round-trip, and `schema::apply_max_bytes`, keeping deterministic smoke fuzzing in `tests/fuzz_and_mutation.rs`.
+- [ ] Expand `lust build --separate` / `IncrementalDb` caching to cover more re-export/cyclic edge cases and profile `inspect webgpu_game --max-bytes` (`71 ms` -> target `<= 55 ms` by caching element byte lengths instead of recomputing).
+- [ ] Refresh `bench/results.json` baseline after compiler optimizations.
+
+### P2 — Typed Stdlib Errors, Deeper Refactors & Agent Daemon
+
+- [ ] Add backwards-compatible typed error enums (`FsError`, `ConcurrencyError`, `ArgError`) alongside existing `string`-returning APIs in `std/fs.lust`, `std/concurrency.lust`, and `std/args.lust`, backed by inline `deftest`s.
+- [ ] Extend AST-driven `inline-function` / `change-signature` to cover default-parameter call-site normalization and safe multi-arity target selection where unambiguous (preserving explicit `LST8007` guards for genuinely ambiguous cases).
+- [ ] Prototype a shared local MCP<->LSP warm workspace daemon (loopback/Unix socket) so MCP tool calls and editor LSP requests share one in-memory `CompileResult`/`Inspection` cache without cold recompiles, plus lazy `codeAction/resolve` and streaming `notifications/progress` for parallel `lust test`.
+
+### P3 — Ecosystem Packaging, Docs Site & Adoption
+
+- [ ] Publish `editors/vscode/` (`lust-lang`) to Open VSX / VS Code Marketplace using the existing `scripts/package_vsix.sh` metadata and add Homebrew formula / Scoop manifest templates under `packaging/`.
+- [ ] Build a static docs/cookbook site generator powered by `lust doc` + `scripts/doc_check.lust` (checking generated HTML/Markdown links in `./verify`).
+- [ ] Ship a second substantial multi-module dogfood application in pure Lust (e.g. a static site/markdown indexer or LSP/JSON inspector CLI exercising `std/csv`, `std/fs`, `std/io`, `std/json`, `std/args`, and `std/time`).
+- [ ] Sync `README.md`, `SPEC.md`, `CHANGELOG.md`, `docs/`, `assets/badges/`, and `src/guide.rs`, regenerate `assets/banner.svg` to `v13.0`, and pass full `./verify` + hosted CI.
