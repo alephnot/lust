@@ -50,12 +50,24 @@ pub fn serve() -> ExitCode {
             "initialize" => {
                 let result = json!({
                     "capabilities": {
-                        "textDocumentSync": 1,
+                        "textDocumentSync": 2,
                         "hoverProvider": true,
                         "definitionProvider": true,
                         "referencesProvider": true,
                         "documentSymbolProvider": true,
+                        "workspaceSymbolProvider": true,
                         "documentFormattingProvider": true,
+                        "completionProvider": { "triggerCharacters": ["(", "/", " "] },
+                        "signatureHelpProvider": { "triggerCharacters": ["(", " "] },
+                        "codeActionProvider": true,
+                        "inlayHintProvider": true,
+                        "semanticTokensProvider": {
+                            "legend": {
+                                "tokenTypes": SEMANTIC_TOKEN_TYPES,
+                                "tokenModifiers": SEMANTIC_TOKEN_MODIFIERS
+                            },
+                            "full": true
+                        },
                         "renameProvider": { "prepareProvider": true }
                     },
                     "serverInfo": {
@@ -90,11 +102,11 @@ pub fn serve() -> ExitCode {
             "textDocument/didChange" => {
                 if let Some(uri) = params.pointer("/textDocument/uri").and_then(Value::as_str)
                     && let Some(path) = uri_to_path(uri)
-                    && let Some(text) = params
-                        .pointer("/contentChanges/0/text")
-                        .and_then(Value::as_str)
+                    && let Some(changes) = params.get("contentChanges").and_then(Value::as_array)
                 {
-                    state.docs.insert(path.clone(), text.to_owned());
+                    let current = state.docs.get(&path).cloned().unwrap_or_default();
+                    let updated = apply_content_changes(&current, changes);
+                    state.docs.insert(path.clone(), updated);
                     publish_diagnostics(&mut writer, &state, &path, false);
                 }
             }
@@ -149,6 +161,42 @@ pub fn serve() -> ExitCode {
             "textDocument/documentSymbol" => {
                 if let Some(id) = id {
                     let result = handle_document_symbols(&state, &params);
+                    let _ = write_response(&mut writer, id, result);
+                }
+            }
+            "workspace/symbol" => {
+                if let Some(id) = id {
+                    let result = handle_workspace_symbols(&state, &params);
+                    let _ = write_response(&mut writer, id, result);
+                }
+            }
+            "textDocument/completion" => {
+                if let Some(id) = id {
+                    let result = handle_completion(&state, &params);
+                    let _ = write_response(&mut writer, id, result);
+                }
+            }
+            "textDocument/signatureHelp" => {
+                if let Some(id) = id {
+                    let result = handle_signature_help(&state, &params);
+                    let _ = write_response(&mut writer, id, result);
+                }
+            }
+            "textDocument/codeAction" => {
+                if let Some(id) = id {
+                    let result = handle_code_action(&state, &params);
+                    let _ = write_response(&mut writer, id, result);
+                }
+            }
+            "textDocument/inlayHint" => {
+                if let Some(id) = id {
+                    let result = handle_inlay_hints(&state, &params);
+                    let _ = write_response(&mut writer, id, result);
+                }
+            }
+            "textDocument/semanticTokens/full" => {
+                if let Some(id) = id {
+                    let result = handle_semantic_tokens(&state, &params);
                     let _ = write_response(&mut writer, id, result);
                 }
             }
@@ -790,4 +838,647 @@ fn handle_rename(state: &LspState, params: &Value) -> Result<Value, (i64, String
         }
     }
     Ok(json!({ "changes": changes }))
+}
+
+const SEMANTIC_TOKEN_TYPES: &[&str] = &[
+    "keyword",
+    "function",
+    "type",
+    "variable",
+    "parameter",
+    "string",
+    "number",
+    "comment",
+    "macro",
+];
+const SEMANTIC_TOKEN_MODIFIERS: &[&str] = &["declaration", "mutable"];
+
+const LUST_KEYWORDS: &[&str] = &[
+    "mod",
+    "pub",
+    "use",
+    "defn",
+    "defgen",
+    "defasync",
+    "defextern",
+    "defopaque",
+    "defexport",
+    "defstruct",
+    "defenum",
+    "deftype",
+    "defconst",
+    "deftrait",
+    "impl",
+    "defmacro",
+    "defsyntax",
+    "defproc",
+    "deftest",
+    "effects",
+    "let",
+    "let*",
+    "letrec",
+    "define",
+    "mut",
+    "set!",
+    "if",
+    "cond",
+    "when",
+    "unless",
+    "case",
+    "match",
+    "while",
+    "for",
+    "range",
+    "break",
+    "continue",
+    "return",
+    "try",
+    "do",
+    "fn",
+    "move",
+    "make",
+    "field",
+    "ref",
+    "mutref",
+    "deref",
+    "clone",
+    "as",
+    "vector",
+    "at",
+    "at-ref",
+    "at-mut",
+    "push!",
+    "pop!",
+    "len",
+    "fmt",
+    "print",
+    "println",
+    "eprint",
+    "eprintln",
+    "assert",
+    "panic",
+    "read-file",
+    "read-bytes",
+    "write-file",
+    "read-dir",
+    "run-program",
+    "mono-time-ms",
+    "mono-time-ns",
+    "unix-time-ms",
+    "sleep-ms",
+    "args",
+    "exit",
+    "env-var",
+    "await",
+    "block-on",
+    "spawn-local",
+    "yield",
+    "gen-next!",
+    "with-context",
+    "cfg",
+    "cfg-if",
+    "repr",
+    "derive",
+    "dyn",
+    "super",
+    "assoc",
+];
+
+fn apply_content_changes(initial: &str, changes: &[Value]) -> String {
+    let mut text = initial.to_owned();
+    for change in changes {
+        let Some(replacement) = change.get("text").and_then(Value::as_str) else {
+            continue;
+        };
+        if let Some(range) = change.get("range")
+            && let (Some(sl), Some(sc), Some(el), Some(ec)) = (
+                range.pointer("/start/line").and_then(Value::as_u64),
+                range.pointer("/start/character").and_then(Value::as_u64),
+                range.pointer("/end/line").and_then(Value::as_u64),
+                range.pointer("/end/character").and_then(Value::as_u64),
+            )
+        {
+            let start = lsp_pos_to_byte(&text, sl, sc);
+            let end = lsp_pos_to_byte(&text, el, ec).max(start);
+            text.replace_range(start..end, replacement);
+        } else {
+            text = replacement.to_owned();
+        }
+    }
+    text
+}
+
+fn completion_prefix(text: &str, byte: usize) -> &str {
+    let clamped = byte.min(text.len());
+    let start = text[..clamped]
+        .rfind(|c: char| c.is_whitespace() || matches!(c, '(' | ')' | '[' | ']' | '"' | ';'))
+        .map(|i| {
+            let ch = text[i..].chars().next().unwrap();
+            i + ch.len_utf8()
+        })
+        .unwrap_or(0);
+    &text[start..clamped]
+}
+
+fn handle_completion(state: &LspState, params: &Value) -> Value {
+    let Some(uri) = params.pointer("/textDocument/uri").and_then(Value::as_str) else {
+        return json!([]);
+    };
+    let Some(path) = uri_to_path(uri) else {
+        return json!([]);
+    };
+    let Some(text) = doc_text(state, &path) else {
+        return json!([]);
+    };
+    let line = params
+        .pointer("/position/line")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let ch = params
+        .pointer("/position/character")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let byte = lsp_pos_to_byte(&text, line, ch);
+    let prefix = completion_prefix(&text, byte);
+
+    let mut seen = std::collections::HashSet::new();
+    let mut items = Vec::new();
+    for kw in LUST_KEYWORDS {
+        if (prefix.is_empty() || kw.starts_with(prefix)) && seen.insert((*kw).to_owned()) {
+            items.push(json!({
+                "label": kw,
+                "kind": 14,
+            }));
+        }
+    }
+    let result = compile_with_state(state, &path, false);
+    if let Some(checked) = result.checked.as_ref() {
+        let inspection = inspect_program(&checked.program);
+        for def in &inspection.definitions {
+            if !prefix.is_empty() && !def.name.starts_with(prefix) {
+                continue;
+            }
+            if !seen.insert(def.name.clone()) {
+                continue;
+            }
+            let kind = match def.kind {
+                "function" | "test" | "letrec-function" => 3,
+                "struct" => 22,
+                "enum" => 13,
+                "trait" => 8,
+                "macro" => 15,
+                "parameter" | "local" | "mutable-local" => 6,
+                "const" => 21,
+                _ => 6,
+            };
+            let mut item = json!({
+                "label": def.name,
+                "kind": kind,
+            });
+            if let Some(sig) = &def.signature {
+                item["detail"] = json!(sig);
+            }
+            items.push(item);
+        }
+    }
+    json!({ "isIncomplete": false, "items": items })
+}
+
+fn find_enclosing_call(text: &str, byte: usize) -> Option<(String, u64)> {
+    let slice = &text[..byte.min(text.len())];
+    let bytes = slice.as_bytes();
+    let mut depth = 0i32;
+    let mut open_pos = None;
+    let mut i = bytes.len();
+    while i > 0 {
+        i -= 1;
+        match bytes[i] {
+            b')' | b']' => depth += 1,
+            b'(' | b'[' => {
+                if depth == 0 {
+                    open_pos = Some(i + 1);
+                    break;
+                }
+                depth -= 1;
+            }
+            _ => {}
+        }
+    }
+    let start = open_pos?;
+    let inside = slice[start..].trim_start();
+    let mut parts = Vec::new();
+    let mut p = 0usize;
+    let mut nested = 0i32;
+    let mut in_token = false;
+    let mut tok_start = 0usize;
+    let ibytes = inside.as_bytes();
+    while p < ibytes.len() {
+        let b = ibytes[p];
+        if b == b'(' || b == b'[' {
+            if nested == 0 && !in_token {
+                tok_start = p;
+                in_token = true;
+            }
+            nested += 1;
+        } else if b == b')' || b == b']' {
+            nested -= 1;
+            if nested == 0 && in_token {
+                parts.push(&inside[tok_start..=p]);
+                in_token = false;
+            }
+        } else if b.is_ascii_whitespace() {
+            if nested == 0 && in_token {
+                parts.push(&inside[tok_start..p]);
+                in_token = false;
+            }
+        } else if nested == 0 && !in_token {
+            tok_start = p;
+            in_token = true;
+        }
+        p += 1;
+    }
+    if in_token && nested == 0 {
+        parts.push(&inside[tok_start..]);
+    }
+    let callee = (*parts.first()?).to_owned();
+    let trailing_ws = inside.ends_with(|c: char| c.is_whitespace());
+    let arg_count = parts.len().saturating_sub(1);
+    let active_param = if arg_count == 0 {
+        0
+    } else if trailing_ws {
+        arg_count as u64
+    } else {
+        (arg_count - 1) as u64
+    };
+    Some((callee, active_param))
+}
+
+fn handle_signature_help(state: &LspState, params: &Value) -> Value {
+    let Some(uri) = params.pointer("/textDocument/uri").and_then(Value::as_str) else {
+        return Value::Null;
+    };
+    let Some(path) = uri_to_path(uri) else {
+        return Value::Null;
+    };
+    let Some(text) = doc_text(state, &path) else {
+        return Value::Null;
+    };
+    let line = params
+        .pointer("/position/line")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let ch = params
+        .pointer("/position/character")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let byte = lsp_pos_to_byte(&text, line, ch);
+    let Some((callee, active_param)) = find_enclosing_call(&text, byte) else {
+        return Value::Null;
+    };
+    let result = compile_with_state(state, &path, false);
+    let Some(checked) = result.checked.as_ref() else {
+        return Value::Null;
+    };
+    let inspection = inspect_program(&checked.program);
+    let def = inspection.definitions.iter().find(|d| {
+        matches!(d.kind, "function" | "trait-method" | "letrec-function")
+            && (d.name == callee || d.id == format!("function/{}", callee))
+    });
+    let Some(def) = def else {
+        return Value::Null;
+    };
+    let sig_text = def
+        .signature
+        .as_deref()
+        .map(|s| format!("({} {})", def.name, s))
+        .unwrap_or_else(|| format!("({})", def.name));
+    let param_labels: Vec<Value> = inspection
+        .definitions
+        .iter()
+        .filter(|d| d.kind == "parameter" && d.owner.as_deref() == Some(def.id.as_str()))
+        .map(|p| {
+            let label = p
+                .signature
+                .as_deref()
+                .map(|t| format!("({} {})", p.name, t))
+                .unwrap_or_else(|| p.name.clone());
+            json!({ "label": label })
+        })
+        .collect();
+    let clamped_param = if param_labels.is_empty() {
+        0
+    } else {
+        active_param.min((param_labels.len() - 1) as u64)
+    };
+    json!({
+        "signatures": [{
+            "label": sig_text,
+            "parameters": param_labels,
+        }],
+        "activeSignature": 0,
+        "activeParameter": clamped_param,
+    })
+}
+
+fn handle_code_action(state: &LspState, params: &Value) -> Value {
+    let Some(uri) = params.pointer("/textDocument/uri").and_then(Value::as_str) else {
+        return json!([]);
+    };
+    let Some(path) = uri_to_path(uri) else {
+        return json!([]);
+    };
+    let Some(text) = doc_text(state, &path) else {
+        return json!([]);
+    };
+    let req_start = params
+        .pointer("/range/start/line")
+        .and_then(Value::as_u64)
+        .map(|l| {
+            let c = params
+                .pointer("/range/start/character")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            lsp_pos_to_byte(&text, l, c)
+        })
+        .unwrap_or(0);
+    let req_end = params
+        .pointer("/range/end/line")
+        .and_then(Value::as_u64)
+        .map(|l| {
+            let c = params
+                .pointer("/range/end/character")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            lsp_pos_to_byte(&text, l, c)
+        })
+        .unwrap_or(text.len());
+    let path_str = path.display().to_string();
+    let result = compile_with_state(state, &path, false);
+    let mut actions = Vec::new();
+    for diag in &result.diagnostics {
+        if let Some(span) = diag.span
+            && (span.end < req_start || span.start > req_end)
+        {
+            continue;
+        }
+        if !diag.file.as_deref().is_none_or(|f| f == path_str) {
+            continue;
+        }
+        for fix in &diag.fixes {
+            let edits: Vec<Value> = fix
+                .edits
+                .iter()
+                .map(|e| {
+                    json!({
+                        "range": span_to_range(&text, Span::new(e.start, e.end)),
+                        "newText": e.replacement,
+                    })
+                })
+                .collect();
+            actions.push(json!({
+                "title": format!("{} ({})", fix.summary, diag.code),
+                "kind": "quickfix",
+                "diagnostics": [diagnostic_to_lsp(diag, &text)],
+                "edit": { "changes": { uri: edits } },
+            }));
+        }
+    }
+    if let Some(checked) = result.checked.as_ref() {
+        let (hints, _) = lust::ownership::analyze_ownership(&checked.program);
+        for hint in &hints {
+            if !file_matches(&hint.file, &path) {
+                continue;
+            }
+            if hint.span.end < req_start || hint.span.start > req_end {
+                continue;
+            }
+            actions.push(json!({
+                "title": format!("hint ({}): {}", hint.kind, hint.suggestion),
+                "kind": "refactor",
+            }));
+        }
+    }
+    Value::Array(actions)
+}
+
+fn handle_inlay_hints(state: &LspState, params: &Value) -> Value {
+    let Some(uri) = params.pointer("/textDocument/uri").and_then(Value::as_str) else {
+        return json!([]);
+    };
+    let Some(path) = uri_to_path(uri) else {
+        return json!([]);
+    };
+    let Some(text) = doc_text(state, &path) else {
+        return json!([]);
+    };
+    let req_start = params
+        .pointer("/range/start/line")
+        .and_then(Value::as_u64)
+        .map(|l| lsp_pos_to_byte(&text, l, 0))
+        .unwrap_or(0);
+    let req_end = params
+        .pointer("/range/end/line")
+        .and_then(Value::as_u64)
+        .map(|l| lsp_pos_to_byte(&text, l + 1, 0))
+        .unwrap_or(text.len());
+    let result = compile_with_state(state, &path, false);
+    let Some(checked) = result.checked.as_ref() else {
+        return json!([]);
+    };
+    let inspection = inspect_program(&checked.program);
+    let effects = lust::effects::infer_program_effects(&checked.program);
+    let mut hints = Vec::new();
+    for def in &inspection.definitions {
+        if def.kind != "function" || !file_matches(&def.file, &path) {
+            continue;
+        }
+        let name_span = def.name_span.unwrap_or(def.span);
+        if name_span.end < req_start || name_span.start > req_end {
+            continue;
+        }
+        let key = def.id.strip_prefix("function/").unwrap_or(&def.name);
+        if let Some(&bits) = effects.get(key) {
+            let labels = lust::effects::effect_labels(bits);
+            hints.push(json!({
+                "position": byte_to_lsp_pos(&text, name_span.end),
+                "label": format!(" [{}]", labels.join(", ")),
+                "kind": 1,
+            }));
+        }
+    }
+    let (ownership_hints, _) = lust::ownership::analyze_ownership(&checked.program);
+    for hint in &ownership_hints {
+        if !file_matches(&hint.file, &path)
+            || hint.span.end < req_start
+            || hint.span.start > req_end
+        {
+            continue;
+        }
+        hints.push(json!({
+            "position": byte_to_lsp_pos(&text, hint.span.end),
+            "label": format!(" /* {} */", hint.kind),
+            "kind": 2,
+        }));
+    }
+    Value::Array(hints)
+}
+
+fn handle_semantic_tokens(state: &LspState, params: &Value) -> Value {
+    let Some(uri) = params.pointer("/textDocument/uri").and_then(Value::as_str) else {
+        return json!({ "data": [] });
+    };
+    let Some(path) = uri_to_path(uri) else {
+        return json!({ "data": [] });
+    };
+    let Some(text) = doc_text(state, &path) else {
+        return json!({ "data": [] });
+    };
+    let (tokens, _, comments) = lust::lexer::lex(&text);
+    let result = compile_with_state(state, &path, false);
+    let mut def_kinds: HashMap<(usize, usize), (u32, u32)> = HashMap::new();
+    let mut ref_kinds: HashMap<(usize, usize), (u32, u32)> = HashMap::new();
+    if let Some(checked) = result.checked.as_ref() {
+        let inspection = inspect_program(&checked.program);
+        for def in &inspection.definitions {
+            if !file_matches(&def.file, &path) {
+                continue;
+            }
+            let span = def.name_span.unwrap_or(def.span);
+            let (ty, mut mods) = match def.kind {
+                "function" | "test" | "letrec-function" | "trait-method" => (1, 1),
+                "struct" | "enum" | "trait" | "type-alias" | "trait-assoc-type" => (2, 1),
+                "macro" => (8, 1),
+                "parameter" => (4, 1),
+                "mutable-local" | "mutable-for-binding" => (3, 3),
+                _ => (3, 1),
+            };
+            if def.kind == "const" {
+                mods |= 1;
+            }
+            def_kinds.insert((span.start, span.end), (ty, mods));
+        }
+        for r in &inspection.references {
+            if !file_matches(&r.file, &path) {
+                continue;
+            }
+            let ty = match r.kind {
+                "function" | "call" | "trait-method" | "letrec-function" | "fn-value" => 1,
+                "type" | "struct" | "enum" | "trait" | "enum-variant" | "trait-assoc-type" => 2,
+                "macro" => 8,
+                "parameter" => 4,
+                _ => 3,
+            };
+            ref_kinds.insert((r.span.start, r.span.end), (ty, 0));
+        }
+    }
+    let mut raw: Vec<(u64, u64, u64, u32, u32)> = Vec::new();
+    for tok in &tokens {
+        let (tok_type, tok_mods) = match &tok.kind {
+            lust::lexer::TokenKind::String(_) | lust::lexer::TokenKind::Char(_) => (5, 0),
+            lust::lexer::TokenKind::Atom(atom) => {
+                if atom.bytes().next().is_some_and(|b| b.is_ascii_digit())
+                    || (atom.starts_with('-')
+                        && atom.as_bytes().get(1).is_some_and(u8::is_ascii_digit))
+                {
+                    (6, 0)
+                } else if let Some(&pair) = def_kinds.get(&(tok.span.start, tok.span.end)) {
+                    pair
+                } else if let Some(&pair) = ref_kinds.get(&(tok.span.start, tok.span.end)) {
+                    pair
+                } else if LUST_KEYWORDS.contains(&atom.as_str()) {
+                    (0, 0)
+                } else {
+                    continue;
+                }
+            }
+            _ => continue,
+        };
+        let slice = &text[tok.span.start..tok.span.end.min(text.len())];
+        if slice.contains('\n') {
+            continue;
+        }
+        let pos = byte_to_lsp_pos(&text, tok.span.start);
+        let line = pos["line"].as_u64().unwrap_or(0);
+        let col = pos["character"].as_u64().unwrap_or(0);
+        let len_utf16 = slice.encode_utf16().count() as u64;
+        if len_utf16 > 0 {
+            raw.push((line, col, len_utf16, tok_type, tok_mods));
+        }
+    }
+    for comment in &comments {
+        let slice = &text[comment.span.start..comment.span.end.min(text.len())];
+        let pos = byte_to_lsp_pos(&text, comment.span.start);
+        let line = pos["line"].as_u64().unwrap_or(0);
+        let col = pos["character"].as_u64().unwrap_or(0);
+        let len_utf16 = slice.trim_end_matches(['\r', '\n']).encode_utf16().count() as u64;
+        if len_utf16 > 0 {
+            raw.push((line, col, len_utf16, 7, 0));
+        }
+    }
+    raw.sort_by_key(|(line, col, _, _, _)| (*line, *col));
+    let mut data: Vec<u64> = Vec::with_capacity(raw.len() * 5);
+    let mut prev_line = 0u64;
+    let mut prev_col = 0u64;
+    for (line, col, len, tok_type, tok_mods) in raw {
+        let delta_line = line - prev_line;
+        let delta_start = if delta_line == 0 { col - prev_col } else { col };
+        data.push(delta_line);
+        data.push(delta_start);
+        data.push(len);
+        data.push(tok_type as u64);
+        data.push(tok_mods as u64);
+        prev_line = line;
+        prev_col = col;
+    }
+    json!({ "data": data })
+}
+
+fn handle_workspace_symbols(state: &LspState, params: &Value) -> Value {
+    let query = params
+        .get("query")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for path in state.docs.keys() {
+        let result = compile_with_state(state, path, false);
+        let Some(checked) = result.checked.as_ref() else {
+            continue;
+        };
+        let inspection = inspect_program(&checked.program);
+        for def in &inspection.definitions {
+            if def.owner.is_some() {
+                continue;
+            }
+            if !query.is_empty() && !def.name.to_ascii_lowercase().contains(&query) {
+                continue;
+            }
+            let file = if def.file.is_empty() {
+                path.display().to_string()
+            } else {
+                def.file.clone()
+            };
+            if !seen.insert((file.clone(), def.id.clone())) {
+                continue;
+            }
+            let file_text = text_for(state, &result, &file);
+            let kind = match def.kind {
+                "function" | "test" => 12,
+                "struct" => 23,
+                "enum" => 10,
+                "trait" => 11,
+                _ => 13,
+            };
+            out.push(json!({
+                "name": def.name,
+                "kind": kind,
+                "location": {
+                    "uri": path_to_uri(Path::new(&file)),
+                    "range": span_to_range(file_text, def.name_span.unwrap_or(def.span)),
+                },
+            }));
+        }
+    }
+    Value::Array(out)
 }

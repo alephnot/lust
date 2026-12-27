@@ -16909,3 +16909,235 @@ fn v5_p0_incremental_rlib_cache_hits_misses_and_prune() {
     let status3 = json_stdout(&run_lust(&["cache", "status", "--json"], proj));
     assert_eq!(status3["rlibCount"].as_u64(), Some(1), "{status3}");
 }
+
+#[test]
+fn v5_p1_lsp_capabilities_end_to_end() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    let temp = tempfile::tempdir().unwrap();
+    let main_path = temp.path().join("main.lust");
+    let initial = "(defn add ((a i64) (b i64)) i64 (+ (clone a) b))\n(defn main () unit\n  (println (add 1 2)))\n";
+    write(&main_path, initial);
+    let uri = format!("file://{}", main_path.display());
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_lust"))
+        .current_dir(temp.path())
+        .arg("lsp")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+
+    let send = |stdin: &mut std::process::ChildStdin, value: serde_json::Value| {
+        let bytes = serde_json::to_vec(&value).unwrap();
+        write!(stdin, "Content-Length: {}\r\n\r\n", bytes.len()).unwrap();
+        stdin.write_all(&bytes).unwrap();
+        stdin.flush().unwrap();
+    };
+    let recv = |stdout: &mut BufReader<std::process::ChildStdout>| -> serde_json::Value {
+        let mut content_length = 0usize;
+        let mut line = String::new();
+        loop {
+            line.clear();
+            assert!(stdout.read_line(&mut line).unwrap() > 0, "unexpected EOF");
+            let trimmed = line.trim_end_matches(['\r', '\n']);
+            if trimmed.is_empty() {
+                break;
+            }
+            if let Some((k, v)) = trimmed.split_once(':')
+                && k.eq_ignore_ascii_case("content-length")
+            {
+                content_length = v.trim().parse().unwrap();
+            }
+        }
+        let mut body = vec![0u8; content_length];
+        stdout.read_exact(&mut body).unwrap();
+        serde_json::from_slice(&body).unwrap()
+    };
+    let recv_id = |stdout: &mut BufReader<std::process::ChildStdout>, target: i64| {
+        loop {
+            let msg = recv(stdout);
+            if msg.get("id").and_then(|v| v.as_i64()) == Some(target) {
+                return msg;
+            }
+        }
+    };
+
+    send(
+        &mut stdin,
+        serde_json::json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} }),
+    );
+    let init = recv_id(&mut stdout, 1);
+    let caps = &init["result"]["capabilities"];
+    assert_eq!(caps["textDocumentSync"], 2, "{init}");
+    assert_eq!(caps["codeActionProvider"], true);
+    assert_eq!(caps["inlayHintProvider"], true);
+    assert_eq!(caps["workspaceSymbolProvider"], true);
+    assert!(caps["semanticTokensProvider"]["full"] == true);
+
+    send(
+        &mut stdin,
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didOpen",
+            "params": { "textDocument": { "uri": uri, "languageId": "lust", "version": 1, "text": initial } }
+        }),
+    );
+    let _ = recv(&mut stdout);
+
+    send(
+        &mut stdin,
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "textDocument/completion",
+            "params": { "textDocument": { "uri": uri }, "position": { "line": 2, "character": 15 } }
+        }),
+    );
+    let comp = recv_id(&mut stdout, 2);
+    assert!(
+        comp["result"]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["label"] == "add"),
+        "{comp}"
+    );
+
+    send(
+        &mut stdin,
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "textDocument/signatureHelp",
+            "params": { "textDocument": { "uri": uri }, "position": { "line": 2, "character": 18 } }
+        }),
+    );
+    let sig = recv_id(&mut stdout, 3);
+    assert_eq!(sig["result"]["activeParameter"], 1, "{sig}");
+    assert!(
+        sig["result"]["signatures"][0]["label"]
+            .as_str()
+            .is_some_and(|s| s.contains("add")),
+        "{sig}"
+    );
+
+    send(
+        &mut stdin,
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "textDocument/codeAction",
+            "params": {
+                "textDocument": { "uri": uri },
+                "range": { "start": { "line": 0, "character": 0 }, "end": { "line": 2, "character": 30 } }
+            }
+        }),
+    );
+    let actions = recv_id(&mut stdout, 4);
+    assert!(
+        actions["result"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["title"].as_str().is_some_and(|t| t.contains("LST3502"))),
+        "{actions}"
+    );
+
+    send(
+        &mut stdin,
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "textDocument/inlayHint",
+            "params": {
+                "textDocument": { "uri": uri },
+                "range": { "start": { "line": 0, "character": 0 }, "end": { "line": 2, "character": 30 } }
+            }
+        }),
+    );
+    let hints = recv_id(&mut stdout, 5);
+    assert!(
+        hints["result"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|h| h["label"] == " [pure]")
+            && hints["result"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|h| h["label"] == " [io]"),
+        "{hints}"
+    );
+
+    send(
+        &mut stdin,
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "textDocument/semanticTokens/full",
+            "params": { "textDocument": { "uri": uri } }
+        }),
+    );
+    let sem = recv_id(&mut stdout, 6);
+    let data = sem["result"]["data"].as_array().unwrap();
+    assert!(!data.is_empty() && data.len() % 5 == 0, "{sem}");
+
+    send(
+        &mut stdin,
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "workspace/symbol",
+            "params": { "query": "AD" }
+        }),
+    );
+    let ws = recv_id(&mut stdout, 7);
+    assert!(
+        ws["result"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["name"] == "add"),
+        "{ws}"
+    );
+
+    send(
+        &mut stdin,
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didChange",
+            "params": {
+                "textDocument": { "uri": uri, "version": 2 },
+                "contentChanges": [{
+                    "range": { "start": { "line": 2, "character": 16 }, "end": { "line": 2, "character": 17 } },
+                    "text": "40"
+                }]
+            }
+        }),
+    );
+    let diag = recv(&mut stdout);
+    assert_eq!(diag["method"], "textDocument/publishDiagnostics", "{diag}");
+    assert!(
+        diag["params"]["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|d| d["severity"] != 1),
+        "{diag}"
+    );
+
+    send(
+        &mut stdin,
+        serde_json::json!({ "jsonrpc": "2.0", "id": 8, "method": "shutdown", "params": null }),
+    );
+    let _ = recv_id(&mut stdout, 8);
+    send(
+        &mut stdin,
+        serde_json::json!({ "jsonrpc": "2.0", "method": "exit", "params": null }),
+    );
+    assert!(child.wait().unwrap().success());
+}
