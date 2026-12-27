@@ -59,4 +59,6 @@ and non-open disk mtime invalidation), supporting incremental ranged `didChange`
    [--errors-only]`, `lust build --separate`, `lust test --parallel --json`, or
    `lust watch --test`. Repeat checks hit per-project `IncrementalDb` records
    and the content-addressed `.rlib`/check cache automatically (shared
-   `lust_prelude` + demand-emitted `lust_runtime` + acyclic sibling DAGs).
+   `lust_prelude` + demand-emitted `lust_runtime` + acyclic sibling DAGs via
+   structured `codegen::EmitOptions`). Zero-dependency editor integrations live
+   under `editors/vscode/` and `editors/neovim/lust.lua`.

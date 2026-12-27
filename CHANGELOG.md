@@ -30,7 +30,7 @@ capabilities.
     `pvec`, `pmap`, `pset`) and shared references to them.
   - Added cross-module `pub` reference auto-qualification for `defmacro`
     and `defsyntax` templates in `src/expand.rs` + `src/project.rs`.
-- **Stdlib depth (`12` modules, `20` inline `deftest`s)**:
+- **Stdlib depth (`12` modules, `21` inline `deftest`s)**:
   - Added full RFC-8259 JSON serializer (`stringify`, `stringify-pretty`),
     `j-null`/`j-bool`/`j-num`/`j-str`, `keys`, control-char escaping, and
     property-test round-trips in `std/json.lust`.

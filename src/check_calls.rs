@@ -261,6 +261,58 @@ impl Checker {
         })
     }
 
+    pub(super) fn trait_receiver_matches(&self, witness: &Type, trait_key: &str) -> bool {
+        match witness {
+            Type::DynTrait(dyn_key) => {
+                let dyn_resolved = self
+                    .resolve_trait_key(dyn_key)
+                    .unwrap_or_else(|| dyn_key.clone());
+                let simple = trait_key.rsplit('/').next().unwrap_or(trait_key);
+                if dyn_resolved == trait_key {
+                    return true;
+                }
+                let mut stack = self
+                    .traits
+                    .get(&dyn_resolved)
+                    .map(|td| td.supertraits.clone())
+                    .unwrap_or_default();
+                while let Some(sup) = stack.pop() {
+                    if sup == trait_key || sup.rsplit('/').next() == Some(simple) {
+                        return true;
+                    }
+                    if let Some(td) = self.traits.get(&sup) {
+                        stack.extend(td.supertraits.iter().cloned());
+                    }
+                }
+                false
+            }
+            Type::Param(param_name) => self.has_trait_bound_or_super(param_name, trait_key),
+            Type::Struct(key) | Type::Generic { name: key, .. } => self.has_impl(trait_key, key),
+            _ => false,
+        }
+    }
+
+    pub(super) fn trait_impl_substitutions(
+        &self,
+        trait_def: &CheckedTrait,
+        trait_key: &str,
+        witness_key: Option<&str>,
+    ) -> HashMap<String, Type> {
+        let mut trait_subst = HashMap::new();
+        if !trait_def.type_params.is_empty()
+            && let Some(key) = witness_key
+            && let Some((_, _, targs, _)) = self
+                .impl_registry
+                .iter()
+                .find(|(tk, tyk, _, _)| tk == trait_key && tyk == key)
+        {
+            for (tp, arg) in trait_def.type_params.iter().zip(targs.iter()) {
+                trait_subst.insert(tp.name.clone(), arg.clone());
+            }
+        }
+        trait_subst
+    }
+
     pub(super) fn try_resolve_trait_method_value(
         &mut self,
         name: &str,
@@ -316,64 +368,16 @@ impl Checker {
         while let Type::Ref { inner, .. } = witness.clone() {
             witness = *inner;
         }
+        if !self.trait_receiver_matches(&witness, &trait_key) {
+            return None;
+        }
         let witness_key = match &witness {
-            Type::Struct(key) => Some(key.clone()),
-            Type::Generic { name, .. } => Some(name.clone()),
-            Type::DynTrait(key) => Some(key.clone()),
-            Type::Param(_) => None,
-            _ => return None,
+            Type::Struct(key) | Type::Generic { name: key, .. } | Type::DynTrait(key) => {
+                Some(key.as_str())
+            }
+            _ => None,
         };
-        match &witness {
-            Type::DynTrait(dyn_key) => {
-                let dyn_resolved = self
-                    .resolve_trait_key(dyn_key)
-                    .unwrap_or_else(|| dyn_key.clone());
-                let simple = trait_key.rsplit('/').next().unwrap_or(&trait_key);
-                let mut ok = dyn_resolved == trait_key;
-                if !ok {
-                    let mut stack = self
-                        .traits
-                        .get(&dyn_resolved)
-                        .map(|td| td.supertraits.clone())
-                        .unwrap_or_default();
-                    while let Some(sup) = stack.pop() {
-                        if sup == trait_key || sup.rsplit('/').next() == Some(simple) {
-                            ok = true;
-                            break;
-                        }
-                        if let Some(td) = self.traits.get(&sup) {
-                            stack.extend(td.supertraits.iter().cloned());
-                        }
-                    }
-                }
-                if !ok {
-                    return None;
-                }
-            }
-            Type::Param(param_name) => {
-                if !self.has_trait_bound_or_super(param_name, &trait_key) {
-                    return None;
-                }
-            }
-            _ => {
-                let key = witness_key.as_deref()?;
-                if !self.has_impl(&trait_key, key) {
-                    return None;
-                }
-            }
-        }
-        let mut trait_subst: HashMap<String, Type> = HashMap::new();
-        if !trait_def.type_params.is_empty()
-            && let Some(key) = &witness_key
-            && let Some((_, _, targs, _)) = self
-                .impl_registry
-                .iter()
-                .find(|(tk, tyk, _, _)| tk == &trait_key && tyk == key)
-        {
-            for (tp, arg) in trait_def.type_params.iter().zip(targs.iter()) {
-                trait_subst.insert(tp.name.clone(), arg.clone());
-            }
-        }
+        let trait_subst = self.trait_impl_substitutions(&trait_def, &trait_key, witness_key);
         let substituted: Vec<Type> = declared
             .params
             .iter()

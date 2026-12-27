@@ -942,46 +942,16 @@ impl Checker {
         while let Type::Ref { inner, .. } = witness.clone() {
             witness = *inner;
         }
+        if !self.trait_receiver_matches(&witness, &trait_key) {
+            return None;
+        }
         let witness_key = match &witness {
-            Type::Struct(key) => Some(key.clone()),
-            Type::Generic { name, .. } => Some(name.clone()),
-            Type::DynTrait(key) => Some(key.clone()),
-            Type::Param(_) => None,
-            _ => return None,
+            Type::Struct(key) | Type::Generic { name: key, .. } | Type::DynTrait(key) => {
+                Some(key.as_str())
+            }
+            _ => None,
         };
-        match &witness {
-            Type::DynTrait(dyn_key) => {
-                let dyn_resolved = self
-                    .resolve_trait_key(dyn_key)
-                    .unwrap_or_else(|| dyn_key.clone());
-                if dyn_resolved != trait_key {
-                    return None;
-                }
-            }
-            Type::Param(param_name) => {
-                if !self.has_trait_bound_or_super(param_name, &trait_key) {
-                    return None;
-                }
-            }
-            _ => {
-                let key = witness_key.as_deref()?;
-                if !self.has_impl(&trait_key, key) {
-                    return None;
-                }
-            }
-        }
-        let mut trait_subst: HashMap<String, Type> = HashMap::new();
-        if !trait_def.type_params.is_empty()
-            && let Some(key) = &witness_key
-            && let Some((_, _, targs, _)) = self
-                .impl_registry
-                .iter()
-                .find(|(tk, tyk, _, _)| tk == &trait_key && tyk == key)
-        {
-            for (tp, arg) in trait_def.type_params.iter().zip(targs.iter()) {
-                trait_subst.insert(tp.name.clone(), arg.clone());
-            }
-        }
+        let trait_subst = self.trait_impl_substitutions(&trait_def, &trait_key, witness_key);
         let expected_recv = self.normalize_assoc_type(&substitute_self(
             &substitute_type(&declared.params[0].ty, &trait_subst),
             &witness,

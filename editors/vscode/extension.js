@@ -124,6 +124,18 @@ function toVscodeRange(r) {
   return new vscode.Range(r.start.line, r.start.character, r.end.line, r.end.character);
 }
 
+function toSymbolKind(kind) {
+  switch (kind) {
+    case 5: return vscode.SymbolKind.Class;
+    case 10: return vscode.SymbolKind.Enum;
+    case 11: return vscode.SymbolKind.Interface;
+    case 14: return vscode.SymbolKind.Constant;
+    case 22: return vscode.SymbolKind.EnumMember;
+    case 8: return vscode.SymbolKind.Field;
+    default: return vscode.SymbolKind.Function;
+  }
+}
+
 function activate(context) {
   const output = vscode.window.createOutputChannel("Lust");
   const bin = vscode.workspace.getConfiguration("lust").get("serverPath", "lust");
@@ -248,7 +260,7 @@ function activate(context) {
         return (res || []).map((s) => {
           const range = toVscodeRange(s.range || s.location.range);
           const sel = s.selectionRange ? toVscodeRange(s.selectionRange) : range;
-          return new vscode.DocumentSymbol(s.name, s.detail || "", vscode.SymbolKind.Function, range, sel);
+          return new vscode.DocumentSymbol(s.name, s.detail || "", toSymbolKind(s.kind), range, sel);
         });
       },
     }),
@@ -307,12 +319,14 @@ function activate(context) {
         arguments: fnId ? [uri, fixId, fnId] : [uri, fixId],
       })
     ),
-    vscode.commands.registerCommand("lust.applyAllHints", (uri) =>
-      client.request("workspace/executeCommand", {
+    vscode.commands.registerCommand("lust.applyAllHints", (uri) => {
+      const target = uri || vscode.window.activeTextEditor?.document?.uri?.toString();
+      if (!target) return Promise.resolve(null);
+      return client.request("workspace/executeCommand", {
         command: "lust.applyAllHints",
-        arguments: [uri],
-      })
-    )
+        arguments: [target],
+      });
+    })
   );
 }
 

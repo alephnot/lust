@@ -33,6 +33,12 @@
         "path": "./syntaxes/lust.tmLanguage.json"
       }
     ],
+    "commands": [
+      {
+        "command": "lust.applyAllHints",
+        "title": "Lust: Apply All Safe Ownership Hints"
+      }
+    ],
     "configuration": {
       "title": "Lust",
       "properties": {
