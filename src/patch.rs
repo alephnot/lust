@@ -73,6 +73,8 @@ pub enum PatchOperation {
     ChangeSignature {
         id: String,
         append_params: Vec<(String, String, String)>,
+        remove_params: Vec<String>,
+        reorder_params: Vec<String>,
     },
     InlineFunction {
         id: String,
@@ -583,36 +585,85 @@ fn parse_operation(index: usize, value: &Value) -> Result<PatchOperation, Vec<Di
         "change-signature" => {
             let fn_id = id(&mut errors);
             let mut append_params = Vec::new();
-            match object.get("appendParams").and_then(Value::as_array) {
-                Some(arr) if !arr.is_empty() => {
-                    for entry in arr {
-                        if let (Some(n), Some(t), Some(d)) = (
-                            entry.get("name").and_then(Value::as_str),
-                            entry.get("type").and_then(Value::as_str),
-                            entry.get("default").and_then(Value::as_str),
-                        ) {
-                            append_params.push((n.to_owned(), t.to_owned(), d.to_owned()));
-                        } else {
-                            errors.push(op_error(
-                                index,
-                                "LST8001",
-                                "change-signature appendParams entries require name, type, and default strings",
-                            ));
+            let mut remove_params = Vec::new();
+            let mut reorder_params = Vec::new();
+            let has_append = object.get("appendParams").is_some();
+            let has_remove = object.get("removeParams").is_some();
+            let has_reorder = object.get("reorderParams").is_some();
+            let mode_count =
+                usize::from(has_append) + usize::from(has_remove) + usize::from(has_reorder);
+            if mode_count > 1 {
+                errors.push(op_error(
+                    index,
+                    "LST8010",
+                    "change-signature accepts only one of appendParams, removeParams, or reorderParams per operation",
+                ));
+            } else if mode_count == 0 {
+                errors.push(op_error(
+                    index,
+                    "LST8001",
+                    "change-signature requires one of appendParams, removeParams, or reorderParams",
+                ));
+            } else if has_append {
+                match object.get("appendParams").and_then(Value::as_array) {
+                    Some(arr) if !arr.is_empty() => {
+                        for entry in arr {
+                            if let (Some(n), Some(t), Some(d)) = (
+                                entry.get("name").and_then(Value::as_str),
+                                entry.get("type").and_then(Value::as_str),
+                                entry.get("default").and_then(Value::as_str),
+                            ) {
+                                append_params.push((n.to_owned(), t.to_owned(), d.to_owned()));
+                            } else {
+                                errors.push(op_error(
+                                    index,
+                                    "LST8001",
+                                    "change-signature appendParams entries require name, type, and default strings",
+                                ));
+                            }
                         }
                     }
-                }
-                _ => {
-                    errors.push(op_error(
+                    _ => errors.push(op_error(
                         index,
                         "LST8001",
                         "change-signature requires a non-empty \"appendParams\" array",
-                    ));
+                    )),
+                }
+            } else {
+                let (key, target) = if has_remove {
+                    ("removeParams", &mut remove_params)
+                } else {
+                    ("reorderParams", &mut reorder_params)
+                };
+                match object.get(key).and_then(Value::as_array) {
+                    Some(arr) if !arr.is_empty() => {
+                        for entry in arr {
+                            if let Some(s) = entry.as_str()
+                                && !s.is_empty()
+                            {
+                                target.push(s.to_owned());
+                            } else {
+                                errors.push(op_error(
+                                    index,
+                                    "LST8001",
+                                    format!("change-signature {} entries must be non-empty strings", key),
+                                ));
+                            }
+                        }
+                    }
+                    _ => errors.push(op_error(
+                        index,
+                        "LST8001",
+                        format!("change-signature requires a non-empty \"{}\" array", key),
+                    )),
                 }
             }
             if errors.is_empty() {
                 Ok(PatchOperation::ChangeSignature {
                     id: fn_id.expect("validated"),
                     append_params,
+                    remove_params,
+                    reorder_params,
                 })
             } else {
                 Err(errors)
@@ -1279,123 +1330,447 @@ fn resolve_operation(
                 });
             }
         }
-        PatchOperation::ChangeSignature { id, append_params } => {
-            let Some(inspection) = input.inspection else {
-                diagnostics.push(op_error(
-                    index,
-                    "LST8011",
-                    "change-signature requires a resolved symbol graph",
-                ));
-                return;
-            };
-            let Some(def) = resolve_def_by_id_or_pid(
-                inspection,
-                id,
-                text,
-                input.path,
-                input.foreign_files,
+        PatchOperation::ChangeSignature {
+            id,
+            append_params,
+            remove_params,
+            reorder_params,
+        } => {
+            resolve_change_signature(
                 index,
+                id,
+                append_params,
+                remove_params,
+                reorder_params,
+                input,
+                edits,
                 diagnostics,
-            ) else {
-                return;
-            };
-            let def_file = if def.file.is_empty() {
-                primary.clone()
-            } else {
-                def.file.clone()
-            };
-            let def_src = if def_file == primary {
-                Some(text)
-            } else {
-                input
-                    .foreign_files
-                    .get(&def_file)
-                    .map(|sf| sf.text.as_str())
-            };
-            let Some(src_text) = def_src else {
-                diagnostics.push(op_error(
-                    index,
-                    "LST8004",
-                    format!("source unavailable for '{}'", def_file),
-                ));
-                return;
-            };
-            let existing_params: Vec<_> = inspection
-                .definitions
-                .iter()
-                .filter(|d| d.kind == "parameter" && d.owner.as_deref() == Some(def.id.as_str()))
-                .collect();
-            let param_text = append_params
-                .iter()
-                .map(|(n, t, _)| format!("({} {})", n, t))
-                .collect::<Vec<_>>()
-                .join(" ");
-            let insert_pos = if let Some(last) = existing_params.last() {
-                last.span.end
-            } else if let Some(name_span) = def.name_span
-                && let Some(open_rel) = src_text[name_span.end..def.span.end].find('(')
-            {
-                name_span.end + open_rel + 1
-            } else {
-                diagnostics.push(op_error(
-                    index,
-                    "LST8007",
-                    format!("could not locate parameter list for '{}'", id),
-                ));
-                return;
-            };
-            let prefix = if existing_params.is_empty() { "" } else { " " };
-            edits.push(ResolvedEdit {
-                operation: index,
-                file: def_file,
-                edit: TextEdit {
-                    start: insert_pos,
-                    end: insert_pos,
-                    replacement: format!("{}{}", prefix, param_text),
-                },
-            });
-            let arg_text = append_params
-                .iter()
-                .map(|(_, _, d)| d.as_str())
-                .collect::<Vec<_>>()
-                .join(" ");
-            for r in &inspection.references {
-                if r.target.as_deref() != Some(def.id.as_str()) || r.kind != "call" {
-                    continue;
-                }
-                let ref_file = if r.file.is_empty() {
-                    primary.clone()
-                } else {
-                    r.file.clone()
-                };
-                let ref_src = if ref_file == primary {
-                    Some(text)
-                } else {
-                    input
-                        .foreign_files
-                        .get(&ref_file)
-                        .map(|sf| sf.text.as_str())
-                };
-                let Some(rs) = ref_src else {
-                    continue;
-                };
-                let Some(close_pos) = find_enclosing_close_paren(rs, r.span.end) else {
-                    continue;
-                };
-                edits.push(ResolvedEdit {
-                    operation: index,
-                    file: ref_file,
-                    edit: TextEdit {
-                        start: close_pos,
-                        end: close_pos,
-                        replacement: format!(" {}", arg_text),
-                    },
-                });
-            }
+            );
         }
         PatchOperation::InlineFunction { id, remove_def } => {
             resolve_inline_function(index, id, *remove_def, input, edits, diagnostics);
         }
+    }
+}
+
+fn parse_call_site(
+    rs: &str,
+    ref_file: &str,
+    call_span: Span,
+    def_id: &str,
+    index: usize,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> Option<(usize, usize, String, Vec<crate::ast::Expr>)> {
+    let mut open_pos = call_span.start;
+    let bytes = rs.as_bytes();
+    while open_pos > 0 && bytes[open_pos - 1].is_ascii_whitespace() {
+        open_pos -= 1;
+    }
+    if open_pos == 0 || !matches!(bytes[open_pos - 1], b'(' | b'[') {
+        diagnostics.push(op_error(
+            index,
+            "LST8008",
+            format!(
+                "could not locate opening parenthesis for call to '{}'",
+                def_id
+            ),
+        ));
+        return None;
+    }
+    open_pos -= 1;
+    let Some(close_pos) = find_enclosing_close_paren(rs, call_span.end) else {
+        diagnostics.push(op_error(
+            index,
+            "LST8008",
+            format!(
+                "could not locate closing parenthesis for call to '{}'",
+                def_id
+            ),
+        ));
+        return None;
+    };
+    let Some(call_slice) = rs.get(open_pos..=close_pos) else {
+        diagnostics.push(invalid_span_diagnostic(
+            index,
+            open_pos,
+            close_pos + 1,
+            rs.len(),
+        ));
+        return None;
+    };
+    let parsed_call = parse_source(&SourceFile::new(ref_file.to_owned(), call_slice.to_owned()));
+    if has_errors(&parsed_call.diagnostics) || parsed_call.expressions.len() != 1 {
+        diagnostics.push(op_error(
+            index,
+            "LST8008",
+            format!("could not parse call site for '{}'", def_id),
+        ));
+        return None;
+    }
+    let Some(items) = parsed_call.expressions[0].as_list() else {
+        diagnostics.push(op_error(
+            index,
+            "LST8008",
+            format!("could not parse call site for '{}'", def_id),
+        ));
+        return None;
+    };
+    Some((open_pos, close_pos, call_slice.to_owned(), items.to_vec()))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_change_signature(
+    index: usize,
+    id: &str,
+    append_params: &[(String, String, String)],
+    remove_params: &[String],
+    reorder_params: &[String],
+    input: &ResolveInput<'_>,
+    edits: &mut Vec<ResolvedEdit>,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    let text = input.text;
+    let primary = input.path;
+    let Some(inspection) = input.inspection else {
+        diagnostics.push(op_error(
+            index,
+            "LST8011",
+            "change-signature requires a resolved symbol graph",
+        ));
+        return;
+    };
+    let Some(def) = resolve_def_by_id_or_pid(
+        inspection,
+        id,
+        text,
+        primary,
+        input.foreign_files,
+        index,
+        diagnostics,
+    ) else {
+        return;
+    };
+    let def_file = if def.file.is_empty() {
+        primary.to_owned()
+    } else {
+        def.file.clone()
+    };
+    let content_of = |file: &str| -> Option<&str> {
+        if file == primary {
+            Some(text)
+        } else {
+            input.foreign_files.get(file).map(|sf| sf.text.as_str())
+        }
+    };
+    let Some(src_text) = content_of(&def_file) else {
+        diagnostics.push(op_error(
+            index,
+            "LST8004",
+            format!("source unavailable for '{}'", def_file),
+        ));
+        return;
+    };
+    let existing_params: Vec<_> = inspection
+        .definitions
+        .iter()
+        .filter(|d| d.kind == "parameter" && d.owner.as_deref() == Some(def.id.as_str()))
+        .collect();
+
+    if !append_params.is_empty() {
+        let param_text = append_params
+            .iter()
+            .map(|(n, t, _)| format!("({} {})", n, t))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let insert_pos = if let Some(last) = existing_params.last() {
+            last.span.end
+        } else if let Some(name_span) = def.name_span
+            && let Some(open_rel) = src_text[name_span.end..def.span.end].find('(')
+        {
+            name_span.end + open_rel + 1
+        } else {
+            diagnostics.push(op_error(
+                index,
+                "LST8007",
+                format!("could not locate parameter list for '{}'", id),
+            ));
+            return;
+        };
+        let prefix = if existing_params.is_empty() { "" } else { " " };
+        edits.push(ResolvedEdit {
+            operation: index,
+            file: def_file,
+            edit: TextEdit {
+                start: insert_pos,
+                end: insert_pos,
+                replacement: format!("{}{}", prefix, param_text),
+            },
+        });
+        let arg_text = append_params
+            .iter()
+            .map(|(_, _, d)| d.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+        for r in &inspection.references {
+            if r.target.as_deref() != Some(def.id.as_str()) || r.kind != "call" {
+                continue;
+            }
+            let ref_file = if r.file.is_empty() {
+                primary.to_owned()
+            } else {
+                r.file.clone()
+            };
+            let Some(rs) = content_of(&ref_file) else {
+                continue;
+            };
+            let Some(close_pos) = find_enclosing_close_paren(rs, r.span.end) else {
+                continue;
+            };
+            edits.push(ResolvedEdit {
+                operation: index,
+                file: ref_file,
+                edit: TextEdit {
+                    start: close_pos,
+                    end: close_pos,
+                    replacement: format!(" {}", arg_text),
+                },
+            });
+        }
+        return;
+    }
+
+    let order_indices: Vec<usize> = if !remove_params.is_empty() {
+        for rname in remove_params {
+            let Some(pdef) = existing_params.iter().find(|p| &p.name == rname) else {
+                diagnostics.push(op_error(
+                    index,
+                    "LST8006",
+                    format!("parameter '{}' not found on '{}'", rname, def.id),
+                ));
+                return;
+            };
+            if inspection
+                .references
+                .iter()
+                .any(|r| r.target.as_deref() == Some(pdef.id.as_str()))
+            {
+                diagnostics.push(op_error(
+                    index,
+                    "LST8007",
+                    format!(
+                        "cannot remove parameter '{}' because it is still referenced in '{}'",
+                        rname, def.id
+                    ),
+                ));
+                return;
+            }
+        }
+        existing_params
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| !remove_params.contains(&p.name))
+            .map(|(i, _)| i)
+            .collect()
+    } else {
+        if reorder_params.len() != existing_params.len() {
+            diagnostics.push(op_error(
+                index,
+                "LST8007",
+                format!(
+                    "reorderParams must list all {} parameters of '{}'",
+                    existing_params.len(),
+                    def.id
+                ),
+            ));
+            return;
+        }
+        let mut seen = std::collections::HashSet::new();
+        let mut idxs = Vec::with_capacity(reorder_params.len());
+        for name in reorder_params {
+            if !seen.insert(name.as_str()) {
+                diagnostics.push(op_error(
+                    index,
+                    "LST8010",
+                    format!("duplicate parameter '{}' in reorderParams", name),
+                ));
+                return;
+            }
+            let Some(pos) = existing_params.iter().position(|p| &p.name == name) else {
+                diagnostics.push(op_error(
+                    index,
+                    "LST8006",
+                    format!("parameter '{}' not found on '{}'", name, def.id),
+                ));
+                return;
+            };
+            idxs.push(pos);
+        }
+        idxs
+    };
+
+    let Some(def_slice) = src_text.get(def.span.start..def.span.end) else {
+        diagnostics.push(invalid_span_diagnostic(
+            index,
+            def.span.start,
+            def.span.end,
+            src_text.len(),
+        ));
+        return;
+    };
+    let parsed_def = parse_source(&SourceFile::new(def_file.clone(), def_slice.to_owned()));
+    let Some(def_items) = parsed_def
+        .expressions
+        .first()
+        .and_then(crate::ast::Expr::as_list)
+        .filter(|_| !has_errors(&parsed_def.diagnostics) && parsed_def.expressions.len() == 1)
+    else {
+        diagnostics.push(op_error(
+            index,
+            "LST8007",
+            format!("could not parse definition for '{}'", def.id),
+        ));
+        return;
+    };
+    if def_items.first().and_then(crate::ast::Expr::as_symbol) != Some("defn") {
+        diagnostics.push(op_error(
+            index,
+            "LST8007",
+            format!("change-signature only supports defn forms ('{}')", def.id),
+        ));
+        return;
+    }
+    let pub_off = usize::from(def_items.get(1).is_some_and(|e| e.is_symbol("pub")));
+    let name_idx = 1 + pub_off;
+    let Some(param_list_expr) = def_items.get(name_idx + 1) else {
+        diagnostics.push(op_error(
+            index,
+            "LST8007",
+            format!("could not locate parameter list for '{}'", def.id),
+        ));
+        return;
+    };
+    let Some(param_exprs) = param_list_expr.as_list() else {
+        diagnostics.push(op_error(
+            index,
+            "LST8007",
+            format!("could not parse parameter list for '{}'", def.id),
+        ));
+        return;
+    };
+    if param_exprs.len() != existing_params.len() {
+        diagnostics.push(op_error(
+            index,
+            "LST8007",
+            format!(
+                "change-signature remove/reorder does not support generic, lifetime, multi-arity, default, or rest parameters on '{}'",
+                def.id
+            ),
+        ));
+        return;
+    }
+    let mut param_slices = Vec::with_capacity(param_exprs.len());
+    for pe in param_exprs {
+        let Some(slice) = def_slice.get(pe.span.start..pe.span.end) else {
+            diagnostics.push(op_error(
+                index,
+                "LST8004",
+                format!("parameter span out of bounds in '{}'", def.id),
+            ));
+            return;
+        };
+        param_slices.push(slice);
+    }
+    let new_params = order_indices
+        .iter()
+        .map(|&i| param_slices[i])
+        .collect::<Vec<_>>()
+        .join(" ");
+    edits.push(ResolvedEdit {
+        operation: index,
+        file: def_file,
+        edit: TextEdit {
+            start: def.span.start + param_list_expr.span.start,
+            end: def.span.start + param_list_expr.span.end,
+            replacement: format!("({})", new_params),
+        },
+    });
+
+    for r in &inspection.references {
+        if r.target.as_deref() != Some(def.id.as_str()) || r.kind != "call" {
+            continue;
+        }
+        let ref_file = if r.file.is_empty() {
+            primary.to_owned()
+        } else {
+            r.file.clone()
+        };
+        let Some(rs) = content_of(&ref_file) else {
+            diagnostics.push(op_error(
+                index,
+                "LST8004",
+                format!("source unavailable for '{}'", ref_file),
+            ));
+            return;
+        };
+        let Some((open_pos, close_pos, call_slice, call_items)) =
+            parse_call_site(rs, &ref_file, r.span, &def.id, index, diagnostics)
+        else {
+            return;
+        };
+        let args = &call_items[1..];
+        if args.len() != existing_params.len() {
+            diagnostics.push(op_error(
+                index,
+                "LST8007",
+                format!(
+                    "call site arity {} does not match '{}' parameter count {}",
+                    args.len(),
+                    def.id,
+                    existing_params.len()
+                ),
+            ));
+            return;
+        }
+        let Some(callee_slice) = call_slice.get(call_items[0].span.start..call_items[0].span.end)
+        else {
+            diagnostics.push(op_error(
+                index,
+                "LST8004",
+                format!("callee span out of bounds for '{}'", def.id),
+            ));
+            return;
+        };
+        let mut arg_slices = Vec::with_capacity(args.len());
+        for a in args {
+            let Some(slice) = call_slice.get(a.span.start..a.span.end) else {
+                diagnostics.push(op_error(
+                    index,
+                    "LST8004",
+                    format!("call argument span out of bounds for '{}'", def.id),
+                ));
+                return;
+            };
+            arg_slices.push(slice);
+        }
+        let replacement = if order_indices.is_empty() {
+            format!("({})", callee_slice)
+        } else {
+            let new_args = order_indices
+                .iter()
+                .map(|&i| arg_slices[i])
+                .collect::<Vec<_>>()
+                .join(" ");
+            format!("({} {})", callee_slice, new_args)
+        };
+        edits.push(ResolvedEdit {
+            operation: index,
+            file: ref_file,
+            edit: TextEdit {
+                start: open_pos,
+                end: close_pos + 1,
+                replacement,
+            },
+        });
     }
 }
 
@@ -1649,57 +2024,9 @@ fn resolve_inline_function(
             ));
             return;
         };
-        let mut open_pos = r.span.start;
-        let bytes = rs.as_bytes();
-        while open_pos > 0 && bytes[open_pos - 1].is_ascii_whitespace() {
-            open_pos -= 1;
-        }
-        if open_pos == 0 || !matches!(bytes[open_pos - 1], b'(' | b'[') {
-            diagnostics.push(op_error(
-                index,
-                "LST8008",
-                format!(
-                    "could not locate opening parenthesis for call to '{}'",
-                    def.id
-                ),
-            ));
-            return;
-        }
-        open_pos -= 1;
-        let Some(close_pos) = find_enclosing_close_paren(rs, r.span.end) else {
-            diagnostics.push(op_error(
-                index,
-                "LST8008",
-                format!(
-                    "could not locate closing parenthesis for call to '{}'",
-                    def.id
-                ),
-            ));
-            return;
-        };
-        let Some(call_slice) = rs.get(open_pos..=close_pos) else {
-            diagnostics.push(invalid_span_diagnostic(
-                index,
-                open_pos,
-                close_pos + 1,
-                rs.len(),
-            ));
-            return;
-        };
-        let parsed_call = parse_source(&SourceFile::new(ref_file.clone(), call_slice.to_owned()));
-        let Some(call_items) = parsed_call
-            .expressions
-            .first()
-            .and_then(crate::ast::Expr::as_list)
-            .filter(|_| {
-                !has_errors(&parsed_call.diagnostics) && parsed_call.expressions.len() == 1
-            })
+        let Some((open_pos, close_pos, call_slice, call_items)) =
+            parse_call_site(rs, &ref_file, r.span, &def.id, index, diagnostics)
         else {
-            diagnostics.push(op_error(
-                index,
-                "LST8008",
-                format!("could not parse call site for '{}'", def.id),
-            ));
             return;
         };
         let args = &call_items[1..];

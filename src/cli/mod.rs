@@ -1829,6 +1829,7 @@ pub fn watch_command(
                     seed: None,
                     no_doc: false,
                     target_triple: None,
+                    member: None,
                     jobs: 1,
                     bench: false,
                     bench_iters: 1,

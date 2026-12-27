@@ -249,8 +249,9 @@ fn tool_definitions() -> Value {
             "description": concat!(
                 "Apply a transactional patch to a source file. Operations address the original document: ",
                 "span edits (replace/insert/delete with byte positions), definition edits ",
-                "(insert-definition/replace-definition/delete-definition using inspect ids), and graph-aware rename ",
-                "(including variant fields, assoc projections, defextern, and lifetimes). ",
+                "(insert-definition/replace-definition/delete-definition using inspect ids), graph-aware rename ",
+                "(by id or persistentId, including macros, deftype aliases, variant fields, assoc projections, defextern, lifetimes, and shorthand pattern expansion), ",
+                "and structural refactors (convert-to-ref, extract-function, apply-hint, change-signature, inline-function). ",
                 "Edits are validated for overlap and applied atomically across every file they touch ",
                 "(rolled back exactly if any write fails). The patched project is recompiled and diagnostics ",
                 "are returned. Include baseSha256 from a prior response for optimistic concurrency."
@@ -297,6 +298,7 @@ fn tool_definitions() -> Value {
                     "path": { "type": "string", "description": "path to the .lust file or project directory" },
                     "filter": { "type": "string", "description": "optional substring filter for test names" },
                     "target": { "type": "string", "description": "optional Rust target triple" },
+                    "member": { "type": "string", "description": "optional [workspace] member name or relative path" },
                     "parallel": { "type": "boolean", "description": "run test files in parallel" },
                     "jobs": { "type": "integer", "minimum": 1, "description": "maximum parallel worker threads" },
                     "snapshot": { "type": "boolean", "description": "verify test stdout against __snapshots__/" },
@@ -1205,6 +1207,10 @@ fn test_tool(arguments: &Map<String, Value>) -> ToolResult {
     if let Some(target) = optional_str(arguments, "target", "test")? {
         args.push("--target".to_owned());
         args.push(target.to_owned());
+    }
+    if let Some(member) = optional_str(arguments, "member", "test")? {
+        args.push("--member".to_owned());
+        args.push(member.to_owned());
     }
     if optional_bool(arguments, "parallel", "test")? {
         args.push("--parallel".to_owned());

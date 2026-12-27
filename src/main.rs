@@ -245,6 +245,9 @@ enum Commands {
         /// Target triple (for example wasm32-unknown-unknown)
         #[arg(long)]
         target: Option<String>,
+        /// Test only the named member when targeting a [workspace]
+        #[arg(long)]
+        member: Option<String>,
         /// Run discovered test files in parallel (defaults to CPU count)
         #[arg(long)]
         parallel: bool,
@@ -503,6 +506,7 @@ fn main() -> ExitCode {
             seed,
             no_doc,
             target,
+            member,
             parallel,
             jobs,
             bench,
@@ -527,6 +531,7 @@ fn main() -> ExitCode {
                     seed,
                     no_doc,
                     target_triple: target.as_deref(),
+                    member: member.as_deref(),
                     jobs: workers.max(1),
                     bench,
                     bench_iters: bench_iters.max(1),

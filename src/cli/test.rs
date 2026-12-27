@@ -17,6 +17,7 @@ pub struct TestOptions<'a> {
     pub seed: Option<u64>,
     pub no_doc: bool,
     pub target_triple: Option<&'a str>,
+    pub member: Option<&'a str>,
     pub jobs: usize,
     pub bench: bool,
     pub bench_iters: usize,
@@ -489,6 +490,7 @@ pub fn test_command(target: &Path, opts: TestOptions<'_>) -> ExitCode {
         None => None,
     };
 
+    let mut is_workspace = false;
     if opts.target_triple.is_some() && parsed_target.is_none() {
         // Invalid --target triple already recorded.
     } else if !target.exists() {
@@ -499,6 +501,29 @@ pub fn test_command(target: &Path, opts: TestOptions<'_>) -> ExitCode {
         );
         diag_values.push(diag_to_json(&diag, &target.display().to_string(), ""));
         diagnostics.push(diag);
+    } else if let Some(members) = crate::cli::resolve_workspace_members(target, opts.member) {
+        is_workspace = true;
+        if opts.member.is_some() && members.is_empty() {
+            let diag = Diagnostic::error(
+                "LST6020",
+                format!(
+                    "no workspace member matching '{}' in '{}'",
+                    opts.member.unwrap_or(""),
+                    target.display()
+                ),
+                None,
+            );
+            diag_values.push(diag_to_json(&diag, &target.display().to_string(), ""));
+            diagnostics.push(diag);
+        } else {
+            for (_, member_dir) in members {
+                if let Err(error) = discover_test_files(&member_dir, &mut files) {
+                    let diag = io_diagnostic(&member_dir, "discover tests", &error);
+                    diag_values.push(diag_to_json(&diag, &member_dir.display().to_string(), ""));
+                    diagnostics.push(diag);
+                }
+            }
+        }
     } else if let Err(error) = discover_test_files(target, &mut files) {
         let diag = io_diagnostic(target, "discover tests", &error);
         diag_values.push(diag_to_json(&diag, &target.display().to_string(), ""));
@@ -564,6 +589,9 @@ pub fn test_command(target: &Path, opts: TestOptions<'_>) -> ExitCode {
             "tests": tests,
             "diagnostics": diag_values,
         });
+        if is_workspace {
+            payload["workspace"] = json!(true);
+        }
         if opts.bench {
             payload["bench"] = json!({
                 "iterations": opts.bench_iters,

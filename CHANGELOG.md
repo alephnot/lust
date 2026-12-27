@@ -29,16 +29,17 @@ capabilities.
     `callers`, `callees`, `explain`, `tree`, `outdated`, `audit`, plus filter
     args on `inspect` and `section`/`lookup` on `guide`), lockstep-tested
     against `guide.mcp.tools`.
-  - Added `[workspace]` execution (`--member`) to `lust check` and `lust build`
-    (auto-compiling `lib.lust` members as `.rlib`, also plumbed through MCP
-    `check`/`build`), directory & `--stdin`/`-` modes to `lust fmt`,
-    actionable `remove-dead-<name>` edits on `dead-defn` hints, and
-    `persistentId` + `apply-hint` (with optional `"function"` disambiguation)
-    to `lust patch`.
+  - Added `[workspace]` execution (`--member`) to `lust check`, `lust build`,
+    and `lust test` (auto-compiling `lib.lust` members as `.rlib`, also plumbed
+    through MCP `check`/`build`/`test`), directory & `--stdin`/`-` modes to
+    `lust fmt`, actionable `remove-dead-<name>` edits on `dead-defn` hints,
+    and `persistentId` + `apply-hint` (with optional `"function"`
+    disambiguation) to `lust patch`.
 - **Caching, refactoring, fuzzing & DX (P2/P3)**:
   - Per-project `IncrementalDb` keying (`incremental-db-<hash>.json`) with
     cumulative `totalRlibHits`/`totalRlibMisses`, `LUSTCACHE1` `rlibs/` bundle
-    parity, `change-signature` and `inline-function` multi-file patch ops,
+    parity, `change-signature` (`appendParams`, `removeParams`,
+    `reorderParams`) and `inline-function` multi-file patch ops,
     `rename` for `defmacro`/`defsyntax`/`defproc` and `deftype` aliases,
     shorthand struct/variant-pattern rename expansion, extended
     `tests/fuzz_and_mutation.rs`, `lust doc`, `lust watch`, full canonical

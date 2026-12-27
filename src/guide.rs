@@ -30,7 +30,7 @@ pub fn guide_json() -> Value {
                 "run": "build and execute a native program",
                 "serve": "serve a directory or web bundle with application/wasm, COOP/COEP headers, path hardening, and recursive live-reload SSE",
                 "new": "scaffold a binary, library, or self-contained runnable WebGPU triangle package",
-                "test": "run deftest suites, property tests, and fenced doc-tests (--parallel/--jobs N, --snapshot/--update-snapshots, --bench) for native or wasm targets",
+                "test": "run deftest suites, property tests, and fenced doc-tests (--member for [workspace], --parallel/--jobs N, --snapshot/--update-snapshots, --bench) for native or wasm targets",
                 "repl": "incremental transactional compilation REPL with persistent history and :history/:effects/:hints/:expand/:type/:doc commands",
                 "cache": "inspect (with per-project incrementalDb hit/miss and .rlib stats), prune, clear, or export/import SHA-256-verified compiler cache bundles including rlibs/",
                 "registry": "build deterministic index.json catalogs (index) or fetch static-HTTP catalogs with offline cache fallback (fetch)",
@@ -262,7 +262,7 @@ pub fn guide_json() -> Value {
                 "convert-to-ref": "{\"op\": \"convert-to-ref\", \"id\": \"function/name\", \"param\": \"s\"}; rewrites an owned parameter annotation (s T) into (s (ref T))",
                 "extract-function": "{\"op\": \"extract-function\", \"span\": {\"startByte\": 0, \"endByte\": 12}, \"name\": \"helper\", \"params\": [{\"name\": \"x\", \"type\": \"i64\"}], \"returnType\": \"i64\"}; hoists the selected expression above its enclosing top-level form and replaces the site with a call",
                 "apply-hint": "{\"op\": \"apply-hint\", \"fixId\": \"prefix-unused-dead\", \"function\": \"function/main\"}; applies an ownershipHints TextEdit atomically (\"function\" disambiguates duplicate fixIds)",
-                "change-signature": "{\"op\": \"change-signature\", \"id\": \"function/name\", \"appendParams\": [{\"name\": \"extra\", \"type\": \"i64\", \"default\": \"0\"}]}; appends parameters and updates call sites across the project atomically",
+                "change-signature": "{\"op\": \"change-signature\", \"id\": \"function/name\", \"appendParams\": [{\"name\": \"extra\", \"type\": \"i64\", \"default\": \"0\"}]} | \"removeParams\": [\"old\"] | \"reorderParams\": [\"b\", \"a\"]; updates parameter list and call sites across the project atomically (one mode per op)",
                 "inline-function": "{\"op\": \"inline-function\", \"id\": \"function/name\", \"removeDef\": true}; replaces call sites with a let-bound body across the project and optionally removes the definition (rejects recursive/generic/multi-arity/main and non-call refs with LST8007)"
             },
             "rules": [

@@ -18862,3 +18862,226 @@ fn v6_workspace_build_and_actionable_dead_defn_hint() {
     let after = fs::read_to_string(&dead_file).unwrap();
     assert_eq!(after, "(defn main () unit\n  (println 1))\n");
 }
+
+#[test]
+fn v6_change_signature_reorder_remove_and_workspace_test() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+
+    // 1. Multi-file change-signature reorderParams + removeParams + guards.
+    let lib = root.join("math.lust");
+    let main = root.join("main.lust");
+    fs::write(
+        &lib,
+        "(defn pub sub-div ((a i64) (b i64) (unused i64)) i64\n  (- a b))\n",
+    )
+    .unwrap();
+    fs::write(
+        &main,
+        "(mod math)\n\n(defn main () unit\n  (println (math/sub-div 100 30 999)))\n",
+    )
+    .unwrap();
+
+    // Reject conflicting modes with LST8010.
+    let conflict_ops = root.join("conflict.json");
+    fs::write(
+        &conflict_ops,
+        json!({
+            "schemaVersion": 1,
+            "operations": [{
+                "op": "change-signature",
+                "id": "function/math/sub-div",
+                "removeParams": ["unused"],
+                "reorderParams": ["b", "a", "unused"]
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let conflict = json_stdout(&run_lust(
+        &[
+            "patch",
+            main.to_str().unwrap(),
+            "--ops",
+            conflict_ops.to_str().unwrap(),
+            "--dry-run",
+            "--json",
+        ],
+        root,
+    ));
+    assert_eq!(conflict["ok"], false, "{conflict}");
+    assert!(
+        conflict["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["code"] == "LST8010"),
+        "{conflict}"
+    );
+
+    // Reject removing a referenced parameter with LST8007.
+    let ref_rm_ops = root.join("ref_rm.json");
+    fs::write(
+        &ref_rm_ops,
+        json!({
+            "schemaVersion": 1,
+            "operations": [{
+                "op": "change-signature",
+                "id": "function/math/sub-div",
+                "removeParams": ["a"]
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let ref_rm = json_stdout(&run_lust(
+        &[
+            "patch",
+            main.to_str().unwrap(),
+            "--ops",
+            ref_rm_ops.to_str().unwrap(),
+            "--dry-run",
+            "--json",
+        ],
+        root,
+    ));
+    assert_eq!(ref_rm["ok"], false, "{ref_rm}");
+    assert!(
+        ref_rm["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["code"] == "LST8007"),
+        "{ref_rm}"
+    );
+
+    // Remove unused param first, then reorder (a, b) -> (b, a).
+    let rm_ops = root.join("rm.json");
+    fs::write(
+        &rm_ops,
+        json!({
+            "schemaVersion": 1,
+            "operations": [{
+                "op": "change-signature",
+                "id": "function/math/sub-div",
+                "removeParams": ["unused"]
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let rm_res = json_stdout(&run_lust(
+        &[
+            "patch",
+            main.to_str().unwrap(),
+            "--ops",
+            rm_ops.to_str().unwrap(),
+            "--require-clean",
+            "--json",
+        ],
+        root,
+    ));
+    assert_eq!(rm_res["ok"], true, "{rm_res}");
+    assert_eq!(rm_res["verificationOk"], true, "{rm_res}");
+
+    let reorder_ops = root.join("reorder.json");
+    fs::write(
+        &reorder_ops,
+        json!({
+            "schemaVersion": 1,
+            "operations": [{
+                "op": "change-signature",
+                "id": "function/math/sub-div",
+                "reorderParams": ["b", "a"]
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let re_res = json_stdout(&run_lust(
+        &[
+            "patch",
+            main.to_str().unwrap(),
+            "--ops",
+            reorder_ops.to_str().unwrap(),
+            "--require-clean",
+            "--json",
+        ],
+        root,
+    ));
+    assert_eq!(re_res["ok"], true, "{re_res}");
+    assert_eq!(re_res["verificationOk"], true, "{re_res}");
+    let lib_after = fs::read_to_string(&lib).unwrap();
+    let main_after = fs::read_to_string(&main).unwrap();
+    assert!(
+        lib_after.contains("(defn pub sub-div ((b i64) (a i64)) i64"),
+        "{lib_after}"
+    );
+    assert!(main_after.contains("(math/sub-div 30 100)"), "{main_after}");
+    let run = run_lust(&["run", main.to_str().unwrap()], root);
+    assert!(
+        run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&run.stdout), "70\n");
+
+    // 2. Workspace `lust test --member`.
+    let ws = root.join("ws");
+    fs::create_dir_all(ws.join("alpha/src")).unwrap();
+    fs::create_dir_all(ws.join("beta/src")).unwrap();
+    fs::write(
+        ws.join("lust.toml"),
+        "[workspace]\nmembers = [\"alpha\", \"beta\"]\n",
+    )
+    .unwrap();
+    fs::write(
+        ws.join("alpha/lust.toml"),
+        "[package]\nname = \"alpha\"\nversion = \"0.1.0\"\nentry = \"src/lib.lust\"\n",
+    )
+    .unwrap();
+    fs::write(
+        ws.join("alpha/src/lib.lust"),
+        "(deftest alpha_ok (assert (= 1 1)))\n",
+    )
+    .unwrap();
+    fs::write(
+        ws.join("beta/lust.toml"),
+        "[package]\nname = \"beta\"\nversion = \"0.1.0\"\nentry = \"src/lib.lust\"\n",
+    )
+    .unwrap();
+    fs::write(
+        ws.join("beta/src/lib.lust"),
+        "(deftest beta_ok (assert (= 2 2)))\n",
+    )
+    .unwrap();
+
+    let t_one = json_stdout(&run_lust(
+        &["test", ws.to_str().unwrap(), "--member", "alpha", "--json"],
+        root,
+    ));
+    assert_eq!(t_one["ok"], true, "{t_one}");
+    assert_eq!(t_one["workspace"], true, "{t_one}");
+    assert_eq!(t_one["passed"], 1, "{t_one}");
+    assert_eq!(t_one["tests"][0]["name"], "alpha_ok", "{t_one}");
+
+    let t_bad = json_stdout(&run_lust(
+        &[
+            "test",
+            ws.to_str().unwrap(),
+            "--member",
+            "missing",
+            "--json",
+        ],
+        root,
+    ));
+    assert_eq!(t_bad["ok"], false, "{t_bad}");
+    assert!(
+        t_bad["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["code"] == "LST6020"),
+        "{t_bad}"
+    );
+}
