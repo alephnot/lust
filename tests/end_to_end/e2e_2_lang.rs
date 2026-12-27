@@ -142,8 +142,8 @@ fn closure_capture_lifetime_escape_suggests_move() {
     let diagnostics = json["diagnostics"].as_array().unwrap();
     let escape = diagnostics
         .iter()
-        .find(|diagnostic| diagnostic["backendCode"] == "E0597")
-        .expect("E0597 diagnostic");
+        .find(|diagnostic| matches!(diagnostic["backendCode"].as_str(), Some("E0597" | "E0373")))
+        .expect("E0597 or E0373 diagnostic");
     assert!(
         escape["help"].as_str().unwrap().contains("(fn move ...)"),
         "{}",

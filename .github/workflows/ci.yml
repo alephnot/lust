@@ -22,6 +22,8 @@ jobs:
         with:
           components: rustfmt, clippy
           targets: wasm32-unknown-unknown
+      - name: Install headless Vulkan driver (lavapipe)
+        run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends libvulkan1 mesa-vulkan-drivers
       - uses: Swatinem/rust-cache@v2
       - run: ./verify
 
