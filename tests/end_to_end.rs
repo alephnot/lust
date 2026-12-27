@@ -19085,3 +19085,106 @@ fn v6_change_signature_reorder_remove_and_workspace_test() {
         "{t_bad}"
     );
 }
+
+#[test]
+fn v7_p0_exhaustive_effects_and_redundant_lifetime_edits() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let file = root.join("p0.lust");
+    fs::write(
+        &file,
+        r#"(defn side-effect () unit
+  (println "hi"))
+
+(defn via-unwind () unit
+  (unwind-protect
+    (let ((unused i64 1))
+      pass)
+    (side-effect)))
+
+(defn single-lt ('a) ((s (str 'a))) usize
+  (len s))
+
+(defn main () unit
+  (via-unwind)
+  (println (single-lt "hello")))
+"#,
+    )
+    .unwrap();
+
+    // Exhaustive effects catches io through unwind-protect cleanup.
+    let eff = json_stdout(&run_lust(
+        &[
+            "inspect",
+            file.to_str().unwrap(),
+            "--effects-only",
+            "--symbol",
+            "via-unwind",
+            "--json",
+        ],
+        root,
+    ));
+    assert_eq!(eff["ok"], true, "{eff}");
+    let via_eff = eff["effects"][0]["effects"].as_array().unwrap();
+    assert!(via_eff.iter().any(|e| e == "io"), "{eff}");
+
+    // Actionable redundant-lifetime hint + unused-let inside unwind-protect.
+    let hints_j = json_stdout(&run_lust(
+        &["inspect", file.to_str().unwrap(), "--hints-only", "--json"],
+        root,
+    ));
+    let hints = hints_j["ownershipHints"].as_array().unwrap();
+    assert!(
+        hints
+            .iter()
+            .any(|h| h["kind"] == "unused-let" && h["target"] == "unused"),
+        "expected unused-let inside unwind-protect: {hints:?}"
+    );
+    let lt_hint = hints
+        .iter()
+        .find(|h| h["kind"] == "redundant-lifetime" && h["function"] == "function/single-lt")
+        .expect("expected redundant-lifetime hint");
+    assert_eq!(lt_hint["fixId"], "remove-redundant-lifetime-a");
+    assert!(
+        !lt_hint["edits"].as_array().unwrap().is_empty(),
+        "{lt_hint}"
+    );
+
+    // Applying remove-redundant-lifetime-a produces clean runnable Lust.
+    let ops = root.join("rm_lt.json");
+    fs::write(
+        &ops,
+        json!({
+            "schemaVersion": 1,
+            "operations": [{
+                "op": "apply-hint",
+                "fixId": "remove-redundant-lifetime-a",
+                "function": "function/single-lt"
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let patched = json_stdout(&run_lust(
+        &[
+            "patch",
+            file.to_str().unwrap(),
+            "--ops",
+            ops.to_str().unwrap(),
+            "--require-clean",
+            "--json",
+        ],
+        root,
+    ));
+    assert_eq!(patched["ok"], true, "{patched}");
+    assert_eq!(patched["verificationOk"], true, "{patched}");
+    let after = fs::read_to_string(&file).unwrap();
+    assert!(after.contains("(defn single-lt ((s str)) usize"), "{after}");
+    let run = run_lust(&["run", file.to_str().unwrap()], root);
+    assert!(
+        run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&run.stdout), "hi\n5\n");
+}

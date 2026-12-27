@@ -1294,7 +1294,57 @@ fn resolve_operation(
                     return;
                 }
             };
-            if hint.edits.is_empty() {
+            let target_file = if hint.file.is_empty() {
+                primary.clone()
+            } else {
+                hint.file.clone()
+            };
+            let file_src = if target_file == primary {
+                Some(text)
+            } else {
+                input
+                    .foreign_files
+                    .get(&target_file)
+                    .map(|sf| sf.text.as_str())
+            };
+            let resolved_edits: Vec<TextEdit> = if hint.kind == "redundant-lifetime" {
+                let Some(def) = inspection
+                    .definitions
+                    .iter()
+                    .find(|d| d.id == hint.function_id)
+                else {
+                    diagnostics.push(op_error(
+                        index,
+                        "LST8006",
+                        format!(
+                            "owner '{}' not found for hint '{}'",
+                            hint.function_id, fix_id
+                        ),
+                    ));
+                    return;
+                };
+                file_src
+                    .map(|src| {
+                        crate::ownership::redundant_lifetime_edits(src, def.span, &hint.target)
+                    })
+                    .unwrap_or_default()
+            } else if hint.kind == "dead-defn" {
+                hint.edits
+                    .iter()
+                    .map(|e| {
+                        if e.replacement.is_empty()
+                            && let Some(src) = file_src
+                        {
+                            deletion_edit_for_form(src, e.start, e.end)
+                        } else {
+                            e.clone()
+                        }
+                    })
+                    .collect()
+            } else {
+                hint.edits.clone()
+            };
+            if resolved_edits.is_empty() {
                 diagnostics.push(op_error(
                     index,
                     "LST8007",
@@ -1302,30 +1352,10 @@ fn resolve_operation(
                 ));
                 return;
             }
-            for e in &hint.edits {
-                let target_file = if hint.file.is_empty() {
-                    primary.clone()
-                } else {
-                    hint.file.clone()
-                };
-                let edit = if hint.kind == "dead-defn" && e.replacement.is_empty() {
-                    let file_src = if target_file == primary {
-                        Some(text)
-                    } else {
-                        input
-                            .foreign_files
-                            .get(&target_file)
-                            .map(|sf| sf.text.as_str())
-                    };
-                    file_src
-                        .map(|src| deletion_edit_for_form(src, e.start, e.end))
-                        .unwrap_or_else(|| e.clone())
-                } else {
-                    e.clone()
-                };
+            for edit in resolved_edits {
                 edits.push(ResolvedEdit {
                     operation: index,
-                    file: target_file,
+                    file: target_file.clone(),
                     edit,
                 });
             }

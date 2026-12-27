@@ -15,15 +15,34 @@ use lust::patch::{parse_patch_document, patch_source};
 use lust::pipeline::{CompileResult, compile_project_path_with_overlay};
 use lust::source::{SourceFile, Span};
 use serde_json::{Map, Value, json};
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::Arc;
+use std::time::SystemTime;
+
+struct CachedCompile {
+    revision: u64,
+    disk_mtimes: Vec<(PathBuf, Option<SystemTime>)>,
+    result: Arc<CompileResult>,
+    inspection: Option<Arc<Inspection>>,
+}
 
 #[derive(Default)]
 struct LspState {
     docs: HashMap<PathBuf, String>,
+    revision: u64,
+    cache: RefCell<HashMap<(PathBuf, bool), CachedCompile>>,
     shutdown_requested: bool,
+}
+
+impl LspState {
+    fn invalidate(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
+        self.cache.borrow_mut().clear();
+    }
 }
 
 pub fn serve() -> ExitCode {
@@ -96,6 +115,7 @@ pub fn serve() -> ExitCode {
             "textDocument/didOpen" => {
                 if let Some((path, text)) = extract_doc_text(&params) {
                     state.docs.insert(path.clone(), text);
+                    state.invalidate();
                     publish_diagnostics(&mut writer, &state, &path, true);
                 }
             }
@@ -107,6 +127,7 @@ pub fn serve() -> ExitCode {
                     let current = state.docs.get(&path).cloned().unwrap_or_default();
                     let updated = apply_content_changes(&current, changes);
                     state.docs.insert(path.clone(), updated);
+                    state.invalidate();
                     publish_diagnostics(&mut writer, &state, &path, false);
                 }
             }
@@ -119,6 +140,7 @@ pub fn serve() -> ExitCode {
                     } else if let Ok(text) = std::fs::read_to_string(&path) {
                         state.docs.insert(path.clone(), text);
                     }
+                    state.invalidate();
                     publish_diagnostics(&mut writer, &state, &path, true);
                 }
             }
@@ -127,6 +149,7 @@ pub fn serve() -> ExitCode {
                     && let Some(path) = uri_to_path(uri)
                 {
                     state.docs.remove(&path);
+                    state.invalidate();
                     let _ = write_notification(
                         &mut writer,
                         "textDocument/publishDiagnostics",
@@ -411,13 +434,66 @@ fn span_to_range(text: &str, span: Span) -> Value {
     })
 }
 
-fn compile_with_state(state: &LspState, path: &Path, with_backend: bool) -> CompileResult {
+fn compile_and_inspect(
+    state: &LspState,
+    path: &Path,
+    with_backend: bool,
+) -> (Arc<CompileResult>, Option<Arc<Inspection>>) {
+    let key = (path.to_path_buf(), with_backend);
+    let mtimes_ok = |cached: &CachedCompile| {
+        cached.revision == state.revision
+            && cached
+                .disk_mtimes
+                .iter()
+                .all(|(p, prev)| std::fs::metadata(p).and_then(|m| m.modified()).ok() == *prev)
+    };
+    {
+        let cache = state.cache.borrow();
+        if let Some(cached) = cache.get(&key).filter(|c| mtimes_ok(c)) {
+            return (Arc::clone(&cached.result), cached.inspection.clone());
+        }
+        if !with_backend
+            && let Some(cached) = cache
+                .get(&(path.to_path_buf(), true))
+                .filter(|c| mtimes_ok(c))
+        {
+            return (Arc::clone(&cached.result), cached.inspection.clone());
+        }
+    }
     let overlay = state.docs.get(path).map(|t| (path, t.as_str()));
     let mut result = compile_project_path_with_overlay(path, overlay);
     if with_backend {
         attach_backend_diagnostics(&mut result);
     }
-    result
+    let disk_mtimes = result
+        .files
+        .keys()
+        .map(PathBuf::from)
+        .filter(|p| !state.docs.contains_key(p))
+        .map(|p| {
+            let mtime = std::fs::metadata(&p).and_then(|m| m.modified()).ok();
+            (p, mtime)
+        })
+        .collect();
+    let inspection = result
+        .checked
+        .as_ref()
+        .map(|checked| Arc::new(inspect_program(&checked.program)));
+    let result = Arc::new(result);
+    state.cache.borrow_mut().insert(
+        key,
+        CachedCompile {
+            revision: state.revision,
+            disk_mtimes,
+            result: Arc::clone(&result),
+            inspection: inspection.clone(),
+        },
+    );
+    (result, inspection)
+}
+
+fn compile_with_state(state: &LspState, path: &Path, with_backend: bool) -> Arc<CompileResult> {
+    compile_and_inspect(state, path, with_backend).0
 }
 
 fn text_for<'a>(state: &'a LspState, result: &'a CompileResult, file: &str) -> &'a str {
@@ -572,17 +648,15 @@ fn find_target_at<'a>(
 fn inspect_at(
     state: &LspState,
     params: &Value,
-) -> Option<(PathBuf, CompileResult, Inspection, usize)> {
+) -> Option<(PathBuf, Arc<CompileResult>, Arc<Inspection>, usize)> {
     let uri = params.pointer("/textDocument/uri")?.as_str()?;
     let path = uri_to_path(uri)?;
     let line = params.pointer("/position/line")?.as_u64()?;
     let character = params.pointer("/position/character")?.as_u64()?;
     let text = doc_text(state, &path)?;
     let byte = lsp_pos_to_byte(&text, line, character);
-    let result = compile_with_state(state, &path, false);
-    let checked = result.checked.as_ref()?;
-    let inspection = inspect_program(&checked.program);
-    Some((path, result, inspection, byte))
+    let (result, inspection) = compile_and_inspect(state, &path, false);
+    Some((path, result, inspection?, byte))
 }
 
 fn handle_hover(state: &LspState, params: &Value) -> Value {
@@ -722,11 +796,9 @@ fn handle_document_symbols(state: &LspState, params: &Value) -> Value {
     let Some(text) = doc_text(state, &path) else {
         return json!([]);
     };
-    let result = compile_with_state(state, &path, false);
-    let Some(checked) = result.checked.as_ref() else {
+    let (_result, Some(inspection)) = compile_and_inspect(state, &path, false) else {
         return json!([]);
     };
-    let inspection = inspect_program(&checked.program);
     let line_index = LineIndex::new(&text);
     let mut symbols = Vec::new();
     for def in &inspection.definitions {
@@ -1044,9 +1116,7 @@ fn handle_completion(state: &LspState, params: &Value) -> Value {
             }));
         }
     }
-    let result = compile_with_state(state, &path, false);
-    if let Some(checked) = result.checked.as_ref() {
-        let inspection = inspect_program(&checked.program);
+    if let (_, Some(inspection)) = compile_and_inspect(state, &path, false) {
         for def in &inspection.definitions {
             if !prefix.is_empty() && !def.name.starts_with(prefix) {
                 continue;
@@ -1168,11 +1238,9 @@ fn handle_signature_help(state: &LspState, params: &Value) -> Value {
     let Some((callee, active_param)) = find_enclosing_call(&text, byte) else {
         return Value::Null;
     };
-    let result = compile_with_state(state, &path, false);
-    let Some(checked) = result.checked.as_ref() else {
+    let (_result, Some(inspection)) = compile_and_inspect(state, &path, false) else {
         return Value::Null;
     };
-    let inspection = inspect_program(&checked.program);
     let def = inspection.definitions.iter().find(|d| {
         matches!(d.kind, "function" | "trait-method" | "letrec-function")
             && (d.name == callee || d.id == format!("function/{}", callee))
@@ -1246,7 +1314,7 @@ fn handle_code_action(state: &LspState, params: &Value) -> Value {
         })
         .unwrap_or(text.len());
     let path_str = path.display().to_string();
-    let result = compile_with_state(state, &path, false);
+    let (result, inspection) = compile_and_inspect(state, &path, false);
     let line_index = LineIndex::new(&text);
     let mut actions = Vec::new();
     for diag in &result.diagnostics {
@@ -1292,22 +1360,32 @@ fn handle_code_action(state: &LspState, params: &Value) -> Value {
             }));
         }
     }
-    if let Some(checked) = result.checked.as_ref() {
-        let (hints, _) = lust::ownership::analyze_ownership(&checked.program);
-        for hint in &hints {
+    if let Some(inspection) = inspection.as_ref() {
+        for hint in &inspection.ownership_hints {
             if !file_matches(&hint.file, &path) {
                 continue;
             }
             if hint.span.end < req_start || hint.span.start > req_end {
                 continue;
             }
+            let raw_edits = if hint.kind == "redundant-lifetime" {
+                inspection
+                    .definitions
+                    .iter()
+                    .find(|d| d.id == hint.function_id)
+                    .map(|def| {
+                        lust::ownership::redundant_lifetime_edits(&text, def.span, &hint.target)
+                    })
+                    .unwrap_or_default()
+            } else {
+                hint.edits.clone()
+            };
             let mut action = json!({
                 "title": format!("hint ({}): {}", hint.kind, hint.suggestion),
-                "kind": if hint.edits.is_empty() { "refactor" } else { "refactor.rewrite" },
+                "kind": if raw_edits.is_empty() { "refactor" } else { "refactor.rewrite" },
             });
-            if !hint.edits.is_empty() {
-                let edits: Vec<Value> = hint
-                    .edits
+            if !raw_edits.is_empty() {
+                let edits: Vec<Value> = raw_edits
                     .iter()
                     .map(|e| {
                         json!({
@@ -1344,11 +1422,9 @@ fn handle_inlay_hints(state: &LspState, params: &Value) -> Value {
         .and_then(Value::as_u64)
         .map(|l| lsp_pos_to_byte(&text, l + 1, 0))
         .unwrap_or(text.len());
-    let result = compile_with_state(state, &path, false);
-    let Some(checked) = result.checked.as_ref() else {
+    let (_result, Some(inspection)) = compile_and_inspect(state, &path, false) else {
         return json!([]);
     };
-    let inspection = inspect_program(&checked.program);
     let line_index = LineIndex::new(&text);
     let mut hints = Vec::new();
     for def in &inspection.definitions {
@@ -1394,11 +1470,10 @@ fn handle_semantic_tokens(state: &LspState, params: &Value) -> Value {
         return json!({ "data": [] });
     };
     let (tokens, _, comments) = lust::lexer::lex(&text);
-    let result = compile_with_state(state, &path, false);
+    let (_result, inspection) = compile_and_inspect(state, &path, false);
     let mut def_kinds: HashMap<(usize, usize), (u32, u32)> = HashMap::new();
     let mut ref_kinds: HashMap<(usize, usize), (u32, u32)> = HashMap::new();
-    if let Some(checked) = result.checked.as_ref() {
-        let inspection = inspect_program(&checked.program);
+    if let Some(inspection) = inspection.as_ref() {
         for def in &inspection.definitions {
             if !file_matches(&def.file, &path) {
                 continue;
@@ -1499,11 +1574,9 @@ fn handle_workspace_symbols(state: &LspState, params: &Value) -> Value {
     let mut seen = std::collections::HashSet::new();
     let mut out = Vec::new();
     for path in state.docs.keys() {
-        let result = compile_with_state(state, path, false);
-        let Some(checked) = result.checked.as_ref() else {
+        let (result, Some(inspection)) = compile_and_inspect(state, path, false) else {
             continue;
         };
-        let inspection = inspect_program(&checked.program);
         let mut indices: HashMap<String, LineIndex<'_>> = HashMap::new();
         for def in &inspection.definitions {
             if def.owner.is_some() {

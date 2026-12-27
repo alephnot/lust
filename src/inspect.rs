@@ -1621,11 +1621,43 @@ pub fn inspection_json_in_filtered(
     let total_defs = inspection.definitions.len();
     let total_refs = inspection.references.len();
 
-    if filter.hints_only {
-        let mut kept = match crate::ownership::hints_json(&inspection.ownership_hints) {
+    let hints_json_with_edits = || -> Vec<Value> {
+        let mut items = match crate::ownership::hints_json(&inspection.ownership_hints) {
             Value::Array(items) => items,
             _ => Vec::new(),
         };
+        for (hint, val) in inspection.ownership_hints.iter().zip(items.iter_mut()) {
+            if hint.kind == "redundant-lifetime"
+                && let Some(def) = inspection
+                    .definitions
+                    .iter()
+                    .find(|d| d.id == hint.function_id)
+            {
+                let item_source = source_of(&hint.file);
+                let edits = crate::ownership::redundant_lifetime_edits(
+                    &item_source.text,
+                    def.span,
+                    &hint.target,
+                );
+                if !edits.is_empty() {
+                    val["edits"] = json!(
+                        edits
+                            .iter()
+                            .map(|e| json!({
+                                "startByte": e.start,
+                                "endByte": e.end,
+                                "replacement": e.replacement,
+                            }))
+                            .collect::<Vec<_>>()
+                    );
+                }
+            }
+        }
+        items
+    };
+
+    if filter.hints_only {
+        let mut kept = hints_json_with_edits();
         let truncated = filter.max_items.is_some_and(|n| kept.len() > n);
         if let Some(n) = filter.max_items {
             kept.truncate(n);
@@ -1769,7 +1801,7 @@ pub fn inspection_json_in_filtered(
         "ownershipHints": if filter.effects_only {
             Value::Array(Vec::new())
         } else {
-            crate::ownership::hints_json(&inspection.ownership_hints)
+            Value::Array(hints_json_with_edits())
         },
     });
     if filter.is_empty() {

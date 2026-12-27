@@ -157,7 +157,33 @@ fn collect_direct_effects(expr: &TypedExpr, effects: &mut u8, callees: &mut Hash
                 BuiltinOp::UnixTimeMs | BuiltinOp::MonoTimeMs | BuiltinOp::MonoTimeNs => {
                     *effects |= EFFECT_IO
                 }
-                _ => {}
+                BuiltinOp::Lines
+                | BuiltinOp::Split
+                | BuiltinOp::SplitWhitespace
+                | BuiltinOp::Join
+                | BuiltinOp::Trim
+                | BuiltinOp::Replace
+                | BuiltinOp::Contains
+                | BuiltinOp::StartsWith
+                | BuiltinOp::EndsWith
+                | BuiltinOp::Slice
+                | BuiltinOp::CharLen
+                | BuiltinOp::IndexOf
+                | BuiltinOp::Uppercase
+                | BuiltinOp::Lowercase
+                | BuiltinOp::Zip
+                | BuiltinOp::Enumerate
+                | BuiltinOp::Chars
+                | BuiltinOp::Digit
+                | BuiltinOp::Alphabetic
+                | BuiltinOp::Whitespace
+                | BuiltinOp::ParseInt
+                | BuiltinOp::IntParses
+                | BuiltinOp::PathJoin
+                | BuiltinOp::PathParent
+                | BuiltinOp::PathFileName
+                | BuiltinOp::PathStem
+                | BuiltinOp::PathExtension => {}
             }
             for arg in args {
                 collect_direct_effects(arg, effects, callees);
@@ -377,7 +403,91 @@ fn collect_direct_effects(expr: &TypedExpr, effects: &mut u8, callees: &mut Hash
             collect_direct_effects(thunk, effects, callees);
             collect_direct_effects(after, effects, callees);
         }
-        _ => {}
+        TypedExprKind::WithRestarts {
+            max_retries,
+            action,
+            handler,
+        } => {
+            collect_direct_effects(max_retries, effects, callees);
+            collect_direct_effects(action, effects, callees);
+            collect_direct_effects(handler, effects, callees);
+        }
+        TypedExprKind::ArraySet {
+            array,
+            index,
+            value,
+        } => {
+            collect_direct_effects(array, effects, callees);
+            collect_direct_effects(index, effects, callees);
+            collect_direct_effects(value, effects, callees);
+        }
+        TypedExprKind::IndexRef {
+            vector: a,
+            index: b,
+        }
+        | TypedExprKind::ArrayGet { array: a, index: b }
+        | TypedExprKind::UnwindProtect {
+            body: a,
+            cleanup: b,
+        }
+        | TypedExprKind::OrRecover {
+            result: a,
+            handler: b,
+        }
+        | TypedExprKind::CondErr {
+            kind: a,
+            message: b,
+        } => {
+            collect_direct_effects(a, effects, callees);
+            collect_direct_effects(b, effects, callees);
+        }
+        TypedExprKind::ArrayLen(inner)
+        | TypedExprKind::ArrayToVec(inner)
+        | TypedExprKind::ToLeBytes(inner)
+        | TypedExprKind::Sqrt(inner) => collect_direct_effects(inner, effects, callees),
+        TypedExprKind::Prop { args, .. } => {
+            for arg in args {
+                collect_direct_effects(arg, effects, callees);
+            }
+        }
+        TypedExprKind::SExprQuote(tmpl) => collect_sexpr_effects(tmpl, effects, callees),
+        TypedExprKind::Variable(_)
+        | TypedExprKind::Integer(_)
+        | TypedExprKind::Float(_)
+        | TypedExprKind::Bool(_)
+        | TypedExprKind::Char(_)
+        | TypedExprKind::String(_)
+        | TypedExprKind::Pass
+        | TypedExprKind::Const(_)
+        | TypedExprKind::Break
+        | TypedExprKind::Continue
+        | TypedExprKind::SizeOf(_)
+        | TypedExprKind::AlignOf(_)
+        | TypedExprKind::IncludeBytes { .. }
+        | TypedExprKind::IncludeStr(_)
+        | TypedExprKind::HashMapNew
+        | TypedExprKind::HashSetNew
+        | TypedExprKind::Return(None) => {}
+    }
+}
+
+fn collect_sexpr_effects(
+    tmpl: &crate::typed::SExprTemplate,
+    effects: &mut u8,
+    callees: &mut HashSet<String>,
+) {
+    if let crate::typed::SExprTemplate::List(items) = tmpl {
+        for item in items {
+            match item {
+                crate::typed::SExprTemplateItem::Item(inner) => {
+                    collect_sexpr_effects(inner, effects, callees);
+                }
+                crate::typed::SExprTemplateItem::Unquote(expr)
+                | crate::typed::SExprTemplateItem::Splice(expr) => {
+                    collect_direct_effects(expr, effects, callees);
+                }
+            }
+        }
     }
 }
 

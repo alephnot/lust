@@ -738,7 +738,172 @@ fn collect_redundant_clones(
                 collect_redundant_clones(v, file, fn_key, hints, diagnostics);
             }
         }
-        _ => {}
+        TypedExprKind::ClosureCall { callee, args } => {
+            collect_redundant_clones(callee, file, fn_key, hints, diagnostics);
+            for a in args {
+                collect_redundant_clones(a, file, fn_key, hints, diagnostics);
+            }
+        }
+        TypedExprKind::Builtin { args: items, .. }
+        | TypedExprKind::NumericTower { args: items, .. }
+        | TypedExprKind::SExprOp { args: items, .. }
+        | TypedExprKind::Persistent { args: items, .. }
+        | TypedExprKind::Prop { args: items, .. }
+        | TypedExprKind::ThreadScope(items) => {
+            for item in items {
+                collect_redundant_clones(item, file, fn_key, hints, diagnostics);
+            }
+        }
+        TypedExprKind::Sqrt(inner)
+        | TypedExprKind::ArrayLen(inner)
+        | TypedExprKind::ArrayToVec(inner)
+        | TypedExprKind::ArrayRepeat { value: inner, .. }
+        | TypedExprKind::ToLeBytes(inner)
+        | TypedExprKind::RcNew(inner)
+        | TypedExprKind::RcMutNew(inner)
+        | TypedExprKind::ArcNew(inner)
+        | TypedExprKind::ArcMutNew(inner)
+        | TypedExprKind::ThreadSpawn(inner)
+        | TypedExprKind::ThreadJoin(inner) => {
+            collect_redundant_clones(inner, file, fn_key, hints, diagnostics);
+        }
+        TypedExprKind::IndexRef {
+            vector: a,
+            index: b,
+        }
+        | TypedExprKind::ArrayGet { array: a, index: b }
+        | TypedExprKind::UnwindProtect {
+            body: a,
+            cleanup: b,
+        }
+        | TypedExprKind::SortBy {
+            vector: a,
+            comparator: b,
+        }
+        | TypedExprKind::Range { lo: a, hi: b }
+        | TypedExprKind::RcMutSet { cell: a, value: b }
+        | TypedExprKind::ArcMutSet { cell: a, value: b }
+        | TypedExprKind::RcMutWith {
+            cell: a,
+            callback: b,
+            ..
+        }
+        | TypedExprKind::ArcMutWith {
+            cell: a,
+            callback: b,
+        }
+        | TypedExprKind::MapGet { map: a, key: b, .. }
+        | TypedExprKind::MapContains { map: a, key: b }
+        | TypedExprKind::MapRemove { map: a, key: b }
+        | TypedExprKind::SetInsert { set: a, element: b }
+        | TypedExprKind::SetRemove { set: a, element: b }
+        | TypedExprKind::OrRecover {
+            result: a,
+            handler: b,
+        }
+        | TypedExprKind::CondErr {
+            kind: a,
+            message: b,
+        }
+        | TypedExprKind::AsyncSelect {
+            first: a,
+            second: b,
+        }
+        | TypedExprKind::AsyncTimeout {
+            future: a,
+            timeout_ms: b,
+        } => {
+            collect_redundant_clones(a, file, fn_key, hints, diagnostics);
+            collect_redundant_clones(b, file, fn_key, hints, diagnostics);
+        }
+        TypedExprKind::Swap {
+            vector: a,
+            first: b,
+            second: c,
+        }
+        | TypedExprKind::ArraySet {
+            array: a,
+            index: b,
+            value: c,
+        }
+        | TypedExprKind::MapInsert {
+            map: a,
+            key: b,
+            value: c,
+        }
+        | TypedExprKind::DynamicWind {
+            before: a,
+            thunk: b,
+            after: c,
+        }
+        | TypedExprKind::WithRestarts {
+            max_retries: a,
+            action: b,
+            handler: c,
+        } => {
+            collect_redundant_clones(a, file, fn_key, hints, diagnostics);
+            collect_redundant_clones(b, file, fn_key, hints, diagnostics);
+            collect_redundant_clones(c, file, fn_key, hints, diagnostics);
+        }
+        TypedExprKind::ResultCombinator {
+            result, operand, ..
+        } => {
+            collect_redundant_clones(result, file, fn_key, hints, diagnostics);
+            if let Some(op) = operand {
+                collect_redundant_clones(op, file, fn_key, hints, diagnostics);
+            }
+        }
+        TypedExprKind::Stream {
+            handle, operand, ..
+        } => {
+            collect_redundant_clones(handle, file, fn_key, hints, diagnostics);
+            if let Some(op) = operand {
+                collect_redundant_clones(op, file, fn_key, hints, diagnostics);
+            }
+        }
+        TypedExprKind::SExprQuote(tmpl) => {
+            collect_sexpr_redundant_clones(tmpl, file, fn_key, hints, diagnostics);
+        }
+        TypedExprKind::Variable(_)
+        | TypedExprKind::Integer(_)
+        | TypedExprKind::Float(_)
+        | TypedExprKind::Bool(_)
+        | TypedExprKind::Char(_)
+        | TypedExprKind::String(_)
+        | TypedExprKind::Pass
+        | TypedExprKind::Const(_)
+        | TypedExprKind::Break
+        | TypedExprKind::Continue
+        | TypedExprKind::FnValue { .. }
+        | TypedExprKind::SizeOf(_)
+        | TypedExprKind::AlignOf(_)
+        | TypedExprKind::IncludeBytes { .. }
+        | TypedExprKind::IncludeStr(_)
+        | TypedExprKind::HashMapNew
+        | TypedExprKind::HashSetNew
+        | TypedExprKind::Return(None) => {}
+    }
+}
+
+fn collect_sexpr_redundant_clones(
+    tmpl: &crate::typed::SExprTemplate,
+    file: &str,
+    fn_key: &str,
+    hints: &mut Vec<OwnershipHint>,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    if let crate::typed::SExprTemplate::List(items) = tmpl {
+        for item in items {
+            match item {
+                crate::typed::SExprTemplateItem::Item(inner) => {
+                    collect_sexpr_redundant_clones(inner, file, fn_key, hints, diagnostics);
+                }
+                crate::typed::SExprTemplateItem::Unquote(expr)
+                | crate::typed::SExprTemplateItem::Splice(expr) => {
+                    collect_redundant_clones(expr, file, fn_key, hints, diagnostics);
+                }
+            }
+        }
     }
 }
 
@@ -1440,8 +1605,238 @@ fn collect_unused_lets(expr: &TypedExpr, file: &str, fn_key: &str, hints: &mut V
         | TypedExprKind::Await(body)
         | TypedExprKind::BlockOn(body)
         | TypedExprKind::SpawnLocal(body)
-        | TypedExprKind::ThreadSpawn(body) => collect_unused_lets(body, file, fn_key, hints),
-        _ => {}
+        | TypedExprKind::ThreadSpawn(body)
+        | TypedExprKind::ThreadJoin(body)
+        | TypedExprKind::ThreadFinished(body)
+        | TypedExprKind::Yield(body)
+        | TypedExprKind::GenNext(body)
+        | TypedExprKind::Assert(body)
+        | TypedExprKind::Panic(body)
+        | TypedExprKind::UnaryMinus(body)
+        | TypedExprKind::Not(body)
+        | TypedExprKind::Sqrt(body)
+        | TypedExprKind::Deref(body)
+        | TypedExprKind::Clone(body)
+        | TypedExprKind::Len(body)
+        | TypedExprKind::Cast { base: body, .. }
+        | TypedExprKind::Ref { base: body, .. }
+        | TypedExprKind::Field { base: body, .. }
+        | TypedExprKind::TupleGet { tuple: body, .. }
+        | TypedExprKind::Pop { vector: body }
+        | TypedExprKind::Sort { vector: body }
+        | TypedExprKind::ArrayLen(body)
+        | TypedExprKind::ArrayToVec(body)
+        | TypedExprKind::ArrayRepeat { value: body, .. }
+        | TypedExprKind::ToLeBytes(body)
+        | TypedExprKind::ToString(body)
+        | TypedExprKind::StringCoerce { expr: body }
+        | TypedExprKind::StrBorrowCoerce { expr: body }
+        | TypedExprKind::IndexCoerce { expr: body }
+        | TypedExprKind::Print { expr: body, .. }
+        | TypedExprKind::RcNew(body)
+        | TypedExprKind::RcMutNew(body)
+        | TypedExprKind::ArcNew(body)
+        | TypedExprKind::ArcMutNew(body)
+        | TypedExprKind::Return(Some(body)) => collect_unused_lets(body, file, fn_key, hints),
+        TypedExprKind::Binary {
+            left: a, right: b, ..
+        }
+        | TypedExprKind::Cmp { left: a, right: b }
+        | TypedExprKind::Index {
+            vector: a,
+            index: b,
+        }
+        | TypedExprKind::IndexRef {
+            vector: a,
+            index: b,
+        }
+        | TypedExprKind::IndexMut {
+            vector: a,
+            index: b,
+        }
+        | TypedExprKind::ArrayGet { array: a, index: b }
+        | TypedExprKind::UnwindProtect {
+            body: a,
+            cleanup: b,
+        }
+        | TypedExprKind::Push {
+            vector: a,
+            value: b,
+        }
+        | TypedExprKind::SortBy {
+            vector: a,
+            comparator: b,
+        }
+        | TypedExprKind::Range { lo: a, hi: b }
+        | TypedExprKind::Assign {
+            target: a,
+            value: b,
+        }
+        | TypedExprKind::RcMutSet { cell: a, value: b }
+        | TypedExprKind::ArcMutSet { cell: a, value: b }
+        | TypedExprKind::RcMutWith {
+            cell: a,
+            callback: b,
+            ..
+        }
+        | TypedExprKind::ArcMutWith {
+            cell: a,
+            callback: b,
+        }
+        | TypedExprKind::MapGet { map: a, key: b, .. }
+        | TypedExprKind::MapContains { map: a, key: b }
+        | TypedExprKind::MapRemove { map: a, key: b }
+        | TypedExprKind::SetInsert { set: a, element: b }
+        | TypedExprKind::SetRemove { set: a, element: b }
+        | TypedExprKind::OrRecover {
+            result: a,
+            handler: b,
+        }
+        | TypedExprKind::CondErr {
+            kind: a,
+            message: b,
+        }
+        | TypedExprKind::AsyncSelect {
+            first: a,
+            second: b,
+        }
+        | TypedExprKind::AsyncTimeout {
+            future: a,
+            timeout_ms: b,
+        } => {
+            collect_unused_lets(a, file, fn_key, hints);
+            collect_unused_lets(b, file, fn_key, hints);
+        }
+        TypedExprKind::Swap {
+            vector: a,
+            first: b,
+            second: c,
+        }
+        | TypedExprKind::ArraySet {
+            array: a,
+            index: b,
+            value: c,
+        }
+        | TypedExprKind::MapInsert {
+            map: a,
+            key: b,
+            value: c,
+        }
+        | TypedExprKind::DynamicWind {
+            before: a,
+            thunk: b,
+            after: c,
+        }
+        | TypedExprKind::WithRestarts {
+            max_retries: a,
+            action: b,
+            handler: c,
+        } => {
+            collect_unused_lets(a, file, fn_key, hints);
+            collect_unused_lets(b, file, fn_key, hints);
+            collect_unused_lets(c, file, fn_key, hints);
+        }
+        TypedExprKind::Try {
+            operand, map_err, ..
+        } => {
+            collect_unused_lets(operand, file, fn_key, hints);
+            if let Some(m) = map_err {
+                collect_unused_lets(m, file, fn_key, hints);
+            }
+        }
+        TypedExprKind::ResultCombinator {
+            result, operand, ..
+        } => {
+            collect_unused_lets(result, file, fn_key, hints);
+            if let Some(op) = operand {
+                collect_unused_lets(op, file, fn_key, hints);
+            }
+        }
+        TypedExprKind::Stream {
+            handle, operand, ..
+        } => {
+            collect_unused_lets(handle, file, fn_key, hints);
+            if let Some(op) = operand {
+                collect_unused_lets(op, file, fn_key, hints);
+            }
+        }
+        TypedExprKind::ClosureCall { callee, args } => {
+            collect_unused_lets(callee, file, fn_key, hints);
+            for a in args {
+                collect_unused_lets(a, file, fn_key, hints);
+            }
+        }
+        TypedExprKind::TupleLiteral(items)
+        | TypedExprKind::Vector {
+            elements: items, ..
+        }
+        | TypedExprKind::ArrayLiteral {
+            elements: items, ..
+        }
+        | TypedExprKind::Format { args: items, .. }
+        | TypedExprKind::Math { args: items, .. }
+        | TypedExprKind::CollOp { args: items, .. }
+        | TypedExprKind::Builtin { args: items, .. }
+        | TypedExprKind::Call { args: items, .. }
+        | TypedExprKind::LetrecCall { args: items, .. }
+        | TypedExprKind::MakeEnum { args: items, .. }
+        | TypedExprKind::NumericTower { args: items, .. }
+        | TypedExprKind::SExprOp { args: items, .. }
+        | TypedExprKind::Persistent { args: items, .. }
+        | TypedExprKind::Prop { args: items, .. }
+        | TypedExprKind::ThreadScope(items) => {
+            for item in items {
+                collect_unused_lets(item, file, fn_key, hints);
+            }
+        }
+        TypedExprKind::Make { fields, base, .. } => {
+            if let Some(b) = base {
+                collect_unused_lets(b, file, fn_key, hints);
+            }
+            for (_, v) in fields {
+                collect_unused_lets(v, file, fn_key, hints);
+            }
+        }
+        TypedExprKind::SExprQuote(tmpl) => collect_sexpr_unused_lets(tmpl, file, fn_key, hints),
+        TypedExprKind::Variable(_)
+        | TypedExprKind::Integer(_)
+        | TypedExprKind::Float(_)
+        | TypedExprKind::Bool(_)
+        | TypedExprKind::Char(_)
+        | TypedExprKind::String(_)
+        | TypedExprKind::Pass
+        | TypedExprKind::Const(_)
+        | TypedExprKind::Break
+        | TypedExprKind::Continue
+        | TypedExprKind::FnValue { .. }
+        | TypedExprKind::SizeOf(_)
+        | TypedExprKind::AlignOf(_)
+        | TypedExprKind::IncludeBytes { .. }
+        | TypedExprKind::IncludeStr(_)
+        | TypedExprKind::HashMapNew
+        | TypedExprKind::HashSetNew
+        | TypedExprKind::Return(None) => {}
+    }
+}
+
+fn collect_sexpr_unused_lets(
+    tmpl: &crate::typed::SExprTemplate,
+    file: &str,
+    fn_key: &str,
+    hints: &mut Vec<OwnershipHint>,
+) {
+    if let crate::typed::SExprTemplate::List(items) = tmpl {
+        for item in items {
+            match item {
+                crate::typed::SExprTemplateItem::Item(inner) => {
+                    collect_sexpr_unused_lets(inner, file, fn_key, hints);
+                }
+                crate::typed::SExprTemplateItem::Unquote(expr)
+                | crate::typed::SExprTemplateItem::Splice(expr) => {
+                    collect_unused_lets(expr, file, fn_key, hints);
+                }
+            }
+        }
     }
 }
 
@@ -1531,7 +1926,10 @@ pub fn analyze_ownership(program: &CheckedProgram) -> (Vec<OwnershipHint>, Vec<D
                         .to_owned(),
                     span: func.name_span,
                     file: file.to_owned(),
-                    fix_id: None,
+                    fix_id: Some(format!(
+                        "remove-redundant-lifetime-{}",
+                        lt.trim_start_matches('\'')
+                    )),
                     edits: Vec::new(),
                 });
             }
@@ -1606,6 +2004,140 @@ pub fn analyze_ownership(program: &CheckedProgram) -> (Vec<OwnershipHint>, Vec<D
         }
     }
     (hints, diagnostics)
+}
+
+/// Compute exact non-overlapping `TextEdit`s removing a single redundant
+/// lifetime parameter `lt` from a `defn` header and simplifying `(str 'a)` ->
+/// `str`, `(ref 'a T)` -> `(ref T)`, and `(mutref 'a T)` -> `(mutref T)`.
+/// Returns an empty vector for complex forms (such as `(View 'a)`) so callers
+/// keep those hints safely advisory.
+pub fn redundant_lifetime_edits(src: &str, func_span: Span, lt: &str) -> Vec<TextEdit> {
+    use crate::ast::{Expr, ExprKind};
+    let Some(func_slice) = src.get(func_span.start..func_span.end) else {
+        return Vec::new();
+    };
+    let sf = crate::source::SourceFile::new("<lt>", func_slice.to_owned());
+    let parsed = crate::parser::parse_source(&sf);
+    if !parsed.diagnostics.is_empty() || parsed.expressions.len() != 1 {
+        return Vec::new();
+    }
+    let Some(items) = parsed.expressions[0].as_list() else {
+        return Vec::new();
+    };
+    if items.first().and_then(Expr::as_symbol) != Some("defn") {
+        return Vec::new();
+    }
+    let pub_off = usize::from(items.get(1).is_some_and(|e| e.is_symbol("pub")));
+    let header_idx = 2 + pub_off;
+    let (Some(header), Some(params), Some(ret_ty)) = (
+        items.get(header_idx),
+        items.get(header_idx + 1),
+        items.get(header_idx + 2),
+    ) else {
+        return Vec::new();
+    };
+    let Some(header_items) = header.as_list() else {
+        return Vec::new();
+    };
+    let Some(pos) = header_items.iter().position(|e| e.is_symbol(lt)) else {
+        return Vec::new();
+    };
+    let mut edits = Vec::new();
+    let bytes = func_slice.as_bytes();
+    if header_items.len() == 1 {
+        let mut end = header.span.end;
+        while end < bytes.len() && bytes[end] == b' ' {
+            end += 1;
+        }
+        edits.push(TextEdit {
+            start: func_span.start + header.span.start,
+            end: func_span.start + end,
+            replacement: String::new(),
+        });
+    } else {
+        let item_span = header_items[pos].span;
+        let mut start = item_span.start;
+        let mut end = item_span.end;
+        if pos + 1 < header_items.len() {
+            while end < bytes.len() && bytes[end] == b' ' {
+                end += 1;
+            }
+        } else {
+            while start > 0 && bytes[start - 1] == b' ' {
+                start -= 1;
+            }
+        }
+        edits.push(TextEdit {
+            start: func_span.start + start,
+            end: func_span.start + end,
+            replacement: String::new(),
+        });
+    }
+
+    fn collect_type_lt_edits(
+        expr: &Expr,
+        lt: &str,
+        base_offset: usize,
+        func_slice: &str,
+        out: &mut Vec<TextEdit>,
+    ) -> bool {
+        let ExprKind::List(items) = &expr.kind else {
+            return !expr.is_symbol(lt);
+        };
+        if let Some(head) = items.first().and_then(Expr::as_symbol) {
+            if head == "str" && items.len() == 2 && items[1].is_symbol(lt) {
+                out.push(TextEdit {
+                    start: base_offset + expr.span.start,
+                    end: base_offset + expr.span.end,
+                    replacement: "str".to_owned(),
+                });
+                return true;
+            }
+            if matches!(head, "ref" | "mutref") && items.len() == 3 && items[1].is_symbol(lt) {
+                let bytes = func_slice.as_bytes();
+                let mut end = items[1].span.end;
+                while end < bytes.len() && bytes[end] == b' ' {
+                    end += 1;
+                }
+                out.push(TextEdit {
+                    start: base_offset + items[1].span.start,
+                    end: base_offset + end,
+                    replacement: String::new(),
+                });
+                return collect_type_lt_edits(&items[2], lt, base_offset, func_slice, out);
+            }
+            if items.iter().skip(1).any(|item| item.is_symbol(lt)) {
+                return false;
+            }
+        }
+        for item in items {
+            if !collect_type_lt_edits(item, lt, base_offset, func_slice, out) {
+                return false;
+            }
+        }
+        true
+    }
+
+    if let Some(param_list) = params.as_list() {
+        for p in param_list {
+            if let Some(pair) = p.as_list()
+                && let Some(pty) = pair.get(1)
+                && !collect_type_lt_edits(pty, lt, func_span.start, func_slice, &mut edits)
+            {
+                return Vec::new();
+            }
+        }
+    }
+    if !collect_type_lt_edits(ret_ty, lt, func_span.start, func_slice, &mut edits) {
+        return Vec::new();
+    }
+    edits.sort_by_key(|e| (e.start, e.end));
+    for pair in edits.windows(2) {
+        if pair[0].end > pair[1].start {
+            return Vec::new();
+        }
+    }
+    edits
 }
 
 pub fn hints_json(hints: &[OwnershipHint]) -> Value {

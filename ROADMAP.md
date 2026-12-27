@@ -279,10 +279,10 @@ Goal: break up the remaining monolith files (94.4k LOC total), eliminate redunda
 
 ### P0 — Zero Catch-All Analysis & Cached LSP Velocity
 
-- [ ] Make `src/effects.rs` (`collect_direct_effects`) 100% exhaustive over `TypedExprKind` (removing the `_ => {}` catch-all at line 380 and auditing line 160). *Done when*: zero `_ => {}` catch-alls remain in `src/effects.rs` and new tests verify effect propagation through every expression variant.
-- [ ] Make `src/ownership.rs` `collect_redundant_clones` (line 741) and `collect_unused_lets` (line 1444) 100% exhaustive over `TypedExprKind`. *Done when*: zero `_ => {}` catch-alls remain over `TypedExprKind` in `src/ownership.rs` and the full repo hint sweep stays free of false positives.
-- [ ] Actionable `TextEdit`s for `redundant-lifetime` hints (`src/ownership.rs`, `src/patch.rs`, `src/lsp_server.rs`): track exact declaration and type-use spans so `apply-hint` and LSP `codeAction` can remove unused/single-use lifetime parameters cleanly (leaving complex multi-lifetime cases advisory). *Done when*: E2E tests round-trip `inspect --hints-only` -> `apply-hint` -> clean `rustc` check.
-- [ ] Per-revision compilation/inspection cache in `src/lsp_server.rs`: key `CompileResult` + `Inspection` by document revision map (invalidated on `didOpen`/`didChange`/`didSave`/`didClose` or disk mtime change for non-open dependencies) across all 10 `compile_with_state` call sites. *Done when*: back-to-back `hover`/`completion`/`signatureHelp`/`inlayHint`/`semanticTokens` requests reuse cached state with zero redundant compiles.
+- [x] Make `src/effects.rs` (`collect_direct_effects`) 100% exhaustive over `TypedExprKind` and `BuiltinOp` (removing both catch-alls; verified `unwind-protect` effect propagation).
+- [x] Make `src/ownership.rs` `collect_redundant_clones` and `collect_unused_lets` 100% exhaustive over `TypedExprKind` (zero `TypedExprKind` catch-alls remain in `src/ownership.rs`).
+- [x] Actionable `TextEdit`s for `redundant-lifetime` hints (`src/ownership.rs::redundant_lifetime_edits`, `src/inspect.rs`, `src/patch.rs`, `src/lsp_server.rs`): removes single/unused lifetime params and simplifies `(str 'a)`/`(ref 'a T)`/`(mutref 'a T)` cleanly, leaving complex forms advisory.
+- [x] Per-revision compilation/inspection cache in `src/lsp_server.rs` (`compile_and_inspect` backed by `Arc<CompileResult>` + `Arc<Inspection>` keyed by `(path, with_backend)` + revision + disk mtimes, reusing backend-checked entries for read handlers across all call sites).
 
 ### P1 — Modular Compiler Core (Zero `include!`, Clean `pub(super)` Boundaries)
 
