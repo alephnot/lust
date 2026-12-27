@@ -137,6 +137,7 @@
       (when (game/resize-take-changed?)
         (let ((w f64 (game/resize-last-width)) (h f64 (game/resize-last-height)))
           (when (and (> w 0.0) (> h 0.0)) (assert (wgpu/resize device (as w u32) (as h u32))))))
+      (assert (game/resize-unobserve))
       (assert (game/set-status "running"))
       (println "webgpu-3d browser ok"))))
 

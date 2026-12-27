@@ -12,4 +12,20 @@ if [[ ! -x "$tool" || "scripts/bench.lust" -nt "$tool" || "std/json.lust" -nt "$
   "$lust_bin" build scripts/bench.lust --release -o "$tool" >/dev/null
 fi
 
+if [[ "${1:-}" == "--ide" ]]; then
+  echo "IDE/context telemetry (release):"
+  for label_cmd in \
+    "guide --json|guide --json" \
+    "inspect webgpu_game --summary|inspect examples/webgpu_game --summary --json" \
+    "inspect webgpu_game --hints-only|inspect examples/webgpu_game --hints-only --json"; do
+    label="${label_cmd%%|*}"
+    args="${label_cmd#*|}"
+    t0="$(date +%s%3N)"
+    bytes="$($lust_bin $args | wc -c)"
+    t1="$(date +%s%3N)"
+    printf "  %-36s %9s B  %4d ms\n" "$label" "$bytes" "$((t1 - t0))"
+  done
+  exit 0
+fi
+
 exec "$tool" "$@"

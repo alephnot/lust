@@ -10,10 +10,10 @@
 
 <p align="center">
   <a href="Cargo.toml"><img alt="Version" src="https://img.shields.io/badge/version-v1.0.0-f97316?style=flat-square"></a>
-  <img alt="Roadmap" src="https://img.shields.io/badge/v7.0-shipped-38bdf8?style=flat-square">
+  <img alt="Roadmap" src="https://img.shields.io/badge/v8.0-shipped-38bdf8?style=flat-square">
   <img alt="Backend" src="https://img.shields.io/badge/backend-rustc%20%2B%20wasm32-1e293b?style=flat-square">
   <img alt="Protocol" src="https://img.shields.io/badge/protocol-JSON%20%C2%B7%20MCP%20%C2%B7%20LSP-a855f7?style=flat-square">
-  <img alt="Tests" src="https://img.shields.io/badge/tests-136%20unit%20%C2%B7%20304%20integration%20%C2%B7%204%20wgpu-22c55e?style=flat-square">
+  <img alt="Tests" src="https://img.shields.io/badge/tests-136%20unit%20%C2%B7%20307%20integration%20%C2%B7%204%20wgpu-22c55e?style=flat-square">
 </p>
 
 ---
@@ -59,7 +59,7 @@ Deep specifications and guides:
 - [`docs/getting-started.md`](docs/getting-started.md) — install, first project, and daily commands
 - [`docs/webgpu-3d.md`](docs/webgpu-3d.md) — 3D math, explicit layouts, depth/MSAA, and examples
 - [`docs/agent-workflow.md`](docs/agent-workflow.md) — MCP, LSP, and `inspect -> patch -> fix -> verify` loop
-- [`CHANGELOG.md`](CHANGELOG.md) & [`ROADMAP.md`](ROADMAP.md) — release notes, completed `v0.2.x`–`v7.0` history, and planned `v8.0` roadmap
+- [`CHANGELOG.md`](CHANGELOG.md) & [`ROADMAP.md`](ROADMAP.md) — release notes and completed `v0.2.x`–`v8.0` history
 
 ## Agent & IDE protocol
 
@@ -68,7 +68,7 @@ Deep specifications and guides:
 3. `lust patch FILE --ops ops.json` — atomic multi-file byte/definition edits, graph-aware `rename` by `id`/`persistentId` (including macros, `deftype`, and shorthand pattern expansion), `convert-to-ref`, `extract-function`, `apply-hint`, `change-signature`, and `inline-function`, recompiled with `verificationOk` and `patchedSha256` chaining.
 4. `lust fix FILE --dry-run --json` — mechanical and `behavior-preserving` (`LST3502`) repairs translated back into surface `.lust`; ownership backend suggestions stay `manual-review` by default.
 5. `lust mcp` — **23** stdio JSON-RPC tools (`check`, `inspect`, `expand`, `emit`, `build`, `fix`, `run`, `patch`, `fmt`, `test`, `new`, `cache`, `registry`, `map-trace`, `guide`, `symbol`, `references`, `callers`, `callees`, `explain`, `tree`, `outdated`, `audit`).
-6. `lust lsp` — zero-dependency Content-Length stdio server with per-revision compile caching (`textDocumentSync: 2`, `completion`, `signatureHelp`, `codeAction` incl. `redundant-lifetime`/`dead-defn`, `inlayHint`, `semanticTokens/full`, `workspace/symbol`, `hover`, `definition`, `references`, `documentHighlight`, `foldingRange`, `selectionRange`, `callHierarchy`, `rename`, `formatting`, `didChangeWatchedFiles`).
+6. `lust lsp` — zero-dependency Content-Length stdio server with per-revision compile & parsed-AST caching (`textDocumentSync: 2`, `completion`, `signatureHelp`, `codeAction` incl. `redundant-lifetime`/`dead-defn`, `codeLens`, `inlayHint`, `semanticTokens/full`, `workspace/symbol`, `hover`, `definition`, `typeDefinition`, `implementation`, `references`, `documentHighlight`, `linkedEditingRange`, `foldingRange`, `selectionRange`, `callHierarchy`, `rename`, `formatting`, `didChangeWatchedFiles`).
 
 ```json
 {
@@ -88,14 +88,14 @@ Deep specifications and guides:
 | `lust check FILE\|DIR [--target T] [--member NAME] [--frontend-only] [--errors-only] [--json]` | type-check and `rustc`/`cargo` validate files, packages, or workspaces (no codegen) |
 | `lust expand FILE\|DIR [--json]` | inspect macro-expanded Lust |
 | `lust emit FILE [-o OUT] [--target T] [--source-map MAP] [--lib] [--json]` | emit generated Rust |
-| `lust build FILE [-o BIN] [--target T] [--member NAME] [--web] [--locked] [--source-map MAP] [--release] [--lib] [--json]` | build native/wasm binaries, `.rlib`s, Cargo graphs, workspaces, or web bundles |
+| `lust build FILE [-o BIN] [--target T] [--member NAME] [--web] [--locked] [--separate] [--source-map MAP] [--release] [--lib] [--json]` | build native/wasm binaries (incl. `--separate` `.rlib` linking), `.rlib`s, Cargo graphs, workspaces, or web bundles |
 | `lust run FILE [--release] [--json] [-- ARGS...]` | build and run, forwarding trailing args |
 | `lust serve [DIR] [--port N]` | loopback COOP/COEP dev server with live-reload SSE |
 | `lust new DIR [--lib\|--webgpu]` | scaffold binary, library, or runnable WebGPU package |
 | `lust test [PATH] [--member NAME] [--filter S] [--seed N] [--no-doc] [--target T] [--parallel\|--jobs N] [--snapshot\|--update-snapshots] [--bench] [--bench-iters N] [--json]` | run tests, doc-tests, property tests, snapshots, and release timing |
 | `lust repl [--load FILE] [--json]` | warm incremental REPL with persistent history & meta-commands |
 | `lust fmt FILE\|DIR\|- [--check\|--write] [--stdin] [--range START:END] [--json]` | comment-preserving canonical formatting for files, directory trees, or stdin |
-| `lust fix FILE [--dry-run] [--fix-id ID] [--hint ID [--function F]] [--apply-reviewed] [--json]` | structured repair, one-shot hint application & re-verification |
+| `lust fix FILE [--dry-run] [--fix-id ID] [--hint ID [--function F]] [--all-hints] [--apply-reviewed] [--json]` | structured repair, one-shot/batch ownership hint application & re-verification |
 | `lust inspect FILE [--summary\|--symbol Q\|--callers Q\|--callees Q\|--effects-only\|--hints-only] [--json]` | full or context-efficient sliced symbol/reference graph, effects, and ownership hints |
 | `lust patch FILE [--ops FILE\|-] [--dry-run] [--require-clean] [--frontend-only] [--json]` | atomic span/definition edits plus rename, `convert-to-ref`, `extract-function`, `apply-hint`, `change-signature`, and `inline-function` |
 | `lust map-trace --map MAP.json [--trace FILE] [--json]` | remap Rust panic/DWARF/PDB frames to `.lust` |
@@ -128,17 +128,17 @@ Compile latency overhead vs bare `rustc --emit=metadata` on synthetic programs m
 - Intentionally omitted: `call/cc` (Rust lacks first-class continuations) and implicit numeric promotion across `i64`/`bigint`/`rational`/`f64`/`complex` (use explicit `(bigint n)`, `(rational a b)`, `(complex re im)`, `big-add`/`rat-add`/`cx-add`, and `(as x T)`).
 - Explicit annotations, explicit `as` casts, and explicit `clone` trade brevity for cost visibility; generic inference is 2-pass local bidirectional (no whole-program Hindley-Milner).
 - `defproc` is intentionally sandboxed and step-capped (`10,000` steps, no compile-time I/O).
-- Leaf modules, self-qualified modules (`crate::<self>::`), prelude/runtime-helper-using modules, and acyclic sibling-module DAGs compile and cache into isolated `.rlib` artifacts in `update_incremental_db` against the shared content-addressed `lust_prelude` `.rlib` (for example, `examples/logtool` caches `lust_prelude`, `report`, and `stats`, and changing an upstream `.rlib` automatically invalidates downstream siblings via content hashing); root binary linking still emits a single crate, and hosted central registry servers remain out-of-repo infrastructure.
+- Leaf modules, self-qualified modules (`crate::<self>::`), prelude/runtime-helper/demand-emitted-runtime modules (`lust_prelude` + `lust_runtime`), and acyclic sibling-module DAGs compile and cache into isolated `.rlib` artifacts (for example, `examples/logtool` caches `lust_prelude`, `report`, and `stats`; multi-file `bigint`/`pmap` packages also cache `lust_runtime`). Pass `lust build --separate` to link the root binary directly against those cached `.rlib`s; single-crate emission remains the default fallback for cyclic/extern/`[crates]` graphs, and hosted central registry servers remain out-of-repo infrastructure.
 - Reading via `at` requires `Copy` elements; non-`Copy` elements use `at-ref` (plus explicit `clone`) or `at-mut`.
 
 ## Repository layout
 
-- `src/` — compiler library (`lexer`, `parser`, `expand` + `expand_proc`/`expand_syntax`, `check` + `check_analysis`/`check_decls`/`check_traits`/`check_sigs`/`check_exprs`/`check_forms`/`check_collections`/`check_patterns`/`check_builtins`/`check_calls`, `codegen` + `codegen_runtime`/`codegen_types`/`codegen_gen`/`codegen_tco`/`codegen_exprs`, `types`, `typed`, `effects`, `ownership`, `db`, `backend`, `format`, `inspect`, `patch` + `patch_refactors`, `manifest`, `packages`, `cargo_graph`, `web`, `shader`, `diagnostic`, `guide`, `fsutil`) + `src/cli/`, `lsp_server.rs`, `mcp_server.rs`, `main.rs`
-- `std/` — `math.lust`, `ecs.lust`, `wgsl.lust`, `wgpu.lust`, `game.lust`, `concurrency.lust`, `json.lust`
+- `src/` — compiler library (`lexer`, `parser`, `expand` + `expand_proc`/`expand_syntax`, `check` + `check_analysis`/`check_decls`/`check_traits`/`check_sigs`/`check_exprs`/`check_forms`/`check_control`/`check_collections`/`check_patterns`/`check_builtins`/`check_calls`, `codegen` + `codegen_runtime`/`codegen_types`/`codegen_gen`/`codegen_tco`/`codegen_exprs`/`codegen_forms`, `types`, `typed`, `effects`, `ownership`, `db`, `backend`, `format`, `inspect`, `patch` + `patch_refactors`, `manifest`, `packages`, `cargo_graph`, `web`, `shader`, `diagnostic`, `guide`, `fsutil`) + `src/cli/`, `lsp_server.rs`, `mcp_server.rs`, `main.rs`
+- `std/` — `math.lust`, `ecs.lust`, `wgsl.lust`, `wgpu.lust`, `game.lust`, `concurrency.lust`, `json.lust`, `path.lust`, `args.lust`
 - `host/` — `lust-wgpu` (headless, browser, and `init_surface` desktop support) and `lust-game`
 - `examples/` — 21 standalone `.lust` programs + `logtool/`, `webgpu_game/`, `webgpu_compute/`, `webgpu_3d/`, `desktop_game/`
-- `tests/` — `end_to_end.rs` + `end_to_end/` (`300` tests) and `fuzz_and_mutation.rs` (`4` tests including a `500`-seed grammar fuzzer, Unicode `line_col` fuzzing, mutation tests, and patch/effect invariants)
-- `scripts/` — pure-Lust `json.lust`, `verify_json.lust`, `generate_banner.lust`, `bench.lust`, `smoke_oracle.lust`, plus `browser_smoke.mjs` / `browser_smoke_test.sh` (zero Python dependency)
+- `tests/` — `end_to_end.rs` + `end_to_end/` (`303` tests) and `fuzz_and_mutation.rs` (`4` tests including a `500`-seed grammar fuzzer, Unicode `line_col` fuzzing, mutation tests, and patch/effect invariants)
+- `scripts/` — pure-Lust `verify_json.lust`, `generate_banner.lust`, `bench.lust`, `smoke_oracle.lust` (`scripts/lust.toml` imports `std/json.lust`), plus `browser_smoke.mjs` / `browser_smoke_test.sh` (zero Python dependency)
 - `docs/`, `CHANGELOG.md`, `ROADMAP.md`, `SPEC.md`, `verify`, `bench/`
 
 ## Verification
@@ -154,10 +154,10 @@ cargo clippy --all-targets -- -D warnings
 ./bench/run --check
 ```
 
-Full `./verify` runs banner validation (`scripts/generate_banner.lust --check`), license-copy sync, `cargo fmt --check`, native + `wasm32-unknown-unknown` clippy for main and both host crates, all tests (`131` lib + `5` bin + `300` e2e + `4` fuzz), live browser smoke including `examples/webgpu_3d/` and compositor oracle (when `node`, Chromium/Chrome, and `wasm32-unknown-unknown` are installed), and check + `lust fmt --check` across all examples, `std/*.lust`, `scripts/*.lust`, `bench/kernels/*.lust`, and all 5 multi-file packages.
+Full `./verify` runs banner validation (`scripts/generate_banner.lust --check`), license-copy sync, `cargo fmt --check`, native + `wasm32-unknown-unknown` clippy for main and both host crates, all tests (`131` lib + `5` bin + `303` e2e + `4` fuzz), live browser smoke including `examples/webgpu_3d/` and compositor oracle (when `node`, Chromium/Chrome, and `wasm32-unknown-unknown` are installed), and check + `lust fmt --check` across all examples, `std/*.lust`, `scripts/*.lust`, `bench/kernels/*.lust`, and all 5 multi-file packages.
 
 ## Versioning & license
 
-`Cargo.toml` follows [SemVer 2.0.0](https://semver.org/) (`1.0.0` frozen contract; `schemaVersion: 1`, `MCP_PROTOCOL_VERSION: "2025-06-18"`). Roadmap series (`v2.0`–`v7.0`) track backwards-compatible additive milestones, and `assets/banner.svg` is auto-generated from `Cargo.toml` + `ROADMAP.md`.
+`Cargo.toml` follows [SemVer 2.0.0](https://semver.org/) (`1.0.0` frozen contract; `schemaVersion: 1`, `MCP_PROTOCOL_VERSION: "2025-06-18"`). Roadmap series (`v2.0`–`v8.0`) track backwards-compatible additive milestones, and `assets/banner.svg` is auto-generated from `Cargo.toml` + `ROADMAP.md`.
 
 Licensed under the [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE) — a custom source-available license (not OSI-approved open source) granting MIT-style permissions except to the Excluded Parties defined in `LICENSE`.

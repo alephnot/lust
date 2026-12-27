@@ -1502,6 +1502,8 @@ mod codegen_tco;
 use self::codegen_tco::*;
 #[path = "codegen_exprs.rs"]
 mod codegen_exprs;
+#[path = "codegen_forms.rs"]
+mod codegen_forms;
 #[cfg(test)]
 #[path = "codegen_tests.rs"]
 mod tests;

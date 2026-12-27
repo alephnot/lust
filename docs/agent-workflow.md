@@ -18,17 +18,19 @@ Exposes **23** tools over stdio JSON-RPC (lockstep-verified against
 
 ## LSP Server (`lust lsp`)
 
-Zero-dependency Content-Length stdio server with per-revision `CompileResult` +
-`Inspection` caching (`didOpen`/`didChange`/`didSave`/`didClose`,
+Zero-dependency Content-Length stdio server with per-revision `CompileResult`,
+`Inspection`, and parsed-AST caching (`didOpen`/`didChange`/`didSave`/`didClose`,
 `workspace/didChangeWatchedFiles`, and non-open disk mtime invalidation),
 supporting incremental ranged `didChange` (`textDocumentSync: 2`), `hover`,
-`definition`, `references`, `documentHighlight`, `documentSymbol`,
+`definition`, `typeDefinition`, `implementation`, `references`,
+`documentHighlight`, `linkedEditingRange`, `documentSymbol`,
 `workspace/symbol`, `foldingRange`, `selectionRange`, `prepareCallHierarchy` +
 `callHierarchy/incomingCalls` + `outgoingCalls`, `completion`,
 `signatureHelp`, `codeAction` (surfacing `LST3502` and actionable
 `ownershipHints` incl. `redundant-lifetime` and `dead-defn` `WorkspaceEdit`s),
-`inlayHint` (inferred `effects` and ownership hints), `semanticTokens/full`,
-`formatting`, and graph-aware `rename`.
+`codeLens` (inferred effects + caller counts), `inlayHint` (inferred `effects`
+and ownership hints), `semanticTokens/full`, `formatting`, and graph-aware
+`rename`.
 
 ## Context-Efficient Agent Loop
 

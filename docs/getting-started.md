@@ -25,7 +25,7 @@ lust test hello_app
 
 - `lust check FILE_OR_DIR [--errors-only] [--json]` — parse, macro-expand, type-check, and run `rustc --emit=metadata` (`--errors-only` omits warnings/notes)
 - `lust fmt FILE_OR_DIR [--write | --check | --range START:END]` or `lust fmt --stdin` — canonical formatting preserving comments
-- `lust fix FILE [--dry-run | --apply-reviewed | --hint ID [--function F]]` — apply mechanical/behavior-preserving repairs or one-shot ownership hints
+- `lust fix FILE [--dry-run | --apply-reviewed | --hint ID [--function F] | --all-hints]` — apply mechanical/behavior-preserving repairs or one-shot/batch ownership hints
 - `lust inspect FILE --json` — symbols, references, `persistentId`, `effects`, `ownershipHints`; add `--summary`, `--symbol`, `--callers`, `--callees`, `--effects-only`, `--hints-only`, or `--max-items` to bound agent context
 - `lust explain CODE [--json]` — explain `LSTxxxx` and common remapped `rustc` diagnostics in Lust vocabulary
 - `lust check|build|test WORKSPACE --member NAME` — operate on one package inside a `[workspace]` root
@@ -37,7 +37,7 @@ lust test hello_app
 - `lust registry index DIR [-o index.json]` / `lust registry fetch URL_OR_PATH`
 - `lust cache status | prune | clear | export | import`
 
-Standard library modules live under `std/` (`math.lust`, `ecs.lust`, `wgsl.lust`, `wgpu.lust`, `game.lust`, `concurrency.lust`, `json.lust`).
+Standard library modules live under `std/` (`math.lust`, `ecs.lust`, `wgsl.lust`, `wgpu.lust`, `game.lust`, `concurrency.lust`, `json.lust`, `path.lust`, `args.lust`).
 
 ## Verification & Benchmarks
 

@@ -2,8 +2,40 @@
 
 `lust` follows [Semantic Versioning 2.0.0](https://semver.org/) for `Cargo.toml`
 (currently `1.0.0`, keeping the `v1.0.0` JSON/MCP/CLI contract frozen).
-Roadmap milestone series (`v2.0`–`v7.0`) track backwards-compatible additive
+Roadmap milestone series (`v2.0`–`v8.0`) track backwards-compatible additive
 capabilities.
+
+## `v8.0` — Separate-Compilation Linking, Deep IDE Polish & Stdlib Consolidation
+
+- **Separate linking, `lust_runtime` `.rlib` & stdlib dedup (P0)**:
+  - Added optional `lust build --separate` linking root binaries directly
+    against cached `lust_prelude`, `lust_runtime`, and acyclic sibling
+    `.rlib` artifacts (with single-crate fallback and `-L dependency=...`
+    resolution).
+  - Added `backend::compile_cached_runtime_rlib` bundling only requested
+    demand-emitted runtime modules (`bigint`, `rational`, `complex`,
+    `sexpr`, `plist`/`pvec`, `pmap`/`pset`).
+  - Deduplicated `scripts/json.lust` into single-source-of-truth
+    `std/json.lust` via `scripts/lust.toml`, with `deftest` coverage.
+- **Cached-AST LSP & deep navigation (P1)**:
+  - Added `LspState::parsed_cache` reused across `formatting`,
+    `foldingRange`, and `selectionRange`.
+  - Added `textDocument/typeDefinition`, `textDocument/implementation`,
+    `textDocument/linkedEditingRange`, and `textDocument/codeLens`
+    (inferred effects + caller counts), plus shared
+    `Inspection::def_index`.
+- **Smart refactoring, batch repair & stdlib breadth (P2)**:
+  - Auto-promoted mutated outer captures in inferred `extract-function`
+    to `(mutref T)` with `(deref ...)` body rewrites and `(mutref ...)`
+    call arguments.
+  - Added `lust fix FILE --all-hints [--dry-run] [--json]`, plus
+    pure-Lust `std/path.lust` and `std/args.lust` with `deftest` suites.
+- **Sub-2.8k `src/` hygiene, telemetry & 3D cleanup (P3)**:
+  - Split `src/codegen_exprs.rs` (`3,866 -> 2,033` + `codegen_forms.rs`)
+    and `src/check_forms.rs` (`3,414 -> 1,497` + `check_control.rs`);
+    no non-test file in `src/` exceeds `2,800` LOC.
+  - Added `./bench/run --ide` telemetry and `game/resize-unobserve`
+    cleanup in `examples/webgpu_3d/src/main.lust`.
 
 ## `v7.0` — Modular Compiler Core, Cached IDE Velocity & Stdlib Depth
 
@@ -177,4 +209,4 @@ validation, `examples/logtool`, `examples/webgpu_game`, and
 
 No breaking changes to `SCHEMA_VERSION` (`1`), `MCP_PROTOCOL_VERSION`
 (`"2025-06-18"`), CLI contracts, or registered `LSTxxxx` diagnostic codes were
-introduced in `v4.0`, `v5.0`, `v6.0`, or `v7.0`. `Cargo.toml` therefore remains at `1.0.0`.
+introduced in `v4.0`, `v5.0`, `v6.0`, `v7.0`, or `v8.0`. `Cargo.toml` therefore remains at `1.0.0`.

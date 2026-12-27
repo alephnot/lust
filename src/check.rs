@@ -1692,6 +1692,8 @@ mod check_builtins;
 mod check_calls;
 #[path = "check_collections.rs"]
 mod check_collections;
+#[path = "check_control.rs"]
+mod check_control;
 #[path = "check_decls.rs"]
 mod check_decls;
 #[path = "check_exprs.rs"]
