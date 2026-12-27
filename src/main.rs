@@ -38,8 +38,12 @@ enum Commands {
         /// Target triple (for example wasm32-unknown-unknown)
         #[arg(long)]
         target: Option<String>,
+        /// Check only the named member when targeting a [workspace]
+        #[arg(long)]
+        member: Option<String>,
         #[arg(long)]
         json: bool,
+        /// Stop after Lust frontend checking (skip rustc validation)
         #[arg(long)]
         frontend_only: bool,
     },
@@ -337,9 +341,16 @@ fn main() -> ExitCode {
         Commands::Check {
             file,
             target,
+            member,
             json,
             frontend_only,
-        } => cli::check_command(&file, target.as_deref(), json, frontend_only),
+        } => cli::check_command(
+            &file,
+            target.as_deref(),
+            member.as_deref(),
+            json,
+            frontend_only,
+        ),
         Commands::Expand { file, json } => cli::expand_command(&file, json),
         Commands::Emit {
             file,

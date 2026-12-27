@@ -66,13 +66,18 @@ pub enum PatchOperation {
         params: Vec<(String, String)>,
         return_type: String,
     },
+    ApplyHint {
+        fix_id: String,
+    },
 }
 
 impl PatchOperation {
     fn needs_graph(&self) -> bool {
         matches!(
             self,
-            PatchOperation::Rename { .. } | PatchOperation::ConvertToRef { .. }
+            PatchOperation::Rename { .. }
+                | PatchOperation::ConvertToRef { .. }
+                | PatchOperation::ApplyHint { .. }
         )
     }
 
@@ -85,6 +90,7 @@ impl PatchOperation {
                 | PatchOperation::Rename { .. }
                 | PatchOperation::ConvertToRef { .. }
                 | PatchOperation::ExtractFunction { .. }
+                | PatchOperation::ApplyHint { .. }
         )
     }
 }
@@ -526,13 +532,33 @@ fn parse_operation(index: usize, value: &Value) -> Result<PatchOperation, Vec<Di
                 Err(errors)
             }
         }
+        "apply-hint" => {
+            let fix_id = match object.get("fixId").and_then(Value::as_str) {
+                Some(s) if !s.is_empty() => Some(s.to_owned()),
+                _ => {
+                    errors.push(op_error(
+                        index,
+                        "LST8001",
+                        "apply-hint requires a non-empty \"fixId\" string",
+                    ));
+                    None
+                }
+            };
+            if errors.is_empty() {
+                Ok(PatchOperation::ApplyHint {
+                    fix_id: fix_id.expect("validated"),
+                })
+            } else {
+                Err(errors)
+            }
+        }
         other => Err(vec![op_error(
             index,
             "LST8003",
             format!("unknown operation '{}'", other),
         )
         .expected(
-            "replace | insert | delete | replace-definition | insert-definition | delete-definition | rename | convert-to-ref | extract-function",
+            "replace | insert | delete | replace-definition | insert-definition | delete-definition | rename | convert-to-ref | extract-function | apply-hint",
         )]),
     }
 }
@@ -1076,6 +1102,47 @@ fn resolve_operation(
                 replacement: call_site,
             });
         }
+        PatchOperation::ApplyHint { fix_id } => {
+            let Some(inspection) = input.inspection else {
+                diagnostics.push(op_error(
+                    index,
+                    "LST8011",
+                    "apply-hint requires a resolved symbol graph",
+                ));
+                return;
+            };
+            let Some(hint) = inspection
+                .ownership_hints
+                .iter()
+                .find(|h| h.fix_id.as_deref() == Some(fix_id.as_str()))
+            else {
+                diagnostics.push(op_error(
+                    index,
+                    "LST8006",
+                    format!("no ownership hint with fixId '{}'", fix_id),
+                ));
+                return;
+            };
+            if hint.edits.is_empty() {
+                diagnostics.push(op_error(
+                    index,
+                    "LST8007",
+                    format!("ownership hint '{}' has no automated edits", fix_id),
+                ));
+                return;
+            }
+            for e in &hint.edits {
+                edits.push(ResolvedEdit {
+                    operation: index,
+                    file: if hint.file.is_empty() {
+                        primary.clone()
+                    } else {
+                        hint.file.clone()
+                    },
+                    edit: e.clone(),
+                });
+            }
+        }
     }
 }
 
@@ -1098,20 +1165,63 @@ fn resolve_rename(
         ));
         return;
     };
-    let Some(definition) = inspection
+    let definition = match inspection
         .definitions
         .iter()
         .find(|definition| definition.id == id)
-    else {
-        diagnostics.push(
-            op_error(
-                index,
-                "LST8006",
-                format!("no graph definition with id '{}'", id),
-            )
-            .help("run lust inspect --json and use an id from definitions"),
-        );
-        return;
+    {
+        Some(def) => def,
+        None => {
+            let pid_matches: Vec<_> = inspection
+                .definitions
+                .iter()
+                .filter(|d| {
+                    let file_key = if d.file.is_empty() {
+                        path
+                    } else {
+                        d.file.as_str()
+                    };
+                    let src = if file_key == path {
+                        Some(text)
+                    } else {
+                        input.foreign_files.get(file_key).map(|sf| sf.text.as_str())
+                    };
+                    let slice = src
+                        .and_then(|s| s.get(d.span.start..d.span.end))
+                        .unwrap_or(d.name.as_str());
+                    let hash = sha256_hex(slice);
+                    format!("{}:{}", d.kind, &hash[..16]) == id
+                })
+                .collect();
+            match pid_matches.len() {
+                1 => pid_matches[0],
+                0 => {
+                    diagnostics.push(
+                        op_error(
+                            index,
+                            "LST8006",
+                            format!("no graph definition with id or persistentId '{}'", id),
+                        )
+                        .help("run lust inspect --summary --json and use an id or persistentId"),
+                    );
+                    return;
+                }
+                n => {
+                    diagnostics.push(
+                        op_error(
+                            index,
+                            "LST8006",
+                            format!(
+                                "persistentId '{}' is ambiguous ({} matching definitions)",
+                                id, n
+                            ),
+                        )
+                        .help("use the path-based id from lust inspect --summary --json"),
+                    );
+                    return;
+                }
+            }
+        }
     };
     let renameable = matches!(
         definition.kind,
@@ -1219,7 +1329,7 @@ fn resolve_rename(
     };
     targets.push((definition_file, name_span, "definition".to_owned()));
     for reference in &inspection.references {
-        if reference.target.as_deref() == Some(id) {
+        if reference.target.as_deref() == Some(definition.id.as_str()) {
             let file = if reference.file.is_empty() {
                 path.to_owned()
             } else {

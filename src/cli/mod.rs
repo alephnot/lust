@@ -18,8 +18,8 @@ use lust::diagnostic::{Diagnostic, Severity};
 use lust::format::{format_program, format_program_with_comments};
 use lust::inspect::{inspect_program, inspection_json_in};
 use lust::parser::parse_source;
-use serde_json::{Map, Value, json};
 use lust::source::SourceFile;
+use serde_json::{Map, Value, json};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
@@ -768,15 +768,75 @@ fn write_source_map(
 pub fn check_command(
     file: &Path,
     target: Option<&str>,
+    member_filter: Option<&str>,
     json_output: bool,
     frontend_only: bool,
 ) -> ExitCode {
-    // check deliberately skips entrypoint validation: module files are
-    // compilable units without a main, and build/run enforce the entrypoint.
     let parsed_target = match lust::target::TargetSpec::from_opt(target) {
         Ok(spec) => target.map(|_| spec),
         Err(diag) => return target_error("check", file, diag, json_output),
     };
+    if (file.is_dir() || file.file_name().and_then(|n| n.to_str()) == Some("lust.toml"))
+        && let Some(mp) = lust::manifest::find_manifest(file)
+        && let (Some(ws), ws_diags) = lust::manifest::load_manifest(&mp)
+        && !ws.workspace_members.is_empty()
+        && !ws_diags.iter().any(|d| d.severity == Severity::Error)
+    {
+        let mut all_ok = true;
+        let mut results = Vec::new();
+        for rel in &ws.workspace_members {
+            let member_dir = ws.root_dir.join(rel);
+            let m_name = lust::manifest::load_manifest(&member_dir.join("lust.toml"))
+                .0
+                .and_then(|m| m.package.name)
+                .unwrap_or_else(|| rel.display().to_string());
+            if let Some(want) = member_filter
+                && m_name != want
+                && rel.display().to_string() != want
+            {
+                continue;
+            }
+            let mut res = compile_file_with_options(&member_dir, parsed_target.as_ref(), false);
+            if !frontend_only {
+                attach_backend_diagnostics_for_target(&mut res, parsed_target.as_ref());
+            }
+            let ok = !res.has_errors();
+            if !ok {
+                all_ok = false;
+            }
+            results.push(json!({
+                "member": m_name,
+                "path": member_dir.display().to_string(),
+                "ok": ok,
+                "diagnosticCount": res.diagnostics.len(),
+            }));
+        }
+        if member_filter.is_some() && results.is_empty() {
+            all_ok = false;
+        }
+        if json_output {
+            let payload = json!({
+                "schemaVersion": lust::diagnostic::SCHEMA_VERSION,
+                "tool": { "name": "lust", "version": env!("CARGO_PKG_VERSION") },
+                "command": "check",
+                "input": file.display().to_string(),
+                "workspace": true,
+                "ok": all_ok,
+                "members": results,
+                "diagnostics": [],
+            });
+            println!("{}", serde_json::to_string_pretty(&payload).expect("json"));
+        } else {
+            for r in &results {
+                println!(
+                    "{}: {}",
+                    if r["ok"] == true { "ok" } else { "error" },
+                    r["member"].as_str().unwrap_or("")
+                );
+            }
+        }
+        return exit_for(all_ok);
+    }
     let mut result = compile_file_with_options(file, parsed_target.as_ref(), false);
     let mut extra = Map::new();
     extra.insert(

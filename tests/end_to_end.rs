@@ -17987,3 +17987,99 @@ fn v6_p1_mcp_query_tools_and_fmt_dir_stdin() {
     }
     let _ = proj;
 }
+
+#[test]
+fn v6_p1_workspace_check_and_patch_persistent_id_apply_hint() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+
+    let ws = root.join("ws");
+    fs::create_dir_all(ws.join("a/src")).unwrap();
+    fs::create_dir_all(ws.join("b/src")).unwrap();
+    fs::write(
+        ws.join("lust.toml"),
+        "[workspace]\nmembers = [\"a\", \"b\"]\n",
+    )
+    .unwrap();
+    fs::write(
+        ws.join("a/lust.toml"),
+        "[package]\nname = \"a\"\nversion = \"0.1.0\"\nentry = \"src/lib.lust\"\n",
+    )
+    .unwrap();
+    fs::write(ws.join("a/src/lib.lust"), "(defn pub f () i64 1)\n").unwrap();
+    fs::write(
+        ws.join("b/lust.toml"),
+        "[package]\nname = \"b\"\nversion = \"0.1.0\"\nentry = \"src/main.lust\"\n",
+    )
+    .unwrap();
+    fs::write(
+        ws.join("b/src/main.lust"),
+        "(defn main () unit (println 2))\n",
+    )
+    .unwrap();
+
+    let chk_all = json_stdout(&run_lust(&["check", ws.to_str().unwrap(), "--json"], root));
+    assert_eq!(chk_all["ok"], true, "{chk_all}");
+    assert_eq!(chk_all["workspace"], true, "{chk_all}");
+    assert_eq!(chk_all["members"].as_array().unwrap().len(), 2, "{chk_all}");
+
+    let chk_one = json_stdout(&run_lust(
+        &["check", ws.to_str().unwrap(), "--member", "a", "--json"],
+        root,
+    ));
+    assert_eq!(chk_one["ok"], true, "{chk_one}");
+    assert_eq!(chk_one["members"].as_array().unwrap().len(), 1, "{chk_one}");
+    assert_eq!(chk_one["members"][0]["member"], "a", "{chk_one}");
+
+    let file = root.join("app.lust");
+    fs::write(
+        &file,
+        "(defn helper ((x i64)) i64 (+ x 1))\n(defn main () unit\n  (let ((dead i64 9))\n    (println (helper 41))))\n",
+    )
+    .unwrap();
+    let sym = json_stdout(&run_lust(
+        &[
+            "inspect",
+            file.to_str().unwrap(),
+            "--symbol",
+            "helper",
+            "--no-refs",
+            "--json",
+        ],
+        root,
+    ));
+    let pid = sym["definitions"][0]["persistentId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let ops_path = root.join("ops.json");
+    fs::write(
+        &ops_path,
+        json!({
+            "schemaVersion": 1,
+            "operations": [
+                { "op": "rename", "id": pid, "newName": "inc" },
+                { "op": "apply-hint", "fixId": "prefix-unused-dead" }
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let patched = json_stdout(&run_lust(
+        &[
+            "patch",
+            file.to_str().unwrap(),
+            "--ops",
+            ops_path.to_str().unwrap(),
+            "--require-clean",
+            "--json",
+        ],
+        root,
+    ));
+    assert_eq!(patched["ok"], true, "{patched}");
+    assert_eq!(patched["verificationOk"], true, "{patched}");
+    let after = fs::read_to_string(&file).unwrap();
+    assert!(after.contains("(defn inc ((x i64)) i64"), "{after}");
+    assert!(after.contains("(println (inc 41))"), "{after}");
+    assert!(after.contains("(_dead i64 9)"), "{after}");
+}
