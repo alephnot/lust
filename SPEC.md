@@ -1,6 +1,6 @@
-# Lust v1.0 specification (+ shipped v2.0–v5.0 extensions)
+# Lust v1.0 specification (+ shipped v2.0–v6.0-dev extensions)
 
-This document describes the implemented `v1.0.0` frozen language/protocol contract together with shipped `v2.0` Scheme/tooling extensions, the `v3.0` browser WebGPU platform, `v4.0` language/trait/effects/3D-host milestones, and `v5.0` incremental `.rlib` caching, full LSP/formatter, higher-order effects, scoped concurrency, workspaces, static-HTTP registry fetching, structural patch ops, and `examples/webgpu_3d/`. Anything not listed here should be treated as unimplemented; historical milestone checklists live in `ROADMAP.md`.
+This document describes the implemented `v1.0.0` frozen language/protocol contract together with shipped `v2.0`–`v5.0` milestones and `v6.0-dev` agent-scale tooling (sliced `inspect`, filtered `guide`, `lust explain`, Lust-vocabulary `rustc` ownership guidance, actionable `ownershipHints` `TextEdit`s, 23-tool MCP, workspace `check --member`, dir/`--stdin` `fmt`, `patch` `persistentId`/`apply-hint`/`change-signature`, per-project `IncrementalDb`, `LUSTCACHE1` `rlibs/`, `lust doc`, `lust watch`, and live `examples/webgpu_3d` Chromium smoke). Anything not listed here should be treated as unimplemented; historical milestone checklists live in `ROADMAP.md`.
 
 ## Lexical syntax
 

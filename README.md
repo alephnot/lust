@@ -154,6 +154,6 @@ Full `./verify` runs banner validation (`scripts/generate_banner.lust --check`),
 
 ## Versioning & license
 
-`Cargo.toml` follows [SemVer 2.0.0](https://semver.org/) (`1.0.0` frozen contract; `schemaVersion: 1`, `MCP_PROTOCOL_VERSION: "2025-06-18"`). Roadmap series (`v2.0`–`v5.0`) track backwards-compatible additive milestones, and `assets/banner.svg` is auto-generated from `Cargo.toml` + `ROADMAP.md`.
+`Cargo.toml` follows [SemVer 2.0.0](https://semver.org/) (`1.0.0` frozen contract; `schemaVersion: 1`, `MCP_PROTOCOL_VERSION: "2025-06-18"`). Roadmap series (`v2.0`–`v6.0`) track backwards-compatible additive milestones, and `assets/banner.svg` is auto-generated from `Cargo.toml` + `ROADMAP.md`.
 
 Licensed under the [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE) — a custom source-available license (not OSI-approved open source) granting MIT-style permissions except to the Excluded Parties defined in `LICENSE`.

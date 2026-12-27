@@ -1385,6 +1385,20 @@ fn handle_semantic_tokens(state: &LspState, params: &Value) -> Value {
             ref_kinds.insert((r.span.start, r.span.end), (ty, 0));
         }
     }
+    let mut line_starts = vec![0usize];
+    for (idx, b) in text.bytes().enumerate() {
+        if b == b'\n' {
+            line_starts.push(idx + 1);
+        }
+    }
+    let pos_fast = |offset: usize| -> (u64, u64) {
+        let clamped = offset.min(text.len());
+        let line_idx = line_starts
+            .partition_point(|&s| s <= clamped)
+            .saturating_sub(1);
+        let col_utf16 = text[line_starts[line_idx]..clamped].encode_utf16().count() as u64;
+        (line_idx as u64, col_utf16)
+    };
     let mut raw: Vec<(u64, u64, u64, u32, u32)> = Vec::new();
     for tok in &tokens {
         let (tok_type, tok_mods) = match &tok.kind {
@@ -1411,9 +1425,7 @@ fn handle_semantic_tokens(state: &LspState, params: &Value) -> Value {
         if slice.contains('\n') {
             continue;
         }
-        let pos = byte_to_lsp_pos(&text, tok.span.start);
-        let line = pos["line"].as_u64().unwrap_or(0);
-        let col = pos["character"].as_u64().unwrap_or(0);
+        let (line, col) = pos_fast(tok.span.start);
         let len_utf16 = slice.encode_utf16().count() as u64;
         if len_utf16 > 0 {
             raw.push((line, col, len_utf16, tok_type, tok_mods));
@@ -1421,9 +1433,7 @@ fn handle_semantic_tokens(state: &LspState, params: &Value) -> Value {
     }
     for comment in &comments {
         let slice = &text[comment.span.start..comment.span.end.min(text.len())];
-        let pos = byte_to_lsp_pos(&text, comment.span.start);
-        let line = pos["line"].as_u64().unwrap_or(0);
-        let col = pos["character"].as_u64().unwrap_or(0);
+        let (line, col) = pos_fast(comment.span.start);
         let len_utf16 = slice.trim_end_matches(['\r', '\n']).encode_utf16().count() as u64;
         if len_utf16 > 0 {
             raw.push((line, col, len_utf16, 7, 0));

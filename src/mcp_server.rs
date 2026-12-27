@@ -515,13 +515,7 @@ fn call_tool(params: &Value) -> Result<Value, (i64, String)> {
         "references" => inspect_query_tool(arguments, "references", false, false, false)?,
         "callers" => inspect_query_tool(arguments, "callers", false, true, false)?,
         "callees" => inspect_query_tool(arguments, "callees", false, false, true)?,
-        "explain" => {
-            let code = required_str(arguments, "code", "explain")?;
-            run_self_json(
-                &["explain".to_owned(), code.to_owned(), "--json".to_owned()],
-                None,
-            )?
-        }
+        "explain" => explain_tool(arguments)?,
         "tree" => {
             let path = required_path(arguments)?;
             run_self_json(
@@ -842,6 +836,33 @@ fn inspect_query_tool(
         }
     }
     Ok(result_envelope("inspect", &file, &result, extra))
+}
+
+fn explain_tool(arguments: &Map<String, Value>) -> ToolResult {
+    let code = required_str(arguments, "code", "explain")?;
+    match lust::diagnostic::explain_code(code) {
+        Some(info) => Ok((
+            json!({
+                "schemaVersion": SCHEMA_VERSION,
+                "tool": { "name": "lust", "version": env!("CARGO_PKG_VERSION") },
+                "command": "explain",
+                "ok": true,
+                "diagnostics": [],
+                "explanation": info,
+            }),
+            true,
+        )),
+        None => Ok((
+            json!({
+                "schemaVersion": SCHEMA_VERSION,
+                "tool": { "name": "lust", "version": env!("CARGO_PKG_VERSION") },
+                "command": "explain",
+                "ok": false,
+                "diagnostics": [{ "severity": "error", "code": "LST0001", "message": format!("unknown diagnostic code '{}'", code) }],
+            }),
+            false,
+        )),
+    }
 }
 
 fn expand_tool(arguments: &Map<String, Value>) -> ToolResult {
