@@ -51,7 +51,7 @@ fn __lust_prop_string(seed: u64, max_len: usize) -> String {
 }
 "#;
 
-pub(super) const LUST_PLIST_RUNTIME: &str = r#"#[allow(dead_code)]
+pub const LUST_PLIST_RUNTIME: &str = r#"#[allow(dead_code)]
 #[derive(Clone, Debug)]
 pub(crate) struct LustPList<T> {
     head: Option<std::rc::Rc<LustPListNode<T>>>,
@@ -439,7 +439,7 @@ impl<T: std::hash::Hash + Clone> std::hash::Hash for LustPVec<T> {
 }
 "#;
 
-pub(super) const LUST_PMAP_RUNTIME: &str = r#"#[allow(dead_code)]
+pub const LUST_PMAP_RUNTIME: &str = r#"#[allow(dead_code)]
 #[derive(Clone, Debug)]
 pub(crate) struct LustPMap<K, V> {
     root: std::rc::Rc<LustPMapNode<K, V>>,
@@ -788,7 +788,7 @@ impl<T: Eq + std::hash::Hash + Clone> PartialEq for LustPSet<T> {
 impl<T: Eq + std::hash::Hash + Clone> Eq for LustPSet<T> {}
 "#;
 
-pub(super) const LUST_SEXPR_RUNTIME: &str = r#"#[allow(dead_code)]
+pub const LUST_SEXPR_RUNTIME: &str = r#"#[allow(dead_code)]
 #[derive(Clone, PartialEq, Debug)]
 pub(crate) enum LustSExpr {
     Sym(String),
@@ -851,7 +851,7 @@ impl std::fmt::Display for LustSExpr {
 }
 "#;
 
-pub(super) const LUST_BIGINT_RUNTIME: &str = r#"#[allow(dead_code)]
+pub const LUST_BIGINT_RUNTIME: &str = r#"#[allow(dead_code)]
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub(crate) struct LustBigInt {
     neg: bool,
@@ -1224,7 +1224,7 @@ impl std::fmt::Debug for LustBigInt {
 }
 "#;
 
-pub(super) const LUST_RATIONAL_RUNTIME: &str = r#"#[allow(dead_code)]
+pub const LUST_RATIONAL_RUNTIME: &str = r#"#[allow(dead_code)]
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub(crate) struct LustRational {
     num: LustBigInt,
@@ -1339,7 +1339,7 @@ impl std::fmt::Debug for LustRational {
 }
 "#;
 
-pub(super) const LUST_COMPLEX_RUNTIME: &str = r#"#[allow(dead_code)]
+pub const LUST_COMPLEX_RUNTIME: &str = r#"#[allow(dead_code)]
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub(crate) struct LustComplex {
     re: f64,

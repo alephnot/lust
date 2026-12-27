@@ -1,0 +1,7 @@
+[package]
+name = "lust-scripts"
+version = "0.1.0"
+entry = "verify_json.lust"
+
+[dependencies]
+json = { path = "../std/json.lust" }

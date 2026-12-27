@@ -1116,6 +1116,7 @@ pub fn build_command(
     library: bool,
     web: bool,
     locked: bool,
+    separate: bool,
     json_output: bool,
 ) -> ExitCode {
     let effective_target_str = if web && target.is_none() {
@@ -1209,15 +1210,20 @@ pub fn build_command(
         }
     }
     let wasm_out = if web { None } else { output };
-    let (mut result, binary, generated) = build_internal_for_target(
-        file,
-        wasm_out,
-        release,
-        library,
-        parsed_target.as_ref(),
-        locked,
-    );
+    let (mut result, binary, generated, used_separate) =
+        self::driver::build_internal_for_target_separate(
+            file,
+            wasm_out,
+            release,
+            library,
+            parsed_target.as_ref(),
+            locked,
+            separate,
+        );
     let mut extra = Map::new();
+    if separate {
+        extra.insert("separate".to_owned(), json!(used_separate));
+    }
     if web
         && !result.has_errors()
         && let Some(rust) = &result.rust

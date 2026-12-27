@@ -13,7 +13,7 @@ if [[ ! -x "$banner_bin" || scripts/generate_banner.lust -nt "$banner_bin" || "$
   "$lust_bin" build scripts/generate_banner.lust -o "$banner_bin" >/dev/null
 fi
 verify_json_bin="target/lust/tools/verify_json"
-if [[ ! -x "$verify_json_bin" || scripts/verify_json.lust -nt "$verify_json_bin" || scripts/json.lust -nt "$verify_json_bin" || "$lust_bin" -nt "$verify_json_bin" ]]; then
+if [[ ! -x "$verify_json_bin" || scripts/verify_json.lust -nt "$verify_json_bin" || std/json.lust -nt "$verify_json_bin" || "$lust_bin" -nt "$verify_json_bin" ]]; then
   "$lust_bin" build scripts/verify_json.lust -o "$verify_json_bin" >/dev/null
 fi
 

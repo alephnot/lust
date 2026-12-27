@@ -114,7 +114,7 @@ mkdir -p "$www/nested/assets" target/lust/tools
 printf 'reload probe' > "$www/nested/assets/reload.txt"
 
 oracle_bin="target/lust/tools/smoke_oracle"
-if [[ ! -x "$oracle_bin" || scripts/smoke_oracle.lust -nt "$oracle_bin" || scripts/json.lust -nt "$oracle_bin" || target/debug/lust -nt "$oracle_bin" ]]; then
+if [[ ! -x "$oracle_bin" || scripts/smoke_oracle.lust -nt "$oracle_bin" || std/json.lust -nt "$oracle_bin" || target/debug/lust -nt "$oracle_bin" ]]; then
   target/debug/lust build scripts/smoke_oracle.lust -o "$oracle_bin" >/dev/null
 fi
 

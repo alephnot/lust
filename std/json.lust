@@ -396,3 +396,32 @@
     (match (from-utf8 out)
       ((Ok text) text)
       ((Err _) (string "\"\"")))))
+
+(deftest json-parse-roundtrip
+  (let
+    ((src string (string "{\"ok\":true,\"n\":42,\"arr\":[1,2],\"s\":\"hi\\n\"}"))
+      (doc Json (unwrap (parse (ref src)))))
+    (assert
+      (match (get (ref doc) "ok")
+        ((Some v) (match (as-bool v) ((Some b) b) ((None) false)))
+        ((None) false)))
+    (assert
+      (match (get (ref doc) "n")
+        ((Some v) (match (as-f64 v) ((Some n) (= n 42.0)) ((None) false)))
+        ((None) false)))
+    (assert
+      (match (get (ref doc) "n")
+        ((Some v) (match (as-i64 v) ((Some n) (= n 42)) ((None) false)))
+        ((None) false)))
+    (assert
+      (match (get (ref doc) "arr")
+        ((Some v) (match (as-arr v) ((Some xs) (= (len (deref xs)) 2)) ((None) false)))
+        ((None) false)))
+    (assert
+      (match (get (ref doc) "s")
+        ((Some v) (match (as-str v) ((Some s) (= s "hi\n")) ((None) false)))
+        ((None) false)))))
+
+(deftest json-rejects-malformed
+  (let ((bad string (string "{unterminated")))
+    (assert (match (parse (ref bad)) ((Err _) true) ((Ok _) false)))))

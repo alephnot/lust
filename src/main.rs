@@ -98,6 +98,9 @@ enum Commands {
         /// Require lust.lock and the Cargo.lock seed to match the resolved graph exactly
         #[arg(long)]
         locked: bool,
+        /// Link the root binary against cached lust_prelude, lust_runtime, and sibling .rlib artifacts
+        #[arg(long)]
+        separate: bool,
         #[arg(long)]
         json: bool,
     },
@@ -425,6 +428,7 @@ fn main() -> ExitCode {
             lib,
             web,
             locked,
+            separate,
             json,
         } => cli::build_command(
             &file,
@@ -436,6 +440,7 @@ fn main() -> ExitCode {
             lib,
             web,
             locked,
+            separate,
             json,
         ),
         Commands::Serve { dir, port } => cli::serve::serve_command(&dir, port),

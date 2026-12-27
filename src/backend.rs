@@ -1072,6 +1072,76 @@ pub fn compile_cached_prelude_rlib(
     compile_cached_rlib_with_externs("lust_prelude", LUST_PRELUDE_RS, &[], target, cache_dir)
 }
 
+/// Assemble and cache a demand-emitted `lust_runtime` `.rlib` containing only
+/// the requested runtime modules (`bigint`, `rational`, `complex`, `sexpr`,
+/// `plist`, `pmap`), linked against `prelude_rlib`.
+pub fn compile_cached_runtime_rlib(
+    features: &[&str],
+    prelude_rlib: &Path,
+    target: Option<&str>,
+    cache_dir: &Path,
+) -> Result<(std::path::PathBuf, bool), Diagnostic> {
+    let mut set: std::collections::BTreeSet<&str> = features.iter().copied().collect();
+    if set.contains("rational") {
+        set.insert("bigint");
+    }
+    let mut raw = String::new();
+    for feat in &set {
+        let block = match *feat {
+            "plist" => crate::codegen::LUST_PLIST_RUNTIME,
+            "pmap" => crate::codegen::LUST_PMAP_RUNTIME,
+            "sexpr" => crate::codegen::LUST_SEXPR_RUNTIME,
+            "bigint" => crate::codegen::LUST_BIGINT_RUNTIME,
+            "rational" => crate::codegen::LUST_RATIONAL_RUNTIME,
+            "complex" => crate::codegen::LUST_COMPLEX_RUNTIME,
+            _ => continue,
+        };
+        raw.push_str(block);
+        raw.push('\n');
+    }
+    let mut src = String::with_capacity(raw.len() + 64);
+    let mut in_inherent_impl = false;
+    let mut brace_depth = 0usize;
+    let mut impl_depth = 0usize;
+    for line in raw.lines() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("impl") && !trimmed.contains(" for ") && trimmed.contains('{') {
+            in_inherent_impl = true;
+            impl_depth = brace_depth;
+        }
+        let rewritten = if let Some(tail) = line.strip_prefix("pub(crate) ") {
+            format!("pub {tail}")
+        } else if let Some(tail) = line.strip_prefix("struct LustP") {
+            format!("pub struct LustP{tail}")
+        } else if let Some(tail) = line.strip_prefix("enum LustP") {
+            format!("pub enum LustP{tail}")
+        } else if in_inherent_impl && let Some(tail) = line.strip_prefix("    fn ") {
+            format!("    pub fn {tail}")
+        } else {
+            line.to_owned()
+        };
+        src.push_str(&rewritten.replace("crate::", "lust_prelude::"));
+        src.push('\n');
+        for b in line.bytes() {
+            if b == b'{' {
+                brace_depth += 1;
+            } else if b == b'}' {
+                brace_depth = brace_depth.saturating_sub(1);
+                if in_inherent_impl && brace_depth <= impl_depth {
+                    in_inherent_impl = false;
+                }
+            }
+        }
+    }
+    compile_cached_rlib_with_externs(
+        "lust_runtime",
+        &src,
+        &[("lust_prelude", prelude_rlib)],
+        target,
+        cache_dir,
+    )
+}
+
 /// Compile a standalone Rust library module into a content-addressed `.rlib`
 /// artifact inside `<cache_dir>/rlibs/`. Returns `(artifact_path, cache_hit)`.
 pub fn compile_cached_rlib(
@@ -1172,6 +1242,10 @@ pub fn compile_cached_rlib_with_externs(
         .arg("-o")
         .arg(&out_tmp)
         .arg(&src_tmp);
+    if !externs.is_empty() {
+        cmd.arg("-L")
+            .arg(format!("dependency={}", rlib_dir.display()));
+    }
     for (ext_name, ext_path) in externs {
         cmd.arg("--extern")
             .arg(format!("{}={}", ext_name, ext_path.display()));

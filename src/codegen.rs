@@ -806,6 +806,10 @@ fn scan_program_tower_usage(program: &CheckedProgram) -> (bool, bool, bool, bool
 
 #[path = "codegen_runtime.rs"]
 mod runtime;
+pub use self::runtime::{
+    LUST_BIGINT_RUNTIME, LUST_COMPLEX_RUNTIME, LUST_PLIST_RUNTIME, LUST_PMAP_RUNTIME,
+    LUST_RATIONAL_RUNTIME, LUST_SEXPR_RUNTIME,
+};
 use runtime::*;
 
 fn emit_rust_internal(

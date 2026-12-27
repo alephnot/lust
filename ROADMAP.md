@@ -317,9 +317,9 @@ Grounded in the post-`v7.0` live measurements (banner stays `v7.0` until the fir
 
 ### P0 — True Separate-Compilation Linking & Stdlib Deduplication
 
-- [ ] Prototype optional `--separate` root linking in `lust build`: link the generated root binary/lib directly against cached `lust_prelude` and acyclic sibling `.rlib` artifacts (falling back to single-crate emission on cyclic/extern/`[crates]` graphs). *Done when*: `examples/logtool` builds and runs cleanly in both modes with byte-identical output and faster incremental root rebuilds.
-- [ ] Move shared demand-emitted runtime structs (`LustBigInt`, `LustRational`, `LustComplex`, `LustSExpr`, `LustPList`, `LustPVec`, `LustPMap`, `LustPSet`) into an optional `lust_runtime` cached `.rlib` so non-leaf modules using the numeric tower, `sexpr`, or persistent collections also cache isolated `.rlib` artifacts (keeping zero emitted Rust for programs that do not use them). *Done when*: a multi-file `bigint`/`pmap` package caches and reuses `.rlib`s across edits with zero bloat on `examples/hello.lust`.
-- [ ] Deduplicate `scripts/json.lust` and `std/json.lust` (single source of truth at `std/json.lust`, wired into `scripts/*.lust` via `scripts/lust.toml` or shared build helper in `./verify`), and add `deftest` + doc-test coverage for `std/json.lust`. *Done when*: only one `json.lust` implementation exists in the repo and `./verify` passes cleanly.
+- [x] Optional `--separate` root linking in `lust build` (`src/cli/driver.rs`, `src/cli/mod.rs`, `src/main.rs`): links generated root binaries directly against cached `lust_prelude`, `lust_runtime`, and acyclic sibling `.rlib` artifacts (falling back to single-crate emission on cyclic/extern/`[crates]` graphs). Verified byte-identical `examples/logtool` output in `v8_p0_separate_build_and_runtime_rlib_cache`.
+- [x] Demand-emitted `lust_runtime` cached `.rlib` (`src/backend.rs::compile_cached_runtime_rlib`, `src/codegen_runtime.rs`): packages only requested runtime modules (`bigint`, `rational`, `complex`, `sexpr`, `plist`/`pvec`, `pmap`/`pset`), linked against `lust_prelude`, with zero emitted Rust/artifacts for programs not using them.
+- [x] Deduplicated `scripts/json.lust` into single-source-of-truth `std/json.lust` (via `scripts/lust.toml`), updated `verify`/`bench/run`/`scripts/browser_smoke_test.sh`, and added `deftest` coverage (`json-parse-roundtrip`, `json-rejects-malformed`) passing under `lust test std/json.lust`.
 
 ### P1 — Cached-AST LSP & Deeper IDE Navigation
 

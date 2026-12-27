@@ -6056,3 +6056,109 @@ fn v7_tradeoff_macro_help_and_non_leaf_prelude_rlib_cache() {
         "{mut_res}"
     );
 }
+
+#[test]
+fn v8_p0_separate_build_and_runtime_rlib_cache() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let cache = root.join("cache");
+    let logtool = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/logtool");
+    let bin_single = root.join("logtool_single");
+    let bin_sep = root.join("logtool_sep");
+    let fixture = root.join("sample.log");
+    fs::write(&fixture, "INFO: alpha\nERROR: boom\nINFO: beta\n").unwrap();
+
+    let b1 = json_stdout(
+        &Command::new(env!("CARGO_BIN_EXE_lust"))
+            .args([
+                "build",
+                logtool.to_str().unwrap(),
+                "-o",
+                bin_single.to_str().unwrap(),
+                "--json",
+            ])
+            .env("LUST_CACHE_DIR", &cache)
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(b1["ok"], true, "{b1}");
+    let b2 = json_stdout(
+        &Command::new(env!("CARGO_BIN_EXE_lust"))
+            .args([
+                "build",
+                logtool.to_str().unwrap(),
+                "--separate",
+                "-o",
+                bin_sep.to_str().unwrap(),
+                "--json",
+            ])
+            .env("LUST_CACHE_DIR", &cache)
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(b2["ok"], true, "{b2}");
+    assert_eq!(b2["separate"], true, "{b2}");
+    let out1 = Command::new(&bin_single).arg(&fixture).output().unwrap();
+    let out2 = Command::new(&bin_sep).arg(&fixture).output().unwrap();
+    assert!(out1.status.success() && out2.status.success());
+    assert_eq!(out1.stdout, out2.stdout);
+
+    // Multi-file bigint + pmap package caches lust_prelude + lust_runtime + nummod.rlib
+    let rt_proj = root.join("rt_proj");
+    let rt_cache = root.join("rt_cache");
+    fs::create_dir_all(&rt_proj).unwrap();
+    fs::write(
+        rt_proj.join("nummod.lust"),
+        "(defn pub big-double ((n i64)) bigint\n  (let ((b bigint (bigint n)))\n    (big-add b b)))\n(defn pub map-len () usize\n  (let ((m (pmap string i64) (pmap-insert (pmap string i64) (string \"k\") 1)))\n    (pmap-len m)))\n",
+    )
+    .unwrap();
+    fs::write(
+        rt_proj.join("main.lust"),
+        "(mod nummod)\n(defn main () unit\n  (println (big-to-string (nummod/big-double 21)))\n  (println (nummod/map-len)))\n",
+    )
+    .unwrap();
+    let rt_bin = root.join("rt_bin");
+    let rb = json_stdout(
+        &Command::new(env!("CARGO_BIN_EXE_lust"))
+            .args([
+                "build",
+                rt_proj.join("main.lust").to_str().unwrap(),
+                "--separate",
+                "-o",
+                rt_bin.to_str().unwrap(),
+                "--json",
+            ])
+            .env("LUST_CACHE_DIR", &rt_cache)
+            .current_dir(&rt_proj)
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(rb["ok"], true, "{rb}");
+    assert_eq!(rb["separate"], true, "{rb}");
+    let rt_rlibs: Vec<String> = fs::read_dir(rt_cache.join("rlibs"))
+        .expect("rt rlibs dir")
+        .filter_map(|e| e.ok().map(|e| e.file_name().to_string_lossy().into_owned()))
+        .collect();
+    assert!(
+        rt_rlibs.iter().any(|n| n.starts_with("liblust_prelude-"))
+            && rt_rlibs.iter().any(|n| n.starts_with("liblust_runtime-"))
+            && rt_rlibs.iter().any(|n| n.starts_with("libnummod-")),
+        "expected prelude + runtime + nummod rlibs: {rt_rlibs:?}"
+    );
+    let r_out = Command::new(&rt_bin).output().unwrap();
+    assert!(r_out.status.success());
+    assert_eq!(String::from_utf8_lossy(&r_out.stdout), "42\n1\n");
+
+    // Zero bloat: checking hello.lust creates no lust_runtime rlib.
+    let hello_cache = root.join("hello_cache");
+    let hello = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/hello.lust");
+    let hc = json_stdout(
+        &Command::new(env!("CARGO_BIN_EXE_lust"))
+            .args(["check", hello.to_str().unwrap(), "--json"])
+            .env("LUST_CACHE_DIR", &hello_cache)
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(hc["ok"], true, "{hc}");
+    assert!(!hello_cache.join("rlibs").exists());
+}
