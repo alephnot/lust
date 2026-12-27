@@ -59,7 +59,43 @@
                 (assert (not (file-exists? (ref file))))
                 (assert (= (read-or (ref file) "fallback") "fallback"))))))))))
 
+(defenum pub IoError
+  (NotFound string)
+  (PermissionDenied string)
+  (Failed string))
+
+(defn pub io-error-message ((err (ref IoError))) string
+  (match err
+    ((NotFound msg) (clone (deref msg)))
+    ((PermissionDenied msg) (clone (deref msg)))
+    ((Failed msg) (clone (deref msg)))))
+
+(defn classify-io-error ((msg string)) IoError
+  (if (or (contains (ref msg) "No such file") (contains (ref msg) "cannot find"))
+    (NotFound msg)
+    (if (contains (ref msg) "Permission denied")
+      (PermissionDenied msg)
+      (Failed msg))))
+
+(defn pub read-file-typed ((path str)) (Result string IoError)
+  (match (read-file path)
+    ((Ok text) (Ok text))
+    ((Err msg) (Err (classify-io-error msg)))))
+
+(defn pub read-lines-typed ((path str)) (Result (vec string) IoError)
+  (match (read-file-typed path)
+    ((Ok text) (Ok (lines (ref text))))
+    ((Err err) (Err err))))
+
 (deftest io-missing-file-returns-err
   (let ((missing string (fmt "/tmp/lust-std-io-missing-{}" (mono-time-ns))))
     (assert (match (read-lines (ref missing)) ((Err _) true) ((Ok _) false)))
+    (assert (match (read-file-typed (ref missing)) ((Err (NotFound _)) true) (_ false)))
+    (assert
+      (match (read-lines-typed (ref missing))
+        ((Err (NotFound _)) true)
+        (_ false)))
+    (match (read-file-typed (ref missing))
+      ((Err e) (assert (> (len (io-error-message (ref e))) 0)))
+      ((Ok _) (assert false)))
     (assert (= (read-or (ref missing) "default") "default"))))

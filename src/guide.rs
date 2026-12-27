@@ -610,7 +610,7 @@ fn guide_forms() -> Value {
         ("while", "(while condition body ...)"),
         (
             "for",
-            "(for ((name Type) iterable) body ...); owned vectors yield T, (ref vec) yields (ref T), (mutref vec) yields (mutref T), persistent (plist/pvec/pset T) yield T, and (pmap K V) yields (Pair K V); use (mut name Type) for an assignable loop variable",
+            "(for ((name Type) iterable) body ...); owned vectors yield T, (ref vec) yields (ref T), (mutref vec) yields (mutref T), persistent (plist/pvec/pset T) yield T, (pmap K V) yields (Pair K V), and user types implementing trait Iterable (method iter returning a vec/iter/collection) iterate via Iterable::iter; use (mut name Type) for an assignable loop variable",
         ),
         (
             "range",

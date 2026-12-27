@@ -2364,3 +2364,42 @@ fn v10_trait_method_values_and_multiparam_inline() {
     );
     assert_eq!(String::from_utf8_lossy(&run2.stdout), "99\n");
 }
+
+#[test]
+fn v10_user_trait_iterable_for() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let root = temp.path();
+    let src = root.join("iterable_for.lust");
+    fs::write(
+        &src,
+        r#"(deftrait Iterable
+  (type Item)
+  (iter ((self (ref Self))) (vec (assoc Self Item))))
+
+(defstruct Triple
+  (a i64)
+  (b i64)
+  (c i64))
+
+(impl Iterable for Triple
+  (type Item i64)
+  (iter ((self (ref Triple))) (vec i64)
+    (vector i64 (field (deref self) a) (field (deref self) b) (field (deref self) c))))
+
+(defn main () unit
+  (let ((t Triple (make Triple (a 10) (b 20) (c 12)))
+        (mut sum i64 0))
+    (for ((x i64) (ref t))
+      (set! sum (+ sum x)))
+    (println sum)))
+"#,
+    )
+    .unwrap();
+    let run = run_lust(&["run", src.to_str().unwrap()], root);
+    assert!(
+        run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&run.stdout), "42\n");
+}

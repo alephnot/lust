@@ -598,11 +598,45 @@
                 ((None) false)))
             ((Err _) false)))))))
 
+(defenum pub JsonError
+  (UnexpectedEof string)
+  (InvalidEscape string)
+  (TrailingInput string)
+  (InvalidSyntax string))
+
+(defn pub json-error-message ((err (ref JsonError))) string
+  (match err
+    ((UnexpectedEof msg) (clone (deref msg)))
+    ((InvalidEscape msg) (clone (deref msg)))
+    ((TrailingInput msg) (clone (deref msg)))
+    ((InvalidSyntax msg) (clone (deref msg)))))
+
+(defn pub parse-typed ((src str)) (Result Json JsonError)
+  (match (parse src)
+    ((Ok doc) (Ok doc))
+    ((Err msg)
+      (if (or (contains (ref msg) "EOF") (contains (ref msg) "unterminated"))
+        (Err (UnexpectedEof msg))
+        (if
+          (or (contains (ref msg) "escape") (contains (ref msg) "surrogate")
+            (contains (ref msg) "hex")) (Err (InvalidEscape msg))
+          (if (contains (ref msg) "trailing")
+            (Err (TrailingInput msg))
+            (Err (InvalidSyntax msg))))))))
+
 (deftest json-rejects-malformed
   (let
     ((bad1 string (string "{unterminated")) (bad2 string (string "[1,2,]"))
-      (bad3 string (string "\"\\uD800\"")) (bad4 string (string "\"\\u12\"")))
+      (bad3 string (string "\"\\uD800\"")) (bad4 string (string "\"\\u12\""))
+      (bad5 string (string "{\"a\":1")) (bad6 string (string "123 456")))
     (assert (match (parse (ref bad1)) ((Err _) true) ((Ok _) false)))
     (assert (match (parse (ref bad2)) ((Err _) true) ((Ok _) false)))
     (assert (match (parse (ref bad3)) ((Err _) true) ((Ok _) false)))
-    (assert (match (parse (ref bad4)) ((Err _) true) ((Ok _) false)))))
+    (assert (match (parse (ref bad4)) ((Err _) true) ((Ok _) false)))
+    (assert (match (parse-typed (ref bad5)) ((Err (UnexpectedEof _)) true) (_ false)))
+    (assert (match (parse-typed (ref bad3)) ((Err (InvalidEscape _)) true) (_ false)))
+    (assert (match (parse-typed (ref bad2)) ((Err (InvalidSyntax _)) true) (_ false)))
+    (assert (match (parse-typed (ref bad6)) ((Err (TrailingInput _)) true) (_ false)))
+    (match (parse-typed (ref bad5))
+      ((Err e) (assert (> (len (json-error-message (ref e))) 0)))
+      ((Ok _) (assert false)))))

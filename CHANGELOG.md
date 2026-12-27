@@ -43,6 +43,14 @@ capabilities.
     `inspect`, and `dyn Trait`.
   - Extended `inline-function` in `src/patch_refactors.rs` to unbounded
     multi-type-parameter generic functions with conflict checking.
+- **User-trait `Iterable` `for` protocol & typed stdlib errors**:
+  - `for` now dispatches through a visible user-defined `Iterable` trait
+    (`iter` method returning `(iter T)`, `(vec T)`, or any iterable
+    collection, with associated-type normalization and explicit receiver
+    matching).
+  - Added typed `JsonError` + `parse-typed` / `json-error-message` in
+    `std/json.lust` and `IoError` + `read-file-typed` / `read-lines-typed`
+    / `io-error-message` in `std/io.lust`.
 - **Onboarding & releases**:
   - Added zero-dependency VS Code extension (`editors/vscode/` with
     hover, definition, typeDefinition, implementation, references,

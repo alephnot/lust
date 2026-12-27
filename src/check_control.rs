@@ -920,6 +920,104 @@ impl Checker {
         }
     }
 
+    fn resolve_for_iterable(
+        &mut self,
+        iterable: TypedExpr,
+        span: Span,
+    ) -> Option<(TypedExpr, Type)> {
+        if let Some(item_type) = iteration_item_type(&iterable.ty) {
+            return Some((iterable, item_type));
+        }
+        let trait_key = self.resolve_trait_key("Iterable")?;
+        if !self.trait_method_visible(&trait_key) {
+            return None;
+        }
+        let trait_def = self.traits.get(&trait_key)?.clone();
+        let method_idx = trait_def
+            .methods
+            .iter()
+            .position(|m| m.name == "iter" && m.params.len() == 1)?;
+        let declared = trait_def.methods[method_idx].clone();
+        let mut witness = iterable.ty.clone();
+        while let Type::Ref { inner, .. } = witness.clone() {
+            witness = *inner;
+        }
+        let witness_key = match &witness {
+            Type::Struct(key) => Some(key.clone()),
+            Type::Generic { name, .. } => Some(name.clone()),
+            Type::DynTrait(key) => Some(key.clone()),
+            Type::Param(_) => None,
+            _ => return None,
+        };
+        match &witness {
+            Type::DynTrait(dyn_key) => {
+                let dyn_resolved = self
+                    .resolve_trait_key(dyn_key)
+                    .unwrap_or_else(|| dyn_key.clone());
+                if dyn_resolved != trait_key {
+                    return None;
+                }
+            }
+            Type::Param(param_name) => {
+                if !self.has_trait_bound_or_super(param_name, &trait_key) {
+                    return None;
+                }
+            }
+            _ => {
+                let key = witness_key.as_deref()?;
+                if !self.has_impl(&trait_key, key) {
+                    return None;
+                }
+            }
+        }
+        let mut trait_subst: HashMap<String, Type> = HashMap::new();
+        if !trait_def.type_params.is_empty()
+            && let Some(key) = &witness_key
+            && let Some((_, _, targs, _)) = self
+                .impl_registry
+                .iter()
+                .find(|(tk, tyk, _, _)| tk == &trait_key && tyk == key)
+        {
+            for (tp, arg) in trait_def.type_params.iter().zip(targs.iter()) {
+                trait_subst.insert(tp.name.clone(), arg.clone());
+            }
+        }
+        let expected_recv = self.normalize_assoc_type(&substitute_self(
+            &substitute_type(&declared.params[0].ty, &trait_subst),
+            &witness,
+        ));
+        let iter_ret = self.normalize_assoc_type(&substitute_self(
+            &substitute_type(&declared.return_type, &trait_subst),
+            &witness,
+        ));
+        let item_type = iteration_item_type(&iter_ret)?;
+        unify_or_report(
+            &mut self.diagnostics,
+            &iterable.ty,
+            &expected_recv,
+            span,
+            "Iterable::iter receiver",
+        );
+        let method_key = if trait_def.module == self.root_module {
+            "iter".to_owned()
+        } else {
+            format!("{}/iter", trait_def.module)
+        };
+        let mut call_recv = iterable;
+        force_type(&mut call_recv, &expected_recv);
+        let call = TypedExpr {
+            kind: TypedExprKind::Call {
+                function: method_key,
+                name_span: span,
+                args: vec![call_recv],
+                through_trait: Some(trait_key),
+            },
+            ty: iter_ret,
+            span,
+        };
+        Some((call, item_type))
+    }
+
     pub(super) fn check_for(
         &mut self,
         expression: &Expr,
@@ -996,17 +1094,18 @@ impl Checker {
                 }
             };
             let iterable = self.check_expr(&spec[1], env, None);
-            let Some(item_type) = iteration_item_type(&iterable.ty) else {
+            let Some((iterable, item_type)) = self.resolve_for_iterable(iterable, spec[1].span)
+            else {
                 self.diagnostics.push(
                     Diagnostic::error(
                         "LST3030",
-                        "for requires a vector, persistent collection, hashmap, hashset, or range",
+                        "for requires a vector, persistent collection, hashmap, hashset, range, or Iterable impl",
                         Some(spec[1].span),
                     )
                     .expected(
-                        "(vec T), (plist/pvec/pset T), (hashmap/pmap K V), (hashset T), references to those, or (range lo hi)",
+                        "(vec T), (plist/pvec/pset T), (hashmap/pmap K V), (hashset T), references to those, (range lo hi), or an Iterable trait impl",
                     )
-                    .actual(iterable.ty.to_string()),
+                    .actual("non-iterable expression".to_owned()),
                 );
                 return TypedExpr::error(expression.span);
             };
@@ -1097,17 +1196,17 @@ impl Checker {
             }
         };
         let iterable = self.check_expr(&spec[1], env, None);
-        let Some(item_type) = iteration_item_type(&iterable.ty) else {
+        let Some((iterable, item_type)) = self.resolve_for_iterable(iterable, spec[1].span) else {
             self.diagnostics.push(
                 Diagnostic::error(
                     "LST3030",
-                    "for requires a vector, persistent collection, hashmap, hashset, or range",
+                    "for requires a vector, persistent collection, hashmap, hashset, range, or Iterable impl",
                     Some(spec[1].span),
                 )
                 .expected(
-                    "(vec T), (plist/pvec/pset T), (hashmap/pmap K V), (hashset T), references to those, or (range lo hi)",
+                    "(vec T), (plist/pvec/pset T), (hashmap/pmap K V), (hashset T), references to those, (range lo hi), or an Iterable trait impl",
                 )
-                .actual(iterable.ty.to_string()),
+                .actual("non-iterable expression".to_owned()),
             );
             return TypedExpr::error(expression.span);
         };

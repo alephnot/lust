@@ -442,20 +442,27 @@ fn try_build_separate_artifact(
     }
     let known_siblings: std::collections::HashSet<String> =
         built.module_rlibs.keys().cloned().collect();
-    let probe_root = lust::codegen::emit_rust_with_emit_options(
-        &checked.program,
-        &result.source.text,
-        &module_sources_hm,
-        lust::codegen::EmitOptions {
-            export_pub: library,
-            module_export_pub: true,
-            emit_mod_decls: false,
-            emit_prelude: true,
-            emit_runtime: true,
-        },
-    );
-    let Some(mut rw_root) = rewrite_module_for_rlib(&probe_root.code, "", &known_siblings, true)
-    else {
+    let probe_code = if !library {
+        None
+    } else {
+        Some(
+            lust::codegen::emit_rust_with_emit_options(
+                &checked.program,
+                &result.source.text,
+                &module_sources_hm,
+                lust::codegen::EmitOptions {
+                    export_pub: true,
+                    module_export_pub: true,
+                    emit_mod_decls: false,
+                    emit_prelude: true,
+                    emit_runtime: true,
+                },
+            )
+            .code,
+        )
+    };
+    let probe_src = probe_code.as_deref().unwrap_or(&rust.code);
+    let Some(mut rw_root) = rewrite_module_for_rlib(probe_src, "", &known_siblings, true) else {
         return false;
     };
     let target_triple = target.and_then(|spec| spec.triple.as_deref());
@@ -501,9 +508,10 @@ fn try_build_separate_artifact(
             return false;
         }
     }
-    // Emit root without prelude/runtime bodies when those crates are linked
-    // via --extern so separate_root.rs is minimal by construction.
-    if prelude_path.is_some() || runtime_path.is_some() {
+    // Emit root without mod declarations (and without prelude/runtime bodies
+    // when those crates are linked via --extern) so separate_root.rs is
+    // minimal by construction.
+    if !library || prelude_path.is_some() || runtime_path.is_some() {
         let lean_root = lust::codegen::emit_rust_with_emit_options(
             &checked.program,
             &result.source.text,
