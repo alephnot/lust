@@ -153,12 +153,101 @@ pub fn fix_execute(
     (envelope, ok, source, output_diagnostics, applied)
 }
 
-pub fn fix_all_hints_command(file: &Path, dry_run: bool, json_output: bool) -> ExitCode {
-    let text = match fs::read_to_string(file) {
-        Ok(t) => t,
+fn apply_hint_ops_command(
+    file: &Path,
+    source: &SourceFile,
+    ops: Vec<Value>,
+    mut extra: Map<String, Value>,
+    label: &str,
+    dry_run: bool,
+    json_output: bool,
+) -> ExitCode {
+    let text = source.text.as_str();
+    let doc_val = json!({
+        "schemaVersion": 1,
+        "operations": ops,
+    });
+    let (doc_opt, diags) = lust::patch::parse_patch_document(&doc_val);
+    let Some(doc) = doc_opt else {
+        let env = super::output::command_json_value("fix", file, source, &diags, false, Map::new());
+        if json_output {
+            println!("{}", serde_json::to_string_pretty(&env).expect("json"));
+        } else {
+            print_human_diagnostics(source, &diags);
+        }
+        return ExitCode::FAILURE;
+    };
+    let outcome = lust::patch::patch_source(&file.display().to_string(), text, &doc);
+    let verification_clean = outcome.compile.as_ref().is_none_or(|c| !c.has_errors());
+    let ok = verification_clean
+        && !outcome
+            .diagnostics
+            .iter()
+            .any(|d| d.severity == Severity::Error)
+        && !outcome.resolved_edits.is_empty();
+    let mut written = false;
+    let mut write_diags = outcome.diagnostics;
+    if ok && !dry_run {
+        if !outcome.patched_files.is_empty() {
+            let mut all_written = true;
+            for pf in &outcome.patched_files {
+                let target = Path::new(&pf.path);
+                if let Err(err) =
+                    lust::fsutil::write_file_atomic(target, pf.patched_text.as_bytes())
+                {
+                    write_diags.push(io_diagnostic(target, "write hint repair", &err));
+                    all_written = false;
+                }
+            }
+            written = all_written;
+        } else if let Some(patched) = &outcome.patched_text {
+            if let Err(err) = lust::fsutil::write_file_atomic(file, patched.as_bytes()) {
+                write_diags.push(io_diagnostic(file, "write hint repair", &err));
+            } else {
+                written = true;
+            }
+        }
+    }
+    let final_ok = ok && !write_diags.iter().any(|d| d.severity == Severity::Error);
+    extra.insert("dryRun".to_owned(), json!(dry_run));
+    extra.insert(
+        "appliedEdits".to_owned(),
+        json!(outcome.resolved_edits.len()),
+    );
+    extra.insert("written".to_owned(), json!(written));
+    if dry_run && let Some(patched) = &outcome.patched_text {
+        extra.insert("repairedSource".to_owned(), json!(patched));
+    }
+    let envelope =
+        super::output::command_json_value("fix", file, source, &write_diags, final_ok, extra);
+    if json_output {
+        println!("{}", serde_json::to_string_pretty(&envelope).expect("json"));
+    } else {
+        print_human_diagnostics(source, &write_diags);
+        if final_ok {
+            println!(
+                "{} {label} ({} edit(s))",
+                if dry_run { "would apply" } else { "applied" },
+                outcome.resolved_edits.len()
+            );
+        }
+    }
+    exit_for(final_ok)
+}
+
+fn read_fix_source(
+    file: &Path,
+    action: &str,
+    json_output: bool,
+) -> Result<(String, SourceFile), ExitCode> {
+    match fs::read_to_string(file) {
+        Ok(text) => {
+            let source = SourceFile::new(file.display().to_string(), text.clone());
+            Ok((text, source))
+        }
         Err(err) => {
             let src = SourceFile::new(file.display().to_string(), String::new());
-            let diags = vec![io_diagnostic(file, "read source for fix --all-hints", &err)];
+            let diags = vec![io_diagnostic(file, action, &err)];
             let env =
                 super::output::command_json_value("fix", file, &src, &diags, false, Map::new());
             if json_output {
@@ -166,10 +255,17 @@ pub fn fix_all_hints_command(file: &Path, dry_run: bool, json_output: bool) -> E
             } else {
                 print_human_diagnostics(&src, &diags);
             }
-            return ExitCode::FAILURE;
+            Err(ExitCode::FAILURE)
         }
+    }
+}
+
+pub fn fix_all_hints_command(file: &Path, dry_run: bool, json_output: bool) -> ExitCode {
+    let (text, source) = match read_fix_source(file, "read source for fix --all-hints", json_output)
+    {
+        Ok(pair) => pair,
+        Err(code) => return code,
     };
-    let source = SourceFile::new(file.display().to_string(), text.clone());
     let compiled = lust::pipeline::compile_source(file.display().to_string(), text.clone());
     let Some(checked) = compiled.checked.as_ref() else {
         let env = super::output::command_json_value(
@@ -222,80 +318,10 @@ pub fn fix_all_hints_command(file: &Path, dry_run: bool, json_output: bool) -> E
         }
         return ExitCode::SUCCESS;
     }
-    let doc_val = json!({
-        "schemaVersion": 1,
-        "operations": ops,
-    });
-    let (doc_opt, diags) = lust::patch::parse_patch_document(&doc_val);
-    let Some(doc) = doc_opt else {
-        let env =
-            super::output::command_json_value("fix", file, &source, &diags, false, Map::new());
-        if json_output {
-            println!("{}", serde_json::to_string_pretty(&env).expect("json"));
-        } else {
-            print_human_diagnostics(&source, &diags);
-        }
-        return ExitCode::FAILURE;
-    };
-    let outcome = lust::patch::patch_source(&file.display().to_string(), &text, &doc);
-    let verification_clean = outcome.compile.as_ref().is_none_or(|c| !c.has_errors());
-    let ok = verification_clean
-        && !outcome
-            .diagnostics
-            .iter()
-            .any(|d| d.severity == Severity::Error)
-        && !outcome.resolved_edits.is_empty();
-    let mut written = false;
-    let mut write_diags = outcome.diagnostics;
-    if ok && !dry_run {
-        if !outcome.patched_files.is_empty() {
-            let mut all_written = true;
-            for pf in &outcome.patched_files {
-                let target = Path::new(&pf.path);
-                if let Err(err) =
-                    lust::fsutil::write_file_atomic(target, pf.patched_text.as_bytes())
-                {
-                    write_diags.push(io_diagnostic(target, "write hint repair", &err));
-                    all_written = false;
-                }
-            }
-            written = all_written;
-        } else if let Some(patched) = &outcome.patched_text {
-            if let Err(err) = lust::fsutil::write_file_atomic(file, patched.as_bytes()) {
-                write_diags.push(io_diagnostic(file, "write hint repair", &err));
-            } else {
-                written = true;
-            }
-        }
-    }
-    let final_ok = ok && !write_diags.iter().any(|d| d.severity == Severity::Error);
     let mut extra = Map::new();
-    extra.insert("dryRun".to_owned(), json!(dry_run));
     extra.insert("appliedHints".to_owned(), json!(ops.len()));
-    extra.insert(
-        "appliedEdits".to_owned(),
-        json!(outcome.resolved_edits.len()),
-    );
-    extra.insert("written".to_owned(), json!(written));
-    if dry_run && let Some(patched) = &outcome.patched_text {
-        extra.insert("repairedSource".to_owned(), json!(patched));
-    }
-    let envelope =
-        super::output::command_json_value("fix", file, &source, &write_diags, final_ok, extra);
-    if json_output {
-        println!("{}", serde_json::to_string_pretty(&envelope).expect("json"));
-    } else {
-        print_human_diagnostics(&source, &write_diags);
-        if final_ok {
-            println!(
-                "{} {} hint(s) ({} edit(s))",
-                if dry_run { "would apply" } else { "applied" },
-                ops.len(),
-                outcome.resolved_edits.len()
-            );
-        }
-    }
-    exit_for(final_ok)
+    let label = format!("{} hint(s)", ops.len());
+    apply_hint_ops_command(file, &source, ops, extra, &label, dry_run, json_output)
 }
 
 pub fn fix_hint_command(
@@ -305,6 +331,10 @@ pub fn fix_hint_command(
     dry_run: bool,
     json_output: bool,
 ) -> ExitCode {
+    let (_text, source) = match read_fix_source(file, "read source for fix --hint", json_output) {
+        Ok(pair) => pair,
+        Err(code) => return code,
+    };
     let mut op = json!({
         "op": "apply-hint",
         "fixId": hint_id,
@@ -312,96 +342,10 @@ pub fn fix_hint_command(
     if let Some(f) = function {
         op["function"] = json!(f);
     }
-    let doc_val = json!({
-        "schemaVersion": 1,
-        "operations": [op],
-    });
-    let (doc_opt, mut diags) = lust::patch::parse_patch_document(&doc_val);
-    let Some(doc) = doc_opt else {
-        let src = SourceFile::new(file.display().to_string(), String::new());
-        let env = super::output::command_json_value("fix", file, &src, &diags, false, Map::new());
-        if json_output {
-            println!("{}", serde_json::to_string_pretty(&env).expect("json"));
-        } else {
-            print_human_diagnostics(&src, &diags);
-        }
-        return ExitCode::FAILURE;
-    };
-    let text = match fs::read_to_string(file) {
-        Ok(t) => t,
-        Err(err) => {
-            let src = SourceFile::new(file.display().to_string(), String::new());
-            diags.push(io_diagnostic(file, "read source for fix --hint", &err));
-            let env =
-                super::output::command_json_value("fix", file, &src, &diags, false, Map::new());
-            if json_output {
-                println!("{}", serde_json::to_string_pretty(&env).expect("json"));
-            } else {
-                print_human_diagnostics(&src, &diags);
-            }
-            return ExitCode::FAILURE;
-        }
-    };
-    let source = SourceFile::new(file.display().to_string(), text.clone());
-    let outcome = lust::patch::patch_source(&file.display().to_string(), &text, &doc);
-    let verification_clean = outcome.compile.as_ref().is_none_or(|c| !c.has_errors());
-    let ok = verification_clean
-        && !outcome
-            .diagnostics
-            .iter()
-            .any(|d| d.severity == Severity::Error)
-        && !outcome.resolved_edits.is_empty();
-    let mut written = false;
-    let mut write_diags = outcome.diagnostics;
-    if ok && !dry_run {
-        if !outcome.patched_files.is_empty() {
-            let mut all_written = true;
-            for pf in &outcome.patched_files {
-                let target = Path::new(&pf.path);
-                if let Err(err) =
-                    lust::fsutil::write_file_atomic(target, pf.patched_text.as_bytes())
-                {
-                    write_diags.push(io_diagnostic(target, "write hint repair", &err));
-                    all_written = false;
-                }
-            }
-            written = all_written;
-        } else if let Some(patched) = &outcome.patched_text {
-            if let Err(err) = lust::fsutil::write_file_atomic(file, patched.as_bytes()) {
-                write_diags.push(io_diagnostic(file, "write hint repair", &err));
-            } else {
-                written = true;
-            }
-        }
-    }
-    let final_ok = ok && !write_diags.iter().any(|d| d.severity == Severity::Error);
     let mut extra = Map::new();
-    extra.insert("dryRun".to_owned(), json!(dry_run));
     extra.insert("hint".to_owned(), json!(hint_id));
-    extra.insert(
-        "appliedEdits".to_owned(),
-        json!(outcome.resolved_edits.len()),
-    );
-    extra.insert("written".to_owned(), json!(written));
-    if dry_run && let Some(patched) = &outcome.patched_text {
-        extra.insert("repairedSource".to_owned(), json!(patched));
-    }
-    let envelope =
-        super::output::command_json_value("fix", file, &source, &write_diags, final_ok, extra);
-    if json_output {
-        println!("{}", serde_json::to_string_pretty(&envelope).expect("json"));
-    } else {
-        print_human_diagnostics(&source, &write_diags);
-        if final_ok {
-            println!(
-                "{} hint '{}' ({} edit(s))",
-                if dry_run { "would apply" } else { "applied" },
-                hint_id,
-                outcome.resolved_edits.len()
-            );
-        }
-    }
-    exit_for(final_ok)
+    let label = format!("hint '{hint_id}'");
+    apply_hint_ops_command(file, &source, vec![op], extra, &label, dry_run, json_output)
 }
 
 pub fn fix_command(

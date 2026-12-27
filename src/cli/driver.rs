@@ -182,7 +182,6 @@ struct CachedModuleRlibs {
 fn build_cached_module_rlibs(
     result: &CompileResult,
     target: Option<&TargetSpec>,
-    prev_db: &lust::db::IncrementalDb,
     next_db: &mut lust::db::IncrementalDb,
     diff: &lust::db::IncrementalDiff,
 ) -> Option<CachedModuleRlibs> {
@@ -222,7 +221,6 @@ fn build_cached_module_rlibs(
     let mut runtime_attempted = false;
     let mut hits = 0usize;
     let mut misses = 0usize;
-    let _ = prev_db;
 
     // Topological fixed-point pass: build modules only after all sibling
     // crate dependencies have resolved .rlib artifacts. Cycles terminate
@@ -375,8 +373,7 @@ fn update_incremental_db(result: &CompileResult, target: Option<&TargetSpec>, al
     next_db.preserve_rlibs(&prev_db, &diff);
 
     if allow_rlibs
-        && let Some(built) =
-            build_cached_module_rlibs(result, target, &prev_db, &mut next_db, &diff)
+        && let Some(built) = build_cached_module_rlibs(result, target, &mut next_db, &diff)
     {
         next_db.rlib_hits += built.hits;
         next_db.rlib_misses += built.misses;
@@ -421,8 +418,7 @@ fn try_build_separate_binary(
     let diff = prev_db.diff(&next_db);
     next_db.preserve_rlibs(&prev_db, &diff);
 
-    let Some(built) = build_cached_module_rlibs(result, target, &prev_db, &mut next_db, &diff)
-    else {
+    let Some(built) = build_cached_module_rlibs(result, target, &mut next_db, &diff) else {
         return false;
     };
     if built.module_rlibs.len() != rust.modules.len() {
@@ -450,6 +446,8 @@ fn try_build_separate_binary(
     let mut cmd = std::process::Command::new("rustc");
     cmd.arg("--edition")
         .arg("2024")
+        .arg("--crate-name")
+        .arg("lust_separate_root")
         .arg("-L")
         .arg(format!("dependency={}", cache_dir.join("rlibs").display()));
     if release {
@@ -494,7 +492,8 @@ fn try_build_separate_binary(
         cmd.arg("--extern")
             .arg(format!("{name}={}", path.display()));
     }
-    let root_tmp = build_dir.join("separate_root.rs");
+    let root_tmp = lust::fsutil::temp_sibling(&build_dir.join("separate_root.rs"), "sep-root")
+        .with_extension("rs");
     if lust::fsutil::write_file_atomic(&root_tmp, rw_root.source.as_bytes()).is_err() {
         return false;
     }

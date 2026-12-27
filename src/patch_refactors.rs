@@ -57,6 +57,8 @@ pub(super) fn resolve_extract_function(
         };
         let def_index = inspection.def_index();
         let mut mutated_targets = std::collections::HashSet::new();
+        let mut refs_by_target: std::collections::HashMap<&str, Vec<Span>> =
+            std::collections::HashMap::new();
         for r in &inspection.references {
             let ref_file = if r.file.is_empty() {
                 primary.as_str()
@@ -66,16 +68,18 @@ pub(super) fn resolve_extract_function(
             if ref_file == primary
                 && r.span.start >= expr_span.start
                 && r.span.end <= expr_span.end
-                && r.kind == "write"
                 && let Some(target_id) = r.target.as_deref()
             {
-                mutated_targets.insert(target_id);
+                if r.kind == "write" {
+                    mutated_targets.insert(target_id);
+                }
+                refs_by_target.entry(target_id).or_default().push(r.span);
             }
         }
         let mut seen = std::collections::HashSet::new();
         let mut inferred = Vec::new();
-        let mut promoted_targets = std::collections::HashSet::new();
         let mut promoted_names = std::collections::HashSet::new();
+        let mut ref_spans = Vec::new();
         for r in &inspection.references {
             let ref_file = if r.file.is_empty() {
                 primary.as_str()
@@ -121,31 +125,16 @@ pub(super) fn resolve_extract_function(
                 && !sig.starts_with("(mutref ")
                 && !sig.starts_with("(ref ")
             {
-                promoted_targets.insert(target_id);
                 promoted_names.insert(def.name.clone());
                 inferred.push((def.name.clone(), format!("(mutref {sig})")));
+                if let Some(spans) = refs_by_target.get(target_id) {
+                    ref_spans.extend_from_slice(spans);
+                }
             } else {
                 inferred.push((def.name.clone(), sig.to_owned()));
             }
         }
-        let mut ref_spans = Vec::new();
-        if !promoted_targets.is_empty() {
-            for r in &inspection.references {
-                let ref_file = if r.file.is_empty() {
-                    primary.as_str()
-                } else {
-                    r.file.as_str()
-                };
-                if ref_file == primary
-                    && r.span.start >= expr_span.start
-                    && r.span.end <= expr_span.end
-                    && r.target
-                        .as_deref()
-                        .is_some_and(|t| promoted_targets.contains(t))
-                {
-                    ref_spans.push(r.span);
-                }
-            }
+        if !ref_spans.is_empty() {
             ref_spans.sort_by_key(|s| (s.start, s.end));
             ref_spans.dedup();
             for pair in ref_spans.windows(2) {

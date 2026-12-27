@@ -28,7 +28,7 @@ pub(crate) fn rename_replacing(tmp: &Path, path: &Path) -> std::io::Result<()> {
     }
 }
 
-pub(crate) fn temp_sibling(path: &Path, label: &str) -> PathBuf {
+pub fn temp_sibling(path: &Path, label: &str) -> PathBuf {
     let unique = format!(
         ".{}.{}.{}.{}.{}",
         label,

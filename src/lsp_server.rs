@@ -1733,6 +1733,27 @@ fn handle_workspace_symbols(state: &LspState, params: &Value) -> Value {
     Value::Array(out)
 }
 
+fn same_file_symbol_spans(
+    inspection: &Inspection,
+    path: &Path,
+    target_id: &str,
+) -> Vec<(Span, u8)> {
+    let mut spans: Vec<(Span, u8)> = Vec::new();
+    if let Some(def) = inspection
+        .definitions
+        .iter()
+        .find(|d| d.id == target_id && file_matches(&d.file, path))
+    {
+        spans.push((def.name_span.unwrap_or(def.span), 3));
+    }
+    for r in &inspection.references {
+        if r.target.as_deref() == Some(target_id) && file_matches(&r.file, path) {
+            spans.push((r.span, if r.kind == "write" { 3 } else { 2 }));
+        }
+    }
+    spans
+}
+
 fn handle_document_highlight(state: &LspState, params: &Value) -> Value {
     let Some((path, result, inspection, byte)) = inspect_at(state, params) else {
         return json!([]);
@@ -1747,19 +1768,7 @@ fn handle_document_highlight(state: &LspState, params: &Value) -> Value {
         } => t,
         _ => return json!([]),
     };
-    let mut spans: Vec<(Span, u8)> = Vec::new();
-    if let Some(def) = inspection
-        .definitions
-        .iter()
-        .find(|d| d.id == target_id && file_matches(&d.file, &path))
-    {
-        spans.push((def.name_span.unwrap_or(def.span), 3));
-    }
-    for r in &inspection.references {
-        if r.target.as_deref() == Some(target_id) && file_matches(&r.file, &path) {
-            spans.push((r.span, if r.kind == "write" { 3 } else { 2 }));
-        }
-    }
+    let spans = same_file_symbol_spans(&inspection, &path, target_id);
     if spans.is_empty() {
         return json!([]);
     }
@@ -2016,12 +2025,9 @@ fn handle_type_definition(state: &LspState, params: &Value) -> Value {
             if !ty.is_empty() {
                 ty
             } else if let Some(id) = target_id
-                && let Some(&idx) = inspection.def_index().get(id)
+                && let Some(def) = inspection.definitions.iter().find(|d| d.id == id)
             {
-                inspection.definitions[idx]
-                    .signature
-                    .as_deref()
-                    .unwrap_or("")
+                def.signature.as_deref().unwrap_or("")
             } else {
                 ""
             }
@@ -2056,14 +2062,13 @@ fn handle_implementation(state: &LspState, params: &Value) -> Value {
     let Some(hit) = find_target_at(&inspection, &path, byte) else {
         return json!([]);
     };
-    let def_index = inspection.def_index();
     let target = match hit {
         CursorTarget::Def(d) => d,
         CursorTarget::Ref {
             target_id: Some(id),
             ..
-        } => match def_index.get(id) {
-            Some(&idx) => &inspection.definitions[idx],
+        } => match inspection.definitions.iter().find(|d| d.id == id) {
+            Some(def) => def,
             None => return json!([]),
         },
         _ => return json!([]),
@@ -2108,19 +2113,10 @@ fn handle_linked_editing_range(state: &LspState, params: &Value) -> Value {
         } => t,
         _ => return Value::Null,
     };
-    let mut spans = Vec::new();
-    if let Some(def) = inspection
-        .definitions
-        .iter()
-        .find(|d| d.id == target_id && file_matches(&d.file, &path))
-    {
-        spans.push(def.name_span.unwrap_or(def.span));
-    }
-    for r in &inspection.references {
-        if r.target.as_deref() == Some(target_id) && file_matches(&r.file, &path) {
-            spans.push(r.span);
-        }
-    }
+    let mut spans: Vec<Span> = same_file_symbol_spans(&inspection, &path, target_id)
+        .into_iter()
+        .map(|(s, _)| s)
+        .collect();
     if spans.is_empty() {
         return Value::Null;
     }
