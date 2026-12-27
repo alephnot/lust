@@ -219,15 +219,36 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// Manage local package registry discovery catalogs (`lust registry index DIR`)
+    /// Manage local/static package registry catalogs (`lust registry index|fetch ...`)
     Registry {
-        /// index
+        /// index | fetch
         action: String,
-        /// Local registry root directory
-        dir: PathBuf,
-        /// Write generated index.json atomically to this path
+        /// Local registry directory (for `index`) or URL/path (for `fetch`)
+        dir: String,
+        /// Write generated/fetched index.json atomically to this path
         #[arg(short, long)]
         output: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Print the resolved dependency tree for a package or workspace
+    Tree {
+        #[arg(default_value = ".")]
+        path: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Report registry dependencies with newer non-yanked versions available
+    Outdated {
+        #[arg(default_value = ".")]
+        path: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Audit lust.lock hashes, yanked registry packages, and dependency pins
+    Audit {
+        #[arg(default_value = ".")]
+        path: PathBuf,
         #[arg(long)]
         json: bool,
     },
@@ -396,6 +417,9 @@ fn main() -> ExitCode {
             output,
             json,
         } => cli::registry_command(&action, &dir, output.as_deref(), json),
+        Commands::Tree { path, json } => cli::tree_command(&path, json),
+        Commands::Outdated { path, json } => cli::outdated_command(&path, json),
+        Commands::Audit { path, json } => cli::audit_command(&path, json),
         Commands::Cache {
             action,
             bundle,

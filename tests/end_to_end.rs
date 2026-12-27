@@ -17574,3 +17574,98 @@ fn v5_p2_patch_const_rename_convert_to_ref_and_extract() {
     assert!(after3.contains("(defn next-magic () i64"), "{after3}");
     assert!(after3.contains("(println (next-magic))"), "{after3}");
 }
+
+#[test]
+fn v5_p2_workspace_tree_outdated_audit_and_registry_fetch() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let reg = root.join("reg");
+    let v1 = reg.join("util/1.0.0");
+    let v2 = reg.join("util/1.2.0");
+    let v3 = reg.join("util/2.0.0");
+    for (p, ver) in [(&v1, "1.0.0"), (&v2, "1.2.0"), (&v3, "2.0.0")] {
+        fs::create_dir_all(p.join("src")).unwrap();
+        fs::write(
+            p.join("lust.toml"),
+            format!("[package]\nname = \"util\"\nversion = \"{ver}\"\nentry = \"src/lib.lust\"\n"),
+        )
+        .unwrap();
+        fs::write(p.join("src/lib.lust"), "(defn pub f () i64 1)\n").unwrap();
+    }
+    fs::write(v3.join("yanked"), "").unwrap();
+    let idx_path = reg.join("index.json");
+    let idx_res = json_stdout(&run_lust(
+        &[
+            "registry",
+            "index",
+            reg.to_str().unwrap(),
+            "-o",
+            idx_path.to_str().unwrap(),
+            "--json",
+        ],
+        root,
+    ));
+    assert_eq!(idx_res["ok"], true, "{idx_res}");
+
+    let cache_dir = root.join("cache");
+    let fetched = json_stdout(&run_lust(
+        &["registry", "fetch", reg.to_str().unwrap(), "--json"],
+        root,
+    ));
+    assert_eq!(fetched["ok"], true, "{fetched}");
+    assert_eq!(fetched["fromCache"], false, "{fetched}");
+    assert!(
+        fetched["index"]["packages"]["util"].is_object(),
+        "{fetched}"
+    );
+    let _ = cache_dir;
+
+    let app = root.join("ws/app");
+    let lib = root.join("ws/corelib");
+    fs::create_dir_all(app.join("src")).unwrap();
+    fs::create_dir_all(lib.join("src")).unwrap();
+    fs::write(
+        root.join("ws/lust.toml"),
+        "[workspace]\nmembers = [\"app\", \"corelib\"]\n",
+    )
+    .unwrap();
+    fs::write(
+        app.join("lust.toml"),
+        format!(
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\nentry = \"src/main.lust\"\n\n[dependencies]\nutil = {{ registry = \"{}\", version = \"=1.0.0\" }}\n",
+            reg.display()
+        ),
+    )
+    .unwrap();
+    fs::write(app.join("src/main.lust"), "(defn main () unit pass)\n").unwrap();
+    fs::write(
+        lib.join("lust.toml"),
+        "[package]\nname = \"corelib\"\nversion = \"0.2.0\"\nentry = \"src/lib.lust\"\n",
+    )
+    .unwrap();
+    fs::write(lib.join("src/lib.lust"), "(defn pub k () i64 2)\n").unwrap();
+
+    let tree = json_stdout(&run_lust(
+        &["tree", root.join("ws").to_str().unwrap(), "--json"],
+        root,
+    ));
+    assert_eq!(tree["ok"], true, "{tree}");
+    assert_eq!(tree["workspace"], true, "{tree}");
+    assert_eq!(tree["packages"].as_array().unwrap().len(), 2, "{tree}");
+
+    let outdated = json_stdout(&run_lust(
+        &["outdated", root.join("ws").to_str().unwrap(), "--json"],
+        root,
+    ));
+    assert_eq!(outdated["ok"], true, "{outdated}");
+    let items = outdated["outdated"].as_array().unwrap();
+    assert_eq!(items.len(), 1, "{outdated}");
+    assert_eq!(items[0]["current"], "1.0.0", "{outdated}");
+    assert_eq!(items[0]["latest"], "1.2.0", "{outdated}");
+
+    let audit = json_stdout(&run_lust(
+        &["audit", root.join("ws").to_str().unwrap(), "--json"],
+        root,
+    ));
+    assert_eq!(audit["ok"], true, "{audit}");
+}

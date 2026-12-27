@@ -1563,6 +1563,98 @@ pub fn cache_verified_package(
     Ok((slot, false))
 }
 
+/// Fetch a static registry `index.json` from an `http://`, `https://`, `file://`,
+/// or local directory/file path with offline cache fallback under
+/// `<cache_dir>/registry-index-cache/`. Returns `(index_json, from_cache)`.
+pub fn fetch_static_registry_index(
+    source: &str,
+    cache_dir: &Path,
+) -> Result<(serde_json::Value, bool), Diagnostic> {
+    let cache_root = cache_dir.join("registry-index-cache");
+    std::fs::create_dir_all(&cache_root)
+        .map_err(|error| io_diag(&cache_root, "create registry index cache", &error))?;
+    let key = crate::patch::sha256_hex(source);
+    let cached_path = cache_root.join(format!("{}.json", &key[..16]));
+    let parse_index = |raw: &str, label: &str| -> Result<serde_json::Value, Diagnostic> {
+        let val: serde_json::Value = serde_json::from_str(raw).map_err(|e| {
+            Diagnostic::error(
+                "LST6025",
+                format!("invalid registry index JSON from '{}': {}", label, e),
+                None,
+            )
+        })?;
+        if val.get("packages").and_then(|p| p.as_object()).is_none() {
+            return Err(Diagnostic::error(
+                "LST6025",
+                format!("registry index '{}' missing 'packages' object", label),
+                None,
+            ));
+        }
+        Ok(val)
+    };
+    let fetched = if source.starts_with("https://") || source.starts_with("http://") {
+        let output = std::process::Command::new("curl")
+            .args(["-fsSL", "--max-time", "15", source])
+            .output();
+        match output {
+            Ok(out) if out.status.success() => {
+                let raw = String::from_utf8(out.stdout).map_err(|e| {
+                    Diagnostic::error(
+                        "LST6025",
+                        format!("registry index '{}' is not valid UTF-8: {}", source, e),
+                        None,
+                    )
+                })?;
+                Ok(raw)
+            }
+            Ok(out) => Err(Diagnostic::error(
+                "LST6025",
+                format!(
+                    "failed to fetch registry index '{}': {}",
+                    source,
+                    String::from_utf8_lossy(&out.stderr).trim()
+                ),
+                None,
+            )),
+            Err(error) => Err(io_diag(Path::new(source), "invoke curl", &error)),
+        }
+    } else {
+        let local_raw = source.strip_prefix("file://").unwrap_or(source);
+        let p = Path::new(local_raw);
+        let index_path = if p.is_dir() {
+            p.join("index.json")
+        } else {
+            p.to_path_buf()
+        };
+        std::fs::read_to_string(&index_path).map_err(|error| {
+            Diagnostic::error(
+                "LST6025",
+                format!(
+                    "failed to read registry index '{}': {}",
+                    index_path.display(),
+                    error
+                ),
+                None,
+            )
+        })
+    };
+    match fetched {
+        Ok(raw) => {
+            let parsed = parse_index(&raw, source)?;
+            let _ = crate::fsutil::write_file_atomic(&cached_path, raw.as_bytes());
+            Ok((parsed, false))
+        }
+        Err(fetch_err) => {
+            if let Ok(cached_raw) = std::fs::read_to_string(&cached_path)
+                && let Ok(parsed) = parse_index(&cached_raw, &cached_path.display().to_string())
+            {
+                return Ok((parsed, true));
+            }
+            Err(fetch_err)
+        }
+    }
+}
+
 fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), Diagnostic> {
     std::fs::create_dir_all(dst).map_err(|error| io_diag(dst, "create directory", &error))?;
     for entry in std::fs::read_dir(src).map_err(|error| io_diag(src, "read directory", &error))? {

@@ -39,6 +39,8 @@ pub struct Manifest {
     pub crates: Vec<CrateDep>,
     /// Browser bundle extras (`[web]`).
     pub web: WebConfig,
+    /// Multi-package workspace member directories (`[workspace] members = [...]`).
+    pub workspace_members: Vec<PathBuf>,
     /// Resolved package graph lock produced by `crate::packages::resolve`;
     /// `Some` only when the graph contains versioned (lockable) packages.
     pub package_lock: Option<crate::packages::PackageLock>,
@@ -370,7 +372,7 @@ pub fn load_manifest(path: &Path) -> (Option<Manifest>, Vec<Diagnostic>) {
             };
             if !matches!(
                 name,
-                "package" | "build" | "dependencies" | "extern" | "crates" | "web"
+                "package" | "build" | "dependencies" | "extern" | "crates" | "web" | "workspace"
             ) {
                 push_error(
                     &mut diagnostics,
@@ -590,6 +592,17 @@ pub fn load_manifest(path: &Path) -> (Option<Manifest>, Vec<Diagnostic>) {
                 other => push_error(
                     &mut diagnostics,
                     format!("unknown key '{}' in [web]", other),
+                    line_span,
+                ),
+            },
+            "workspace" => match key {
+                "members" => match parse_web_paths(value, "members", false) {
+                    Ok(members) => manifest.workspace_members = members,
+                    Err(msg) => push_error(&mut diagnostics, msg, line_span),
+                },
+                other => push_error(
+                    &mut diagnostics,
+                    format!("unknown key '{}' in [workspace]", other),
                     line_span,
                 ),
             },
