@@ -47,12 +47,7 @@ pub(super) fn resolve_extract_function(
             ));
             return;
         };
-        let def_by_id: std::collections::HashMap<&str, &crate::inspect::DefinitionInfo> =
-            inspection
-                .definitions
-                .iter()
-                .map(|d| (d.id.as_str(), d))
-                .collect();
+        let def_index = inspection.def_index();
         let mut mutated_targets = std::collections::HashSet::new();
         for r in &inspection.references {
             let ref_file = if r.file.is_empty() {
@@ -86,9 +81,10 @@ pub(super) fn resolve_extract_function(
             if !seen.insert(target_id) {
                 continue;
             }
-            let Some(def) = def_by_id.get(target_id).copied() else {
+            let Some(&def_idx) = def_index.get(target_id) else {
                 continue;
             };
+            let def = &inspection.definitions[def_idx];
             if !matches!(
                 def.kind,
                 "parameter"

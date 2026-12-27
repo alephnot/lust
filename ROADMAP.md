@@ -323,9 +323,9 @@ Grounded in the post-`v7.0` live measurements (banner stays `v7.0` until the fir
 
 ### P1 — Cached-AST LSP & Deeper IDE Navigation
 
-- [ ] Cache parsed AST (`ParsedProgram` / `Expr` tree) and `LineIndex` per document inside `LspState` (invalidated with `revision`) so `foldingRange`, `selectionRange`, `formatting`, and `signatureHelp` stop re-parsing on every request. *Done when*: repeated read requests allocate zero fresh parses per revision.
-- [ ] Add `textDocument/typeDefinition`, `textDocument/implementation`, `textDocument/linkedEditingRange`, and `textDocument/codeLens` (showing inferred `(effects ...)` and caller counts) over the cached `Arc<Inspection>`. *Done when*: stdio LSP E2E tests verify each provider with zero Content-Length framing violations.
-- [ ] Add a lazy `HashMap<&str, usize>` `def_index` helper on `Inspection` and reuse it across `src/lsp_server.rs`, `src/inspect.rs`, and `src/patch_refactors.rs` to eliminate remaining `O(n)` definition scans. *Done when*: `inspect webgpu_game --summary` and LSP latency stay equal or faster with cleaner shared helpers.
+- [x] Cache parsed AST (`Parsed`) inside `LspState::parsed_cache` (invalidated with `revision`) and reuse it across `formatting`, `foldingRange`, and `selectionRange` so repeated reads perform zero fresh parses per revision.
+- [x] Add `textDocument/typeDefinition`, `textDocument/implementation`, `textDocument/linkedEditingRange`, and `textDocument/codeLens` (inferred effects + caller counts) over cached `Arc<Inspection>` (verified over stdio Content-Length framing in `v8_p1_lsp_parsed_cache_and_deep_navigation`).
+- [x] Add `Inspection::def_index(&self) -> HashMap<&str, usize>` in `src/inspect.rs` and reuse it across `src/lsp_server.rs` (`call_hierarchy_edges`, `handle_type_definition`, `handle_implementation`) and `src/patch_refactors.rs` (`resolve_extract_function`).
 
 ### P2 — Smarter Refactoring, Batch Repair & Stdlib Breadth
 

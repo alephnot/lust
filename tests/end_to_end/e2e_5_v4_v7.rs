@@ -6162,3 +6162,160 @@ fn v8_p0_separate_build_and_runtime_rlib_cache() {
     assert_eq!(hc["ok"], true, "{hc}");
     assert!(!hello_cache.join("rlibs").exists());
 }
+
+#[test]
+fn v8_p1_lsp_parsed_cache_and_deep_navigation() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::process::Stdio;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let file = root.join("deep.lust");
+    let src = r#"(defstruct Widget
+  (val i64))
+
+(deftrait Show
+  (show ((w (ref Self))) i64))
+
+(impl Show for Widget
+  (show ((w (ref Widget))) i64
+    (field (deref w) val)))
+
+(defn read-widget ((w (ref Widget))) i64
+  (show w))
+
+(defn main () unit
+  (let ((w Widget (make Widget (val 7))))
+    (println (read-widget (ref w)))))
+"#;
+    fs::write(&file, src).unwrap();
+    let uri = format!("file://{}", file.display());
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_lust"))
+        .arg("lsp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut reader = BufReader::new(child.stdout.take().unwrap());
+    let send = |stdin: &mut std::process::ChildStdin, msg: &Value| {
+        let body = serde_json::to_vec(msg).unwrap();
+        write!(stdin, "Content-Length: {}\r\n\r\n", body.len()).unwrap();
+        stdin.write_all(&body).unwrap();
+        stdin.flush().unwrap();
+    };
+    let recv_id = |reader: &mut BufReader<std::process::ChildStdout>, want_id: i64| -> Value {
+        loop {
+            let mut len = 0usize;
+            loop {
+                let mut line = String::new();
+                assert!(reader.read_line(&mut line).unwrap() > 0);
+                let t = line.trim();
+                if t.is_empty() {
+                    break;
+                }
+                if let Some(v) = t.strip_prefix("Content-Length:") {
+                    len = v.trim().parse().unwrap();
+                }
+            }
+            let mut buf = vec![0u8; len];
+            reader.read_exact(&mut buf).unwrap();
+            let v: Value = serde_json::from_slice(&buf).unwrap();
+            if v.get("id").and_then(Value::as_i64) == Some(want_id) {
+                return v;
+            }
+        }
+    };
+
+    send(
+        &mut stdin,
+        &json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} }),
+    );
+    let caps = recv_id(&mut reader, 1)["result"]["capabilities"].clone();
+    assert_eq!(caps["typeDefinitionProvider"], true);
+    assert_eq!(caps["implementationProvider"], true);
+    assert_eq!(caps["linkedEditingRangeProvider"], true);
+    assert_eq!(caps["codeLensProvider"]["resolveProvider"], false);
+
+    send(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didOpen",
+            "params": { "textDocument": { "uri": uri, "languageId": "lust", "version": 1, "text": src } }
+        }),
+    );
+
+    // typeDefinition on param `w` inside `read-widget` resolves to `Widget`.
+    send(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0", "id": 2, "method": "textDocument/typeDefinition",
+            "params": { "textDocument": { "uri": uri }, "position": { "line": 10, "character": 20 } }
+        }),
+    );
+    let td = recv_id(&mut reader, 2);
+    assert_eq!(td["result"]["range"]["start"]["line"], 0, "{td}");
+
+    // implementation on trait `Show` finds impl-method `show`.
+    send(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0", "id": 3, "method": "textDocument/implementation",
+            "params": { "textDocument": { "uri": uri }, "position": { "line": 3, "character": 11 } }
+        }),
+    );
+    let imp = recv_id(&mut reader, 3);
+    assert!(
+        !imp["result"].as_array().unwrap().is_empty(),
+        "expected impl match: {imp}"
+    );
+
+    // linkedEditingRange on `read-widget` highlights both def and call site.
+    send(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0", "id": 4, "method": "textDocument/linkedEditingRange",
+            "params": { "textDocument": { "uri": uri }, "position": { "line": 10, "character": 7 } }
+        }),
+    );
+    let linked = recv_id(&mut reader, 4);
+    assert_eq!(
+        linked["result"]["ranges"].as_array().unwrap().len(),
+        2,
+        "{linked}"
+    );
+
+    // codeLens returns effects + caller count for top-level defns.
+    send(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0", "id": 5, "method": "textDocument/codeLens",
+            "params": { "textDocument": { "uri": uri } }
+        }),
+    );
+    let lenses = recv_id(&mut reader, 5)["result"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert!(
+        lenses.iter().any(|l| {
+            l["command"]["title"]
+                .as_str()
+                .is_some_and(|t| t.contains("effects: pure") && t.contains("1 call(s)"))
+        }),
+        "{lenses:?}"
+    );
+
+    send(
+        &mut stdin,
+        &json!({ "jsonrpc": "2.0", "id": 6, "method": "shutdown", "params": {} }),
+    );
+    let _ = recv_id(&mut reader, 6);
+    send(
+        &mut stdin,
+        &json!({ "jsonrpc": "2.0", "method": "exit", "params": {} }),
+    );
+    assert!(child.wait().unwrap().success());
+}

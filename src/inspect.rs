@@ -39,6 +39,18 @@ pub struct Inspection {
     pub ownership_hints: Vec<crate::ownership::OwnershipHint>,
 }
 
+impl Inspection {
+    /// Build a borrowed `id -> index` map for O(1) definition lookups across
+    /// LSP navigation, call hierarchy, and patch refactoring loops.
+    pub fn def_index(&self) -> HashMap<&str, usize> {
+        self.definitions
+            .iter()
+            .enumerate()
+            .map(|(idx, def)| (def.id.as_str(), idx))
+            .collect()
+    }
+}
+
 fn qualified(root: &str, module: &str, name: &str) -> String {
     if module == root {
         name.to_owned()

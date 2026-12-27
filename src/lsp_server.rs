@@ -30,11 +30,18 @@ struct CachedCompile {
     inspection: Option<Arc<Inspection>>,
 }
 
+struct CachedParsed {
+    revision: u64,
+    source: Arc<SourceFile>,
+    parsed: Arc<lust::parser::Parsed>,
+}
+
 #[derive(Default)]
 struct LspState {
     docs: HashMap<PathBuf, String>,
     revision: u64,
     cache: RefCell<HashMap<(PathBuf, bool), CachedCompile>>,
+    parsed_cache: RefCell<HashMap<PathBuf, CachedParsed>>,
     shutdown_requested: bool,
 }
 
@@ -42,7 +49,31 @@ impl LspState {
     fn invalidate(&mut self) {
         self.revision = self.revision.wrapping_add(1);
         self.cache.borrow_mut().clear();
+        self.parsed_cache.borrow_mut().clear();
     }
+}
+
+fn parsed_for(
+    state: &LspState,
+    path: &Path,
+) -> Option<(Arc<SourceFile>, Arc<lust::parser::Parsed>)> {
+    if let Some(entry) = state.parsed_cache.borrow().get(path)
+        && entry.revision == state.revision
+    {
+        return Some((Arc::clone(&entry.source), Arc::clone(&entry.parsed)));
+    }
+    let text = doc_text(state, path)?;
+    let source = Arc::new(SourceFile::new(path.display().to_string(), text));
+    let parsed = Arc::new(parse_source(&source));
+    state.parsed_cache.borrow_mut().insert(
+        path.to_path_buf(),
+        CachedParsed {
+            revision: state.revision,
+            source: Arc::clone(&source),
+            parsed: Arc::clone(&parsed),
+        },
+    );
+    Some((source, parsed))
 }
 
 pub fn serve() -> ExitCode {
@@ -91,6 +122,10 @@ pub fn serve() -> ExitCode {
                         "foldingRangeProvider": true,
                         "selectionRangeProvider": true,
                         "callHierarchyProvider": true,
+                        "typeDefinitionProvider": true,
+                        "implementationProvider": true,
+                        "linkedEditingRangeProvider": true,
+                        "codeLensProvider": { "resolveProvider": false },
                         "renameProvider": { "prepareProvider": true }
                     },
                     "serverInfo": {
@@ -269,6 +304,30 @@ pub fn serve() -> ExitCode {
             "callHierarchy/outgoingCalls" => {
                 if let Some(id) = id {
                     let result = handle_outgoing_calls(&state, &params);
+                    let _ = write_response(&mut writer, id, result);
+                }
+            }
+            "textDocument/typeDefinition" => {
+                if let Some(id) = id {
+                    let result = handle_type_definition(&state, &params);
+                    let _ = write_response(&mut writer, id, result);
+                }
+            }
+            "textDocument/implementation" => {
+                if let Some(id) = id {
+                    let result = handle_implementation(&state, &params);
+                    let _ = write_response(&mut writer, id, result);
+                }
+            }
+            "textDocument/linkedEditingRange" => {
+                if let Some(id) = id {
+                    let result = handle_linked_editing_range(&state, &params);
+                    let _ = write_response(&mut writer, id, result);
+                }
+            }
+            "textDocument/codeLens" => {
+                if let Some(id) = id {
+                    let result = handle_code_lens(&state, &params);
                     let _ = write_response(&mut writer, id, result);
                 }
             }
@@ -613,11 +672,10 @@ fn handle_formatting(state: &LspState, params: &Value) -> Value {
     let Some(path) = uri_to_path(uri) else {
         return Value::Null;
     };
-    let Some(text) = doc_text(state, &path) else {
+    let Some((source, parsed)) = parsed_for(state, &path) else {
         return Value::Null;
     };
-    let source = SourceFile::new(path.display().to_string(), text.clone());
-    let parsed = parse_source(&source);
+    let text = &source.text;
     if parsed
         .diagnostics
         .iter()
@@ -626,11 +684,11 @@ fn handle_formatting(state: &LspState, params: &Value) -> Value {
         return Value::Null;
     }
     let formatted = format_program_with_comments(&parsed.expressions, &parsed.comments, &source);
-    if formatted == text {
+    if &formatted == text {
         return json!([]);
     }
     json!([{
-        "range": span_to_range(&text, Span::new(0, text.len())),
+        "range": span_to_range(text, Span::new(0, text.len())),
         "newText": formatted,
     }])
 }
@@ -1722,12 +1780,10 @@ fn handle_folding_range(state: &LspState, params: &Value) -> Value {
     let Some(path) = uri_to_path(uri) else {
         return json!([]);
     };
-    let Some(text) = doc_text(state, &path) else {
+    let Some((sf, parsed)) = parsed_for(state, &path) else {
         return json!([]);
     };
-    let sf = SourceFile::new(path.display().to_string(), text.clone());
-    let parsed = parse_source(&sf);
-    let index = LineIndex::new(&text);
+    let index = LineIndex::new(&sf.text);
     let mut ranges = Vec::new();
     fn collect(expr: &lust::ast::Expr, index: &LineIndex<'_>, out: &mut Vec<Value>) {
         if let Some(items) = expr.as_list() {
@@ -1758,17 +1814,16 @@ fn handle_selection_range(state: &LspState, params: &Value) -> Value {
     let Some(path) = uri_to_path(uri) else {
         return json!([]);
     };
-    let Some(text) = doc_text(state, &path) else {
+    let Some((sf, parsed)) = parsed_for(state, &path) else {
         return json!([]);
     };
+    let text = &sf.text;
     let positions = params
         .get("positions")
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
-    let sf = SourceFile::new(path.display().to_string(), text.clone());
-    let parsed = parse_source(&sf);
-    let index = LineIndex::new(&text);
+    let index = LineIndex::new(text);
     fn collect_chain(expr: &lust::ast::Expr, byte: usize, out: &mut Vec<Span>) {
         if expr.span.start <= byte && byte <= expr.span.end {
             out.push(expr.span);
@@ -1783,7 +1838,7 @@ fn handle_selection_range(state: &LspState, params: &Value) -> Value {
     for pos in positions {
         let line = pos.get("line").and_then(Value::as_u64).unwrap_or(0);
         let ch = pos.get("character").and_then(Value::as_u64).unwrap_or(0);
-        let byte = lsp_pos_to_byte(&text, line, ch);
+        let byte = lsp_pos_to_byte(text, line, ch);
         let mut chain = Vec::new();
         for expr in &parsed.expressions {
             collect_chain(expr, byte, &mut chain);
@@ -1859,11 +1914,7 @@ fn call_hierarchy_edges(state: &LspState, params: &Value, incoming: bool) -> Val
         return json!([]);
     };
     let path_str = path.display().to_string();
-    let def_by_id: HashMap<&str, &DefinitionInfo> = inspection
-        .definitions
-        .iter()
-        .map(|d| (d.id.as_str(), d))
-        .collect();
+    let def_index = inspection.def_index();
     let mut indices: HashMap<String, LineIndex<'_>> = HashMap::new();
     let mut edges: std::collections::BTreeMap<&str, Vec<Value>> = std::collections::BTreeMap::new();
     for r in &inspection.references {
@@ -1900,7 +1951,8 @@ fn call_hierarchy_edges(state: &LspState, params: &Value, incoming: bool) -> Val
     let key = if incoming { "from" } else { "to" };
     let mut out = Vec::new();
     for (peer_id, from_ranges) in edges {
-        if let Some(def) = def_by_id.get(peer_id) {
+        if let Some(&def_idx) = def_index.get(peer_id) {
+            let def = &inspection.definitions[def_idx];
             let file = if def.file.is_empty() {
                 path_str.as_str()
             } else {
@@ -1924,4 +1976,200 @@ fn handle_incoming_calls(state: &LspState, params: &Value) -> Value {
 
 fn handle_outgoing_calls(state: &LspState, params: &Value) -> Value {
     call_hierarchy_edges(state, params, false)
+}
+
+fn type_head_name(raw: &str) -> &str {
+    let mut s = raw.trim();
+    loop {
+        if let Some(inner) = s
+            .strip_prefix("(ref ")
+            .or_else(|| s.strip_prefix("(mutref "))
+            .or_else(|| s.strip_prefix("(vec "))
+            .or_else(|| s.strip_prefix("(rc "))
+            .or_else(|| s.strip_prefix("(rc-mut "))
+            .or_else(|| s.strip_prefix("(arc "))
+            .or_else(|| s.strip_prefix("(arc-mut "))
+        {
+            s = inner.trim_end_matches(')').trim();
+            continue;
+        }
+        if let Some(inner) = s.strip_prefix('(') {
+            return inner
+                .split(|c: char| c.is_whitespace() || c == ')')
+                .find(|part| !part.is_empty())
+                .unwrap_or(s);
+        }
+        return s;
+    }
+}
+
+fn handle_type_definition(state: &LspState, params: &Value) -> Value {
+    let Some((path, result, inspection, byte)) = inspect_at(state, params) else {
+        return Value::Null;
+    };
+    let Some(hit) = find_target_at(&inspection, &path, byte) else {
+        return Value::Null;
+    };
+    let raw_type = match hit {
+        CursorTarget::Def(d) => d.signature.as_deref().unwrap_or(d.name.as_str()),
+        CursorTarget::Ref { target_id, ty, .. } => {
+            if !ty.is_empty() {
+                ty
+            } else if let Some(id) = target_id
+                && let Some(&idx) = inspection.def_index().get(id)
+            {
+                inspection.definitions[idx]
+                    .signature
+                    .as_deref()
+                    .unwrap_or("")
+            } else {
+                ""
+            }
+        }
+    };
+    let head = type_head_name(raw_type);
+    if head.is_empty() {
+        return Value::Null;
+    }
+    let Some(def) = inspection.definitions.iter().find(|d| {
+        matches!(d.kind, "struct" | "enum" | "trait" | "type-alias")
+            && (d.name == head || d.id == format!("{}/{head}", d.kind))
+    }) else {
+        return Value::Null;
+    };
+    let file = if def.file.is_empty() {
+        path.display().to_string()
+    } else {
+        def.file.clone()
+    };
+    let text = text_for(state, &result, &file);
+    json!({
+        "uri": path_to_uri(Path::new(&file)),
+        "range": span_to_range(text, def.name_span.unwrap_or(def.span)),
+    })
+}
+
+fn handle_implementation(state: &LspState, params: &Value) -> Value {
+    let Some((path, result, inspection, byte)) = inspect_at(state, params) else {
+        return json!([]);
+    };
+    let Some(hit) = find_target_at(&inspection, &path, byte) else {
+        return json!([]);
+    };
+    let def_index = inspection.def_index();
+    let target = match hit {
+        CursorTarget::Def(d) => d,
+        CursorTarget::Ref {
+            target_id: Some(id),
+            ..
+        } => match def_index.get(id) {
+            Some(&idx) => &inspection.definitions[idx],
+            None => return json!([]),
+        },
+        _ => return json!([]),
+    };
+    let mut indices: HashMap<String, LineIndex<'_>> = HashMap::new();
+    let mut out = Vec::new();
+    for def in &inspection.definitions {
+        let matched = match target.kind {
+            "trait" => def.kind == "impl-method" && def.id.contains(&format!("/{}/", target.name)),
+            "trait-method" => def.kind == "impl-method" && def.name == target.name,
+            _ => false,
+        };
+        if matched {
+            let file = if def.file.is_empty() {
+                path.display().to_string()
+            } else {
+                def.file.clone()
+            };
+            let idx = indices
+                .entry(file.clone())
+                .or_insert_with(|| LineIndex::new(text_for(state, &result, &file)));
+            out.push(json!({
+                "uri": path_to_uri(Path::new(&file)),
+                "range": idx.range_json(def.name_span.unwrap_or(def.span)),
+            }));
+        }
+    }
+    Value::Array(out)
+}
+
+fn handle_linked_editing_range(state: &LspState, params: &Value) -> Value {
+    let Some((path, result, inspection, byte)) = inspect_at(state, params) else {
+        return Value::Null;
+    };
+    let Some(hit) = find_target_at(&inspection, &path, byte) else {
+        return Value::Null;
+    };
+    let target_id = match hit {
+        CursorTarget::Def(def) => def.id.as_str(),
+        CursorTarget::Ref {
+            target_id: Some(t), ..
+        } => t,
+        _ => return Value::Null,
+    };
+    let mut spans = Vec::new();
+    if let Some(def) = inspection
+        .definitions
+        .iter()
+        .find(|d| d.id == target_id && file_matches(&d.file, &path))
+    {
+        spans.push(def.name_span.unwrap_or(def.span));
+    }
+    for r in &inspection.references {
+        if r.target.as_deref() == Some(target_id) && file_matches(&r.file, &path) {
+            spans.push(r.span);
+        }
+    }
+    if spans.is_empty() {
+        return Value::Null;
+    }
+    spans.sort_by_key(|s| (s.start, s.end));
+    spans.dedup();
+    let index = LineIndex::new(text_for(state, &result, &path.display().to_string()));
+    json!({
+        "ranges": spans.into_iter().map(|s| index.range_json(s)).collect::<Vec<_>>()
+    })
+}
+
+fn handle_code_lens(state: &LspState, params: &Value) -> Value {
+    let Some(uri) = params.pointer("/textDocument/uri").and_then(Value::as_str) else {
+        return json!([]);
+    };
+    let Some(path) = uri_to_path(uri) else {
+        return json!([]);
+    };
+    let (result, Some(inspection)) = compile_and_inspect(state, &path, false) else {
+        return json!([]);
+    };
+    let mut callers: HashMap<&str, usize> = HashMap::new();
+    for r in &inspection.references {
+        if r.kind == "call"
+            && let Some(target) = r.target.as_deref()
+        {
+            *callers.entry(target).or_insert(0) += 1;
+        }
+    }
+    let index = LineIndex::new(text_for(state, &result, &path.display().to_string()));
+    let mut lenses = Vec::new();
+    for def in &inspection.definitions {
+        if def.kind != "function" || def.owner.is_some() || !file_matches(&def.file, &path) {
+            continue;
+        }
+        let eff_text = inspection
+            .effects
+            .get(&def.id)
+            .filter(|e| !e.is_empty())
+            .map(|e| e.join(", "))
+            .unwrap_or_else(|| "pure".to_owned());
+        let n_calls = callers.get(def.id.as_str()).copied().unwrap_or(0);
+        lenses.push(json!({
+            "range": index.range_json(def.name_span.unwrap_or(def.span)),
+            "command": {
+                "title": format!("effects: {eff_text} | {n_calls} call(s)"),
+                "command": "",
+            },
+        }));
+    }
+    Value::Array(lenses)
 }
