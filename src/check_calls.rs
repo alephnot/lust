@@ -261,6 +261,15 @@ impl Checker {
         })
     }
 
+    pub(super) fn trait_witness_key(witness: &Type) -> Option<&str> {
+        match witness {
+            Type::Struct(key) | Type::Generic { name: key, .. } | Type::DynTrait(key) => {
+                Some(key.as_str())
+            }
+            _ => None,
+        }
+    }
+
     pub(super) fn trait_receiver_matches(&self, witness: &Type, trait_key: &str) -> bool {
         match witness {
             Type::DynTrait(dyn_key) => {
@@ -371,13 +380,11 @@ impl Checker {
         if !self.trait_receiver_matches(&witness, &trait_key) {
             return None;
         }
-        let witness_key = match &witness {
-            Type::Struct(key) | Type::Generic { name: key, .. } | Type::DynTrait(key) => {
-                Some(key.as_str())
-            }
-            _ => None,
-        };
-        let trait_subst = self.trait_impl_substitutions(&trait_def, &trait_key, witness_key);
+        let trait_subst = self.trait_impl_substitutions(
+            &trait_def,
+            &trait_key,
+            Self::trait_witness_key(&witness),
+        );
         let substituted: Vec<Type> = declared
             .params
             .iter()

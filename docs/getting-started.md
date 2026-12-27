@@ -37,7 +37,7 @@ lust test hello_app
 - `lust registry index DIR [-o index.json]` / `lust registry fetch URL_OR_PATH`
 - `lust cache status | prune | clear | export | import`
 
-Standard library modules live under `std/` (`args.lust`, `collections.lust`, `concurrency.lust`, `ecs.lust`, `game.lust`, `io.lust`, `json.lust`, `math.lust`, `path.lust`, `time.lust`, `wgpu.lust`, `wgsl.lust`). Editor integrations live under `editors/vscode/` and `editors/neovim/lust.lua`, and release binaries can be installed via `scripts/install.sh`.
+Standard library modules live under `std/` (`args.lust`, `collections.lust`, `concurrency.lust`, `ecs.lust`, `game.lust`, `io.lust`, `json.lust`, `math.lust`, `path.lust`, `time.lust`, `wgpu.lust`, `wgsl.lust`). Editor integrations live under `editors/vscode/` and `editors/neovim/lust.lua`. Prebuilt Linux/macOS binaries install from GitHub Releases via `scripts/install.sh` (Windows `.zip` archives are attached to each release).
 
 ## Verification & Benchmarks
 

@@ -167,6 +167,14 @@ struct CachedModuleRlibs {
     misses: usize,
 }
 
+fn module_sources_map(result: &CompileResult) -> std::collections::HashMap<String, String> {
+    result
+        .files
+        .iter()
+        .map(|(path, source)| (path.clone(), source.text.clone()))
+        .collect()
+}
+
 fn build_cached_module_rlibs(
     result: &CompileResult,
     target: Option<&TargetSpec>,
@@ -178,11 +186,7 @@ fn build_cached_module_rlibs(
     if rust.modules.is_empty() {
         return None;
     }
-    let module_sources: std::collections::HashMap<String, String> = result
-        .files
-        .iter()
-        .map(|(path, source)| (path.clone(), source.text.clone()))
-        .collect();
+    let module_sources = module_sources_map(result);
     let sep_rust = lust::codegen::emit_rust_with_emit_options(
         &checked.program,
         &result.source.text,
@@ -415,15 +419,12 @@ fn try_build_separate_artifact(
         return false;
     }
     let mut module_sources = std::collections::BTreeMap::new();
-    let mut module_sources_hm = std::collections::HashMap::new();
     for module in &checked.program.modules {
         if let Some(src) = result.files.get(&module.path) {
             module_sources.insert(module.name.clone(), src.text.clone());
         }
     }
-    for (path, src) in &result.files {
-        module_sources_hm.insert(path.clone(), src.text.clone());
-    }
+    let module_sources_hm = module_sources_map(result);
     let cache_dir = lust::backend::resolve_cache_dir(None);
     let project_key = Path::new(&result.source.path)
         .canonicalize()
@@ -692,11 +693,7 @@ pub fn apply_library_emit(result: &mut CompileResult) {
     let Some(checked) = &result.checked else {
         return;
     };
-    let module_sources: std::collections::HashMap<String, String> = result
-        .files
-        .iter()
-        .map(|(path, source)| (path.clone(), source.text.clone()))
-        .collect();
+    let module_sources = module_sources_map(result);
     let mut emitted = lust::codegen::emit_rust_with_options(
         &checked.program,
         &result.source.text,

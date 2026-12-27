@@ -938,20 +938,19 @@ impl Checker {
             .iter()
             .position(|m| m.name == "iter" && m.params.len() == 1)?;
         let declared = trait_def.methods[method_idx].clone();
-        let mut witness = iterable.ty.clone();
-        while let Type::Ref { inner, .. } = witness.clone() {
-            witness = *inner;
+        let mut witness_ref = &iterable.ty;
+        while let Type::Ref { inner, .. } = witness_ref {
+            witness_ref = inner;
         }
-        if !self.trait_receiver_matches(&witness, &trait_key) {
+        if !self.trait_receiver_matches(witness_ref, &trait_key) {
             return None;
         }
-        let witness_key = match &witness {
-            Type::Struct(key) | Type::Generic { name: key, .. } | Type::DynTrait(key) => {
-                Some(key.as_str())
-            }
-            _ => None,
-        };
-        let trait_subst = self.trait_impl_substitutions(&trait_def, &trait_key, witness_key);
+        let witness = witness_ref.clone();
+        let trait_subst = self.trait_impl_substitutions(
+            &trait_def,
+            &trait_key,
+            Self::trait_witness_key(&witness),
+        );
         let expected_recv = self.normalize_assoc_type(&substitute_self(
             &substitute_type(&declared.params[0].ty, &trait_subst),
             &witness,
