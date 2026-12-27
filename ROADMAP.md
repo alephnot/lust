@@ -148,7 +148,7 @@ Triaged from the post-v3.0 language audit. Every item preserves Lust's core cont
 - [ ] Generic and lifetime-parameterized generators (`defgen`), plus `try` and nested `letrec` support inside generator state machines
 - [ ] Enum struct variants (`(Variant (field Type) ...)`) with exhaustive matching and type-directed `rename`
 - [ ] Richer `defexport js|c` signatures (UTF-8 strings, byte slices/buffers, and `#[repr(C)]` structs beyond concrete `i32`/`u32`/`f32`/`f64`/`unit`)
-- [ ] Macro expressiveness: allow `defproc` to invoke sibling/recursive pure helper procs within the step cap, and extend `defsyntax` with optional fragment specifiers (`ident`/`expr`/`ty`)
+- [x] Macro expressiveness: allow `defproc` to invoke sibling/recursive pure helper procs within the step cap, and extend `defsyntax` with optional fragment specifiers (`x:ident`, `x:expr`, `x:ty`)
 
 ### P2 — Compiler Architecture, Safety Metadata & Ecosystem Scale
 

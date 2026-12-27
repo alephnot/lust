@@ -15611,3 +15611,114 @@ fn v4_p1_bidirectional_closure_try_and_with_context() {
         "{bad_j}"
     );
 }
+
+#[test]
+fn v4_p1_defproc_recursion_and_defsyntax_fragments() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+
+    let source = dir.join("p1_macros.lust");
+    write(
+        &source,
+        r#"(defproc fact-ast (n)
+  (if (< n 2)
+    (quote 1)
+    (* n (fact-ast (- n 1)))))
+
+(defproc helper-double (x)
+  (+ x x))
+
+(defproc doubled-fact (n)
+  (helper-double (fact-ast n)))
+
+(defsyntax typed-bind
+  ()
+  ((typed-bind name:ident ty:ty val:expr body:expr)
+   (let ((name ty val)) body)))
+
+(defn main () unit
+  (assert (= (fact-ast 5) 120))
+  (assert (= (doubled-fact 4) 48))
+  (assert (= (typed-bind answer i64 42 answer) 42))
+  (assert (= (typed-bind nums (vec i64) (vector i64 1 2 3) (len nums)) 3)))
+"#,
+    );
+    let run = run_lust(&["run", source.to_str().unwrap()], dir);
+    assert!(
+        run.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr)
+    );
+
+    // Non-matching fragment specifiers fail with LST4003; unknown specifiers fail with LST4001.
+    let bad_frag = dir.join("bad_frag.lust");
+    write(
+        &bad_frag,
+        "(defsyntax only-id () ((only-id x:ident) x))\n(defn main () unit (println (only-id 42)))\n",
+    );
+    let bf_j = json_stdout(&run_lust(
+        &[
+            "check",
+            bad_frag.to_str().unwrap(),
+            "--frontend-only",
+            "--json",
+        ],
+        dir,
+    ));
+    assert!(
+        bf_j["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["code"] == "LST4003"),
+        "{bf_j}"
+    );
+
+    let bad_spec = dir.join("bad_spec.lust");
+    write(
+        &bad_spec,
+        "(defsyntax bad () ((bad x:bogus) x))\n(defn main () unit pass)\n",
+    );
+    let bs_j = json_stdout(&run_lust(
+        &[
+            "check",
+            bad_spec.to_str().unwrap(),
+            "--frontend-only",
+            "--json",
+        ],
+        dir,
+    ));
+    assert!(
+        bs_j["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["code"] == "LST4001"),
+        "{bs_j}"
+    );
+
+    // Infinite recursion in defproc hits the recursion-depth cap (LST4004) without overflowing.
+    let loop_proc = dir.join("loop_proc.lust");
+    write(
+        &loop_proc,
+        "(defproc spin (n) (spin (+ n 1)))\n(defn main () unit (println (spin 0)))\n",
+    );
+    let lp_j = json_stdout(&run_lust(
+        &[
+            "check",
+            loop_proc.to_str().unwrap(),
+            "--frontend-only",
+            "--json",
+        ],
+        dir,
+    ));
+    assert!(
+        lp_j["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["code"] == "LST4004"),
+        "{lp_j}"
+    );
+}

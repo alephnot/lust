@@ -1101,6 +1101,8 @@ First-class tuples `(tuple A B ...)` (arity >= 2, `LST2002` otherwise) lower dir
 
 Bidirectional inference and error-handling extensions: comparisons propagate concrete operand types into shorthand variant constructors on either side (`(= opt (None))` and `(= (None) opt)`); closures accept unannotated parameter names `(fn (x y) ...)` when an expected `(fn ...)` type supplies matching arity; closures with explicit `-> ReturnType` annotations permit early `return` and `try` (unannotated closures still report `LST3012`); `(try expr map-err-fn)` converts `(Result T E)` errors into the enclosing function/closure error type; and `(with-context res msg)` wraps `Err(e)` into `(Result T string)` via `Display` (`LST3034` on unbounded generic errors).
 
+Macro expressiveness: `defproc` bodies may invoke themselves recursively or call sibling `defproc` helpers while sharing the same 10,000-step cap and a 128-level call-depth cap (`LST4004`). `defsyntax` pattern variables accept optional fragment specifiers `x:ident` (symbols), `x:expr` (non-empty expressions), and `x:ty` (validated by `types::parse_type`), binding `x` in the template and rejecting unknown specifiers with `LST4001`.
+
 ### Browser build and serve pipeline
 
 `lust build --web [-o DIR]` implies `wasm32-unknown-unknown`, validates the wasm magic/version, and emits a self-contained bundle:

@@ -50,11 +50,18 @@ struct MacroClause {
     template: Expr,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SynFragment {
+    Ident,
+    Expr,
+    Ty,
+}
+
 #[derive(Clone)]
 enum SynPat {
     Wildcard,
     LiteralSym(String),
-    Var(String),
+    Var(String, Option<SynFragment>),
     Int(String),
     Float(String),
     Str(String),
@@ -726,6 +733,7 @@ impl Expander {
                 match eval_proc_expr(
                     &proc_def.body,
                     &env,
+                    &self.macros,
                     expression.span,
                     &mut self.hygiene_counter,
                     &mut steps,
@@ -890,9 +898,37 @@ fn proc_expect_arity(
     false
 }
 
+const MAX_PROC_CALL_DEPTH: usize = 128;
+
+thread_local! {
+    static PROC_CALL_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+struct ProcDepthGuard;
+
+impl ProcDepthGuard {
+    fn enter() -> Option<Self> {
+        PROC_CALL_DEPTH.with(|cell| {
+            let depth = cell.get();
+            if depth >= MAX_PROC_CALL_DEPTH {
+                return None;
+            }
+            cell.set(depth + 1);
+            Some(Self)
+        })
+    }
+}
+
+impl Drop for ProcDepthGuard {
+    fn drop(&mut self) {
+        PROC_CALL_DEPTH.with(|cell| cell.set(cell.get().saturating_sub(1)));
+    }
+}
+
 fn eval_proc_expr(
     expr: &Expr,
     env: &HashMap<String, Expr>,
+    macros: &HashMap<String, MacroDef>,
     invoke_span: Span,
     hygiene_counter: &mut usize,
     steps: &mut usize,
@@ -958,6 +994,7 @@ fn eval_proc_expr(
                     eval_proc_quasi(
                         &args[0],
                         env,
+                        macros,
                         invoke_span,
                         hygiene_counter,
                         steps,
@@ -976,6 +1013,7 @@ fn eval_proc_expr(
                     let cond = eval_proc_expr(
                         &args[0],
                         env,
+                        macros,
                         invoke_span,
                         hygiene_counter,
                         steps,
@@ -985,6 +1023,7 @@ fn eval_proc_expr(
                     eval_proc_expr(
                         if truthy { &args[1] } else { &args[2] },
                         env,
+                        macros,
                         invoke_span,
                         hygiene_counter,
                         steps,
@@ -1037,6 +1076,7 @@ fn eval_proc_expr(
                         let v = eval_proc_expr(
                             &pair[1],
                             &next_env,
+                            macros,
                             invoke_span,
                             hygiene_counter,
                             steps,
@@ -1049,6 +1089,7 @@ fn eval_proc_expr(
                         last = eval_proc_expr(
                             item,
                             &next_env,
+                            macros,
                             invoke_span,
                             hygiene_counter,
                             steps,
@@ -1063,6 +1104,7 @@ fn eval_proc_expr(
                         last = eval_proc_expr(
                             item,
                             env,
+                            macros,
                             invoke_span,
                             hygiene_counter,
                             steps,
@@ -1077,6 +1119,7 @@ fn eval_proc_expr(
                         out.push(eval_proc_expr(
                             a,
                             env,
+                            macros,
                             invoke_span,
                             hygiene_counter,
                             steps,
@@ -1092,6 +1135,7 @@ fn eval_proc_expr(
                     let h = eval_proc_expr(
                         &args[0],
                         env,
+                        macros,
                         invoke_span,
                         hygiene_counter,
                         steps,
@@ -1100,6 +1144,7 @@ fn eval_proc_expr(
                     let t = eval_proc_expr(
                         &args[1],
                         env,
+                        macros,
                         invoke_span,
                         hygiene_counter,
                         steps,
@@ -1124,6 +1169,7 @@ fn eval_proc_expr(
                         let v = eval_proc_expr(
                             a,
                             env,
+                            macros,
                             invoke_span,
                             hygiene_counter,
                             steps,
@@ -1149,6 +1195,7 @@ fn eval_proc_expr(
                     let v = eval_proc_expr(
                         &args[0],
                         env,
+                        macros,
                         invoke_span,
                         hygiene_counter,
                         steps,
@@ -1172,6 +1219,7 @@ fn eval_proc_expr(
                     let v = eval_proc_expr(
                         &args[0],
                         env,
+                        macros,
                         invoke_span,
                         hygiene_counter,
                         steps,
@@ -1201,6 +1249,7 @@ fn eval_proc_expr(
                     let v = eval_proc_expr(
                         &args[0],
                         env,
+                        macros,
                         invoke_span,
                         hygiene_counter,
                         steps,
@@ -1231,6 +1280,7 @@ fn eval_proc_expr(
                     let v = eval_proc_expr(
                         &args[0],
                         env,
+                        macros,
                         invoke_span,
                         hygiene_counter,
                         steps,
@@ -1256,6 +1306,7 @@ fn eval_proc_expr(
                     let v = eval_proc_expr(
                         &args[0],
                         env,
+                        macros,
                         invoke_span,
                         hygiene_counter,
                         steps,
@@ -1271,6 +1322,7 @@ fn eval_proc_expr(
                     let v = eval_proc_expr(
                         &args[0],
                         env,
+                        macros,
                         invoke_span,
                         hygiene_counter,
                         steps,
@@ -1291,6 +1343,7 @@ fn eval_proc_expr(
                     let v = eval_proc_expr(
                         &args[0],
                         env,
+                        macros,
                         invoke_span,
                         hygiene_counter,
                         steps,
@@ -1316,6 +1369,7 @@ fn eval_proc_expr(
                     let v = eval_proc_expr(
                         &args[0],
                         env,
+                        macros,
                         invoke_span,
                         hygiene_counter,
                         steps,
@@ -1345,6 +1399,7 @@ fn eval_proc_expr(
                         let v = eval_proc_expr(
                             a,
                             env,
+                            macros,
                             invoke_span,
                             hygiene_counter,
                             steps,
@@ -1374,6 +1429,7 @@ fn eval_proc_expr(
                         let v = eval_proc_expr(
                             a,
                             env,
+                            macros,
                             invoke_span,
                             hygiene_counter,
                             steps,
@@ -1398,6 +1454,7 @@ fn eval_proc_expr(
                     let a = eval_proc_expr(
                         &args[0],
                         env,
+                        macros,
                         invoke_span,
                         hygiene_counter,
                         steps,
@@ -1406,6 +1463,7 @@ fn eval_proc_expr(
                     let b = eval_proc_expr(
                         &args[1],
                         env,
+                        macros,
                         invoke_span,
                         hygiene_counter,
                         steps,
@@ -1451,6 +1509,7 @@ fn eval_proc_expr(
                     let a = eval_proc_expr(
                         &args[0],
                         env,
+                        macros,
                         invoke_span,
                         hygiene_counter,
                         steps,
@@ -1459,6 +1518,7 @@ fn eval_proc_expr(
                     let b = eval_proc_expr(
                         &args[1],
                         env,
+                        macros,
                         invoke_span,
                         hygiene_counter,
                         steps,
@@ -1477,6 +1537,7 @@ fn eval_proc_expr(
                     let a = eval_proc_expr(
                         &args[0],
                         env,
+                        macros,
                         invoke_span,
                         hygiene_counter,
                         steps,
@@ -1494,6 +1555,7 @@ fn eval_proc_expr(
                     let v = eval_proc_expr(
                         &args[0],
                         env,
+                        macros,
                         invoke_span,
                         hygiene_counter,
                         steps,
@@ -1507,6 +1569,82 @@ fn eval_proc_expr(
                     None
                 }
                 other => {
+                    if let Some(callee) = macros.get(other).and_then(|def| def.proc_macro.as_ref())
+                    {
+                        let mut evaluated = Vec::with_capacity(args.len());
+                        for arg in args {
+                            evaluated.push(eval_proc_expr(
+                                arg,
+                                env,
+                                macros,
+                                invoke_span,
+                                hygiene_counter,
+                                steps,
+                                diagnostics,
+                            )?);
+                        }
+                        let fixed_len = callee.fixed_params.len();
+                        let valid = if callee.rest_param.is_some() {
+                            evaluated.len() >= fixed_len
+                        } else {
+                            evaluated.len() == fixed_len
+                        };
+                        if !valid {
+                            let expected = if callee.rest_param.is_some() {
+                                format!("at least {}", fixed_len)
+                            } else {
+                                fixed_len.to_string()
+                            };
+                            diagnostics.push(
+                                Diagnostic::error(
+                                    "LST4003",
+                                    format!(
+                                        "defproc arity mismatch for '{}': expected {}, received {}",
+                                        other,
+                                        expected,
+                                        evaluated.len()
+                                    ),
+                                    Some(expr.span),
+                                )
+                                .expected(expected)
+                                .actual(evaluated.len().to_string()),
+                            );
+                            return None;
+                        }
+                        let mut callee_env = HashMap::new();
+                        for (name, val) in callee.fixed_params.iter().zip(evaluated.iter()) {
+                            callee_env.insert(name.clone(), val.clone());
+                        }
+                        if let Some(rest_name) = &callee.rest_param {
+                            callee_env.insert(
+                                rest_name.clone(),
+                                Expr::new(
+                                    ExprKind::List(evaluated[fixed_len..].to_vec()),
+                                    invoke_span,
+                                ),
+                            );
+                        }
+                        let Some(_guard) = ProcDepthGuard::enter() else {
+                            diagnostics.push(Diagnostic::error(
+                                "LST4004",
+                                format!(
+                                    "defproc call depth exceeded {} levels",
+                                    MAX_PROC_CALL_DEPTH
+                                ),
+                                Some(invoke_span),
+                            ));
+                            return None;
+                        };
+                        return eval_proc_expr(
+                            &callee.body,
+                            &callee_env,
+                            macros,
+                            invoke_span,
+                            hygiene_counter,
+                            steps,
+                            diagnostics,
+                        );
+                    }
                     diagnostics.push(Diagnostic::error(
                         "LST4001",
                         format!("unknown compile-time form '{}' in defproc", other),
@@ -1537,6 +1675,7 @@ fn proc_expr_eq(a: &Expr, b: &Expr) -> bool {
 fn eval_proc_quasi(
     expr: &Expr,
     env: &HashMap<String, Expr>,
+    macros: &HashMap<String, MacroDef>,
     invoke_span: Span,
     hygiene_counter: &mut usize,
     steps: &mut usize,
@@ -1549,6 +1688,7 @@ fn eval_proc_quasi(
         return eval_proc_expr(
             &items[1],
             env,
+            macros,
             invoke_span,
             hygiene_counter,
             steps,
@@ -1564,6 +1704,7 @@ fn eval_proc_quasi(
             let spliced = eval_proc_expr(
                 &sub[1],
                 env,
+                macros,
                 invoke_span,
                 hygiene_counter,
                 steps,
@@ -1583,6 +1724,7 @@ fn eval_proc_quasi(
         out.push(eval_proc_quasi(
             item,
             env,
+            macros,
             invoke_span,
             hygiene_counter,
             steps,
@@ -1610,15 +1752,44 @@ fn compile_syn_pat(
         }
         ExprKind::Symbol(s) if literals.contains(s) => Some(SynPat::LiteralSym(s.clone())),
         ExprKind::Symbol(s) => {
-            if !pat_vars.insert(s.clone()) {
+            let (var, fragment) = if let Some((name, spec)) = s.split_once(':') {
+                if name.is_empty() {
+                    diagnostics.push(Diagnostic::error(
+                        "LST4001",
+                        format!("missing pattern variable name in '{}'", s),
+                        Some(expr.span),
+                    ));
+                    return None;
+                }
+                let frag = match spec {
+                    "ident" => SynFragment::Ident,
+                    "expr" => SynFragment::Expr,
+                    "ty" => SynFragment::Ty,
+                    other => {
+                        diagnostics.push(
+                            Diagnostic::error(
+                                "LST4001",
+                                format!("unknown defsyntax fragment specifier ':{}'", other),
+                                Some(expr.span),
+                            )
+                            .expected(":ident, :expr, or :ty"),
+                        );
+                        return None;
+                    }
+                };
+                (name.to_owned(), Some(frag))
+            } else {
+                (s.clone(), None)
+            };
+            if !pat_vars.insert(var.clone()) {
                 diagnostics.push(Diagnostic::error(
                     "LST4001",
-                    format!("duplicate pattern variable '{}' in defsyntax rule", s),
+                    format!("duplicate pattern variable '{}' in defsyntax rule", var),
                     Some(expr.span),
                 ));
                 return None;
             }
-            Some(SynPat::Var(s.clone()))
+            Some(SynPat::Var(var, fragment))
         }
         ExprKind::Integer(raw) => Some(SynPat::Int(raw.clone())),
         ExprKind::Float(raw) => Some(SynPat::Float(raw.clone())),
@@ -1674,7 +1845,7 @@ fn compile_syn_pat_list(
 
 fn collect_syn_pat_vars(pat: &SynPat, out: &mut Vec<String>) {
     match pat {
-        SynPat::Var(v) => out.push(v.clone()),
+        SynPat::Var(v, _) => out.push(v.clone()),
         SynPat::List { prefix, repeat } => {
             for p in prefix {
                 collect_syn_pat_vars(p, out);
@@ -1694,9 +1865,21 @@ fn match_syn_pat(pat: &SynPat, expr: &Expr, bindings: &mut HashMap<String, SynBi
     match (pat, &expr.kind) {
         (SynPat::Wildcard, _) => true,
         (SynPat::LiteralSym(lit), ExprKind::Symbol(s)) => lit == s,
-        (SynPat::Var(v), _) => {
-            bindings.insert(v.clone(), SynBinding::One(expr.clone()));
-            true
+        (SynPat::Var(v, fragment), _) => {
+            let matches_fragment = match fragment {
+                None => true,
+                Some(SynFragment::Ident) => matches!(expr.kind, ExprKind::Symbol(_)),
+                Some(SynFragment::Expr) => {
+                    !matches!(&expr.kind, ExprKind::List(items) if items.is_empty())
+                }
+                Some(SynFragment::Ty) => crate::types::parse_type(expr).is_ok(),
+            };
+            if matches_fragment {
+                bindings.insert(v.clone(), SynBinding::One(expr.clone()));
+                true
+            } else {
+                false
+            }
         }
         (SynPat::Int(a), ExprKind::Integer(b)) => a == b,
         (SynPat::Float(a), ExprKind::Float(b)) => a == b,

@@ -13,7 +13,7 @@
   <img alt="Roadmap" src="https://img.shields.io/badge/v3.0-WebGPU%20browser%20games-38bdf8?style=flat-square">
   <img alt="Backend" src="https://img.shields.io/badge/backend-rustc%20(native)-1e293b?style=flat-square">
   <img alt="Protocol" src="https://img.shields.io/badge/protocol-JSON%20%C2%B7%20MCP%20%C2%B7%20LSP-a855f7?style=flat-square">
-  <img alt="Tests" src="https://img.shields.io/badge/tests-127%20unit%20%2B%20262%20e2e-22c55e?style=flat-square">
+  <img alt="Tests" src="https://img.shields.io/badge/tests-127%20unit%20%2B%20263%20e2e-22c55e?style=flat-square">
 </p>
 
 ---
@@ -42,7 +42,7 @@ It is not merely parentheses around Rust syntax, and it does not reimplement a g
 
 ### Macros, metaprogramming, and opt-in Scheme runtimes
 
-- `defmacro` (multi-clause arity discrimination, `quasiquote`/`unquote`/`unquote-splicing`), `defsyntax` (R7RS `syntax-rules`-style pattern macros with `_`, literals, nested structural matching, and `...` ellipses), and `defproc` (sandboxed, 10,000-step-capped pure AST evaluator with checked integer arithmetic and zero compile-time I/O) — all supporting `pub` cross-module export, lexical binder hygiene, and natural-span `expansionStack` provenance
+- `defmacro` (multi-clause arity discrimination, `quasiquote`/`unquote`/`unquote-splicing`), `defsyntax` (R7RS `syntax-rules`-style pattern macros with `_`, literals, `x:ident`/`x:expr`/`x:ty` fragment specifiers, nested structural matching, and `...` ellipses), and `defproc` (sandboxed, 10,000-step-capped pure AST evaluator with recursive/sibling helper proc calls, checked integer arithmetic, and zero compile-time I/O) — all supporting `pub` cross-module export, lexical binder hygiene, and natural-span `expansionStack` provenance
 - prelude macros (`when`, `unless`, `cond`, `unwrap`, `expect`) and prelude types (`Result`, `Maybe`, `Pair`, `ProcessOutput`, `Ordering`, `Condition`, `Restart`)
 - `Result`/`Maybe` combinators (`map-ok`, `map-error`, `and-then`, `or-else`, `unwrap-or`, `unwrap-or-else`, `map-some`, `ok`, `ok-or`), early-return `try` (with optional `(try expr map-err-fn)` error conversion and early `return`/`try` in `-> ReturnType`-annotated closures), `(with-context res msg)`, and structured restart conventions (`cond-err`, `with-restarts`, `or-recover`)
 - value-level `quote`, nested `quasiquote`/`unquote`/`unquote-splicing`, and demand-emitted `sexpr` runtime (`sexpr-sym`/`int`/`float`/`str`/`bool`/`char`/`list`/`to-string`/`tag`/`items`)
@@ -264,7 +264,7 @@ Full local validation and benchmark regression check:
 python3 bench/run.py --check
 ```
 
-`./verify` runs the full `cargo test` suite (124 lib + 3 bin + 262 e2e tests) and includes the browser smoke when `node`, a Chromium/Chrome executable, and the `wasm32-unknown-unknown` Rust target are installed; GitHub Actions installs the wasm target and uses the runner's Chrome. The smoke uses software WebGPU/WebGL flags (SwiftShader for ANGLE and Dawn/Vulkan) and a throwaway browser profile, so it requires no GPU or display server.
+`./verify` runs the full `cargo test` suite (124 lib + 3 bin + 263 e2e tests) and includes the browser smoke when `node`, a Chromium/Chrome executable, and the `wasm32-unknown-unknown` Rust target are installed; GitHub Actions installs the wasm target and uses the runner's Chrome. The smoke uses software WebGPU/WebGL flags (SwiftShader for ANGLE and Dawn/Vulkan) and a throwaway browser profile, so it requires no GPU or display server.
 
 ## Versioning (SemVer)
 
