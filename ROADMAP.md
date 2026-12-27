@@ -428,9 +428,9 @@ Grounded in live post-`v10.0` measurements (`assets/banner.svg` remains `v10.0` 
 
 ### P2 — Interactive 3D Showcase & Real-World Dogfood App
 
-- [ ] Upgrade `examples/webgpu_3d/` into an interactive multi-cube showcase: mouse drag + keyboard orbit camera, GPU instancing (`draw-indexed` instance count > 1), Web Audio panning trigger on key press, and camera-state JSON export via `Clipboard` + `std/json.lust`.
-- [ ] Ship one substantial continuously exercised pure-Lust CLI tool (e.g. a real `lust-doc`/markdown-link-checker or `logtool` v2 with `std/io`, `std/json`, `std/args`, and `std/time`) wired into `./verify`.
-- [ ] Add headless-deterministic `lust test --bench` regression checks and optional `cargo fuzz` / expanded differential `for`/`Iterable`/`EmitOptions` fuzzing in `tests/fuzz_and_mutation.rs`.
+- [x] Upgrade `examples/webgpu_3d/` into an interactive multi-cube showcase: mouse drag + keyboard orbit camera (`Arrow`/`WASD` + `KeyQ`/`KeyE` zoom + `KeyR` reset), GPU instancing (`draw-indexed` instance count `7`), Web Audio panning trigger on `Space` (`game/beep` + `game/audio-set-voice-pan`), and camera-state JSON export on `KeyC` via `Clipboard` + `std/json.lust` (`j-arr`/`j-obj`), verified on native, `wasm32`, `lust test`, and headless Chromium smoke.
+- [x] Ship one substantial continuously exercised pure-Lust CLI tool (`scripts/doc_check.lust` checking Markdown headings, fenced blocks, local Markdown links, and HTML `src=`/`href=` badge/asset paths using `std/io`, `std/fs`, `std/json`, `std/args`, and `std/time`, with `--root`/`--json`/`--help` and inline `deftest`s) wired into `./verify`.
+- [x] Add headless-deterministic `lust test --bench` regression checks (`--bench-iters 2 --seed 202511` in `./verify` + dual-run determinism test) and expanded differential `for`/`Iterable`/`pvec`/`plist`/`defgen`/`EmitOptions` fuzzing (`v11_p2_differential_for_iterable_emit_and_bench` in `tests/fuzz_and_mutation.rs`).
 
 ### P3 — Distribution, Editor Packaging & CI Resilience
 

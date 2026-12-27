@@ -31,10 +31,13 @@ Right-handed, column-major, WebGPU `[0, 1]` depth convention:
 
 ## Examples
 
-- `examples/webgpu_3d/` — lit rotating textured 3D cube with `orbit-camera-view`
-  math, explicit layouts, depth buffer, back-face culling, mipmaps, full browser
+- `examples/webgpu_3d/` — interactive instanced 7-cube 3D showcase with
+  mouse-drag + keyboard orbit camera (`Arrow`/`WASD`, `Q`/`E` zoom, `R` reset),
+  explicit layouts, depth buffer, back-face culling, mipmaps, full browser
   `ResizeObserver` lifecycle (`game/resize-observe`, `game/resize-take-changed?`,
-  `wgpu/resize`, `game/resize-unobserve`), and `game/audio-set-voice-pan`
-  dogfooding.
+  `wgpu/resize`, `game/resize-unobserve`), Web Audio panning trigger (`Space`),
+  and camera-state JSON clipboard export (`KeyC` via `std/json.lust` +
+  `game/clipboard-write-text`), verified on native, `wasm32`, `lust test`, and
+  headless Chromium smoke.
 - `examples/desktop_game/` — headless check + guide for pairing `winit` with
   `host/lust-wgpu::init_surface` without adding `winit` to headless builds.

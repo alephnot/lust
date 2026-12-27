@@ -11,6 +11,7 @@ release = true
 math = { path = "../../std/math.lust" }
 wgpu = { path = "../../std/wgpu.lust" }
 game = { path = "../../std/game.lust" }
+json = { path = "../../std/json.lust" }
 
 [crates]
 lust-wgpu-host = { path = "../../host/lust-wgpu" }

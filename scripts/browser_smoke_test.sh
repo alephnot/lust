@@ -242,7 +242,12 @@ node scripts/browser_smoke.mjs \
   --timeout 20000 \
   --settle 500 \
   --expect running \
-  --expect-console 'webgpu-3d browser ok' \
+  --expect-console 'webgpu-3d browser ok (7 cubes)' \
+  --expect-console 'webgpu-3d audio-pan' \
+  --expect-console 'webgpu-3d camera-json' \
+  --tap-key ArrowRight \
+  --tap-key Space \
+  --tap-key KeyC \
   --require-webgpu \
   > "$root/game3d-result.json"
 

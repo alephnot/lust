@@ -1,0 +1,263 @@
+;; Pure-Lust Markdown link and structure checker for repository documentation.
+;; Exercises std/io, std/fs, std/json, std/args, and std/time together.
+(mod io)
+
+(mod fs)
+
+(mod json)
+
+(mod args)
+
+(mod time)
+
+(defstruct DocIssue
+  (file string)
+  (line usize)
+  (kind string)
+  (message string))
+
+(defstruct DocReport
+  (files-checked usize)
+  (links-checked usize)
+  (elapsed-ms f64)
+  (issues (vec DocIssue)))
+
+(defn slice-bytes-to-string ((bytes (ref (vec u8))) (start usize) (end usize)) string
+  (let ((mut out (vec u8) (vec-with-capacity u8 (- end start))) (mut i usize start))
+    (while (< i end)
+      (push! out (at (deref bytes) i))
+      (set! i (+ i 1)))
+    (match (from-utf8 out)
+      ((Ok s) s)
+      ((Err _) (string "")))))
+
+(defn extract-attr-links ((line str) (attr str) (out (mutref (vec string)))) unit
+  (let
+    ((bs (vec u8) (str-as-bytes line)) (ab (vec u8) (str-as-bytes attr)) (n usize (len bs))
+      (an usize (len ab)) (mut i usize 0))
+    (while (<= (+ i an) n)
+      (let ((mut matched bool true) (mut k usize 0))
+        (while (and matched (< k an))
+          (when (not (= (at bs (+ i k)) (at ab k))) (set! matched false))
+          (set! k (+ k 1)))
+        (if matched
+          (let ((start usize (+ i an)) (mut j usize (+ i an)))
+            (while (and (< j n) (not (= (at bs j) 34)))
+              (set! j (+ j 1)))
+            (when (and (< j n) (> j start))
+              (push! (deref out) (slice-bytes-to-string (ref bs) start j)))
+            (set! i (+ j 1)))
+          (set! i (+ i 1)))))))
+
+(defn extract-line-links ((line str)) (vec string)
+  (let
+    ((bs (vec u8) (str-as-bytes line)) (n usize (len bs))
+      (mut out (vec string) (vector string)) (mut in-code bool false)
+      (mut saw-tick bool false) (mut i usize 0))
+    (while (< i n)
+      (let ((b u8 (at bs i)))
+        (if (= b 96)
+          (do
+            (set! in-code (not in-code))
+            (set! saw-tick true)
+            (set! i (+ i 1)))
+          (if (and (not in-code) (= b 93) (< (+ i 1) n) (= (at bs (+ i 1)) 40))
+            (let ((start usize (+ i 2)) (mut j usize (+ i 2)))
+              (while (and (< j n) (not (= (at bs j) 41)))
+                (set! j (+ j 1)))
+              (when (and (< j n) (> j start)) (push! out (slice-bytes-to-string (ref bs) start j)))
+              (set! i (+ j 1)))
+            (set! i (+ i 1))))))
+    (when (not saw-tick) (extract-attr-links line "src=\"" (mutref out))
+      (extract-attr-links line "href=\"" (mutref out))) out))
+
+(defn external-or-anchor? ((target str)) bool
+  (or (starts-with target "http://") (starts-with target "https://")
+    (starts-with target "mailto:") (starts-with target "#") (starts-with target "data:")))
+
+(defn strip-fragment ((target str)) string
+  (match (index-of target "#")
+    ((Some idx) (string (slice target 0 idx)))
+    ((None) (string target))))
+
+(defn strip-link-title ((target str)) string
+  (let ((trimmed string (trim target)))
+    (match (index-of (ref trimmed) " ")
+      ((Some idx) (string (slice (ref trimmed) 0 idx)))
+      ((None) trimmed))))
+
+(defn check-markdown-file
+  ((path str) (links-checked (mutref usize)) (issues (mutref (vec DocIssue)))) unit
+  (let ((lines-res (Result (vec string) io/IoError) (io/read-lines-typed path)))
+    (match lines-res
+      ((Err err)
+        (push! (deref issues)
+          (make DocIssue (file (string path)) (line 0) (kind (string "io"))
+            (message (io/io-error-message (ref err))))))
+      ((Ok file-lines)
+        (let
+          ((mut in-fence bool false) (mut fence-line usize 0) (mut saw-h1 bool false)
+            (parent string
+              (match (path-parent path)
+                ((Some p) (if (= (len (ref p)) 0) (string ".") p))
+                ((None) (string ".")))) (mut idx usize 0))
+          (while (< idx (len file-lines))
+            (let ((raw str (at-ref file-lines idx)) (trimmed string (trim raw)) (line-no usize (+ idx 1)))
+              (if (starts-with (ref trimmed) "```")
+                (if in-fence
+                  (set! in-fence false)
+                  (do
+                    (set! in-fence true)
+                    (set! fence-line line-no)))
+                (when (not in-fence)
+                  (when
+                    (and (not saw-h1)
+                      (or (and (starts-with (ref trimmed) "# ") (> (len (ref trimmed)) 2))
+                        (starts-with (ref trimmed) "<h1"))) (set! saw-h1 true))
+                  (let ((links (vec string) (extract-line-links raw)))
+                    (for ((link (ref string)) (ref links))
+                      (let ((cleaned string (strip-link-title (ref (deref link)))))
+                        (when (and (> (len (ref cleaned)) 0) (not (external-or-anchor? (ref cleaned))))
+                          (let ((no-frag string (strip-fragment (ref cleaned))))
+                            (when (> (len (ref no-frag)) 0) (set! (deref links-checked) (+ (deref links-checked) 1))
+                              (let ((resolved string (path-join (ref parent) (ref no-frag))))
+                                (when (and (not (file-exists? (ref resolved))) (not (is-dir? (ref resolved))))
+                                  (push! (deref issues)
+                                    (make DocIssue (file (string path)) (line line-no) (kind (string "broken-link"))
+                                      (message (fmt "missing target '{}'" (ref no-frag))))))))))))))))
+            (set! idx (+ idx 1)))
+          (when in-fence
+            (push! (deref issues)
+              (make DocIssue (file (string path)) (line fence-line) (kind (string "unclosed-fence"))
+                (message (string "fenced code block is not closed")))))
+          (when (not saw-h1)
+            (push! (deref issues)
+              (make DocIssue (file (string path)) (line 1) (kind (string "missing-h1"))
+                (message (string "missing top-level '# ' heading"))))))))))
+
+(defn discover-docs ((root str)) (Result (vec string) string)
+  (let
+    ((top (vec string)
+        (vector string (string "README.md") (string "ROADMAP.md") (string "SPEC.md")
+          (string "CHANGELOG.md"))) (mut files (vec string) (vector string)))
+    (for ((name (ref string)) (ref top))
+      (let ((full string (path-join root (ref (deref name)))))
+        (when (file-exists? (ref full)) (push! files full))))
+    (let ((docs-dir string (path-join root "docs")))
+      (when (is-dir? (ref docs-dir))
+        (let ((nested (vec string) (try (fs/find-by-ext (ref docs-dir) "md"))))
+          (for ((p (ref string)) (ref nested))
+            (push! files (clone (deref p))))))) (sort! files) (Ok files)))
+
+(defn check-repo-docs ((root str)) (Result DocReport string)
+  (let
+    ((sw time/Stopwatch (time/stopwatch-start))
+      (files (vec string) (try (discover-docs root))) (mut links-checked usize 0)
+      (mut issues (vec DocIssue) (vector DocIssue)))
+    (for ((path (ref string)) (ref files))
+      (check-markdown-file (ref (deref path)) (mutref links-checked) (mutref issues)))
+    (let ((elapsed time/Duration (time/stopwatch-elapsed (ref sw))))
+      (Ok
+        (make DocReport (files-checked (len files)) (links-checked links-checked)
+          (elapsed-ms (time/duration-to-ms elapsed)) (issues issues))))))
+
+(defn report-to-json ((report (ref DocReport))) string
+  (let ((mut issue-vals (vec json/Json) (vector json/Json)))
+    (for ((issue (ref DocIssue)) (ref (field (deref report) issues)))
+      (let ((mut fields (vec (Pair string json/Json)) (vector (Pair string json/Json))))
+        (push! fields
+          (make (Pair string json/Json) (first (string "file"))
+            (second (json/j-str (ref (field (deref issue) file))))))
+        (push! fields
+          (make (Pair string json/Json) (first (string "line"))
+            (second (json/j-num (as (field (deref issue) line) f64)))))
+        (push! fields
+          (make (Pair string json/Json) (first (string "kind"))
+            (second (json/j-str (ref (field (deref issue) kind))))))
+        (push! fields
+          (make (Pair string json/Json) (first (string "message"))
+            (second (json/j-str (ref (field (deref issue) message))))))
+        (push! issue-vals (json/j-obj fields))))
+    (let
+      ((ok bool (= (len (field (deref report) issues)) 0))
+        (mut root-fields (vec (Pair string json/Json)) (vector (Pair string json/Json))))
+      (push! root-fields
+        (make (Pair string json/Json) (first (string "ok")) (second (json/j-bool ok))))
+      (push! root-fields
+        (make (Pair string json/Json) (first (string "filesChecked"))
+          (second (json/j-num (as (field (deref report) files-checked) f64)))))
+      (push! root-fields
+        (make (Pair string json/Json) (first (string "linksChecked"))
+          (second (json/j-num (as (field (deref report) links-checked) f64)))))
+      (push! root-fields
+        (make (Pair string json/Json) (first (string "elapsedMs"))
+          (second (json/j-num (field (deref report) elapsed-ms)))))
+      (push! root-fields
+        (make (Pair string json/Json) (first (string "issues")) (second (json/j-arr issue-vals))))
+      (json/stringify (ref (json/j-obj root-fields))))))
+
+(defn main () unit
+  (let ((argv (vec string) (args)))
+    (when (or (args/has-flag? (ref argv) "--help") (args/has-flag? (ref argv) "-h"))
+      (println "usage: doc_check [--root DIR] [--json]") (exit 0))
+    (let
+      ((as-json bool (args/has-flag? (ref argv) "--json"))
+        (root string
+          (match (args/flag-value (ref argv) "--root")
+            ((Some r) r)
+            ((None) (string ".")))))
+      (match (check-repo-docs (ref root))
+        ((Err msg) (eprintln (fmt "doc_check error: {}" msg)) (exit 1))
+        ((Ok report)
+          (if as-json
+            (println (report-to-json (ref report)))
+            (if (= (len (field report issues)) 0)
+              (println
+                (fmt "doc_check ok: {} files, {} local links ({})" (field report files-checked)
+                  (field report links-checked)
+                  (time/format-duration (time/duration-from-secs (/ (field report elapsed-ms) 1000.0)))))
+              (for ((issue (ref DocIssue)) (ref (field report issues)))
+                (eprintln
+                  (fmt "{}:{} [{}] {}" (ref (field (deref issue) file)) (field (deref issue) line)
+                    (ref (field (deref issue) kind)) (ref (field (deref issue) message)))))))
+          (when (> (len (field report issues)) 0) (exit 1)))))))
+
+(deftest doc-check-extracts-only-live-markdown-links
+  (let
+    ((sample str
+        "See [spec](SPEC.md#intro), `[ignored](missing.md)`, and [ext](https://example.com).")
+      (links (vec string) (extract-line-links sample))) (assert (= (len links) 2))
+    (assert (= (at-ref links 0) "SPEC.md#intro"))
+    (assert (not (external-or-anchor? (at-ref links 0))))
+    (assert (external-or-anchor? (at-ref links 1)))
+    (assert (= (strip-fragment "SPEC.md#intro") "SPEC.md"))
+    (assert (= (strip-link-title "docs/a.md \"title\"") "docs/a.md"))))
+
+(deftest doc-check-valid-and-broken-temp-docs
+  (let ((root string (fmt "/tmp/lust-doc-check-{}" (mono-time-ns))))
+    (let ((docs-dir string (path-join (ref root) "docs")))
+      (let ((_d unit (unwrap (create-dir-all (ref docs-dir)))))
+        (let
+          ((readme string (path-join (ref root) "README.md"))
+            (good string (path-join (ref docs-dir) "ok.md"))
+            (bad string (path-join (ref docs-dir) "bad.md")))
+          (let
+            ((_w1 unit (unwrap (write-file (ref readme) "# Title\n\n[ok](docs/ok.md)\n")))
+              (_w2 unit (unwrap (write-file (ref good) "# Good\n\n```lust\n(+ 1 2)\n```\n")))
+              (_w3 unit (unwrap (write-file (ref bad) "No heading\n[gone](missing.md)\n```lust\n"))))
+            (let ((rep DocReport (unwrap (check-repo-docs (ref root)))))
+              (assert (= (field rep files-checked) 3))
+              (assert (= (field rep links-checked) 2))
+              (assert (= (len (field rep issues)) 3)))
+            (let ((_r1 unit (unwrap (remove-file (ref bad)))))
+              (let ((clean DocReport (unwrap (check-repo-docs (ref root)))))
+                (assert (= (len (field clean issues)) 0))
+                (let ((encoded string (report-to-json (ref clean))))
+                  (let ((parsed json/Json (unwrap (json/parse (ref encoded)))))
+                    (assert
+                      (match (json/get-bool (ref parsed) "ok")
+                        ((Some b) b)
+                        ((None) false)))))))
+            (let
+              ((_r2 unit (unwrap (remove-file (ref good))))
+                (_r3 unit (unwrap (remove-file (ref readme))))) pass)))))))

@@ -470,3 +470,282 @@ fn v9_p3_differential_separate_and_lsp_unicode_fuzz() {
     );
     assert!(child.wait().unwrap().success());
 }
+
+#[test]
+fn v11_p2_differential_for_iterable_emit_and_bench() {
+    use lust::codegen::{EmitOptions, emit_rust_with_emit_options};
+    use std::collections::HashMap;
+    use std::process::Command;
+
+    // 1. EmitOptions structural contract matrix (no string-rewriting drift).
+    let emit_src = "(defn pub helper () i64 42)\n(defn main () unit\n  (let ((b bigint (bigint (helper))) (pv (pvec i64) (pvec i64 1 2)))\n    (println (big-to-string (ref b)))\n    (println (pvec-len (ref pv)))))\n";
+    let compiled = compile_source("emit_opts.lust", emit_src);
+    assert!(!compiled.has_errors(), "{:?}", compiled.diagnostics);
+    let prog = &compiled.checked.as_ref().unwrap().program;
+    let empty_mods = HashMap::new();
+    let full = emit_rust_with_emit_options(prog, emit_src, &empty_mods, EmitOptions::default());
+    let lean = emit_rust_with_emit_options(
+        prog,
+        emit_src,
+        &empty_mods,
+        EmitOptions {
+            export_pub: false,
+            module_export_pub: true,
+            emit_mod_decls: false,
+            emit_prelude: false,
+            emit_runtime: false,
+        },
+    );
+    let exported = emit_rust_with_emit_options(
+        prog,
+        emit_src,
+        &empty_mods,
+        EmitOptions {
+            export_pub: true,
+            ..EmitOptions::default()
+        },
+    );
+    assert!(full.code.contains("struct LustBigInt"));
+    assert!(
+        !lean.code.contains("struct LustBigInt"),
+        "emit_runtime: false must omit demand-emitted bigint runtime"
+    );
+    assert!(lean.code.len() < full.code.len());
+    assert!(exported.code.contains("pub fn helper"));
+    assert!(!lean.code.contains("pub fn helper"));
+    assert!(!full.code.contains("pub fn helper"));
+
+    // 2. Differential for / Iterable / pvec / plist / defgen equivalence across 50 seeds,
+    //    plus --separate vs single-crate equivalence on a multi-module Iterable + bigint project.
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let cache = root.join("cache");
+    let proj = root.join("iter_diff");
+    std::fs::create_dir_all(&proj).unwrap();
+    std::fs::write(
+        proj.join("bag.lust"),
+        r#"(deftrait pub Iterable
+  (type Item)
+  (iter ((self (ref Self))) (vec (assoc Self Item))))
+
+(defstruct pub Bag
+  (items (vec i64)))
+
+(impl Iterable for Bag
+  (type Item i64)
+  (iter ((self (ref Bag))) (vec i64)
+    (clone (field (deref self) items))))
+
+(defgen pub emit-items ((xs (vec i64))) i64
+  (let ((mut i usize 0))
+    (while (< i (len xs))
+      (yield (at xs i))
+      (set! i (+ i 1)))))
+
+(defn pub hash-vec ((xs (ref (vec i64)))) i64
+  (let ((mut acc i64 17))
+    (for ((x (ref i64)) xs)
+      (set! acc (+ (* acc 31) (deref x))))
+    acc))
+
+(defn pub hash-pvec ((xs (ref (pvec i64)))) i64
+  (let ((mut acc i64 17))
+    (for ((x i64) xs)
+      (set! acc (+ (* acc 31) x)))
+    acc))
+
+(defn pub hash-plist ((xs (ref (plist i64)))) i64
+  (let ((mut acc i64 17))
+    (for ((x i64) xs)
+      (set! acc (+ (* acc 31) x)))
+    acc))
+
+(defn pub hash-bag ((b (ref Bag))) i64
+  (let ((mut acc i64 17))
+    (for ((x i64) b)
+      (set! acc (+ (* acc 31) x)))
+    acc))
+
+(defn pub hash-gen ((xs (vec i64))) i64
+  (let ((mut acc i64 17))
+    (for ((x i64) (emit-items xs))
+      (set! acc (+ (* acc 31) x)))
+    acc))
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        proj.join("main.lust"),
+        r#"(mod bag)
+
+(defn main () unit
+  (let ((mut state i64 1234567) (mut total bigint 0) (mut trial i64 0))
+    (while (< trial 50)
+      (let ((n usize (as (% (abs state) 12) usize))
+            (mut v (vec i64) (vector i64))
+            (mut pv (pvec i64) (pvec i64))
+            (mut pl (plist i64) (plist i64))
+            (mut i usize 0))
+        (while (< i n)
+          (set! state (% (+ (* state 1103515245) 12345) 2147483647))
+          (let ((val i64 (- (% state 97) 48)))
+            (push! v val)
+            (set! pv (pvec-push pv val)))
+          (set! i (+ i 1)))
+        (let ((mut ri usize (len v)))
+          (while (> ri 0)
+            (set! ri (- ri 1))
+            (set! pl (plist-cons (at v ri) pl))))
+        (let ((hv i64 (bag/hash-vec (ref v)))
+              (hpv i64 (bag/hash-pvec (ref pv)))
+              (hpl i64 (bag/hash-plist (ref pl)))
+              (hgen i64 (bag/hash-gen (clone v)))
+              (b bag/Bag (make bag/Bag (items v))))
+          (let ((hbag i64 (bag/hash-bag (ref b))))
+            (assert (= hv hpv))
+            (assert (= hv hpl))
+            (assert (= hv hbag))
+            (assert (= hv hgen))
+            (set! total (big-add total (bigint hv))))))
+      (set! trial (+ trial 1)))
+    (println (big-to-string (ref total)))))
+"#,
+    )
+    .unwrap();
+    let bin_single = root.join("iter_single");
+    let bin_sep = root.join("iter_sep");
+    let b1 = Command::new(env!("CARGO_BIN_EXE_lust"))
+        .args([
+            "build",
+            proj.join("main.lust").to_str().unwrap(),
+            "-o",
+            bin_single.to_str().unwrap(),
+            "--json",
+        ])
+        .env("LUST_CACHE_DIR", &cache)
+        .current_dir(&proj)
+        .output()
+        .unwrap();
+    let b2 = Command::new(env!("CARGO_BIN_EXE_lust"))
+        .args([
+            "build",
+            proj.join("main.lust").to_str().unwrap(),
+            "--separate",
+            "-o",
+            bin_sep.to_str().unwrap(),
+            "--json",
+        ])
+        .env("LUST_CACHE_DIR", &cache)
+        .current_dir(&proj)
+        .output()
+        .unwrap();
+    assert!(
+        b1.status.success(),
+        "single build failed: {}",
+        String::from_utf8_lossy(&b1.stdout)
+    );
+    assert!(
+        b2.status.success(),
+        "separate build failed: {}",
+        String::from_utf8_lossy(&b2.stdout)
+    );
+    let o1 = Command::new(&bin_single).output().unwrap();
+    let o2 = Command::new(&bin_sep).output().unwrap();
+    assert_eq!(o1.status.code(), Some(0));
+    assert_eq!(o1.status.code(), o2.status.code());
+    assert_eq!(o1.stdout, o2.stdout);
+
+    // Also verify emit_mod_decls: false on the multi-module project.
+    let mod_compiled = lust::pipeline::compile_project_with_options(
+        &proj.join("main.lust"),
+        HashMap::new(),
+        None,
+        false,
+    );
+    assert!(!mod_compiled.has_errors(), "{:?}", mod_compiled.diagnostics);
+    let mod_sources: HashMap<String, String> = mod_compiled
+        .files
+        .iter()
+        .map(|(k, sf)| (k.clone(), sf.text.clone()))
+        .collect();
+    let with_mods = emit_rust_with_emit_options(
+        &mod_compiled.checked.as_ref().unwrap().program,
+        &mod_compiled.source.text,
+        &mod_sources,
+        EmitOptions::default(),
+    );
+    let without_mods = emit_rust_with_emit_options(
+        &mod_compiled.checked.as_ref().unwrap().program,
+        &mod_compiled.source.text,
+        &mod_sources,
+        EmitOptions {
+            emit_mod_decls: false,
+            module_export_pub: true,
+            ..EmitOptions::default()
+        },
+    );
+    assert!(with_mods.code.contains("mod bag;"), "{}", with_mods.code);
+    assert!(!without_mods.code.contains("mod bag;"));
+    let bag_mod = without_mods
+        .modules
+        .iter()
+        .find(|m| m.file_name == "bag.rs")
+        .expect("bag.rs module emitted");
+    assert!(bag_mod.code.contains("pub fn hash_bag"), "{}", bag_mod.code);
+
+    // 3. Headless-deterministic `lust test --bench --seed` regression check.
+    let bench_file = root.join("det_bench.lust");
+    std::fs::write(
+        &bench_file,
+        r#"(defn fib-iter ((n i64)) i64
+  (let ((mut a i64 0) (mut b i64 1) (mut i i64 0))
+    (while (< i n)
+      (let ((next i64 (+ a b)))
+        (set! a b)
+        (set! b next))
+      (set! i (+ i 1)))
+    a))
+
+(deftest fib-and-seeded-prop
+  (assert (= (fib-iter 30) 832040))
+  (prop-check "add-commutes" 40
+    (fn ((seed u64))
+      (let ((x i64 (prop-int seed -1000 1000))
+            (y i64 (prop-int (+ seed 17) -1000 1000)))
+        (= (+ x y) (+ y x))))))
+"#,
+    )
+    .unwrap();
+    let run_bench = || -> serde_json::Value {
+        let out = Command::new(env!("CARGO_BIN_EXE_lust"))
+            .args([
+                "test",
+                bench_file.to_str().unwrap(),
+                "--bench",
+                "--bench-iters",
+                "3",
+                "--seed",
+                "202511",
+                "--json",
+            ])
+            .env("LUST_CACHE_DIR", &cache)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "bench failed: {}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+    let r1 = run_bench();
+    let r2 = run_bench();
+    assert_eq!(r1["ok"], true, "{r1}");
+    assert_eq!(r2["ok"], true, "{r2}");
+    assert_eq!(r1["passed"], r2["passed"]);
+    assert_eq!(r1["failed"], 0);
+    assert_eq!(r1["bench"]["iterations"], 3);
+    assert_eq!(r1["bench"]["release"], true);
+    let ms = r1["tests"][0]["suiteBestMs"].as_f64().unwrap();
+    assert!(ms.is_finite() && ms >= 0.0, "unexpected suiteBestMs: {ms}");
+}

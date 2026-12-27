@@ -16,8 +16,13 @@ verify_json_bin="target/lust/tools/verify_json"
 if [[ ! -x "$verify_json_bin" || scripts/verify_json.lust -nt "$verify_json_bin" || std/json.lust -nt "$verify_json_bin" || "$lust_bin" -nt "$verify_json_bin" ]]; then
   "$lust_bin" build scripts/verify_json.lust -o "$verify_json_bin" >/dev/null
 fi
+doc_check_bin="target/lust/tools/doc_check"
+if [[ ! -x "$doc_check_bin" || scripts/doc_check.lust -nt "$doc_check_bin" || std/io.lust -nt "$doc_check_bin" || std/fs.lust -nt "$doc_check_bin" || std/json.lust -nt "$doc_check_bin" || std/args.lust -nt "$doc_check_bin" || std/time.lust -nt "$doc_check_bin" || "$lust_bin" -nt "$doc_check_bin" ]]; then
+  "$lust_bin" build scripts/doc_check.lust -o "$doc_check_bin" >/dev/null
+fi
 
 "$banner_bin" --check
+"$doc_check_bin"
 for license_copy in std/LICENSE host/lust-wgpu/LICENSE host/lust-game/LICENSE; do
   cmp -s LICENSE "$license_copy" || {
     echo "license copy $license_copy is out of sync with LICENSE" >&2
@@ -73,6 +78,11 @@ for std_mod in std/args.lust std/collections.lust std/concurrency.lust std/csv.l
   echo "testing $std_mod"
   "$lust_bin" test "$std_mod"
 done
-echo "testing examples/webgpu_3d (pure std/game + std/wgpu deftests)"
+echo "testing examples/webgpu_3d (pure std/game + std/wgpu + std/json deftests)"
 "$lust_bin" test examples/webgpu_3d
+echo "testing scripts/doc_check.lust"
+"$lust_bin" test scripts/doc_check.lust --filter doc-check
+echo "testing deterministic --bench regression check"
+"$lust_bin" test std/collections.lust --bench --bench-iters 2 --seed 202511 --json >"$verify_json"
+"$verify_json_bin" "$verify_json"
 echo "lust verification ok"

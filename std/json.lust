@@ -425,6 +425,12 @@
 (defn pub j-str ((s str)) Json
   (JStr (string s)))
 
+(defn pub j-arr ((items (vec Json))) Json
+  (JArr items))
+
+(defn pub j-obj ((entries (vec (Pair string Json)))) Json
+  (JObj entries))
+
 (defn pub keys ((obj (ref Json))) (vec string)
   (let ((mut out (vec string) (vector string)))
     (match obj

@@ -5,3 +5,7 @@ entry = "verify_json.lust"
 
 [dependencies]
 json = { path = "../std/json.lust" }
+io = { path = "../std/io.lust" }
+fs = { path = "../std/fs.lust" }
+args = { path = "../std/args.lust" }
+time = { path = "../std/time.lust" }

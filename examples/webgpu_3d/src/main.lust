@@ -4,6 +4,8 @@
 
 (mod game)
 
+(mod json)
+
 (defstruct Vertex
   (repr C)
   (derive Copy Pod Zeroable)
@@ -11,11 +13,64 @@
   (normal (array f32 3))
   (uv (array f32 2)))
 
+(defstruct Instance
+  (repr C)
+  (derive Copy Pod Zeroable)
+  (offset (array f32 3))
+  (scale f32)
+  (color (array f32 3))
+  (spin f32))
+
 (defstruct Uniforms
   (repr C)
   (derive Copy Pod Zeroable)
-  (mvp (array f32 16))
+  (view-proj (array f32 16))
   (light-dir (array f32 4)))
+
+(defstruct CameraState
+  (derive Copy)
+  (yaw f32)
+  (pitch f32)
+  (dist f32)
+  (pan f32)
+  (dragging bool)
+  (last-mouse-x f64)
+  (last-mouse-y f64)
+  (elapsed f32)
+  (last-time f64)
+  (width u32)
+  (height u32))
+
+(defstruct SceneResources
+  (derive Copy)
+  (device wgpu/Device)
+  (pipeline wgpu/Pipeline)
+  (pipeline-layout wgpu/PipelineLayout)
+  (bind-group-layout u32)
+  (bind-group wgpu/BindGroup)
+  (vbuf wgpu/Buffer)
+  (ibuf wgpu/Buffer)
+  (instbuf wgpu/Buffer)
+  (ubuf wgpu/Buffer)
+  (tex wgpu/Texture)
+  (samp wgpu/Sampler)
+  (shader wgpu/Shader)
+  (depth wgpu/Texture)
+  (color wgpu/Texture))
+
+(defstruct SceneState
+  (camera CameraState)
+  (resources SceneResources)
+  (instances (vec Instance))
+  (uniforms (vec Uniforms)))
+
+(defn cube-instance-count () usize
+  7)
+
+(defn default-camera ((width u32) (height u32)) CameraState
+  (make CameraState (yaw 0.45) (pitch 0.38) (dist 6.2)
+    (pan (math/clamp-f32 (sin 0.45) -1.0 1.0)) (dragging false) (last-mouse-x 0.0)
+    (last-mouse-y 0.0) (elapsed 0.0) (last-time 0.0) (width width) (height height)))
 
 (defn push-face
   ((verts (mutref (vec Vertex))) (indices (mutref (vec u16))) (p0 math/Vec3)
@@ -58,6 +113,29 @@
       (math/vec3 p0 n0 p0) (math/vec3 n0 n0 p0) (math/vec3 0.0 -1.0 0.0))
     (make (Pair (vec Vertex) (vec u16)) (first verts) (second indices))))
 
+(defn build-instances ((time f32)) (vec Instance)
+  (let ((mut out (vec Instance) (vec-with-capacity Instance (cube-instance-count))))
+    (push! out
+      (make Instance (offset (array f32 0.0 0.0 0.0)) (scale 0.85)
+        (color (array f32 1.0 0.94 0.88)) (spin (* time 0.55))))
+    (let ((sat-count usize (- (cube-instance-count) 1)) (mut i usize 0))
+      (while (< i sat-count)
+        (let
+          ((fi f32 (as i f32)) (phase f32 (+ (* fi 1.0471976) (* time 0.35))) (orbit-r f32 2.45)
+            (ox f32 (* orbit-r (cos phase))) (oy f32 (* 0.55 (sin (* phase 2.0))))
+            (oz f32 (* orbit-r (sin phase))) (r f32 (+ 0.45 (* 0.5 (cos phase))))
+            (g f32 (+ 0.45 (* 0.5 (sin phase))))
+            (b f32 (+ 0.55 (* 0.4 (cos (+ phase 2.0943951))))))
+          (push! out
+            (make Instance (offset (array f32 ox oy oz)) (scale 0.42) (color (array f32 r g b))
+              (spin (+ (* time 1.1) fi)))))
+        (set! i (+ i 1))))
+    out))
+
+(defn update-instances! ((out (mutref (vec Instance))) (time f32)) unit
+  (let ((next (vec Instance) (build-instances time)))
+    (set! (deref out) next)))
+
 (defn orbit-camera-view ((yaw f32) (pitch f32) (dist f32)) math/Mat4
   (let
     ((cp f32 (cos pitch)) (eye-x f32 (* dist (* (sin yaw) cp)))
@@ -65,13 +143,66 @@
     (math/mat4-look-at (math/vec3 eye-x eye-y eye-z) (math/vec3 0.0 0.0 0.0)
       (math/vec3 0.0 1.0 0.0))))
 
-(defn make-mvp ((angle f32) (aspect f32)) math/Mat4
+(defn camera-view-proj ((cam (ref CameraState))) math/Mat4
   (let
-    ((q math/Quat (math/quat-from-axis-angle (math/vec3 0.4 1.0 0.2) angle))
-      (model math/Mat4 (math/mat4-from-quat q))
-      (view math/Mat4 (orbit-camera-view (* angle 0.25) 0.4 4.5))
-      (proj math/Mat4 (math/mat4-perspective 0.9 aspect 0.1 50.0)))
-    (math/mat4-mul proj (math/mat4-mul view model))))
+    ((w f32 (max 1.0 (as (field (deref cam) width) f32)))
+      (h f32 (max 1.0 (as (field (deref cam) height) f32)))
+      (view math/Mat4
+        (orbit-camera-view (field (deref cam) yaw) (field (deref cam) pitch)
+          (field (deref cam) dist)))
+      (proj math/Mat4 (math/mat4-perspective 0.85 (/ w h) 0.1 60.0)))
+    (math/mat4-mul proj view)))
+
+(defn step-camera-input
+  ((cam (mutref CameraState)) (dt f32) (left bool) (right bool) (up bool) (down bool)
+    (zoom-in bool) (zoom-out bool) (mouse-down bool) (mx f64) (my f64)) unit
+  (let ((orbit-speed f32 1.8) (zoom-speed f32 3.2))
+    (when left (set! (field (deref cam) yaw) (- (field (deref cam) yaw) (* orbit-speed dt))))
+    (when right
+      (set! (field (deref cam) yaw) (+ (field (deref cam) yaw) (* orbit-speed dt))))
+    (when up
+      (set! (field (deref cam) pitch) (+ (field (deref cam) pitch) (* orbit-speed dt))))
+    (when down
+      (set! (field (deref cam) pitch) (- (field (deref cam) pitch) (* orbit-speed dt))))
+    (when zoom-in
+      (set! (field (deref cam) dist) (- (field (deref cam) dist) (* zoom-speed dt))))
+    (when zoom-out
+      (set! (field (deref cam) dist) (+ (field (deref cam) dist) (* zoom-speed dt))))
+    (if mouse-down
+      (do
+        (when (field (deref cam) dragging)
+          (let
+            ((dx f32 (as (- mx (field (deref cam) last-mouse-x)) f32))
+              (dy f32 (as (- my (field (deref cam) last-mouse-y)) f32)))
+            (set! (field (deref cam) yaw) (- (field (deref cam) yaw) (* dx 0.008)))
+            (set! (field (deref cam) pitch) (+ (field (deref cam) pitch) (* dy 0.008)))))
+        (set! (field (deref cam) dragging) true)
+        (set! (field (deref cam) last-mouse-x) mx)
+        (set! (field (deref cam) last-mouse-y) my))
+      (set! (field (deref cam) dragging) false))
+    (set! (field (deref cam) pitch) (math/clamp-f32 (field (deref cam) pitch) -1.35 1.35))
+    (set! (field (deref cam) dist) (math/clamp-f32 (field (deref cam) dist) 2.5 14.0))
+    (set! (field (deref cam) pan) (math/clamp-f32 (sin (field (deref cam) yaw)) -1.0 1.0))
+    (set! (field (deref cam) elapsed) (+ (field (deref cam) elapsed) dt))))
+
+(defn camera-state-json ((cam (ref CameraState))) string
+  (let ((mut entries (vec (Pair string json/Json)) (vector (Pair string json/Json))))
+    (push! entries
+      (make (Pair string json/Json) (first (string "yaw"))
+        (second (json/j-num (as (field (deref cam) yaw) f64)))))
+    (push! entries
+      (make (Pair string json/Json) (first (string "pitch"))
+        (second (json/j-num (as (field (deref cam) pitch) f64)))))
+    (push! entries
+      (make (Pair string json/Json) (first (string "dist"))
+        (second (json/j-num (as (field (deref cam) dist) f64)))))
+    (push! entries
+      (make (Pair string json/Json) (first (string "pan"))
+        (second (json/j-num (as (field (deref cam) pan) f64)))))
+    (push! entries
+      (make (Pair string json/Json) (first (string "cubes"))
+        (second (json/j-num (as (cube-instance-count) f64)))))
+    (json/stringify (ref (json/j-obj entries)))))
 
 (defn checker-mips () (vec u8)
   ;; 2x2 mip 0 (16 bytes) + 1x1 mip 1 (4 bytes)
@@ -79,14 +210,19 @@
 
 (defn vertex-layout () (vec u32)
   (let
-    ((spec (vec u32)
+    ((vertex-spec (vec u32)
         (wgpu/vertex-buffer-spec (as (size-of Vertex) u32) (wgpu/step-vertex)
           (vector u32 0 0 (wgpu/vertex-format-float32x3) 1 12 (wgpu/vertex-format-float32x3) 2 24
-            (wgpu/vertex-format-float32x2)))))
-    (wgpu/encode-pipeline-layout (vector (vec u32) spec))))
+            (wgpu/vertex-format-float32x2))))
+      (instance-spec (vec u32)
+        (wgpu/vertex-buffer-spec (as (size-of Instance) u32) (wgpu/step-instance)
+          (vector u32 3 0 (wgpu/vertex-format-float32x3) 4 12 (wgpu/vertex-format-float32) 5 16
+            (wgpu/vertex-format-float32x3) 6 28 (wgpu/vertex-format-float32)))))
+    (wgpu/encode-pipeline-layout (vector (vec u32) vertex-spec instance-spec))))
 
-(defn render-scene ((device wgpu/Device) (width u32) (height u32)) unit
+(defn create-resources ((device wgpu/Device) (width u32) (height u32)) SceneResources
   (assert (= (size-of Vertex) 32))
+  (assert (= (size-of Instance) 32))
   (assert (= (size-of Uniforms) 80))
   (let
     ((mesh (Pair (vec Vertex) (vec u16)) (build-cube))
@@ -94,12 +230,15 @@
         (wgpu/create-buffer-init device (wgpu/buffer-kind-vertex) (ref (field mesh first))))
       (ibuf wgpu/Buffer
         (wgpu/create-buffer-init device (wgpu/buffer-kind-index) (ref (field mesh second))))
-      (mvp math/Mat4 (make-mvp 0.7 (/ (as width f32) (as height f32))))
-      (uinit (vec Uniforms)
+      (instbuf wgpu/Buffer
+        (wgpu/create-buffer device (wgpu/buffer-kind-vertex)
+          (as (* (cube-instance-count) (size-of Instance)) u64)))
+      (init-u (vec Uniforms)
         (vector Uniforms
-          (make Uniforms (mvp (field mvp cols)) (light-dir (array f32 0.6 0.9 0.7 0.0)))))
+          (make Uniforms (view-proj (field (math/mat4-identity) cols))
+            (light-dir (array f32 0.6 0.9 0.7 0.0)))))
       (ubuf wgpu/Buffer
-        (wgpu/create-buffer-init device (wgpu/buffer-kind-uniform) (ref uinit)))
+        (wgpu/create-buffer-init device (wgpu/buffer-kind-uniform) (ref init-u)))
       (mips (vec u8) (checker-mips))
       (tex wgpu/Texture (wgpu/create-texture-rgba8-mipmapped device 2 2 2 (ref mips)))
       (samp wgpu/Sampler (wgpu/create-sampler device true))
@@ -115,45 +254,154 @@
         (vector u32 0 0 (field ubuf id) 1 1 (field tex id) 2 2 (field samp id)))
       (bg wgpu/BindGroup (wgpu/create-bind-group-explicit device bgl (ref bg-entries)))
       (depth wgpu/Texture (wgpu/create-depth-texture device width height 1 1))
-      (color wgpu/Texture (wgpu/create-render-target-rgba8 device width height 1))
-      (mut frame wgpu/Frame
-        (wgpu/begin-target-frame device color (field depth id) 0.05 0.07 0.12 1.0 1.0 false)))
+      (color wgpu/Texture (wgpu/create-render-target-rgba8 device width height 1)))
+    (make SceneResources (device device) (pipeline pipe) (pipeline-layout pl)
+      (bind-group-layout bgl) (bind-group bg) (vbuf vbuf) (ibuf ibuf) (instbuf instbuf)
+      (ubuf ubuf) (tex tex) (samp samp) (shader shader) (depth depth) (color color))))
+
+(cfg native
+  (defn destroy-resources ((res SceneResources)) unit
+    (assert (wgpu/destroy-pipeline (field res pipeline)))
+    (assert (wgpu/destroy-pipeline-layout (field res pipeline-layout)))
+    (assert (wgpu/destroy-bind-group-layout (field res bind-group-layout)))
+    (assert (wgpu/destroy-bind-group (field res bind-group)))
+    (assert (wgpu/destroy-texture (field res depth)))
+    (assert (wgpu/destroy-texture (field res color)))
+    (assert (wgpu/destroy-texture (field res tex)))
+    (assert (wgpu/destroy-sampler (field res samp)))
+    (assert (wgpu/destroy-buffer (field res ubuf)))
+    (assert (wgpu/destroy-buffer (field res instbuf)))
+    (assert (wgpu/destroy-buffer (field res vbuf)))
+    (assert (wgpu/destroy-buffer (field res ibuf)))
+    (assert (wgpu/destroy-shader (field res shader)))))
+
+(defn render-scene-state ((state (mutref SceneState))) unit
+  (let
+    ((vp math/Mat4 (camera-view-proj (ref (field (deref state) camera))))
+      (res SceneResources (field (deref state) resources))
+      (width u32 (field (field (deref state) camera) width))
+      (height u32 (field (field (deref state) camera) height)))
+    (set! (at (field (deref state) uniforms) 0)
+      (make Uniforms (view-proj (field vp cols)) (light-dir (array f32 0.6 0.9 0.7 0.0))))
+    (update-instances! (mutref (field (deref state) instances))
+      (field (field (deref state) camera) elapsed))
     (assert
-      (wgpu/set-viewport (mutref frame) 0.0 0.0 (as width f32) (as height f32) 0.0 1.0))
-    (assert (wgpu/set-scissor-rect (mutref frame) 0 0 width height))
-    (assert (wgpu/set-pipeline (mutref frame) pipe))
-    (assert (wgpu/set-bind-group (mutref frame) 0 bg))
-    (assert (wgpu/set-vertex-buffer (mutref frame) 0 vbuf))
-    (assert (wgpu/set-index-buffer (mutref frame) ibuf (wgpu/index-format-uint16)))
-    (assert (wgpu/draw-indexed (mutref frame) 0 36 0 0 1))
-    (assert (wgpu/end-frame frame)) (assert (wgpu/destroy-pipeline pipe))
-    (assert (wgpu/destroy-pipeline-layout pl))
-    (assert (wgpu/destroy-bind-group-layout bgl)) (assert (wgpu/destroy-bind-group bg))
-    (assert (wgpu/destroy-texture depth)) (assert (wgpu/destroy-texture color))
-    (assert (wgpu/destroy-texture tex)) (assert (wgpu/destroy-sampler samp))
-    (assert (wgpu/destroy-buffer ubuf)) (assert (wgpu/destroy-buffer vbuf))
-    (assert (wgpu/destroy-buffer ibuf)) (assert (wgpu/destroy-shader shader))))
+      (wgpu/write-buffer (field res device) (field res ubuf) 0
+        (ref (field (deref state) uniforms))))
+    (assert
+      (wgpu/write-buffer (field res device) (field res instbuf) 0
+        (ref (field (deref state) instances))))
+    (let
+      ((mut frame wgpu/Frame
+          (wgpu/begin-target-frame (field res device) (field res color)
+            (field (field res depth) id) 0.05 0.07 0.12 1.0 1.0 false)))
+      (assert
+        (wgpu/set-viewport (mutref frame) 0.0 0.0 (as width f32) (as height f32) 0.0 1.0))
+      (assert (wgpu/set-scissor-rect (mutref frame) 0 0 width height))
+      (assert (wgpu/set-pipeline (mutref frame) (field res pipeline)))
+      (assert (wgpu/set-bind-group (mutref frame) 0 (field res bind-group)))
+      (assert (wgpu/set-vertex-buffer (mutref frame) 0 (field res vbuf)))
+      (assert (wgpu/set-vertex-buffer (mutref frame) 1 (field res instbuf)))
+      (assert
+        (wgpu/set-index-buffer (mutref frame) (field res ibuf) (wgpu/index-format-uint16)))
+      (assert
+        (wgpu/draw-indexed (mutref frame) 0 36 0 0
+          (as (len (field (deref state) instances)) u32)))
+      (assert (wgpu/end-frame frame)))))
+
+(defn new-scene-state ((device wgpu/Device) (width u32) (height u32)) SceneState
+  (make SceneState (camera (default-camera width height))
+    (resources (create-resources device width height)) (instances (build-instances 0.0))
+    (uniforms
+      (vector Uniforms
+        (make Uniforms (view-proj (field (math/mat4-identity) cols))
+          (light-dir (array f32 0.6 0.9 0.7 0.0)))))))
 
 (cfg wasm
+  (defasync export-camera-clipboard ((payload string)) unit
+    (let ((ok bool (await (game/clipboard-write-text payload))))
+      (if ok
+        (let ((_s bool (game/set-status "running (camera copied)")))
+          pass)
+        pass)))
+  (defn trigger-pan-audio ((cam (ref CameraState))) unit
+    (let
+      ((pan f32 (field (deref cam) pan))
+        (freq f32 (+ 330.0 (* (field (deref cam) pitch) 140.0)))
+        (_beep bool (game/beep freq 120 0.06))
+        (_pan bool (game/audio-set-voice-pan (make game/AudioVoice (id 0)) pan)))
+      (println (fmt "webgpu-3d audio-pan {}" pan))))
+  (defn resize-scene-if-needed ((state (mutref SceneState))) unit
+    (when (game/resize-take-changed?)
+      (let ((w f64 (game/resize-last-width)) (h f64 (game/resize-last-height)))
+        (when (and (> w 0.0) (> h 0.0))
+          (let
+            ((uw u32 (as w u32)) (uh u32 (as h u32))
+              (res SceneResources (field (deref state) resources)))
+            (when (wgpu/resize (field res device) uw uh)
+              (assert (wgpu/destroy-texture (field res depth)))
+              (assert (wgpu/destroy-texture (field res color)))
+              (let
+                ((next-depth wgpu/Texture (wgpu/create-depth-texture (field res device) uw uh 1 1))
+                  (next-color wgpu/Texture (wgpu/create-render-target-rgba8 (field res device) uw uh 1)))
+                (set! (field (field (deref state) resources) depth) next-depth)
+                (set! (field (field (deref state) resources) color) next-color)
+                (set! (field (field (deref state) camera) width) uw)
+                (set! (field (field (deref state) camera) height) uh))))))))
+  (defn tick-scene ((state (mutref SceneState)) (time f64)) unit
+    (resize-scene-if-needed state)
+    (let ((last f64 (field (field (deref state) camera) last-time)))
+      (let
+        ((raw-dt f64 (if (= last 0.0) 0.016 (/ (- time last) 1000.0)))
+          (clamped-dt f64 (max 0.0 (min 0.08 raw-dt))) (dt f32 (as clamped-dt f32)))
+        (set! (field (field (deref state) camera) last-time) time)
+        (when (game/key-pressed? (game/key-r))
+          (set! (field (deref state) camera)
+            (default-camera (field (field (deref state) camera) width)
+              (field (field (deref state) camera) height))))
+        (let
+          ((left bool (or (game/key-down? (game/key-left)) (game/key-down? (game/key-a))))
+            (right bool (or (game/key-down? (game/key-right)) (game/key-down? (game/key-d))))
+            (up bool (or (game/key-down? (game/key-up)) (game/key-down? (game/key-w))))
+            (down bool (or (game/key-down? (game/key-down)) (game/key-down? (game/key-s))))
+            (zoom-in bool (game/key-down? "KeyQ"))
+            (zoom-out bool (game/key-down? "KeyE")) (dragging bool (game/mouse-down? 0)))
+          (step-camera-input (mutref (field (deref state) camera)) dt left right up down zoom-in
+            zoom-out dragging (game/mouse-x) (game/mouse-y)))
+        (when (game/key-pressed? (game/key-space))
+          (trigger-pan-audio (ref (field (deref state) camera))))
+        (when (game/key-pressed? "KeyC")
+          (let ((payload string (camera-state-json (ref (field (deref state) camera)))))
+            (println (fmt "webgpu-3d camera-json {}" (ref payload)))
+            (spawn-local (export-camera-clipboard payload)))) (render-scene-state state)
+        (game/end-input-frame))))
   (defasync boot-web () unit
+    (assert (game/install-input))
     (let ((device wgpu/Device (await (wgpu/init-canvas "lust-canvas" 640 480))))
       (assert (game/resize-observe "lust-canvas"))
-      (render-scene device 640 480)
-      (when (game/resize-take-changed?)
-        (let ((w f64 (game/resize-last-width)) (h f64 (game/resize-last-height)))
-          (when (and (> w 0.0) (> h 0.0)) (assert (wgpu/resize device (as w u32) (as h u32))))))
-      (assert (game/resize-unobserve))
-      (let ((_pan bool (game/audio-set-voice-pan (make game/AudioVoice (id 0)) 0.25)))
-        pass)
-      (assert (game/set-status "running"))
-      (println "webgpu-3d browser ok"))))
+      (let ((state (rc-mut SceneState) (rc-mut (new-scene-state device 640 480))))
+        (let ((boot-cell (rc-mut SceneState) (clone state)))
+          (with-mut boot-cell (fn ((s (mutref SceneState))) (render-scene-state s))))
+        (let ((_title bool (game/set-title "Lust WebGPU 3D")))
+          pass)
+        (assert (game/set-status "running"))
+        (println (fmt "webgpu-3d browser ok ({} cubes)" (cube-instance-count)))
+        (game/run-loop
+          (fn move ((time f64))
+            (let ((cell (rc-mut SceneState) (clone state)))
+              (with-mut cell (fn ((s (mutref SceneState))) (tick-scene s time))))))))))
 
 (defn main () unit
   (cfg native
-    (let ((device wgpu/Device (wgpu/init-headless 320 240)))
-      (render-scene device 320 240)
-      (assert (wgpu/destroy-device device))
-      (println "webgpu-3d ok")))
+    (let
+      ((device wgpu/Device (wgpu/init-headless 320 240))
+        (mut state SceneState (new-scene-state device 320 240)))
+      (step-camera-input (mutref (field state camera)) 0.25 false true false false false false
+        false 0.0 0.0) (render-scene-state (mutref state))
+      (let ((cam-json string (camera-state-json (ref (field state camera)))))
+        (assert (contains (ref cam-json) "\"cubes\":7")))
+      (destroy-resources (field state resources)) (assert (wgpu/destroy-device device))
+      (println (fmt "webgpu-3d ok ({} cubes)" (cube-instance-count)))))
   (cfg wasm
     (spawn-local (boot-web))))
 
@@ -170,7 +418,31 @@
     (assert (= (len (game/recorder-events-at (ref rec) 1)) 2))
     (assert (= (len (game/recorder-events-at (ref rec) 2)) 1))
     (assert (= (len (game/recorder-events-at (ref rec) 9)) 0)))
-  (let ((layout (vec u32) (vertex-layout)))
-    (assert (= (len layout) 13))
-    (assert (= (at layout 0) 1))
-    (assert (= (at layout 1) 32))))
+  (let ((layout (vec u32) (vertex-layout)) (insts (vec Instance) (build-instances 0.5)))
+    (assert (= (len layout) 28))
+    (assert (= (at layout 0) 2))
+    (assert (= (at layout 1) 32))
+    (assert (= (len insts) (cube-instance-count))))
+  (let ((mut cam CameraState (default-camera 640 480)) (yaw0 f32 (field cam yaw)))
+    (step-camera-input (mutref cam) 0.5 false true true false true false false 0.0 0.0)
+    (assert (> (field cam yaw) yaw0))
+    (assert (<= (field cam pitch) 1.35))
+    (assert (>= (field cam dist) 2.5))
+    (let ((yaw1 f32 (field cam yaw)))
+      (step-camera-input (mutref cam) 0.016 false false false false false false true 100.0
+        100.0)
+      (step-camera-input (mutref cam) 0.016 false false false false false false true 150.0
+        80.0)
+      (assert (< (field cam yaw) yaw1)))
+    (let
+      ((encoded string (camera-state-json (ref cam)))
+        (doc json/Json (unwrap (json/parse (ref encoded)))))
+      (assert
+        (match (json/get-i64 (ref doc) "cubes")
+          ((Some n) (= n 7))
+          ((None) false)))
+      (assert (match (json/get-f64 (ref doc) "yaw") ((Some _) true) ((None) false)))
+      (assert
+        (match (json/get-f64 (ref doc) "pan")
+          ((Some p) (and (>= p -1.0) (<= p 1.0)))
+          ((None) false))))))
