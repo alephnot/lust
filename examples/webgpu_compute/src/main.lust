@@ -5,16 +5,17 @@
 ;; oracle, so this validates more than pipeline creation smoke.
 (defasync run-compute ((device wgpu/Device)) (vec u32)
   (let ((shader wgpu/Shader (wgpu/create-shader device (include-str "compute.wgsl")))
-        (input-data (vec u32) (vector u32 1 2 3 4)))
-    (let ((input wgpu/Buffer (wgpu/create-buffer-init device (wgpu/buffer-kind-storage) (ref input-data)))
-          (output wgpu/Buffer (wgpu/create-buffer device (wgpu/buffer-kind-storage) (as 16 u64)))
-          (pipeline wgpu/ComputePipeline (wgpu/create-compute-pipeline device shader "main")))
+      (input-data (vec u32) (vector u32 1 2 3 4)))
+    (let ((input wgpu/Buffer
+          (wgpu/create-buffer-init device (wgpu/buffer-kind-storage) (ref input-data)))
+        (output wgpu/Buffer (wgpu/create-buffer device (wgpu/buffer-kind-storage) (as 16 u64)))
+        (pipeline wgpu/ComputePipeline (wgpu/create-compute-pipeline device shader "main")))
       (let ((entries (vec u32)
-              (vector u32
-                (wgpu/bind-kind-buffer) 0 (field input id)
-                (wgpu/bind-kind-buffer) 1 (field output id))))
-        (let ((group wgpu/BindGroup (wgpu/create-compute-bind-group device pipeline 0 (ref entries)))
-              (mut compute wgpu/ComputePass (wgpu/begin-compute device)))
+            (vector u32 (wgpu/bind-kind-buffer) 0 (field input id) (wgpu/bind-kind-buffer) 1
+              (field output id))))
+        (let
+          ((group wgpu/BindGroup (wgpu/create-compute-bind-group device pipeline 0 (ref entries)))
+            (mut compute wgpu/ComputePass (wgpu/begin-compute device)))
           (assert (wgpu/set-compute-pipeline (mutref compute) pipeline))
           (assert (wgpu/set-compute-bind-group (mutref compute) 0 group))
           (assert (wgpu/dispatch-compute (mutref compute) 1 1 1))
@@ -39,7 +40,8 @@
   (assert (= (at result 1) 5))
   (assert (= (at result 2) 7))
   (assert (= (at result 3) 9))
-  (fmt "webgpu-compute values {} {} {} {}" (at result 0) (at result 1) (at result 2) (at result 3)))
+  (fmt "webgpu-compute values {} {} {} {}" (at result 0) (at result 1) (at result 2)
+    (at result 3)))
 
 (cfg native
   (defn run-native-check () unit

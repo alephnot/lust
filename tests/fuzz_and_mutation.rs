@@ -202,3 +202,63 @@ fn mutation_tests_exhaustiveness_and_ownership_hints() {
         "expected LST3502 on Copy clone: {clone_diags:?}"
     );
 }
+
+#[test]
+fn patch_rollback_and_trait_thread_scope_fuzz_invariants() {
+    let mut rng = Rng(0xcafe_babe_1234_5678);
+    let samples = [
+        "(deftrait Meas (size ((s (ref Self))) i64))\n(defstruct Boxed (v i64))\n(impl Meas for Boxed (size ((s (ref Boxed))) i64 (field (deref s) v)))\n(defn total ((T Meas)) ((x (ref T))) i64 (size x))\n(defn main () unit (let ((b Boxed (make Boxed (v 3)))) (println (total (ref b)))))",
+        "(defn main () unit (let ((xs (vec i64) (vector i64 1 2 3))) (let ((out (vec i64) (thread-scope (fn () (at xs 0)) (fn () (at xs 1))))) (println (len out)))))",
+    ];
+    for (i, src) in samples.iter().enumerate() {
+        let compiled = compile_source(format!("v6_fuzz_{i}.lust"), (*src).to_owned());
+        assert!(!compiled.has_errors(), "{:?}", compiled.diagnostics);
+        let sf = SourceFile::new(format!("v6_fuzz_{i}.lust"), (*src).to_owned());
+        let parsed = parse_source(&sf);
+        let once = format_program_with_comments(&parsed.expressions, &parsed.comments, &sf);
+        let sf2 = SourceFile::new(format!("v6_fuzz_{i}.lust"), once.clone());
+        let parsed2 = parse_source(&sf2);
+        let twice = format_program_with_comments(&parsed2.expressions, &parsed2.comments, &sf2);
+        assert_eq!(once, twice);
+    }
+
+    let original = "(defn f ((x i64)) i64 (+ x 1))\n(defn main () unit (println (f 1)))\n";
+    let base_hash = lust::patch::sha256_hex(original);
+    let bad_ops = serde_json::json!({
+        "schemaVersion": 1,
+        "baseSha256": "0".repeat(64),
+        "operations": [{ "op": "rename", "id": "function/f", "newName": "g" }]
+    });
+    let (doc, diags) = lust::patch::parse_patch_document(&bad_ops);
+    assert!(diags.is_empty());
+    let outcome = lust::patch::patch_source("t.lust", original, &doc.unwrap());
+    assert!(
+        outcome.diagnostics.iter().any(|d| d.code == "LST8002"),
+        "stale baseSha256 must fail with LST8002: {:?}",
+        outcome.diagnostics
+    );
+    assert!(outcome.patched_text.is_none());
+
+    let overlap_ops = serde_json::json!({
+        "schemaVersion": 1,
+        "baseSha256": base_hash,
+        "operations": [
+            { "op": "replace", "span": { "startByte": 0, "endByte": 10 }, "text": "x" },
+            { "op": "replace", "span": { "startByte": 5, "endByte": 15 }, "text": "y" }
+        ]
+    });
+    let (odoc, odiags) = lust::patch::parse_patch_document(&overlap_ops);
+    assert!(odiags.is_empty());
+    let oout = lust::patch::patch_source("t.lust", original, &odoc.unwrap());
+    assert!(!oout.diagnostics.is_empty());
+    assert!(oout.patched_text.is_none());
+
+    for _ in 0..100 {
+        let mut s = original.to_owned();
+        let pos = rng.range(s.len().max(1));
+        if s.is_char_boundary(pos) {
+            s.insert(pos, if rng.range(2) == 0 { '(' } else { ')' });
+        }
+        let _ = compile_source("fuzz_patch.lust", s);
+    }
+}

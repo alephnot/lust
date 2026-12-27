@@ -1,18 +1,21 @@
 (mod math)
+
 (mod wgpu)
+
 (mod game)
 
 (defn main () unit
-  (let ((mut fixed game/FixedStep (game/fixed-step 60.0 4))
-        (steps i64 (game/fixed-steps-needed (mutref fixed) 0.025))
-        (alpha f64 (game/fixed-alpha (ref fixed)))
-        (mut rec game/InputRecorder (game/recorder-new)))
-    (assert (= steps 1))
+  (let
+    ((mut fixed game/FixedStep (game/fixed-step 60.0 4))
+      (steps i64 (game/fixed-steps-needed (mutref fixed) 0.025))
+      (alpha f64 (game/fixed-alpha (ref fixed)))
+      (mut rec game/InputRecorder (game/recorder-new))) (assert (= steps 1))
     (assert (and (>= alpha 0.0) (<= alpha 1.0)))
     (game/recorder-push! (mutref rec) 1 "Space" true)
     (assert (= (len (game/recorder-events-at (ref rec) 1)) 1))
-    (let ((device wgpu/Device (wgpu/init-headless 128 128))
-          (frame wgpu/Frame (wgpu/begin-offscreen-frame device 0.08 0.10 0.16 1.0)))
+    (let
+      ((device wgpu/Device (wgpu/init-headless 128 128))
+        (frame wgpu/Frame (wgpu/begin-offscreen-frame device 0.08 0.10 0.16 1.0)))
       (assert (wgpu/end-frame frame))
       (let ((hash u64 (wgpu/readback-checksum device)))
         (assert (!= hash 0))

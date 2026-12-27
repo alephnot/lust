@@ -18149,3 +18149,30 @@ fn v6_p2_per_project_incremental_db_isolation() {
     assert_eq!(s3["incrementalDb"]["totalRlibHits"], 1, "{s3}");
     assert_eq!(s3["incrementalDb"]["totalRlibMisses"], 1, "{s3}");
 }
+
+#[test]
+fn v6_p3_doc_and_watch_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let doc_out = root.join("API.md");
+    let doc_json = json_stdout(&run_lust(
+        &[
+            "doc",
+            "std/concurrency.lust",
+            "-o",
+            doc_out.to_str().unwrap(),
+            "--json",
+        ],
+        Path::new(env!("CARGO_MANIFEST_DIR")),
+    ));
+    assert_eq!(doc_json["ok"], true, "{doc_json}");
+    let md = fs::read_to_string(&doc_out).unwrap();
+    assert!(md.contains("mpsc-channel"), "{md}");
+    assert!(md.contains("oneshot-channel"), "{md}");
+
+    let watch_json = json_stdout(&run_lust(
+        &["watch", "examples/hello.lust", "--once", "--json"],
+        Path::new(env!("CARGO_MANIFEST_DIR")),
+    ));
+    assert_eq!(watch_json["ok"], true, "{watch_json}");
+}

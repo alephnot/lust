@@ -316,6 +316,32 @@ enum Commands {
     Lsp,
     /// Run a Model Context Protocol server over stdio
     Mcp,
+    /// Generate concise Markdown API documentation (signatures, effects, doc-comments)
+    Doc {
+        #[arg(default_value = ".")]
+        path: PathBuf,
+        /// Optional output directory or Markdown file path
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Watch .lust/.wgsl/lust.toml files and re-run check or test on change
+    Watch {
+        #[arg(default_value = ".")]
+        path: PathBuf,
+        /// Run `lust test` instead of `lust check` on each change
+        #[arg(long)]
+        test: bool,
+        /// Poll interval in milliseconds
+        #[arg(long, default_value_t = 300)]
+        interval_ms: u64,
+        /// Run a single check/test pass and exit (useful for CI/tests)
+        #[arg(long)]
+        once: bool,
+        #[arg(long)]
+        json: bool,
+    },
     /// Emit the versioned language guide (or a targeted section/lookup) for humans or agents
     Guide {
         /// Optional top-level section name (e.g. grammar, forms, types, patching, mcp)
@@ -527,6 +553,14 @@ fn main() -> ExitCode {
             max_entries,
             json,
         ),
+        Commands::Doc { path, output, json } => cli::doc_command(&path, output.as_deref(), json),
+        Commands::Watch {
+            path,
+            test,
+            interval_ms,
+            once,
+            json,
+        } => cli::watch_command(&path, test, interval_ms.max(50), once, json),
         Commands::Lsp => lsp_server::serve(),
         Commands::Mcp => mcp_server::serve(),
         Commands::Guide {

@@ -5,22 +5,17 @@
 (defn pub parse-entry ('a) ((line (str 'a))) (LogEntry 'a)
   (match (index-of line ":")
     ((Some idx)
-      (make (LogEntry 'a)
-        (level (slice line 0 idx))
-        (message (slice line (+ idx 1)))))
-    ((None)
-      (make (LogEntry 'a)
-        (level "INFO")
-        (message line)))))
+      (make (LogEntry 'a) (level (slice line 0 idx)) (message (slice line (+ idx 1)))))
+    ((None) (make (LogEntry 'a) (level "INFO") (message line)))))
 
 (defn pub record-level ((counts (mutref (hashmap string i64))) (level str)) unit
   (match (map-get-mut counts level)
     ((Some slot) (set! (deref slot) (+ (deref slot) 1)))
     ((None) (map-insert! (deref counts) level 1))))
 
-(defn pub count-stream ((r (mutref reader)) (shared (arc-mut (hashmap string i64)))) (Result i64 string)
-  (let ((mut total i64 0)
-        (mut done bool false))
+(defn pub count-stream ((r (mutref reader)) (shared (arc-mut (hashmap string i64))))
+  (Result i64 string)
+  (let ((mut total i64 0) (mut done bool false))
     (do
       (while (not done)
         (match (try (read-line! (deref r)))
@@ -29,14 +24,14 @@
               (if (> (len trimmed) 0)
                 (let ((entry (LogEntry '_) (parse-entry (ref trimmed))))
                   (do
-                    (with-lock shared (fn ((m (mutref (hashmap string i64))))
-                      (record-level m (field entry level))))
+                    (with-lock shared
+                      (fn ((m (mutref (hashmap string i64)))) (record-level m (field entry level))))
                     (set! total (+ total 1))))
                 pass)))
           ((None) (set! done true))))
       (Ok total))))
 
-(defn pub count-file ((path string) (shared (arc-mut (hashmap string i64)))) (Result i64 string)
-  (let ((rdr reader (try (open-reader path)))
-        (mut rdr reader rdr))
+(defn pub count-file ((path string) (shared (arc-mut (hashmap string i64))))
+  (Result i64 string)
+  (let ((rdr reader (try (open-reader path))) (mut rdr reader rdr))
     (count-stream (mutref rdr) shared)))

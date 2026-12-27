@@ -22,5 +22,4 @@
   (println
     (fmt "dispatch = {}"
       (fold (fn ((acc i64) (x i64)) (+ acc x)) 0
-        (map (fn ((n i64)) (* n n))
-          (map (fn ((n i64)) (+ n 1)) (build 500000)))))))
+        (map (fn ((n i64)) (* n n)) (map (fn ((n i64)) (+ n 1)) (build 500000)))))))

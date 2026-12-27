@@ -1575,6 +1575,214 @@ pub fn inspect_command(
     finish("inspect", file, &result, true, extra)
 }
 
+pub fn doc_command(target: &Path, output: Option<&Path>, json_output: bool) -> ExitCode {
+    let mut files = Vec::new();
+    if target.is_file() {
+        files.push(target.to_path_buf());
+    } else if target.is_dir() {
+        if let Err(err) = collect_lust_files(target, &mut files) {
+            let diag = io_diagnostic(target, "discover .lust files for doc", &err);
+            eprintln!("error[{}]: {}", diag.code, diag.message);
+            return ExitCode::FAILURE;
+        }
+    } else {
+        eprintln!("error: path '{}' does not exist", target.display());
+        return ExitCode::FAILURE;
+    }
+    let mut sections = Vec::new();
+    let mut doc_entries = Vec::new();
+    for f in &files {
+        let Ok(text) = fs::read_to_string(f) else {
+            continue;
+        };
+        let res = compile_file(f);
+        let mut md = format!("# `{}`\n\n", f.display());
+        let src_lines: Vec<&str> = text.lines().collect();
+        if let Some(checked) = &res.checked {
+            let insp = inspect_program(&checked.program);
+            for def in &insp.definitions {
+                if def.owner.is_some()
+                    || !def.file.is_empty() && Path::new(&def.file) != f.as_path()
+                {
+                    continue;
+                }
+                if matches!(
+                    def.id.as_str(),
+                    "struct/ProcessOutput"
+                        | "enum/Result"
+                        | "enum/Maybe"
+                        | "struct/Pair"
+                        | "enum/Ordering"
+                        | "struct/Condition"
+                        | "enum/Restart"
+                ) {
+                    continue;
+                }
+                let source_file = SourceFile::new(f.display().to_string(), text.clone());
+                let start_line = source_file.line_col(def.span.start).0;
+                let mut doc_lines = Vec::new();
+                let mut idx = start_line.saturating_sub(2);
+                while start_line >= 2 && idx < src_lines.len() {
+                    let trimmed = src_lines[idx].trim_start();
+                    if let Some(comment) = trimmed
+                        .strip_prefix(";;")
+                        .or_else(|| trimmed.strip_prefix(';'))
+                    {
+                        doc_lines.push(comment.strip_prefix(' ').unwrap_or(comment));
+                        if idx == 0 {
+                            break;
+                        }
+                        idx -= 1;
+                    } else {
+                        break;
+                    }
+                }
+                doc_lines.reverse();
+                let sig = def.signature.as_deref().unwrap_or("");
+                let eff = insp
+                    .effects
+                    .get(&def.id)
+                    .map(|e| format!(" [{}]", e.join(", ")))
+                    .unwrap_or_default();
+                md.push_str(&format!(
+                    "## `({} {} {})`{}\n\n",
+                    def.kind, def.name, sig, eff
+                ));
+                if !doc_lines.is_empty() {
+                    md.push_str(&doc_lines.join("\n"));
+                    md.push_str("\n\n");
+                }
+                doc_entries.push(json!({
+                    "file": f.display().to_string(),
+                    "id": def.id,
+                    "kind": def.kind,
+                    "name": def.name,
+                    "signature": def.signature,
+                    "effects": insp.effects.get(&def.id),
+                    "doc": doc_lines.join("\n"),
+                }));
+            }
+        }
+        sections.push(md);
+    }
+    let rendered = sections.join("---\n\n");
+    if let Some(out) = output {
+        let dest = if out.is_dir() || out.extension().is_none() {
+            let _ = fs::create_dir_all(out);
+            out.join("API.md")
+        } else {
+            if let Some(parent) = out.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                let _ = fs::create_dir_all(parent);
+            }
+            out.to_path_buf()
+        };
+        if let Err(err) = lust::fsutil::write_file_atomic(&dest, rendered.as_bytes()) {
+            eprintln!("error: failed to write '{}': {}", dest.display(), err);
+            return ExitCode::FAILURE;
+        }
+    }
+    if json_output {
+        let payload = json!({
+            "schemaVersion": lust::diagnostic::SCHEMA_VERSION,
+            "tool": { "name": "lust", "version": env!("CARGO_PKG_VERSION") },
+            "command": "doc",
+            "ok": true,
+            "diagnostics": [],
+            "entries": doc_entries,
+            "output": output.map(|p| p.display().to_string()),
+        });
+        println!("{}", serde_json::to_string_pretty(&payload).expect("json"));
+    } else if output.is_none() {
+        print!("{}", rendered);
+    } else {
+        println!("documented {} item(s)", doc_entries.len());
+    }
+    ExitCode::SUCCESS
+}
+
+fn watch_fingerprint(root: &Path) -> Vec<(PathBuf, u64, std::time::SystemTime)> {
+    fn walk(dir: &Path, out: &mut Vec<(PathBuf, u64, std::time::SystemTime)>) {
+        let Ok(rd) = fs::read_dir(dir) else {
+            return;
+        };
+        for entry in rd.flatten() {
+            let p = entry.path();
+            let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if name.starts_with('.') || name == "target" {
+                continue;
+            }
+            if p.is_dir() {
+                walk(&p, out);
+            } else if (matches!(p.extension().and_then(|e| e.to_str()), Some("lust" | "wgsl"))
+                || name == "lust.toml")
+                && let Ok(meta) = p.metadata()
+            {
+                let mtime = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+                out.push((p, meta.len(), mtime));
+            }
+        }
+    }
+    let mut out = Vec::new();
+    if root.is_file() {
+        if let Ok(meta) = root.metadata() {
+            out.push((
+                root.to_path_buf(),
+                meta.len(),
+                meta.modified().unwrap_or(std::time::UNIX_EPOCH),
+            ));
+        }
+    } else {
+        walk(root, &mut out);
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
+}
+
+pub fn watch_command(
+    target: &Path,
+    run_tests: bool,
+    interval_ms: u64,
+    once: bool,
+    json_output: bool,
+) -> ExitCode {
+    let run_once = || -> ExitCode {
+        if run_tests {
+            test::test_command(
+                target,
+                test::TestOptions {
+                    filter: None,
+                    seed: None,
+                    no_doc: false,
+                    target_triple: None,
+                    jobs: 1,
+                    bench: false,
+                    bench_iters: 1,
+                    snapshot: false,
+                    update_snapshots: false,
+                    json_output,
+                },
+            )
+        } else {
+            check_command(target, None, None, json_output, false)
+        }
+    };
+    let mut prev = watch_fingerprint(target);
+    let code = run_once();
+    if once {
+        return code;
+    }
+    loop {
+        std::thread::sleep(std::time::Duration::from_millis(interval_ms));
+        let next = watch_fingerprint(target);
+        if next != prev {
+            prev = next;
+            let _ = run_once();
+        }
+    }
+}
+
 pub fn explain_command(code: &str, json_output: bool) -> ExitCode {
     match lust::diagnostic::explain_code(code) {
         Some(info) => {

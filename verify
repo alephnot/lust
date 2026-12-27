@@ -48,9 +48,11 @@ for f in scripts/*.lust; do
   "$lust_bin" check "$f" --json >"$verify_json"
   "$verify_json_bin" "$verify_json"
 done
-for f in std/*.lust; do
-  echo "format-checking $f"
-  "$lust_bin" fmt "$f" --check
+for f in std/*.lust scripts/*.lust bench/kernels/*.lust examples/*/*/*.lust examples/*/src/*.lust; do
+  if [[ -f "$f" ]]; then
+    echo "format-checking $f"
+    "$lust_bin" fmt "$f" --check
+  fi
 done
 for f in bench/kernels/*.lust; do
   echo "checking $f"

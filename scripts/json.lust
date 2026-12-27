@@ -11,8 +11,7 @@
   (pos usize))
 
 (defn peek-byte ((p (ref Parser))) (Maybe u8)
-  (let ((pos usize (field (deref p) pos))
-        (bs (ref (vec u8)) (ref (field (deref p) bytes))))
+  (let ((pos usize (field (deref p) pos)) (bs (ref (vec u8)) (ref (field (deref p) bytes))))
     (if (< pos (len (deref bs)))
       (Some (at (deref bs) pos))
       (None))))
@@ -36,13 +35,12 @@
         ((None) (set! done true))))))
 
 (defn expect-lit ((p (mutref Parser)) (lit str)) bool
-  (let ((lbytes (vec u8) (str-as-bytes lit))
-        (start usize (field (deref p) pos))
-        (n usize (len lbytes)))
+  (let
+    ((lbytes (vec u8) (str-as-bytes lit)) (start usize (field (deref p) pos))
+      (n usize (len lbytes)))
     (if (> (+ start n) (len (field (deref p) bytes)))
       false
-      (let ((mut i usize 0)
-            (mut ok bool true))
+      (let ((mut i usize 0) (mut ok bool true))
         (while (and ok (< i n))
           (if (= (at (field (deref p) bytes) (+ start i)) (at lbytes i))
             (set! i (+ i 1))
@@ -63,8 +61,7 @@
         (Err (fmt "json: invalid hex digit byte {}" b))))))
 
 (defn parse-hex4 ((p (mutref Parser))) (Result u32 string)
-  (let ((mut acc u32 0)
-        (mut i usize 0))
+  (let ((mut acc u32 0) (mut i usize 0))
     (while (< i 4)
       (match (next-byte p)
         ((Some b)
@@ -108,8 +105,7 @@
         (return (Err (fmt "json: expected '\"' at byte {}" (field (deref p) pos))))
         pass))
     ((None) (return (Err (string "json: unexpected EOF expecting string")))))
-  (let ((mut out (vec u8) (vector u8))
-        (running bool true))
+  (let ((mut out (vec u8) (vector u8)) (running bool true))
     (while running
       (match (next-byte p)
         ((None) (return (Err (string "json: unterminated string"))))
@@ -158,14 +154,15 @@
     (Err (string "json: unreachable"))))
 
 (defn parse-number ((p (mutref Parser))) (Result f64 string)
-  (let ((start usize (field (deref p) pos))
-        (n usize (len (field (deref p) bytes)))
-        (mut neg bool false))
-    (if (and (< (field (deref p) pos) n) (= (at (field (deref p) bytes) (field (deref p) pos)) 45))
+  (let
+    ((start usize (field (deref p) pos)) (n usize (len (field (deref p) bytes)))
+      (mut neg bool false))
+    (if
+      (and (< (field (deref p) pos) n)
+        (= (at (field (deref p) bytes) (field (deref p) pos)) 45))
       (do
         (set! neg true)
-        (set! (field (deref p) pos) (+ (field (deref p) pos) 1)))
-      pass)
+        (set! (field (deref p) pos) (+ (field (deref p) pos) 1))) pass)
     (if (>= (field (deref p) pos) n)
       (return (Err (fmt "json: invalid number at byte {}" start)))
       pass)
@@ -183,11 +180,12 @@
                   (set! val (+ (* val 10.0) (as (- b 48) f64)))
                   (set! (field (deref p) pos) (+ (field (deref p) pos) 1)))
                 (break)))))
-        (if (and (< (field (deref p) pos) n) (= (at (field (deref p) bytes) (field (deref p) pos)) 46))
+        (if
+          (and (< (field (deref p) pos) n)
+            (= (at (field (deref p) bytes) (field (deref p) pos)) 46))
           (do
             (set! (field (deref p) pos) (+ (field (deref p) pos) 1))
-            (let ((mut scale f64 0.1)
-                  (mut frac-digits usize 0))
+            (let ((mut scale f64 0.1) (mut frac-digits usize 0))
               (while (< (field (deref p) pos) n)
                 (let ((b u8 (at (field (deref p) bytes) (field (deref p) pos))))
                   (if (and (>= b 48) (<= b 57))
@@ -199,16 +197,13 @@
                     (break))))
               (if (= frac-digits 0)
                 (return (Err (fmt "json: missing fractional digits at byte {}" start)))
-                pass)))
-          pass)
+                pass))) pass)
         (if (< (field (deref p) pos) n)
           (let ((e u8 (at (field (deref p) bytes) (field (deref p) pos))))
             (if (or (= e 101) (= e 69))
               (do
                 (set! (field (deref p) pos) (+ (field (deref p) pos) 1))
-                (let ((mut exp-neg bool false)
-                      (mut exp-val f64 0.0)
-                      (mut exp-digits usize 0))
+                (let ((mut exp-neg bool false) (mut exp-val f64 0.0) (mut exp-digits usize 0))
                   (if (< (field (deref p) pos) n)
                     (let ((s u8 (at (field (deref p) bytes) (field (deref p) pos))))
                       (if (= s 45)
@@ -384,8 +379,7 @@
     (_ false)))
 
 (defn pub quote-str ((s str)) string
-  (let ((bs (vec u8) (str-as-bytes s))
-        (mut out (vec u8) (vector u8)))
+  (let ((bs (vec u8) (str-as-bytes s)) (mut out (vec u8) (vector u8)))
     (push! out 34)
     (let ((mut i usize 0))
       (while (< i (len bs))

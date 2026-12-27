@@ -5,23 +5,23 @@
 (deftrait pub Renderable
   (type Output)
   (render ((item (ref Self))) (assoc Self Output))
-  (render-line ((item (ref Self))) (assoc Self Output)
-    (render item)))
+  (render-line ((item (ref Self))) (assoc Self Output) (render item)))
 
 (impl Renderable for LevelCount
   (type Output string)
   (render ((item (ref LevelCount))) string
     (fmt "{}: {}" (field (deref item) level) (field (deref item) count))))
 
-(defn format-item ((T Renderable)) ((item (ref T))) (assoc T Output)
+(defn format-item ((T Renderable)) ((item (ref T)))
+  (assoc T Output)
   (render-line item))
 
 (defn pub rank-counts ((counts (ref (hashmap string i64)))) (vec LevelCount)
   (let ((mut entries (vec LevelCount) (vector LevelCount)))
     (for ((pair (Pair (ref string) (ref i64))) counts)
-      (push! entries (make LevelCount
-        (level (clone (deref (field pair first))))
-        (count (deref (field pair second))))))
+      (push! entries
+        (make LevelCount (level (clone (deref (field pair first))))
+          (count (deref (field pair second))))))
     (sort-by! entries
       (fn ((a (ref LevelCount)) (b (ref LevelCount)))
         (match (cmp (field (deref b) count) (field (deref a) count))

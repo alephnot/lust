@@ -1,45 +1,46 @@
 (mod stats)
+
 (mod report)
 
 (defmacro with-error-exit (res)
   (quasiquote
     (match (unquote res)
       ((Ok v) v)
-      ((Err msg)
-        (do
-          (eprintln msg)
-          (exit 1))))))
+      ((Err msg) (do (eprintln msg) (exit 1))))))
 
 (defn summarize-files ((paths (ref (vec string)))) (Result unit string)
-  (let ((shared (arc-mut (hashmap string i64)) (arc-mut (hashmap string i64)))
-        (mut handles (vec (thread (Result i64 string))) (vector (thread (Result i64 string))))
-        (mut total i64 0))
+  (let
+    ((shared (arc-mut (hashmap string i64)) (arc-mut (hashmap string i64)))
+      (mut handles (vec (thread (Result i64 string))) (vector (thread (Result i64 string))))
+      (mut total i64 0))
     (do
       (for ((path (ref string)) paths)
-        (let ((owned-path string (clone (deref path)))
-              (cell (arc-mut (hashmap string i64)) (clone shared)))
-          (push! handles (thread-spawn (fn move ()
-            (stats/count-file owned-path cell))))))
+        (let
+          ((owned-path string (clone (deref path)))
+            (cell (arc-mut (hashmap string i64)) (clone shared)))
+          (push! handles (thread-spawn (fn move () (stats/count-file owned-path cell))))))
       (for ((h (thread (Result i64 string))) handles)
         (let ((worker-res (Result i64 string) (try (thread-join h))))
           (set! total (+ total (try worker-res)))))
-      (with-lock shared (fn ((counts (mutref (hashmap string i64))))
-        (let ((ranked (vec report/LevelCount) (report/rank-counts (ref (deref counts)))))
-          (report/emit-report (ref ranked) total))))
+      (with-lock shared
+        (fn ((counts (mutref (hashmap string i64))))
+          (let ((ranked (vec report/LevelCount) (report/rank-counts (ref (deref counts)))))
+            (report/emit-report (ref ranked) total))))
       (Ok pass))))
 
 (defn summarize-stdin () (Result unit string)
-  (let ((shared (arc-mut (hashmap string i64)) (arc-mut (hashmap string i64)))
-        (mut rdr reader (stdin-reader)))
+  (let
+    ((shared (arc-mut (hashmap string i64)) (arc-mut (hashmap string i64)))
+      (mut rdr reader (stdin-reader)))
     (let ((total i64 (try (stats/count-stream (mutref rdr) (clone shared)))))
-      (with-lock shared (fn ((counts (mutref (hashmap string i64))))
-        (let ((ranked (vec report/LevelCount) (report/rank-counts (ref (deref counts)))))
-          (report/emit-report (ref ranked) total))))
+      (with-lock shared
+        (fn ((counts (mutref (hashmap string i64))))
+          (let ((ranked (vec report/LevelCount) (report/rank-counts (ref (deref counts)))))
+            (report/emit-report (ref ranked) total))))
       (Ok pass))))
 
 (defn main () unit
-  (let ((argv (vec string) (args))
-        (mut files (vec string) (vector string)))
+  (let ((argv (vec string) (args)) (mut files (vec string) (vector string)))
     (for ((i usize) (range 1 (len argv)))
       (push! files (clone (at-ref argv i))))
     (if (= (len files) 0)
