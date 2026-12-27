@@ -437,7 +437,7 @@ fn v3_shader_wgsl_std_dsl_fragment_builder() {
     // std/wgsl.lust ships as an optional library; keep it named wgsl.lust so
     // the module-qualified `wgsl/` references inside its defsyntax templates
     // resolve.
-    write(&dir.join("wgsl.lust"), include_str!("../std/wgsl.lust"));
+    write(&dir.join("wgsl.lust"), include_str!("../../std/wgsl.lust"));
     let main = dir.join("main.lust");
     write(
         &main,
@@ -5501,4 +5501,127 @@ fn v7_p0_exhaustive_effects_and_redundant_lifetime_edits() {
         String::from_utf8_lossy(&run.stderr)
     );
     assert_eq!(String::from_utf8_lossy(&run.stdout), "hi\n5\n");
+}
+
+#[test]
+fn v7_p2_smart_extract_cli_dx_and_completions() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+
+    // 1. Smart extract-function infers params and returnType from the typed AST.
+    let src = "(defn calc ((x i64) (y i64)) i64\n  (+ (* x 2) y))\n\n(defn main () unit\n  (println (calc 10 5)))\n";
+    let file = root.join("extract.lust");
+    fs::write(&file, src).unwrap();
+    let start = src.find("(+ (* x 2) y)").unwrap();
+    let end = start + "(+ (* x 2) y)".len();
+    let ops = root.join("extract.json");
+    fs::write(
+        &ops,
+        json!({
+            "schemaVersion": 1,
+            "operations": [{
+                "op": "extract-function",
+                "span": { "startByte": start, "endByte": end },
+                "name": "weighted-sum"
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let patched = json_stdout(&run_lust(
+        &[
+            "patch",
+            file.to_str().unwrap(),
+            "--ops",
+            ops.to_str().unwrap(),
+            "--require-clean",
+            "--json",
+        ],
+        root,
+    ));
+    assert_eq!(patched["ok"], true, "{patched}");
+    assert_eq!(patched["verificationOk"], true, "{patched}");
+    let after = fs::read_to_string(&file).unwrap();
+    assert!(
+        after.contains("(defn weighted-sum ((x i64) (y i64)) i64"),
+        "{after}"
+    );
+    assert!(after.contains("(weighted-sum x y)"), "{after}");
+    let run = run_lust(&["run", file.to_str().unwrap()], root);
+    assert!(
+        run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&run.stdout), "25\n");
+
+    // 2. lust fix --hint applies an ownership hint without a patch document.
+    let hint_file = root.join("hint.lust");
+    fs::write(
+        &hint_file,
+        "(defn main () unit\n  (let ((dead i64 42))\n    (println 1)))\n",
+    )
+    .unwrap();
+    let fix_res = json_stdout(&run_lust(
+        &[
+            "fix",
+            hint_file.to_str().unwrap(),
+            "--hint",
+            "prefix-unused-dead",
+            "--json",
+        ],
+        root,
+    ));
+    assert_eq!(fix_res["ok"], true, "{fix_res}");
+    assert_eq!(fix_res["written"], true, "{fix_res}");
+    assert!(
+        fs::read_to_string(&hint_file)
+            .unwrap()
+            .contains("_dead i64 42")
+    );
+
+    // 3. lust check --errors-only omits warnings while preserving ok status.
+    let warn_file = root.join("warn.lust");
+    fs::write(&warn_file, "(defn main () unit\n  (println (clone 5)))\n").unwrap();
+    let full = json_stdout(&run_lust(
+        &["check", warn_file.to_str().unwrap(), "--json"],
+        root,
+    ));
+    assert!(
+        full["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["severity"] == "warning"),
+        "{full}"
+    );
+    let errs_only = json_stdout(&run_lust(
+        &[
+            "check",
+            warn_file.to_str().unwrap(),
+            "--errors-only",
+            "--json",
+        ],
+        root,
+    ));
+    assert_eq!(errs_only["ok"], true, "{errs_only}");
+    assert!(
+        errs_only["diagnostics"].as_array().unwrap().is_empty(),
+        "{errs_only}"
+    );
+
+    // 4. Zero-dep shell completions for bash, zsh, and fish.
+    for shell in ["bash", "zsh", "fish"] {
+        let out = run_lust(&["completions", shell], root);
+        assert!(
+            out.status.success(),
+            "{shell}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let txt = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            txt.contains("inspect") && txt.contains("completions"),
+            "{shell}: {txt}"
+        );
+    }
 }

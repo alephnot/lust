@@ -46,6 +46,9 @@ enum Commands {
         /// Stop after Lust frontend checking (skip rustc validation)
         #[arg(long)]
         frontend_only: bool,
+        /// Omit warnings and notes from check diagnostics
+        #[arg(long)]
+        errors_only: bool,
     },
     /// Print macro-expanded Lust source
     Expand {
@@ -156,6 +159,12 @@ enum Commands {
         /// Apply only the named fix id, including a manual-review fix
         #[arg(long)]
         fix_id: Option<String>,
+        /// Apply an ownershipHints fixId directly through the transactional patch engine
+        #[arg(long)]
+        hint: Option<String>,
+        /// Optional owning function id (e.g. function/main) to disambiguate --hint
+        #[arg(long)]
+        function: Option<String>,
         #[arg(long)]
         json: bool,
     },
@@ -359,6 +368,11 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+    /// Emit shell completion scripts (bash, zsh, or fish)
+    Completions {
+        /// Target shell: bash | zsh | fish
+        shell: String,
+    },
 }
 
 fn main() -> ExitCode {
@@ -376,12 +390,14 @@ fn main() -> ExitCode {
             member,
             json,
             frontend_only,
+            errors_only,
         } => cli::check_command(
             &file,
             target.as_deref(),
             member.as_deref(),
             json,
             frontend_only,
+            errors_only,
         ),
         Commands::Expand { file, json } => cli::expand_command(&file, json),
         Commands::Emit {
@@ -452,8 +468,16 @@ fn main() -> ExitCode {
             dry_run,
             apply_reviewed,
             fix_id,
+            hint,
+            function,
             json,
-        } => cli::fix::fix_command(&file, dry_run, apply_reviewed, fix_id.as_deref(), json),
+        } => {
+            if let Some(hint_id) = hint.as_deref() {
+                cli::fix::fix_hint_command(&file, hint_id, function.as_deref(), dry_run, json)
+            } else {
+                cli::fix::fix_command(&file, dry_run, apply_reviewed, fix_id.as_deref(), json)
+            }
+        }
         Commands::Inspect {
             file,
             summary,
@@ -573,6 +597,7 @@ fn main() -> ExitCode {
         } => cli::watch_command(&path, test, interval_ms.max(50), once, json),
         Commands::Lsp => lsp_server::serve(),
         Commands::Mcp => mcp_server::serve(),
+        Commands::Completions { shell } => cli::completions_command(&shell),
         Commands::Guide {
             section,
             lookup,

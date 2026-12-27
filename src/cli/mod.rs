@@ -804,6 +804,7 @@ pub fn check_command(
     member_filter: Option<&str>,
     json_output: bool,
     frontend_only: bool,
+    errors_only: bool,
 ) -> ExitCode {
     let parsed_target = match lust::target::TargetSpec::from_opt(target) {
         Ok(spec) => target.map(|_| spec),
@@ -871,7 +872,74 @@ pub fn check_command(
     if !frontend_only {
         attach_backend_diagnostics_for_target(&mut result, parsed_target.as_ref());
     }
+    if errors_only {
+        result.diagnostics.retain(|d| d.severity == Severity::Error);
+    }
     finish("check", file, &result, json_output, extra)
+}
+
+pub fn completions_command(shell: &str) -> ExitCode {
+    const COMMANDS: &[&str] = &[
+        "new",
+        "check",
+        "expand",
+        "emit",
+        "build",
+        "serve",
+        "map-trace",
+        "run",
+        "fmt",
+        "fix",
+        "inspect",
+        "explain",
+        "patch",
+        "repl",
+        "test",
+        "registry",
+        "tree",
+        "outdated",
+        "audit",
+        "cache",
+        "lsp",
+        "mcp",
+        "doc",
+        "watch",
+        "guide",
+        "completions",
+    ];
+    let list = COMMANDS.join(" ");
+    match shell {
+        "bash" => {
+            println!(
+                "_lust() {{\n  local cur=\"${{COMP_WORDS[COMP_CWORD]}}\"\n  if [[ $COMP_CWORD -eq 1 ]]; then\n    COMPREPLY=( $(compgen -W \"{list}\" -- \"$cur\") )\n  else\n    COMPREPLY=( $(compgen -f -- \"$cur\") )\n  fi\n}}\ncomplete -F _lust lust"
+            );
+            ExitCode::SUCCESS
+        }
+        "zsh" => {
+            let entries = COMMANDS
+                .iter()
+                .map(|c| format!("    '{c}:{c} subcommand'"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            println!(
+                "#compdef lust\n_lust() {{\n  local -a cmds\n  cmds=(\n{entries}\n  )\n  if (( CURRENT == 2 )); then\n    _describe 'command' cmds\n  else\n    _files\n  fi\n}}\n_lust \"$@\""
+            );
+            ExitCode::SUCCESS
+        }
+        "fish" => {
+            for c in COMMANDS {
+                println!("complete -c lust -n __fish_use_subcommand -a {c} -d '{c} subcommand'");
+            }
+            ExitCode::SUCCESS
+        }
+        other => {
+            eprintln!(
+                "error: unsupported shell '{}' (expected bash, zsh, or fish)",
+                other
+            );
+            ExitCode::FAILURE
+        }
+    }
 }
 
 pub fn expand_command(file: &Path, json_output: bool) -> ExitCode {
@@ -1839,7 +1907,7 @@ pub fn watch_command(
                 },
             )
         } else {
-            check_command(target, None, None, json_output, false)
+            check_command(target, None, None, json_output, false, false)
         }
     };
     let mut prev = watch_fingerprint(target);

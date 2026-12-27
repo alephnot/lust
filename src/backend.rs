@@ -940,11 +940,67 @@ struct RustcChild {
     spans: Vec<RustcSpan>,
 }
 
+/// Minimal standalone Rust source for the shared `lust_prelude` `.rlib`
+/// enabling separate compilation of non-leaf modules referencing prelude types.
+pub const LUST_PRELUDE_RS: &str = r#"#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Maybe<T> {
+    None,
+    Some(T),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Result<T, E> {
+    Ok(T),
+    Err(E),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Ordering {
+    Less,
+    Equal,
+    Greater,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Pair<A, B> {
+    pub first: A,
+    pub second: B,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProcessOutput {
+    pub status: i64,
+    pub stdout: String,
+    pub stderr: String,
+}
+"#;
+
+/// Compile and cache the shared `lust_prelude` `.rlib` artifact under
+/// `<cache_dir>/rlibs/`.
+pub fn compile_cached_prelude_rlib(
+    target: Option<&str>,
+    cache_dir: &Path,
+) -> Result<(std::path::PathBuf, bool), Diagnostic> {
+    compile_cached_rlib_with_externs("lust_prelude", LUST_PRELUDE_RS, &[], target, cache_dir)
+}
+
 /// Compile a standalone Rust library module into a content-addressed `.rlib`
 /// artifact inside `<cache_dir>/rlibs/`. Returns `(artifact_path, cache_hit)`.
 pub fn compile_cached_rlib(
     crate_name: &str,
     rust_source: &str,
+    target: Option<&str>,
+    cache_dir: &Path,
+) -> Result<(std::path::PathBuf, bool), Diagnostic> {
+    compile_cached_rlib_with_externs(crate_name, rust_source, &[], target, cache_dir)
+}
+
+/// Compile a Rust library module linking against cached upstream `.rlib`
+/// crates (such as `lust_prelude`), hashing every extern artifact path/bytes.
+pub fn compile_cached_rlib_with_externs(
+    crate_name: &str,
+    rust_source: &str,
+    externs: &[(&str, &Path)],
     target: Option<&str>,
     cache_dir: &Path,
 ) -> Result<(std::path::PathBuf, bool), Diagnostic> {
@@ -973,6 +1029,16 @@ pub fn compile_cached_rlib(
     hasher.update(crate_name.as_bytes());
     hasher.update(b"\0");
     hasher.update(rust_source.as_bytes());
+    for (ext_name, ext_path) in externs {
+        hasher.update(b"\0ext:");
+        hasher.update(ext_name.as_bytes());
+        hasher.update(b"=");
+        if let Ok(bytes) = std::fs::read(ext_path) {
+            hasher.update(Sha256::digest(&bytes));
+        } else {
+            hasher.update(ext_path.display().to_string().as_bytes());
+        }
+    }
     let key: String = hasher
         .finalize()
         .iter()
@@ -1018,6 +1084,10 @@ pub fn compile_cached_rlib(
         .arg("-o")
         .arg(&out_tmp)
         .arg(&src_tmp);
+    for (ext_name, ext_path) in externs {
+        cmd.arg("--extern")
+            .arg(format!("{}={}", ext_name, ext_path.display()));
+    }
     if let Some(triple) = target {
         cmd.arg("--target").arg(triple);
     }
@@ -1081,6 +1151,35 @@ mod rlib_cache_tests {
         .unwrap();
         assert!(!hit3);
         assert_ne!(path1, path3);
+    }
+
+    #[test]
+    fn shared_prelude_rlib_keeps_sibling_module_hits_on_edit() {
+        let dir = tempfile::tempdir().unwrap();
+        let (prelude1, phit1) = compile_cached_prelude_rlib(None, dir.path()).unwrap();
+        assert!(!phit1);
+        let (prelude2, phit2) = compile_cached_prelude_rlib(None, dir.path()).unwrap();
+        assert!(phit2);
+        assert_eq!(prelude1, prelude2);
+        let ext = [("lust_prelude", prelude2.as_path())];
+        let mod_a_v1 = "use lust_prelude::Maybe;\npub fn a() -> Maybe<i64> { Maybe::Some(1) }\n";
+        let mod_b =
+            "use lust_prelude::Result;\npub fn b() -> Result<i64, String> { Result::Ok(2) }\n";
+        let (_, ah1) =
+            compile_cached_rlib_with_externs("mod_a", mod_a_v1, &ext, None, dir.path()).unwrap();
+        let (_, bh1) =
+            compile_cached_rlib_with_externs("mod_b", mod_b, &ext, None, dir.path()).unwrap();
+        assert!(!ah1 && !bh1);
+        // Edit mod_a; both lust_prelude and mod_b remain cache hits.
+        let mod_a_v2 = "use lust_prelude::Maybe;\npub fn a() -> Maybe<i64> { Maybe::Some(99) }\n";
+        let (_, phit3) = compile_cached_prelude_rlib(None, dir.path()).unwrap();
+        let (_, ah2) =
+            compile_cached_rlib_with_externs("mod_a", mod_a_v2, &ext, None, dir.path()).unwrap();
+        let (_, bh2) =
+            compile_cached_rlib_with_externs("mod_b", mod_b, &ext, None, dir.path()).unwrap();
+        assert!(phit3);
+        assert!(!ah2);
+        assert!(bh2);
     }
 
     #[test]

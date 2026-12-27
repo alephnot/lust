@@ -63,8 +63,8 @@ pub enum PatchOperation {
         start: usize,
         end: usize,
         name: String,
-        params: Vec<(String, String)>,
-        return_type: String,
+        params: Option<Vec<(String, String)>>,
+        return_type: Option<String>,
     },
     ApplyHint {
         fix_id: String,
@@ -91,6 +91,13 @@ impl PatchOperation {
                 | PatchOperation::ApplyHint { .. }
                 | PatchOperation::ChangeSignature { .. }
                 | PatchOperation::InlineFunction { .. }
+        ) || matches!(
+            self,
+            PatchOperation::ExtractFunction { params: None, .. }
+                | PatchOperation::ExtractFunction {
+                    return_type: None,
+                    ..
+                }
         )
     }
 
@@ -506,34 +513,49 @@ fn parse_operation(index: usize, value: &Value) -> Result<PatchOperation, Vec<Di
                     None
                 }
             };
-            let return_type = match object.get("returnType").and_then(Value::as_str) {
-                Some(t) if !t.trim().is_empty() => Some(t.to_owned()),
-                _ => {
+            let return_type = match object.get("returnType") {
+                None | Some(Value::Null) => None,
+                Some(v) => match v.as_str() {
+                    Some(t) if !t.trim().is_empty() => Some(t.to_owned()),
+                    _ => {
+                        errors.push(op_error(
+                            index,
+                            "LST8001",
+                            "extract-function \"returnType\" must be a non-empty string",
+                        ));
+                        None
+                    }
+                },
+            };
+            let params = match object.get("params") {
+                None | Some(Value::Null) => None,
+                Some(Value::Array(arr)) => {
+                    let mut parsed_params = Vec::new();
+                    for item in arr {
+                        if let (Some(pn), Some(pt)) = (
+                            item.get("name").and_then(Value::as_str),
+                            item.get("type").and_then(Value::as_str),
+                        ) {
+                            parsed_params.push((pn.to_owned(), pt.to_owned()));
+                        } else {
+                            errors.push(op_error(
+                                index,
+                                "LST8001",
+                                "extract-function params entries require name and type strings",
+                            ));
+                        }
+                    }
+                    Some(parsed_params)
+                }
+                Some(_) => {
                     errors.push(op_error(
                         index,
                         "LST8001",
-                        "extract-function requires a non-empty \"returnType\" string",
+                        "extract-function \"params\" must be an array",
                     ));
                     None
                 }
             };
-            let mut params = Vec::new();
-            if let Some(arr) = object.get("params").and_then(Value::as_array) {
-                for item in arr {
-                    if let (Some(pn), Some(pt)) = (
-                        item.get("name").and_then(Value::as_str),
-                        item.get("type").and_then(Value::as_str),
-                    ) {
-                        params.push((pn.to_owned(), pt.to_owned()));
-                    } else {
-                        errors.push(op_error(
-                            index,
-                            "LST8001",
-                            "extract-function params entries require name and type strings",
-                        ));
-                    }
-                }
-            }
             if errors.is_empty() {
                 let (start, end) = span.expect("validated");
                 Ok(PatchOperation::ExtractFunction {
@@ -541,7 +563,7 @@ fn parse_operation(index: usize, value: &Value) -> Result<PatchOperation, Vec<Di
                     end,
                     name: name.expect("validated"),
                     params,
-                    return_type: return_type.expect("validated"),
+                    return_type,
                 })
             } else {
                 Err(errors)
@@ -875,6 +897,7 @@ pub fn patch_source(path: &str, text: &str, document: &PatchDocument) -> PatchOu
     }
     let mut foreign_files: std::collections::HashMap<String, SourceFile> =
         std::collections::HashMap::new();
+    let mut graph_compile: Option<CompileResult> = None;
     if needs_graph && diagnostics.is_empty() {
         let compile = compile_graph_source(path, text);
         if compile.has_errors() || compile.checked.is_none() {
@@ -887,8 +910,13 @@ pub fn patch_source(path: &str, text: &str, document: &PatchDocument) -> PatchOu
         } else if let Some(checked) = &compile.checked {
             inspection = Some(inspect_program(&checked.program));
             foreign_files = compile.files.clone();
+            graph_compile = Some(compile);
         }
     }
+    let checked_program = graph_compile
+        .as_ref()
+        .and_then(|c| c.checked.as_ref())
+        .map(|c| &c.program);
 
     if diagnostics.is_empty() {
         for (index, operation) in document.operations.iter().enumerate() {
@@ -899,6 +927,7 @@ pub fn patch_source(path: &str, text: &str, document: &PatchDocument) -> PatchOu
                     text,
                     top_level: &top_level,
                     inspection: inspection.as_ref(),
+                    checked_program,
                     path,
                     foreign_files: &foreign_files,
                 },
@@ -1005,6 +1034,7 @@ struct ResolveInput<'a> {
     text: &'a str,
     top_level: &'a [TopLevelDefinition],
     inspection: Option<&'a Inspection>,
+    checked_program: Option<&'a crate::typed::CheckedProgram>,
     path: &'a str,
     /// Project file contents keyed by loader path strings, for cross-file
     /// rename slice verification and application.
@@ -1199,51 +1229,17 @@ fn resolve_operation(
             params,
             return_type,
         } => {
-            if !valid_span(text, *start, *end) || *start == *end {
-                diagnostics.push(invalid_span_diagnostic(index, *start, *end, text.len()));
-                return;
-            }
-            let Some(enclosing) = top_level
-                .iter()
-                .find(|d| d.span.start <= *start && *end <= d.span.end)
-            else {
-                diagnostics.push(op_error(
-                    index,
-                    "LST8004",
-                    "extract-function span must lie inside a single top-level definition",
-                ));
-                return;
-            };
-            let body = text[*start..*end].trim();
-            let param_list = params
-                .iter()
-                .map(|(pn, pt)| format!("({} {})", pn, pt))
-                .collect::<Vec<_>>()
-                .join(" ");
-            let call_args = params
-                .iter()
-                .map(|(pn, _)| pn.as_str())
-                .collect::<Vec<_>>()
-                .join(" ");
-            let new_fn = format!(
-                "(defn {} ({}) {}\n  {})\n\n",
-                name, param_list, return_type, body
+            resolve_extract_function(
+                index,
+                *start,
+                *end,
+                name,
+                params.as_deref(),
+                return_type.as_deref(),
+                input,
+                edits,
+                diagnostics,
             );
-            let call_site = if call_args.is_empty() {
-                format!("({})", name)
-            } else {
-                format!("({} {})", name, call_args)
-            };
-            push(TextEdit {
-                start: enclosing.span.start,
-                end: enclosing.span.start,
-                replacement: new_fn,
-            });
-            push(TextEdit {
-                start: *start,
-                end: *end,
-                replacement: call_site,
-            });
         }
         PatchOperation::ApplyHint { fix_id, function } => {
             let Some(inspection) = input.inspection else {

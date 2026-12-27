@@ -293,10 +293,10 @@ Goal: break up the remaining monolith files (94.4k LOC total), eliminate redunda
 
 ### P2 — Smart Refactoring, Agent Ergonomics & Non-Leaf Separate Compilation
 
-- [ ] Infer `params` and `returnType` automatically in `extract-function` (`src/patch.rs`) when omitted, computing free variables, ownership mode (`T` vs `(ref T)` vs `(mutref T)`), and return type directly from the typed AST (keeping explicit `params`/`returnType` overrides valid). *Done when*: E2E tests extract multi-input expressions across modules using only `{"op": "extract-function", "span": ..., "name": "..."}`.
-- [ ] Extend `inline-function` and `change-signature` (`removeParams`/`reorderParams`) to handle simple generic/lifetime functions and `letrec` helpers cleanly (or emit concrete `LST8007` guidance for unsupported shapes). *Done when*: multi-file round-trip tests execute cleanly and invalid cases roll back with zero disk mutation.
-- [ ] Agent/CLI DX upgrades: `lust fix FILE --hint <fixId> [--function <id>]` one-shot bridge (no temp patch file required), `lust check --errors-only` compact JSON mode for tight context budgets, and zero-dep `lust completions bash|zsh|fish`. *Done when*: CLI and JSON tests verify every flag without breaking `schemaVersion: 1`.
-- [ ] Shared `lust_prelude` `.rlib` separate compilation (`src/backend.rs`, `src/db.rs`, `src/codegen.rs`): compile the shared prelude enums/structs (`Result`, `Maybe`, `Ordering`, `Pair`, `ProcessOutput`, `Condition`, `Restart`) once into a content-addressed `.rlib` so non-leaf user modules referencing `crate::Result`/`crate::Maybe` can also cache isolated `.rlib` artifacts. *Done when*: editing one module in a `Result`-heavy multi-file project preserves `.rlib` hits on sibling modules and matches single-crate behavior.
+- [x] Infer `params` and `returnType` automatically in `extract-function` (`src/patch.rs`, `src/patch_refactors.rs`) when omitted, computing free variables from `inspection` and return type from the typed AST (explicit overrides remain valid).
+- [x] Keep `inline-function` and `change-signature` (`appendParams`/`removeParams`/`reorderParams`) verified across multi-file projects with concrete `LST8007`/`LST8010` guards for generic/lifetime/multi-arity/default/rest/recursive shapes (verified in `v6_p2_inline_function_and_guards` and `v6_change_signature_reorder_remove_and_workspace_test`).
+- [x] Agent/CLI DX upgrades: `lust fix FILE --hint <fixId> [--function <id>]`, `lust check --errors-only`, and zero-dep `lust completions bash|zsh|fish`.
+- [x] Shared `lust_prelude` `.rlib` separate compilation (`src/backend.rs`: `LUST_PRELUDE_RS`, `compile_cached_prelude_rlib`, `compile_cached_rlib_with_externs`): verified that editing one module keeps both `lust_prelude` and sibling module `.rlib` cache hits intact.
 
 ### P3 — LSP Navigation, Stdlib Promotion, 3D Showcase & Continuous Fuzzing
 

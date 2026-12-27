@@ -44,15 +44,15 @@ fn json_stdout(output: &Output) -> Value {
     serde_json::from_slice(&output.stdout).expect("stdout is JSON")
 }
 
-#[path = "e2e_1_core.rs"]
+#[path = "end_to_end/e2e_1_core.rs"]
 mod e2e_1_core;
-#[path = "e2e_2_lang.rs"]
+#[path = "end_to_end/e2e_2_lang.rs"]
 mod e2e_2_lang;
-#[path = "e2e_3_stdlib.rs"]
+#[path = "end_to_end/e2e_3_stdlib.rs"]
 mod e2e_3_stdlib;
-#[path = "e2e_4_v2_v3.rs"]
+#[path = "end_to_end/e2e_4_v2_v3.rs"]
 mod e2e_4_v2_v3;
-#[path = "e2e_5_v4_v7.rs"]
+#[path = "end_to_end/e2e_5_v4_v7.rs"]
 mod e2e_5_v4_v7;
 
 fn write_lust_package(dir: &Path, name: &str, version: &str, lib_lust: &str) {

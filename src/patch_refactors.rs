@@ -1,5 +1,437 @@
 use super::*;
 
+#[allow(clippy::too_many_arguments)]
+pub(super) fn resolve_extract_function(
+    index: usize,
+    start: usize,
+    end: usize,
+    name: &str,
+    explicit_params: Option<&[(String, String)]>,
+    explicit_return_type: Option<&str>,
+    input: &ResolveInput<'_>,
+    edits: &mut Vec<ResolvedEdit>,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    let text = input.text;
+    let primary = input.path.to_owned();
+    if !valid_span(text, start, end) || start == end {
+        diagnostics.push(invalid_span_diagnostic(index, start, end, text.len()));
+        return;
+    }
+    let Some(enclosing) = input
+        .top_level
+        .iter()
+        .find(|d| d.span.start <= start && end <= d.span.end)
+    else {
+        diagnostics.push(op_error(
+            index,
+            "LST8004",
+            "extract-function span must lie inside a single top-level definition",
+        ));
+        return;
+    };
+    let raw_slice = &text[start..end];
+    let lead_ws = raw_slice.len() - raw_slice.trim_start().len();
+    let trail_ws = raw_slice.len() - raw_slice.trim_end().len();
+    let expr_span = Span::new(start + lead_ws, end - trail_ws);
+    let body = raw_slice.trim();
+
+    let params: Vec<(String, String)> = if let Some(explicit) = explicit_params {
+        explicit.to_vec()
+    } else {
+        let Some(inspection) = input.inspection else {
+            diagnostics.push(op_error(
+                index,
+                "LST8011",
+                "extract-function parameter inference requires a resolved symbol graph",
+            ));
+            return;
+        };
+        let mut seen = std::collections::HashSet::new();
+        let mut inferred = Vec::new();
+        for r in &inspection.references {
+            let ref_file = if r.file.is_empty() {
+                primary.as_str()
+            } else {
+                r.file.as_str()
+            };
+            if ref_file != primary || r.span.start < expr_span.start || r.span.end > expr_span.end {
+                continue;
+            }
+            let Some(target_id) = r.target.as_deref() else {
+                continue;
+            };
+            if !seen.insert(target_id) {
+                continue;
+            }
+            let Some(def) = inspection.definitions.iter().find(|d| d.id == target_id) else {
+                continue;
+            };
+            if !matches!(
+                def.kind,
+                "parameter"
+                    | "local"
+                    | "mutable-local"
+                    | "match-binding"
+                    | "for-binding"
+                    | "mutable-for-binding"
+            ) {
+                continue;
+            }
+            if def.span.start >= expr_span.start && def.span.end <= expr_span.end {
+                continue;
+            }
+            let Some(sig) = def.signature.as_deref() else {
+                diagnostics.push(op_error(
+                    index,
+                    "LST8007",
+                    format!("could not infer type for captured binding '{}'", def.name),
+                ));
+                return;
+            };
+            inferred.push((def.name.clone(), sig.to_owned()));
+        }
+        inferred
+    };
+
+    let return_type: String = if let Some(explicit) = explicit_return_type {
+        explicit.to_owned()
+    } else {
+        let Some(program) = input.checked_program else {
+            diagnostics.push(op_error(
+                index,
+                "LST8011",
+                "extract-function return-type inference requires a checked program",
+            ));
+            return;
+        };
+        let Some(ty) = find_expr_type_by_span(program, primary.as_str(), expr_span) else {
+            diagnostics.push(op_error(
+                index,
+                "LST8007",
+                "could not infer returnType for the selected span; pass \"returnType\" explicitly",
+            ));
+            return;
+        };
+        ty.to_string()
+    };
+
+    let param_list = params
+        .iter()
+        .map(|(pn, pt)| format!("({} {})", pn, pt))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let call_args = params
+        .iter()
+        .map(|(pn, _)| pn.as_str())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let new_fn = format!(
+        "(defn {} ({}) {}\n  {})\n\n",
+        name, param_list, return_type, body
+    );
+    let call_site = if call_args.is_empty() {
+        format!("({})", name)
+    } else {
+        format!("({} {})", name, call_args)
+    };
+    edits.push(ResolvedEdit {
+        operation: index,
+        file: primary.clone(),
+        edit: TextEdit {
+            start: enclosing.span.start,
+            end: enclosing.span.start,
+            replacement: new_fn,
+        },
+    });
+    edits.push(ResolvedEdit {
+        operation: index,
+        file: primary,
+        edit: TextEdit {
+            start,
+            end,
+            replacement: call_site,
+        },
+    });
+}
+
+fn find_expr_type_by_span<'a>(
+    program: &'a crate::typed::CheckedProgram,
+    file: &str,
+    target: Span,
+) -> Option<&'a crate::types::Type> {
+    fn walk(expr: &crate::typed::TypedExpr, target: Span) -> Option<&crate::types::Type> {
+        use crate::typed::TypedExprKind;
+        if expr.span == target && !matches!(expr.ty, crate::types::Type::Error) {
+            return Some(&expr.ty);
+        }
+        match &expr.kind {
+            TypedExprKind::Do(items)
+            | TypedExprKind::TupleLiteral(items)
+            | TypedExprKind::Vector {
+                elements: items, ..
+            }
+            | TypedExprKind::ArrayLiteral {
+                elements: items, ..
+            }
+            | TypedExprKind::Format { args: items, .. }
+            | TypedExprKind::Math { args: items, .. }
+            | TypedExprKind::CollOp { args: items, .. }
+            | TypedExprKind::Builtin { args: items, .. }
+            | TypedExprKind::Call { args: items, .. }
+            | TypedExprKind::LetrecCall { args: items, .. }
+            | TypedExprKind::MakeEnum { args: items, .. }
+            | TypedExprKind::NumericTower { args: items, .. }
+            | TypedExprKind::SExprOp { args: items, .. }
+            | TypedExprKind::Persistent { args: items, .. }
+            | TypedExprKind::Prop { args: items, .. }
+            | TypedExprKind::ThreadScope(items) => items.iter().find_map(|i| walk(i, target)),
+            TypedExprKind::Let { bindings, body } => bindings
+                .iter()
+                .find_map(|b| walk(&b.value, target))
+                .or_else(|| walk(body, target)),
+            TypedExprKind::Letrec { bindings, body, .. } => bindings
+                .iter()
+                .find_map(|b| walk(&b.body, target))
+                .or_else(|| walk(body, target)),
+            TypedExprKind::If {
+                condition,
+                then_branch,
+                else_branch,
+            } => walk(condition, target)
+                .or_else(|| walk(then_branch, target))
+                .or_else(|| walk(else_branch, target)),
+            TypedExprKind::While { condition, body }
+            | TypedExprKind::Binary {
+                left: condition,
+                right: body,
+                ..
+            }
+            | TypedExprKind::Cmp {
+                left: condition,
+                right: body,
+            }
+            | TypedExprKind::Assign {
+                target: condition,
+                value: body,
+            }
+            | TypedExprKind::Push {
+                vector: condition,
+                value: body,
+            }
+            | TypedExprKind::Index {
+                vector: condition,
+                index: body,
+            }
+            | TypedExprKind::IndexRef {
+                vector: condition,
+                index: body,
+            }
+            | TypedExprKind::IndexMut {
+                vector: condition,
+                index: body,
+            }
+            | TypedExprKind::UnwindProtect {
+                body: condition,
+                cleanup: body,
+            }
+            | TypedExprKind::SortBy {
+                vector: condition,
+                comparator: body,
+            }
+            | TypedExprKind::Range {
+                lo: condition,
+                hi: body,
+            }
+            | TypedExprKind::MapGet {
+                map: condition,
+                key: body,
+                ..
+            }
+            | TypedExprKind::MapContains {
+                map: condition,
+                key: body,
+            }
+            | TypedExprKind::MapRemove {
+                map: condition,
+                key: body,
+            }
+            | TypedExprKind::SetInsert {
+                set: condition,
+                element: body,
+            }
+            | TypedExprKind::SetRemove {
+                set: condition,
+                element: body,
+            }
+            | TypedExprKind::ArrayGet {
+                array: condition,
+                index: body,
+            }
+            | TypedExprKind::RcMutSet {
+                cell: condition,
+                value: body,
+            }
+            | TypedExprKind::ArcMutSet {
+                cell: condition,
+                value: body,
+            }
+            | TypedExprKind::RcMutWith {
+                cell: condition,
+                callback: body,
+                ..
+            }
+            | TypedExprKind::ArcMutWith {
+                cell: condition,
+                callback: body,
+            }
+            | TypedExprKind::OrRecover {
+                result: condition,
+                handler: body,
+            }
+            | TypedExprKind::CondErr {
+                kind: condition,
+                message: body,
+            }
+            | TypedExprKind::AsyncSelect {
+                first: condition,
+                second: body,
+            }
+            | TypedExprKind::AsyncTimeout {
+                future: condition,
+                timeout_ms: body,
+            } => walk(condition, target).or_else(|| walk(body, target)),
+            TypedExprKind::For { iterable, body, .. } => {
+                walk(iterable, target).or_else(|| walk(body, target))
+            }
+            TypedExprKind::Match { scrutinee, arms } => walk(scrutinee, target).or_else(|| {
+                arms.iter().find_map(|a| {
+                    a.guard
+                        .as_ref()
+                        .and_then(|g| walk(g, target))
+                        .or_else(|| walk(&a.body, target))
+                })
+            }),
+            TypedExprKind::ClosureCall { callee, args } => {
+                walk(callee, target).or_else(|| args.iter().find_map(|a| walk(a, target)))
+            }
+            TypedExprKind::Make { fields, base, .. } => base
+                .as_deref()
+                .and_then(|b| walk(b, target))
+                .or_else(|| fields.iter().find_map(|(_, v)| walk(v, target))),
+            TypedExprKind::Swap {
+                vector: a,
+                first: b,
+                second: c,
+            }
+            | TypedExprKind::ArraySet {
+                array: a,
+                index: b,
+                value: c,
+            }
+            | TypedExprKind::MapInsert {
+                map: a,
+                key: b,
+                value: c,
+            }
+            | TypedExprKind::DynamicWind {
+                before: a,
+                thunk: b,
+                after: c,
+            }
+            | TypedExprKind::WithRestarts {
+                max_retries: a,
+                action: b,
+                handler: c,
+            } => walk(a, target)
+                .or_else(|| walk(b, target))
+                .or_else(|| walk(c, target)),
+            TypedExprKind::Try {
+                operand, map_err, ..
+            } => walk(operand, target).or_else(|| map_err.as_deref().and_then(|m| walk(m, target))),
+            TypedExprKind::ResultCombinator {
+                result, operand, ..
+            } => walk(result, target).or_else(|| operand.as_deref().and_then(|o| walk(o, target))),
+            TypedExprKind::Stream {
+                handle, operand, ..
+            } => walk(handle, target).or_else(|| operand.as_deref().and_then(|o| walk(o, target))),
+            TypedExprKind::Closure { body: inner, .. }
+            | TypedExprKind::BoxClosure(inner)
+            | TypedExprKind::Yield(inner)
+            | TypedExprKind::GenNext(inner)
+            | TypedExprKind::Await(inner)
+            | TypedExprKind::BlockOn(inner)
+            | TypedExprKind::SpawnLocal(inner)
+            | TypedExprKind::ThreadSpawn(inner)
+            | TypedExprKind::ThreadJoin(inner)
+            | TypedExprKind::ThreadFinished(inner)
+            | TypedExprKind::Assert(inner)
+            | TypedExprKind::Panic(inner)
+            | TypedExprKind::UnaryMinus(inner)
+            | TypedExprKind::Not(inner)
+            | TypedExprKind::Sqrt(inner)
+            | TypedExprKind::Deref(inner)
+            | TypedExprKind::Clone(inner)
+            | TypedExprKind::Len(inner)
+            | TypedExprKind::Cast { base: inner, .. }
+            | TypedExprKind::Ref { base: inner, .. }
+            | TypedExprKind::Field { base: inner, .. }
+            | TypedExprKind::TupleGet { tuple: inner, .. }
+            | TypedExprKind::Pop { vector: inner }
+            | TypedExprKind::Sort { vector: inner }
+            | TypedExprKind::ArrayLen(inner)
+            | TypedExprKind::ArrayToVec(inner)
+            | TypedExprKind::ArrayRepeat { value: inner, .. }
+            | TypedExprKind::ToLeBytes(inner)
+            | TypedExprKind::ToString(inner)
+            | TypedExprKind::StringCoerce { expr: inner }
+            | TypedExprKind::StrBorrowCoerce { expr: inner }
+            | TypedExprKind::IndexCoerce { expr: inner }
+            | TypedExprKind::Print { expr: inner, .. }
+            | TypedExprKind::RcNew(inner)
+            | TypedExprKind::RcMutNew(inner)
+            | TypedExprKind::ArcNew(inner)
+            | TypedExprKind::ArcMutNew(inner)
+            | TypedExprKind::Return(Some(inner)) => walk(inner, target),
+            TypedExprKind::Variable(_)
+            | TypedExprKind::Integer(_)
+            | TypedExprKind::Float(_)
+            | TypedExprKind::Bool(_)
+            | TypedExprKind::Char(_)
+            | TypedExprKind::String(_)
+            | TypedExprKind::Pass
+            | TypedExprKind::Const(_)
+            | TypedExprKind::Break
+            | TypedExprKind::Continue
+            | TypedExprKind::FnValue { .. }
+            | TypedExprKind::SizeOf(_)
+            | TypedExprKind::AlignOf(_)
+            | TypedExprKind::IncludeBytes { .. }
+            | TypedExprKind::IncludeStr(_)
+            | TypedExprKind::HashMapNew
+            | TypedExprKind::HashSetNew
+            | TypedExprKind::SExprQuote(_)
+            | TypedExprKind::Return(None) => None,
+        }
+    }
+
+    let mod_paths: std::collections::HashMap<&str, &str> = program
+        .modules
+        .iter()
+        .map(|m| (m.name.as_str(), m.path.as_str()))
+        .collect();
+    for f in &program.functions {
+        let fpath = mod_paths.get(f.module.as_str()).copied().unwrap_or("");
+        if !fpath.is_empty() && fpath != file {
+            continue;
+        }
+        if let Some(ty) = walk(&f.body, target) {
+            return Some(ty);
+        }
+    }
+    None
+}
+
 pub(super) fn parse_call_site(
     rs: &str,
     ref_file: &str,
