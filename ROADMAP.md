@@ -1,6 +1,6 @@
 # Lust Roadmap
 
-Grounded path from **`v0.1.0`** through **`v1.0.0`**, **`v2.0`**, **`v3.0`** (browser WebGPU games), and **`v4.0`** (language completeness, modular architecture, and production 3D/ecosystem scale). `Cargo.toml` follows SemVer 2.0.0 (currently `1.0.0` for the frozen `v1.0` contract); section headings below track milestone series, and `scripts/generate_banner.lust` automatically derives the `assets/banner.svg` pill from `Cargo.toml` and these checklists. All `v0.2.x`–`v1.0.0` milestones, **all Scheme Nice-to-Haves**, **all Tooling & Ecosystem** items, and the complete **`v3.0` Browser WebGPU Games / library / WASM platform** milestone are implemented and browser-verified; the remaining `v2.0` compiler-architecture items are carried forward and sequenced inside **`v4.0`** below.
+Grounded path from **`v0.1.0`** through **`v1.0.0`**, **`v2.0`**, **`v3.0`** (browser WebGPU games), **`v4.0`** (language completeness, modular architecture, and 3D host), and **`v5.0`** (incremental `.rlib` caching, full LSP/formatter, higher-order effects, scoped async, workspaces/registry fetch, fuzzing, zero `include!` splits, `examples/webgpu_3d`, and docs). `Cargo.toml` follows SemVer 2.0.0 (currently `1.0.0` for the frozen `v1.0` contract); section headings below track milestone series, and `scripts/generate_banner.lust` automatically derives the `assets/banner.svg` pill (`v5.0`) from `Cargo.toml` and these checklists. All `v0.2.x`–`v5.0` milestones are complete and verified on `master`.
 
 ## `v0.2.x` — Compiler & Tooling Foundation
 
