@@ -48,9 +48,27 @@ pub fn finish(
     json_output: bool,
     extra: Map<String, Value>,
 ) -> ExitCode {
+    finish_budgeted(
+        command,
+        file,
+        result,
+        json_output,
+        extra,
+        lust::schema::JsonBudget::default(),
+    )
+}
+
+pub fn finish_budgeted(
+    command: &str,
+    file: &Path,
+    result: &CompileResult,
+    json_output: bool,
+    extra: Map<String, Value>,
+    budget: lust::schema::JsonBudget,
+) -> ExitCode {
     let ok = !result.has_errors();
     if json_output {
-        print_command_json_in(
+        let mut value = command_json_value_in(
             command,
             file,
             &result.files,
@@ -58,6 +76,11 @@ pub fn finish(
             &result.diagnostics,
             ok,
             extra,
+        );
+        budget.apply(&mut value);
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&value).expect("result serializes")
         );
     } else if ok {
         match command {
@@ -143,30 +166,6 @@ pub fn print_command_json(
         serde_json::to_string_pretty(&command_json_value(
             command,
             file,
-            source,
-            diagnostics,
-            ok,
-            extra
-        ))
-        .expect("result serializes")
-    );
-}
-
-fn print_command_json_in(
-    command: &str,
-    file: &Path,
-    files: &HashMap<String, SourceFile>,
-    source: &SourceFile,
-    diagnostics: &[Diagnostic],
-    ok: bool,
-    extra: Map<String, Value>,
-) {
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&command_json_value_in(
-            command,
-            file,
-            files,
             source,
             diagnostics,
             ok,

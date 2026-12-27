@@ -228,6 +228,29 @@ pub enum FixSafety {
     ManualReview,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum FixCost {
+    Zero,
+    Allocation,
+    BehaviorChange,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum DiagnosticTag {
+    Unnecessary,
+    Deprecated,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RelatedInformation {
+    pub message: String,
+    pub span: Span,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<String>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TextEdit {
     #[serde(rename = "startByte")]
@@ -242,6 +265,8 @@ pub struct Fix {
     pub id: String,
     pub summary: String,
     pub safety: FixSafety,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost: Option<FixCost>,
     pub edits: Vec<TextEdit>,
 }
 
@@ -271,6 +296,15 @@ pub struct Diagnostic {
     /// Full macro expansion provenance stack from innermost to outermost.
     #[serde(default)]
     pub expansion_stack: Vec<ExpansionContext>,
+    /// Secondary spans providing macro, trait, or borrow provenance context.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub related_information: Vec<RelatedInformation>,
+    /// Classification tags for editor/agent triage.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<DiagnosticTag>,
+    /// Optional provenance or explanation URI (defaults to `lust://diagnostics/<code>`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub why: Option<String>,
 }
 
 impl Diagnostic {
@@ -288,6 +322,9 @@ impl Diagnostic {
             fixes: Vec::new(),
             expansion: None,
             expansion_stack: Vec::new(),
+            related_information: Vec::new(),
+            tags: Vec::new(),
+            why: None,
         }
     }
 
@@ -309,6 +346,9 @@ impl Diagnostic {
             fixes: Vec::new(),
             expansion: None,
             expansion_stack: Vec::new(),
+            related_information: Vec::new(),
+            tags: Vec::new(),
+            why: None,
         }
     }
 
@@ -361,6 +401,18 @@ pub struct DiagnosticJson {
     pub expansion: Option<ExpansionContextJson>,
     #[serde(skip_serializing_if = "Vec::is_empty", rename = "expansionStack")]
     pub expansion_stack: Vec<ExpansionContextJson>,
+    #[serde(skip_serializing_if = "Vec::is_empty", rename = "relatedInformation")]
+    pub related_information: Vec<RelatedInformationJson>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<DiagnosticTag>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub why: Option<String>,
+}
+
+#[derive(Serialize)]
+pub struct RelatedInformationJson {
+    pub message: String,
+    pub span: SpanJson,
 }
 
 #[derive(Serialize)]
@@ -417,10 +469,87 @@ pub fn diagnostic_json(source: &SourceFile, diagnostic: &Diagnostic) -> Diagnost
         }
     };
     let expansion = diagnostic.expansion.as_ref().map(to_expansion_json);
-    let expansion_stack = diagnostic
+    let expansion_stack: Vec<ExpansionContextJson> = diagnostic
         .expansion_stack
         .iter()
         .map(to_expansion_json)
+        .collect();
+    let mut related_information: Vec<RelatedInformationJson> = diagnostic
+        .related_information
+        .iter()
+        .map(|info| {
+            let (line, column) = source.line_col(info.span.start);
+            let (end_line, end_column) = source.line_col(info.span.end);
+            RelatedInformationJson {
+                message: info.message.clone(),
+                span: SpanJson {
+                    path: info.file.clone().unwrap_or_else(|| source.path.clone()),
+                    start_byte: info.span.start,
+                    end_byte: info.span.end,
+                    line,
+                    column,
+                    end_line,
+                    end_column,
+                },
+            }
+        })
+        .collect();
+    if related_information.is_empty() && !diagnostic.expansion_stack.is_empty() {
+        for ctx in &diagnostic.expansion_stack {
+            let (line, column) = source.line_col(ctx.invocation_span.start);
+            let (end_line, end_column) = source.line_col(ctx.invocation_span.end);
+            related_information.push(RelatedInformationJson {
+                message: format!("expanded from macro '{}'", ctx.macro_name),
+                span: SpanJson {
+                    path: source.path.clone(),
+                    start_byte: ctx.invocation_span.start,
+                    end_byte: ctx.invocation_span.end,
+                    line,
+                    column,
+                    end_line,
+                    end_column,
+                },
+            });
+        }
+    }
+    let mut tags = diagnostic.tags.clone();
+    if tags.is_empty() {
+        let is_unnecessary = diagnostic.code == "LST3502"
+            || matches!(
+                diagnostic.backend_code.as_deref(),
+                Some("dead_code" | "unused_variables" | "unused_mut" | "unused_imports")
+            );
+        if is_unnecessary {
+            tags.push(DiagnosticTag::Unnecessary);
+        } else if diagnostic.backend_code.as_deref() == Some("deprecated") {
+            tags.push(DiagnosticTag::Deprecated);
+        }
+    }
+    let why = diagnostic.why.clone().or_else(|| {
+        DIAGNOSTIC_CODES
+            .iter()
+            .any(|(c, _)| *c == diagnostic.code)
+            .then(|| format!("lust://diagnostics/{}", diagnostic.code))
+    });
+    let fixes = diagnostic
+        .fixes
+        .iter()
+        .cloned()
+        .map(|mut f| {
+            if f.cost.is_none() {
+                f.cost = Some(match f.safety {
+                    FixSafety::Mechanical | FixSafety::BehaviorPreserving => FixCost::Zero,
+                    FixSafety::ManualReview => {
+                        if f.summary.contains("clone") {
+                            FixCost::Allocation
+                        } else {
+                            FixCost::BehaviorChange
+                        }
+                    }
+                });
+            }
+            f
+        })
         .collect();
     DiagnosticJson {
         severity: diagnostic.severity,
@@ -432,9 +561,12 @@ pub fn diagnostic_json(source: &SourceFile, diagnostic: &Diagnostic) -> Diagnost
         actual: diagnostic.actual.clone(),
         help: diagnostic.help.clone(),
         backend_code: diagnostic.backend_code.clone(),
-        fixes: diagnostic.fixes.clone(),
+        fixes,
         expansion,
         expansion_stack,
+        related_information,
+        tags,
+        why,
     }
 }
 
@@ -641,10 +773,21 @@ pub fn explain_code(raw: &str) -> Option<serde_json::Value> {
 }
 
 pub fn fix(id: &str, summary: &str, safety: FixSafety, edits: Vec<TextEdit>) -> Fix {
+    let cost = Some(match safety {
+        FixSafety::Mechanical | FixSafety::BehaviorPreserving => FixCost::Zero,
+        FixSafety::ManualReview => {
+            if summary.contains("clone") {
+                FixCost::Allocation
+            } else {
+                FixCost::BehaviorChange
+            }
+        }
+    });
     Fix {
         id: id.to_owned(),
         summary: summary.to_owned(),
         safety,
+        cost,
         edits,
     }
 }

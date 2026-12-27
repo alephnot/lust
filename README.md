@@ -106,7 +106,8 @@ Deep specifications and guides:
 | `lust tree\|outdated\|audit [PATH] [--json]` | workspace/package dependency inspection and lock/yank audit |
 | `lust lsp` / `lust mcp` / `lust guide [--section S\|--lookup T]` | LSP server, 24-tool MCP server, and sliceable language guide |
 | `lust explain CODE [--json]` | explain registered `LSTxxxx` and common remapped `rustc` codes with Lust repair examples |
-| `lust doc [PATH] [-o OUT] [--json]` | generate deterministic Markdown API docs from signatures, effects, and doc-comments |
+| `lust schema [CMD] [--write-dir DIR] [--json]` | emit Draft 2020-12 JSON Schemas for `check`, `inspect`, `patch`, `fix`, `test`, `explain`, and `guide` envelopes |
+| `lust doc [PATH] [-o OUT] [--max-bytes N] [--cursor N] [--json]` | generate deterministic Markdown API docs from signatures, effects, and doc-comments |
 | `lust watch [PATH] [--test] [--interval-ms N] [--once] [--json]` | polling check/test development loop |
 | `lust completions bash\|zsh\|fish` | emit zero-dependency shell completion scripts |
 
@@ -140,7 +141,8 @@ Compile latency overhead vs bare `rustc --emit=metadata` on synthetic programs m
 - `editors/` — `vscode/` (TextMate grammar + zero-dependency stdio LSP client) and `neovim/lust.lua`
 - `host/` — `lust-wgpu` (headless, browser, and `init_surface` desktop support) and `lust-game`
 - `examples/` — 21 standalone `.lust` programs + `logtool/`, `webgpu_game/`, `webgpu_compute/`, `webgpu_3d/`, `desktop_game/`
-- `tests/` — `end_to_end.rs` + `end_to_end/` (`309` tests) and `fuzz_and_mutation.rs` (`6` tests including a `500`-seed grammar fuzzer, Unicode `line_col` & LSP `didChange` fuzzing, `--separate`/`for`/`Iterable`/`EmitOptions` differential tests, deterministic `--bench` regression checks, mutation tests, and patch/effect invariants)
+- `tests/` — `end_to_end.rs` + `end_to_end/` (`309` tests), `fuzz_and_mutation.rs` (`6` tests including a `500`-seed grammar fuzzer, Unicode `line_col` & LSP `didChange` fuzzing, `--separate`/`for`/`Iterable`/`EmitOptions` differential tests, deterministic `--bench` regression checks, mutation tests, and patch/effect invariants), and `schema_conformance.rs` (`2` Draft 2020-12 schema & budget tests across CLI and MCP)
+- `schemas/` — checked-in Draft 2020-12 JSON Schemas (`check`, `inspect`, `patch`, `fix`, `test`, `explain`, `guide`), generated via `lust schema --write-dir schemas`
 - `scripts/` — pure-Lust `verify_json.lust`, `doc_check.lust`, `generate_banner.lust`, `bench.lust`, `smoke_oracle.lust` (`scripts/lust.toml` imports `std/json.lust`, `std/io.lust`, `std/fs.lust`, `std/args.lust`, `std/time.lust`), plus `browser_smoke.mjs` / `browser_smoke_test.sh`, `package_vsix.sh`, `install.sh`, and `install.ps1` (zero Python dependency)
 - `docs/`, `CHANGELOG.md`, `ROADMAP.md`, `SPEC.md`, `verify`, `bench/`
 

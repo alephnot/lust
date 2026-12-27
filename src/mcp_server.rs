@@ -139,7 +139,9 @@ fn tool_definitions() -> Value {
                     "target": { "type": "string", "description": "optional Rust target triple (e.g. wasm32-unknown-unknown)" },
                     "member": { "type": "string", "description": "optional [workspace] member name or relative path" },
                     "frontendOnly": { "type": "boolean", "description": "skip rustc validation for lower latency" },
-                    "errorsOnly": { "type": "boolean", "description": "omit warnings and notes from diagnostics" }
+                    "errorsOnly": { "type": "boolean", "description": "omit warnings and notes from diagnostics" },
+                    "maxBytes": { "type": "integer", "minimum": 1, "description": "cap serialized JSON output size in bytes" },
+                    "cursor": { "type": "integer", "minimum": 0, "description": "starting offset for paginated JSON slices" }
                 },
                 "required": ["path"],
             },
@@ -161,7 +163,9 @@ fn tool_definitions() -> Value {
                     "callees": { "type": "string", "description": "return definitions called by id, persistentId, or name" },
                     "effectsOnly": { "type": "boolean", "description": "return only inferred effects" },
                     "hintsOnly": { "type": "boolean", "description": "return only ownershipHints" },
-                    "maxItems": { "type": "integer", "minimum": 0, "description": "cap returned array entries" }
+                    "maxItems": { "type": "integer", "minimum": 0, "description": "cap returned array entries" },
+                    "maxBytes": { "type": "integer", "minimum": 1, "description": "cap serialized JSON output size in bytes" },
+                    "cursor": { "type": "integer", "minimum": 0, "description": "starting offset for paginated JSON slices" }
                 },
                 "required": ["path"],
             },
@@ -378,7 +382,9 @@ fn tool_definitions() -> Value {
                 "type": "object",
                 "properties": {
                     "section": { "type": "string", "description": "optional top-level section name" },
-                    "lookup": { "type": "string", "description": "case-insensitive term lookup" }
+                    "lookup": { "type": "string", "description": "case-insensitive term lookup" },
+                    "maxBytes": { "type": "integer", "minimum": 1, "description": "cap serialized JSON output size in bytes" },
+                    "cursor": { "type": "integer", "minimum": 0, "description": "starting offset for paginated JSON slices" }
                 },
             },
         },
@@ -489,7 +495,9 @@ fn tool_definitions() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "path": { "type": "string", "description": "path to .lust source file or package directory" }
+                    "path": { "type": "string", "description": "path to .lust source file or package directory" },
+                    "maxBytes": { "type": "integer", "minimum": 1, "description": "cap serialized JSON output size in bytes" },
+                    "cursor": { "type": "integer", "minimum": 0, "description": "starting offset for paginated JSON slices" }
                 },
                 "required": ["path"],
             },
@@ -572,14 +580,20 @@ fn call_tool(params: &Value) -> Result<Value, (i64, String)> {
         }
         "doc" => {
             let path = required_path(arguments)?;
-            run_self_json(
-                &[
-                    "doc".to_owned(),
-                    path.display().to_string(),
-                    "--json".to_owned(),
-                ],
-                None,
-            )?
+            let mut args = vec![
+                "doc".to_owned(),
+                path.display().to_string(),
+                "--json".to_owned(),
+            ];
+            if let Some(limit) = optional_usize(arguments, "maxBytes", "doc")? {
+                args.push("--max-bytes".to_owned());
+                args.push(limit.to_string());
+            }
+            if let Some(offset) = optional_usize(arguments, "cursor", "doc")? {
+                args.push("--cursor".to_owned());
+                args.push(offset.to_string());
+            }
+            run_self_json(&args, None)?
         }
         other => return Err((-32602, format!("unknown tool: {}", other))),
     };
@@ -649,6 +663,33 @@ fn optional_bool(
         Some(Value::Bool(value)) => Ok(*value),
         Some(_) => Err((-32602, format!("{} \"{}\" must be a boolean", tool, name))),
     }
+}
+
+fn optional_usize(
+    arguments: &Map<String, Value>,
+    name: &str,
+    tool: &str,
+) -> Result<Option<usize>, (i64, String)> {
+    match arguments.get(name) {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => value.as_u64().map(|n| Some(n as usize)).ok_or((
+            -32602,
+            format!("{} \"{}\" must be a non-negative integer", tool, name),
+        )),
+    }
+}
+
+fn apply_budget_args(
+    envelope: &mut Value,
+    arguments: &Map<String, Value>,
+    tool: &str,
+) -> Result<(), (i64, String)> {
+    lust::schema::JsonBudget {
+        max_bytes: optional_usize(arguments, "maxBytes", tool)?,
+        cursor: optional_usize(arguments, "cursor", tool)?,
+    }
+    .apply(envelope);
+    Ok(())
 }
 
 fn optional_target(
@@ -755,6 +796,14 @@ fn check_tool(arguments: &Map<String, Value>) -> ToolResult {
         if errors_only {
             args.push("--errors-only".to_owned());
         }
+        if let Some(limit) = optional_usize(arguments, "maxBytes", "check")? {
+            args.push("--max-bytes".to_owned());
+            args.push(limit.to_string());
+        }
+        if let Some(offset) = optional_usize(arguments, "cursor", "check")? {
+            args.push("--cursor".to_owned());
+            args.push(offset.to_string());
+        }
         args.push("--json".to_owned());
         return run_self_json(&args, None);
     }
@@ -784,7 +833,9 @@ fn check_tool(arguments: &Map<String, Value>) -> ToolResult {
             .diagnostics
             .retain(|d| d.severity == lust::diagnostic::Severity::Error);
     }
-    Ok(result_envelope("check", &file, &result, extra))
+    let (mut env, ok) = result_envelope("check", &file, &result, extra);
+    apply_budget_args(&mut env, arguments, "check")?;
+    Ok((env, ok))
 }
 
 fn inspect_tool(arguments: &Map<String, Value>) -> ToolResult {
@@ -820,14 +871,19 @@ fn inspect_tool(arguments: &Map<String, Value>) -> ToolResult {
             extra.extend(graph);
         }
     }
-    Ok(result_envelope("inspect", &file, &result, extra))
+    let (mut env, ok) = result_envelope("inspect", &file, &result, extra);
+    apply_budget_args(&mut env, arguments, "inspect")?;
+    Ok((env, ok))
 }
 
 fn guide_tool(arguments: &Map<String, Value>) -> ToolResult {
     let section = optional_str(arguments, "section", "guide")?;
     let lookup = optional_str(arguments, "lookup", "guide")?;
     match lust::guide::guide_filtered(section, lookup) {
-        Ok(value) => Ok((json!({ "ok": true, "guide": value }), true)),
+        Ok(mut value) => {
+            apply_budget_args(&mut value, arguments, "guide")?;
+            Ok((json!({ "ok": true, "guide": value }), true))
+        }
         Err(msg) => Ok((
             json!({
                 "schemaVersion": SCHEMA_VERSION,

@@ -12,7 +12,8 @@ use self::driver::{
     build_internal_for_target, compile_file, compile_file_with_options,
 };
 use self::output::{
-    exit_for, finish, io_diagnostic, print_command_json, print_human_diagnostics, read_source,
+    exit_for, finish, finish_budgeted, io_diagnostic, print_command_json, print_human_diagnostics,
+    read_source,
 };
 use lust::diagnostic::{Diagnostic, Severity};
 use lust::format::{format_program, format_program_with_comments};
@@ -805,6 +806,7 @@ pub fn check_command(
     json_output: bool,
     frontend_only: bool,
     errors_only: bool,
+    budget: lust::schema::JsonBudget,
 ) -> ExitCode {
     let parsed_target = match lust::target::TargetSpec::from_opt(target) {
         Ok(spec) => target.map(|_| spec),
@@ -833,7 +835,7 @@ pub fn check_command(
             all_ok = false;
         }
         if json_output {
-            let payload = json!({
+            let mut payload = json!({
                 "schemaVersion": lust::diagnostic::SCHEMA_VERSION,
                 "tool": { "name": "lust", "version": env!("CARGO_PKG_VERSION") },
                 "command": "check",
@@ -843,6 +845,7 @@ pub fn check_command(
                 "members": results,
                 "diagnostics": [],
             });
+            budget.apply(&mut payload);
             println!("{}", serde_json::to_string_pretty(&payload).expect("json"));
         } else {
             for r in &results {
@@ -875,7 +878,82 @@ pub fn check_command(
     if errors_only {
         result.diagnostics.retain(|d| d.severity == Severity::Error);
     }
-    finish("check", file, &result, json_output, extra)
+    finish_budgeted("check", file, &result, json_output, extra, budget)
+}
+
+pub fn schema_command(
+    command: Option<&str>,
+    write_dir: Option<&Path>,
+    _json_output: bool,
+) -> ExitCode {
+    if let Some(dir) = write_dir {
+        if let Err(err) = fs::create_dir_all(dir) {
+            eprintln!("error: failed to create '{}': {}", dir.display(), err);
+            return ExitCode::FAILURE;
+        }
+        let targets: Vec<(&str, Value)> = match command {
+            Some(cmd) => match lust::schema::schema_for(cmd) {
+                Ok(schema) => vec![(cmd, schema)],
+                Err(msg) => {
+                    eprintln!("error: {msg}");
+                    return ExitCode::FAILURE;
+                }
+            },
+            None => lust::schema::all_schemas().into_iter().collect(),
+        };
+        for (cmd, schema) in &targets {
+            let dest = dir.join(format!("{cmd}.schema.json"));
+            let text = format!(
+                "{}\n",
+                serde_json::to_string_pretty(schema).expect("schema serializes")
+            );
+            if let Err(err) = lust::fsutil::write_file_atomic(&dest, text.as_bytes()) {
+                eprintln!("error: failed to write '{}': {}", dest.display(), err);
+                return ExitCode::FAILURE;
+            }
+        }
+        let written: Vec<String> = targets
+            .iter()
+            .map(|(cmd, _)| dir.join(format!("{cmd}.schema.json")).display().to_string())
+            .collect();
+        let payload = json!({
+            "schemaVersion": lust::diagnostic::SCHEMA_VERSION,
+            "draft": lust::schema::JSON_SCHEMA_DRAFT,
+            "ok": true,
+            "written": written,
+        });
+        println!("{}", serde_json::to_string_pretty(&payload).expect("json"));
+        return ExitCode::SUCCESS;
+    }
+    match command {
+        Some(cmd) => match lust::schema::schema_for(cmd) {
+            Ok(schema) => {
+                println!("{}", serde_json::to_string_pretty(&schema).expect("json"));
+                ExitCode::SUCCESS
+            }
+            Err(msg) => {
+                let payload = json!({
+                    "schemaVersion": lust::diagnostic::SCHEMA_VERSION,
+                    "tool": { "name": "lust", "version": env!("CARGO_PKG_VERSION") },
+                    "command": "schema",
+                    "ok": false,
+                    "diagnostics": [{ "severity": "error", "code": "LST0001", "message": msg }],
+                });
+                println!("{}", serde_json::to_string_pretty(&payload).expect("json"));
+                ExitCode::FAILURE
+            }
+        },
+        None => {
+            let index = json!({
+                "schemaVersion": lust::diagnostic::SCHEMA_VERSION,
+                "draft": lust::schema::JSON_SCHEMA_DRAFT,
+                "commands": lust::schema::SCHEMA_COMMANDS,
+                "schemas": lust::schema::all_schemas(),
+            });
+            println!("{}", serde_json::to_string_pretty(&index).expect("json"));
+            ExitCode::SUCCESS
+        }
+    }
 }
 
 pub fn completions_command(shell: &str) -> ExitCode {
@@ -904,6 +982,7 @@ pub fn completions_command(shell: &str) -> ExitCode {
         "mcp",
         "doc",
         "watch",
+        "schema",
         "guide",
         "completions",
     ];
@@ -1705,6 +1784,7 @@ pub fn fmt_command(
 pub fn inspect_command(
     file: &Path,
     filter: lust::inspect::InspectFilter,
+    budget: lust::schema::JsonBudget,
     json_output: bool,
 ) -> ExitCode {
     let result = compile_file(file);
@@ -1720,10 +1800,15 @@ pub fn inspect_command(
         }
     }
     let _ = json_output;
-    finish("inspect", file, &result, true, extra)
+    finish_budgeted("inspect", file, &result, true, extra, budget)
 }
 
-pub fn doc_command(target: &Path, output: Option<&Path>, json_output: bool) -> ExitCode {
+pub fn doc_command(
+    target: &Path,
+    output: Option<&Path>,
+    budget: lust::schema::JsonBudget,
+    json_output: bool,
+) -> ExitCode {
     let mut files = Vec::new();
     if target.is_file() {
         files.push(target.to_path_buf());
@@ -1829,7 +1914,7 @@ pub fn doc_command(target: &Path, output: Option<&Path>, json_output: bool) -> E
         }
     }
     if json_output {
-        let payload = json!({
+        let mut payload = json!({
             "schemaVersion": lust::diagnostic::SCHEMA_VERSION,
             "tool": { "name": "lust", "version": env!("CARGO_PKG_VERSION") },
             "command": "doc",
@@ -1838,6 +1923,7 @@ pub fn doc_command(target: &Path, output: Option<&Path>, json_output: bool) -> E
             "entries": doc_entries,
             "output": output.map(|p| p.display().to_string()),
         });
+        budget.apply(&mut payload);
         println!("{}", serde_json::to_string_pretty(&payload).expect("json"));
     } else if output.is_none() {
         print!("{}", rendered);
@@ -1913,7 +1999,15 @@ pub fn watch_command(
                 },
             )
         } else {
-            check_command(target, None, None, json_output, false, false)
+            check_command(
+                target,
+                None,
+                None,
+                json_output,
+                false,
+                false,
+                lust::schema::JsonBudget::default(),
+            )
         }
     };
     let mut prev = watch_fingerprint(target);

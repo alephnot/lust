@@ -1,0 +1,311 @@
+{
+  "$defs": {
+    "diagnostic": {
+      "additionalProperties": true,
+      "properties": {
+        "actual": {
+          "type": "string"
+        },
+        "backendCode": {
+          "type": "string"
+        },
+        "code": {
+          "minLength": 1,
+          "type": "string"
+        },
+        "expansion": {
+          "$ref": "#/$defs/expansionContext"
+        },
+        "expansionStack": {
+          "items": {
+            "$ref": "#/$defs/expansionContext"
+          },
+          "type": "array"
+        },
+        "expected": {
+          "type": "string"
+        },
+        "file": {
+          "type": "string"
+        },
+        "fixes": {
+          "items": {
+            "$ref": "#/$defs/fix"
+          },
+          "type": "array"
+        },
+        "help": {
+          "type": "string"
+        },
+        "message": {
+          "type": "string"
+        },
+        "relatedInformation": {
+          "items": {
+            "$ref": "#/$defs/relatedInfo"
+          },
+          "type": "array"
+        },
+        "severity": {
+          "enum": [
+            "error",
+            "warning",
+            "note"
+          ]
+        },
+        "span": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/span"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "tags": {
+          "items": {
+            "enum": [
+              "unnecessary",
+              "deprecated"
+            ]
+          },
+          "type": "array"
+        },
+        "why": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "severity",
+        "code",
+        "message"
+      ],
+      "type": "object"
+    },
+    "expansionContext": {
+      "additionalProperties": true,
+      "properties": {
+        "invocation": {
+          "$ref": "#/$defs/span"
+        },
+        "macro": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "macro",
+        "invocation"
+      ],
+      "type": "object"
+    },
+    "fix": {
+      "additionalProperties": true,
+      "properties": {
+        "cost": {
+          "enum": [
+            "zero",
+            "allocation",
+            "behavior-change"
+          ]
+        },
+        "edits": {
+          "items": {
+            "$ref": "#/$defs/textEdit"
+          },
+          "type": "array"
+        },
+        "id": {
+          "minLength": 1,
+          "type": "string"
+        },
+        "safety": {
+          "enum": [
+            "mechanical",
+            "behavior-preserving",
+            "manual-review"
+          ]
+        },
+        "summary": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "summary",
+        "safety",
+        "edits"
+      ],
+      "type": "object"
+    },
+    "relatedInfo": {
+      "additionalProperties": true,
+      "properties": {
+        "message": {
+          "type": "string"
+        },
+        "span": {
+          "$ref": "#/$defs/span"
+        }
+      },
+      "required": [
+        "message",
+        "span"
+      ],
+      "type": "object"
+    },
+    "span": {
+      "additionalProperties": true,
+      "properties": {
+        "column": {
+          "minimum": 1,
+          "type": "integer"
+        },
+        "endByte": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "endColumn": {
+          "minimum": 1,
+          "type": "integer"
+        },
+        "endLine": {
+          "minimum": 1,
+          "type": "integer"
+        },
+        "line": {
+          "minimum": 1,
+          "type": "integer"
+        },
+        "path": {
+          "type": "string"
+        },
+        "startByte": {
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "path",
+        "startByte",
+        "endByte",
+        "line",
+        "column",
+        "endLine",
+        "endColumn"
+      ],
+      "type": "object"
+    },
+    "textEdit": {
+      "additionalProperties": true,
+      "properties": {
+        "endByte": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "replacement": {
+          "type": "string"
+        },
+        "startByte": {
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "startByte",
+        "endByte",
+        "replacement"
+      ],
+      "type": "object"
+    },
+    "toolInfo": {
+      "additionalProperties": true,
+      "properties": {
+        "name": {
+          "const": "lust"
+        },
+        "version": {
+          "minLength": 1,
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "version"
+      ],
+      "type": "object"
+    }
+  },
+  "$id": "https://lust.dev/schemas/guide.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": true,
+  "properties": {
+    "agentContract": {
+      "type": "object"
+    },
+    "command": {
+      "const": "guide"
+    },
+    "data": {},
+    "diagnosticRegistry": {
+      "type": "object"
+    },
+    "diagnostics": {
+      "items": {
+        "$ref": "#/$defs/diagnostic"
+      },
+      "type": "array"
+    },
+    "grammar": {
+      "type": "object"
+    },
+    "language": {
+      "type": "object"
+    },
+    "lookup": {
+      "type": "string"
+    },
+    "matches": {
+      "type": "object"
+    },
+    "maxBytes": {
+      "minimum": 1,
+      "type": "integer"
+    },
+    "nextCursor": {
+      "anyOf": [
+        {
+          "minimum": 0,
+          "type": "integer"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "ok": {
+      "type": "boolean"
+    },
+    "omittedCount": {
+      "minimum": 0,
+      "type": "integer"
+    },
+    "schemaVersion": {
+      "const": 1
+    },
+    "section": {
+      "type": "string"
+    },
+    "tool": {
+      "$ref": "#/$defs/toolInfo"
+    },
+    "truncated": {
+      "type": "boolean"
+    }
+  },
+  "required": [
+    "schemaVersion"
+  ],
+  "title": "lust guide JSON envelope (schemaVersion 1)",
+  "type": "object"
+}

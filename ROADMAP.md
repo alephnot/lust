@@ -451,10 +451,10 @@ Grounded in live post-`v11.0` measurements:
 
 ### P0 — Formal JSON Schemas, Envelope Parity & Token-Budgeted Outputs
 
-- [ ] Publish versioned JSON Schema Draft 2020-12 documents (`lust schema [COMMAND] --json` + checked-in `schemas/`) for `check`, `inspect`, `patch`, `fix`, `test`, `explain`, and `guide` envelopes (additive `schemaVersion: 1`).
-- [ ] Add uniform `--max-bytes N` / `maxBytes` token-budget slicing with deterministic `truncated`, `omittedCount`, and `nextCursor` metadata across `inspect`, `check`, `doc`, and `guide`.
-- [ ] Enrich `Diagnostic` JSON additively with `relatedInformation` (multi-span macro/trait/borrow context), `tags` (`deprecated`, `unnecessary`), `fix.safety`/`fix.cost`, and `why` provenance links.
-- [ ] Add golden schema-conformance tests asserting live CLI and MCP JSON outputs validate against the published schemas.
+- [x] Publish versioned JSON Schema Draft 2020-12 documents (`lust schema [COMMAND] --write-dir DIR` + checked-in `schemas/`) for `check`, `inspect`, `patch`, `fix`, `test`, `explain`, and `guide` envelopes (additive `schemaVersion: 1`, `src/schema.rs`).
+- [x] Add uniform `--max-bytes N` / `--cursor N` (`maxBytes`/`cursor` in MCP) token-budget slicing with deterministic `truncated`, `omittedCount`, `nextCursor`, and `maxBytes` metadata across `inspect`, `check`, `doc`, and `guide`.
+- [x] Enrich `Diagnostic` JSON additively with `relatedInformation` (multi-span macro/secondary context), `tags` (`unnecessary`, `deprecated`), `fix.cost` (`zero`, `allocation`, `behavior-change`), and `why` provenance URIs (`lust://diagnostics/<code>`).
+- [x] Add golden schema-conformance tests (`tests/schema_conformance.rs`) asserting checked-in `schemas/*.schema.json` match the generator and live CLI + MCP JSON outputs validate against the published Draft 2020-12 schemas.
 
 ### P1 — MCP Protocol Depth (Resources, Prompts, Annotations & Streaming)
 

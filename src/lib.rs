@@ -23,6 +23,7 @@ pub mod parser;
 pub mod patch;
 pub mod pipeline;
 pub mod project;
+pub mod schema;
 pub mod shader;
 pub mod source;
 pub mod target;

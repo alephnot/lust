@@ -33,6 +33,12 @@ struct CheckArgs {
     /// Omit warnings and notes from check diagnostics
     #[arg(long)]
     errors_only: bool,
+    /// Cap serialized JSON output size in bytes (adds truncated/omittedCount/nextCursor)
+    #[arg(long)]
+    max_bytes: Option<usize>,
+    /// Starting offset for paginated JSON slices
+    #[arg(long)]
+    cursor: Option<usize>,
 }
 
 #[derive(Args)]
@@ -172,6 +178,12 @@ struct InspectArgs {
     /// Cap definitions/references arrays to N items (reports total/truncated)
     #[arg(long)]
     max_items: Option<usize>,
+    /// Cap serialized JSON output size in bytes (adds truncated/omittedCount/nextCursor)
+    #[arg(long)]
+    max_bytes: Option<usize>,
+    /// Starting offset for paginated JSON slices
+    #[arg(long)]
+    cursor: Option<usize>,
     #[arg(long)]
     json: bool,
 }
@@ -285,6 +297,17 @@ struct WatchArgs {
 }
 
 #[derive(Args)]
+struct SchemaArgs {
+    /// Optional command name (check | inspect | patch | fix | test | explain | guide)
+    command: Option<String>,
+    /// Write <command>.schema.json files into this directory
+    #[arg(long)]
+    write_dir: Option<PathBuf>,
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args)]
 struct GuideArgs {
     /// Optional top-level section name (e.g. grammar, forms, types, patching, mcp)
     #[arg(long)]
@@ -292,6 +315,12 @@ struct GuideArgs {
     /// Case-insensitive term lookup across grammar, forms, types, patching, and diagnostics
     #[arg(long)]
     lookup: Option<String>,
+    /// Cap serialized JSON output size in bytes (adds truncated/omittedCount/nextCursor)
+    #[arg(long)]
+    max_bytes: Option<usize>,
+    /// Starting offset for paginated JSON slices
+    #[arg(long)]
+    cursor: Option<usize>,
     #[arg(long)]
     json: bool,
 }
@@ -405,11 +434,19 @@ enum Commands {
         /// Optional output directory or Markdown file path
         #[arg(short, long)]
         output: Option<PathBuf>,
+        /// Cap serialized JSON output size in bytes (adds truncated/omittedCount/nextCursor)
+        #[arg(long)]
+        max_bytes: Option<usize>,
+        /// Starting offset for paginated JSON slices
+        #[arg(long)]
+        cursor: Option<usize>,
         #[arg(long)]
         json: bool,
     },
     /// Watch .lust/.wgsl/lust.toml files and re-run check or test on change
     Watch(Box<WatchArgs>),
+    /// Emit Draft 2020-12 JSON Schemas for CLI and MCP envelopes
+    Schema(Box<SchemaArgs>),
     /// Emit the versioned language guide (or a targeted section/lookup) for humans or agents
     Guide(Box<GuideArgs>),
     /// Emit shell completion scripts (bash, zsh, or fish)
@@ -435,6 +472,10 @@ fn main() -> ExitCode {
             args.json,
             args.frontend_only,
             args.errors_only,
+            lust::schema::JsonBudget {
+                max_bytes: args.max_bytes,
+                cursor: args.cursor,
+            },
         ),
         Commands::Expand { file, json } => cli::expand_command(&file, json),
         Commands::Emit(args) => cli::emit_command(
@@ -514,6 +555,10 @@ fn main() -> ExitCode {
                 hints_only: args.hints_only,
                 max_items: args.max_items,
             },
+            lust::schema::JsonBudget {
+                max_bytes: args.max_bytes,
+                cursor: args.cursor,
+            },
             args.json,
         ),
         Commands::Explain { code, json } => cli::explain_command(&code, json),
@@ -566,7 +611,18 @@ fn main() -> ExitCode {
             args.max_entries,
             args.json,
         ),
-        Commands::Doc { path, output, json } => cli::doc_command(&path, output.as_deref(), json),
+        Commands::Doc {
+            path,
+            output,
+            max_bytes,
+            cursor,
+            json,
+        } => cli::doc_command(
+            &path,
+            output.as_deref(),
+            lust::schema::JsonBudget { max_bytes, cursor },
+            json,
+        ),
         Commands::Watch(args) => cli::watch_command(
             &args.path,
             args.test,
@@ -574,13 +630,28 @@ fn main() -> ExitCode {
             args.once,
             args.json,
         ),
+        Commands::Schema(args) => cli::schema_command(
+            args.command.as_deref(),
+            args.write_dir.as_deref(),
+            args.json,
+        ),
         Commands::Lsp => lsp_server::serve(),
         Commands::Mcp => mcp_server::serve(),
         Commands::Completions { shell } => cli::completions_command(&shell),
         Commands::Guide(args) => {
-            if args.json || args.section.is_some() || args.lookup.is_some() {
+            if args.json
+                || args.section.is_some()
+                || args.lookup.is_some()
+                || args.max_bytes.is_some()
+                || args.cursor.is_some()
+            {
                 match lust::guide::guide_filtered(args.section.as_deref(), args.lookup.as_deref()) {
-                    Ok(value) => {
+                    Ok(mut value) => {
+                        lust::schema::JsonBudget {
+                            max_bytes: args.max_bytes,
+                            cursor: args.cursor,
+                        }
+                        .apply(&mut value);
                         println!(
                             "{}",
                             serde_json::to_string_pretty(&value).expect("guide serializes")
