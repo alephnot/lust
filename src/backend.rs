@@ -986,6 +986,81 @@ pub enum Restart<T, E> {
     UseValue(T),
     Propagate(E),
 }
+
+pub fn __lust_slice(s: &str, lo: usize, hi: Option<usize>) -> &str {
+    let mut lo_byte = None;
+    let mut hi_byte = None;
+    let mut char_len = 0usize;
+    for (byte, _) in s.char_indices() {
+        if char_len == lo {
+            lo_byte = Some(byte);
+        }
+        if hi == Some(char_len) {
+            hi_byte = Some(byte);
+        }
+        char_len += 1;
+    }
+    let hi = hi.unwrap_or(char_len);
+    if lo > hi || hi > char_len {
+        panic!("slice: invalid range {}..{} for string of {} characters", lo, hi, char_len);
+    }
+    let start = lo_byte.unwrap_or(s.len());
+    let end = hi_byte.unwrap_or(s.len());
+    &s[start..end]
+}
+
+pub fn __lust_index_of(haystack: &str, needle: &str) -> Maybe<usize> {
+    match haystack.find(needle) {
+        Some(byte) => Maybe::Some(haystack[..byte].chars().count()),
+        None => Maybe::None,
+    }
+}
+
+pub fn __lust_read_line(reader: &mut (dyn std::io::BufRead + Send)) -> Result<Maybe<String>, String> {
+    let mut buf = String::new();
+    match reader.read_line(&mut buf) {
+        Ok(0) => Result::Ok(Maybe::None),
+        Ok(_) => {
+            if buf.ends_with('\n') {
+                buf.pop();
+                if buf.ends_with('\r') {
+                    buf.pop();
+                }
+            }
+            Result::Ok(Maybe::Some(buf))
+        }
+        Err(e) => Result::Err(format!("read-line!: {}", e)),
+    }
+}
+
+pub fn __lust_read_rest(reader: &mut (dyn std::io::BufRead + Send)) -> Result<String, String> {
+    let mut buf = String::new();
+    match reader.read_to_string(&mut buf) {
+        Ok(_) => Result::Ok(buf),
+        Err(e) => Result::Err(format!("read-rest!: {}", e)),
+    }
+}
+
+pub fn __lust_write_string(writer: &mut (dyn std::io::Write + Send), s: &str) -> Result<(), String> {
+    match writer.write_all(s.as_bytes()) {
+        Ok(()) => Result::Ok(()),
+        Err(e) => Result::Err(format!("write-string!: {}", e)),
+    }
+}
+
+pub fn __lust_write_line(writer: &mut (dyn std::io::Write + Send), s: &str) -> Result<(), String> {
+    match writer.write_all(s.as_bytes()).and_then(|()| writer.write_all(b"\n")) {
+        Ok(()) => Result::Ok(()),
+        Err(e) => Result::Err(format!("write-line!: {}", e)),
+    }
+}
+
+pub fn __lust_flush(writer: &mut (dyn std::io::Write + Send)) -> Result<(), String> {
+    match writer.flush() {
+        Ok(()) => Result::Ok(()),
+        Err(e) => Result::Err(format!("flush!: {}", e)),
+    }
+}
 "#;
 
 /// Compile and cache the shared `lust_prelude` `.rlib` artifact under

@@ -128,7 +128,7 @@ Compile latency overhead vs bare `rustc --emit=metadata` on synthetic programs m
 - Intentionally omitted: `call/cc` (Rust lacks first-class continuations) and implicit numeric promotion across `i64`/`bigint`/`rational`/`f64`/`complex` (use explicit `(bigint n)`, `(rational a b)`, `(complex re im)`, `big-add`/`rat-add`/`cx-add`, and `(as x T)`).
 - Explicit annotations, explicit `as` casts, and explicit `clone` trade brevity for cost visibility; generic inference is 2-pass local bidirectional (no whole-program Hindley-Milner).
 - `defproc` is intentionally sandboxed and step-capped (`10,000` steps, no compile-time I/O).
-- Leaf modules **and** prelude-using non-leaf modules (`Result`, `Maybe`, `Ordering`, `Pair`, `ProcessOutput`, `Condition`, `Restart`) compile and cache into isolated `.rlib` artifacts in `update_incremental_db` against the shared content-addressed `lust_prelude` `.rlib`; root binary linking still emits a single crate, and hosted central registry servers remain out-of-repo infrastructure.
+- Leaf modules, self-qualified modules (`crate::<self>::`), and prelude/runtime-helper-using non-leaf modules (`Result`, `Maybe`, `Ordering`, `Pair`, `ProcessOutput`, `Condition`, `Restart`, `__lust_slice`, `__lust_index_of`, and stream I/O helpers) compile and cache into isolated `.rlib` artifacts in `update_incremental_db` against the shared content-addressed `lust_prelude` `.rlib` (for example, `examples/logtool` caches `lust_prelude`, `report`, and `stats`); root binary linking still emits a single crate, and hosted central registry servers remain out-of-repo infrastructure.
 - Reading via `at` requires `Copy` elements; non-`Copy` elements use `at-ref` (plus explicit `clone`) or `at-mut`.
 
 ## Repository layout

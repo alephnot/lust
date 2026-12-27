@@ -5891,4 +5891,45 @@ fn v7_tradeoff_macro_help_and_non_leaf_prelude_rlib_cache() {
             >= 1,
         "{status}"
     );
+
+    // 4. Real multi-file package (examples/logtool) caches lust_prelude + report + stats .rlibs.
+    let logtool = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/logtool");
+    let lt_cache = root.join("lt_cache");
+    let lt_check = || {
+        json_stdout(
+            &Command::new(env!("CARGO_BIN_EXE_lust"))
+                .args(["check", logtool.to_str().unwrap(), "--json"])
+                .env("LUST_CACHE_DIR", &lt_cache)
+                .output()
+                .expect("lust runs"),
+        )
+    };
+    let lc1 = lt_check();
+    assert_eq!(lc1["ok"], true, "{lc1}");
+    let lt_rlibs: Vec<String> = fs::read_dir(lt_cache.join("rlibs"))
+        .expect("logtool rlibs dir")
+        .filter_map(|e| e.ok().map(|e| e.file_name().to_string_lossy().into_owned()))
+        .collect();
+    assert!(
+        lt_rlibs.iter().any(|n| n.starts_with("liblust_prelude-"))
+            && lt_rlibs.iter().any(|n| n.starts_with("libreport-"))
+            && lt_rlibs.iter().any(|n| n.starts_with("libstats-")),
+        "expected lust_prelude + report + stats rlibs: {lt_rlibs:?}"
+    );
+    let lc2 = lt_check();
+    assert_eq!(lc2["ok"], true, "{lc2}");
+    let lt_status = json_stdout(
+        &Command::new(env!("CARGO_BIN_EXE_lust"))
+            .args(["cache", "status", "--json"])
+            .env("LUST_CACHE_DIR", &lt_cache)
+            .output()
+            .unwrap(),
+    );
+    assert!(
+        lt_status["incrementalDb"]["totalRlibHits"]
+            .as_u64()
+            .unwrap_or(0)
+            >= 2,
+        "{lt_status}"
+    );
 }

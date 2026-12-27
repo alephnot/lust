@@ -41,11 +41,11 @@ pub fn attach_backend_diagnostics(result: &mut CompileResult) {
     attach_backend_diagnostics_for_target(result, None);
 }
 
-fn rewrite_prelude_only_refs(code: &str) -> Option<String> {
+fn rewrite_module_for_rlib(code: &str, self_mod: &str) -> Option<(String, bool)> {
     if code.contains("super::") {
         return None;
     }
-    const PRELUDE_TYPES: &[&str] = &[
+    const PRELUDE_ITEMS: &[&str] = &[
         "Result",
         "Maybe",
         "Ordering",
@@ -53,14 +53,27 @@ fn rewrite_prelude_only_refs(code: &str) -> Option<String> {
         "ProcessOutput",
         "Condition",
         "Restart",
+        "__lust_slice",
+        "__lust_index_of",
+        "__lust_read_line",
+        "__lust_read_rest",
+        "__lust_write_string",
+        "__lust_write_line",
+        "__lust_flush",
     ];
+    let self_prefix = format!("{self_mod}::");
     let mut out = String::with_capacity(code.len() + 32);
     let mut rest = code;
-    let mut saw_prelude = false;
+    let mut needs_prelude = false;
     while let Some(pos) = rest.find("crate::") {
         out.push_str(&rest[..pos]);
         let after = &rest[pos + "crate::".len()..];
-        let matched = PRELUDE_TYPES.iter().find(|name| {
+        if let Some(tail) = after.strip_prefix(&self_prefix) {
+            out.push_str("crate::");
+            rest = tail;
+            continue;
+        }
+        let matched = PRELUDE_ITEMS.iter().find(|name| {
             after.strip_prefix(**name).is_some_and(|tail| {
                 !tail
                     .chars()
@@ -72,10 +85,10 @@ fn rewrite_prelude_only_refs(code: &str) -> Option<String> {
         out.push_str("lust_prelude::");
         out.push_str(name);
         rest = &after[name.len()..];
-        saw_prelude = true;
+        needs_prelude = true;
     }
     out.push_str(rest);
-    saw_prelude.then_some(out)
+    Some((out, needs_prelude))
 }
 
 fn update_incremental_db(result: &CompileResult, target: Option<&TargetSpec>, allow_rlibs: bool) {
@@ -106,10 +119,13 @@ fn update_incremental_db(result: &CompileResult, target: Option<&TargetSpec>, al
         let mut prelude_rlib: Option<PathBuf> = None;
         let mut prelude_attempted = false;
         for gm in &rust.modules {
+            let crate_name = lust::ident::rust_value_ident(&gm.name);
             let (source_for_rlib, uses_prelude) =
                 if gm.code.contains("crate::") || gm.code.contains("super::") {
-                    match rewrite_prelude_only_refs(&gm.code) {
-                        Some(rewritten) => (std::borrow::Cow::Owned(rewritten), true),
+                    match rewrite_module_for_rlib(&gm.code, &crate_name) {
+                        Some((rewritten, needs_prelude)) => {
+                            (std::borrow::Cow::Owned(rewritten), needs_prelude)
+                        }
                         None => continue,
                     }
                 } else {
@@ -127,7 +143,6 @@ fn update_incremental_db(result: &CompileResult, target: Option<&TargetSpec>, al
                 next_db.rlib_hits += 1;
                 continue;
             }
-            let crate_name = lust::ident::rust_value_ident(&gm.name);
             let compiled = if uses_prelude {
                 if !prelude_attempted {
                     prelude_attempted = true;
