@@ -69,7 +69,7 @@ Deep specifications and guides:
 2. `lust inspect FILE --json` — resolved symbol/reference graph with `id`, `persistentId`, `contentHash`, `effects`, and `ownershipHints`.
 3. `lust patch FILE --ops ops.json` — atomic multi-file byte/definition edits, graph-aware `rename` by `id`/`persistentId` (including macros, `deftype`, and shorthand pattern expansion), `convert-to-ref`, `extract-function`, `apply-hint`, `change-signature`, and `inline-function`, recompiled with `verificationOk` and `patchedSha256` chaining.
 4. `lust fix FILE --dry-run --json` — mechanical and `behavior-preserving` (`LST3502`) repairs translated back into surface `.lust`; ownership backend suggestions stay `manual-review` by default.
-5. `lust mcp` — **24** stdio JSON-RPC tools (`check`, `inspect`, `expand`, `emit`, `build`, `fix`, `run`, `patch`, `fmt`, `test`, `new`, `cache`, `registry`, `map-trace`, `guide`, `symbol`, `references`, `callers`, `callees`, `explain`, `tree`, `outdated`, `audit`, `doc`).
+5. `lust mcp` — **25** stdio JSON-RPC tools (`check`, `inspect`, `expand`, `emit`, `build`, `fix`, `run`, `patch`, `fmt`, `test`, `new`, `cache`, `registry`, `map-trace`, `guide`, `symbol`, `references`, `callers`, `callees`, `explain`, `tree`, `outdated`, `audit`, `doc`, `batch`) with Draft 2020-12 `outputSchema`, safety annotations, `resources/*`, `prompts/*`, `logging/setLevel`, `notifications/progress`, and `notifications/cancelled`.
 6. `lust lsp` — zero-dependency Content-Length stdio server with per-revision compile, parsed-AST, and `LineIndex` caching (`textDocumentSync: 2`, `completion`, `signatureHelp`, `codeAction` incl. `redundant-lifetime`/`dead-defn`, `codeLens`, `inlayHint`, `semanticTokens/full` + `range`, `workspace/symbol`, `hover`, `definition`, `typeDefinition`, `implementation`, `references`, `documentHighlight`, `linkedEditingRange`, `documentLink`, `foldingRange`, `selectionRange`, `callHierarchy`, `rename`, `executeCommand`, `formatting`, `didChangeWatchedFiles`).
 
 ```json
@@ -104,7 +104,7 @@ Deep specifications and guides:
 | `lust cache [status\|prune\|clear\|export\|import] [BUNDLE] [--dir D] [--max-entries N] [--json]` | cache, `.rlib`, `incrementalDb`, and `LUSTCACHE1` bundle management |
 | `lust registry index\|fetch DIR_OR_URL [-o PATH] [--json]` | generate or fetch static `index.json` catalogs (offline fallback) |
 | `lust tree\|outdated\|audit [PATH] [--json]` | workspace/package dependency inspection and lock/yank audit |
-| `lust lsp` / `lust mcp` / `lust guide [--section S\|--lookup T]` | LSP server, 24-tool MCP server, and sliceable language guide |
+| `lust lsp` / `lust mcp` / `lust guide [--section S\|--lookup T]` | LSP server, 25-tool MCP server (incl. resources/prompts/batch), and sliceable language guide |
 | `lust explain CODE [--json]` | explain registered `LSTxxxx` and common remapped `rustc` codes with Lust repair examples |
 | `lust schema [CMD] [--write-dir DIR] [--json]` | emit Draft 2020-12 JSON Schemas for `check`, `inspect`, `patch`, `fix`, `test`, `explain`, and `guide` envelopes |
 | `lust doc [PATH] [-o OUT] [--max-bytes N] [--cursor N] [--json]` | generate deterministic Markdown API docs from signatures, effects, and doc-comments |

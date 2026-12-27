@@ -1153,6 +1153,7 @@ fn guide_mcp() -> Value {
             "outdated",
             "audit",
             "doc",
+            "batch",
         ],
     );
     insert_strs(
@@ -1160,10 +1161,11 @@ fn guide_mcp() -> Value {
         "notes",
         &[
             "every tool returns the frozen schemaVersion=1 envelope in both text content and structuredContent (guide returns {ok, guide})",
-            "tool failures (compile errors, missing files, invalid patches) arrive as isError results with diagnostics so agents can self-correct; malformed requests use JSON-RPC codes -32700/-32601/-32602/-32603",
+            "tool failures (compile errors, missing files, invalid patches) arrive as isError results with diagnostics so agents can self-correct; malformed requests use JSON-RPC codes -32700/-32601/-32602/-32603/-32800",
             "check skips entrypoint validation to match CLI lust check; expand uses the project loader for cross-module pub macros",
             "run accepts optional args and stdin (never inheriting the MCP transport's own stdin)",
-            "every tool advertises readOnlyHint and destructiveHint annotations",
+            "every tool advertises Draft 2020-12 outputSchema and readOnlyHint/destructiveHint/idempotentHint/openWorldHint annotations",
+            "supports resources/list, resources/templates/list, resources/read (lust://guide/*, lust://diagnostics/*, lust://project/*, lust://file/*), prompts/list, prompts/get, logging/setLevel, notifications/progress, notifications/cancelled, and transactional batch calls",
             "the patch tool takes operations and baseSha256 directly as arguments",
             "the server is sequential; stdin EOF shuts it down",
         ],
@@ -1225,7 +1227,7 @@ fn guide_roadmap() -> Value {
             "v9.0 P0-P3: all shipped (lean strip_top_level_def_blocks separate_root.rs + --separate --lib/wasm32, 24-tool MCP with errorsOnly/separate/hint/allHints/doc, cached LSP LineIndex + semanticTokens/range/documentLink/executeCommand, generic single-param inline-function, inline deftests across all 7 pure-Lust std/*.lust modules, repo-wide sub-2.8k LOC .rs splits, --separate differential & Unicode LSP didChange fuzzing, orbit-camera-view + panning hook in examples/webgpu_3d, and warm-LSP telemetry in ./bench/run --ide)",
             "v10.0 P0-P3: all shipped (5/5 green Linux/macOS/Windows/MSRV-1.89/benchmark CI, boxed clap subcommands + small-stack guide_json, lavapipe headless Vulkan CI, structured codegen::EmitOptions, cross-module pub macro auto-qualification, persistent-collection & user-trait Iterable for iteration, first-class trait method values, multi-param generic inline-function, AST-based 0-param generic change-signature, JSON serializer + typed JsonError/IoError, std/io + std/time + std/collections with 21 deftests across 10 pure-Lust modules, zero-dep VS Code LSP extension + Neovim config + Windows release target + scripts/install.sh)",
             "v11.0 P0-P3: all shipped (generic std/collections helpers + prop-checks, std/csv + std/fs, inline game/wgpu deftests, bounded-generic/lifetime inline-function + AST-driven change-signature via parse_defn_header, type-directed bigint/rational/complex literals, check_captures.rs split, json j-arr/j-obj, interactive 7-cube instanced examples/webgpu_3d with orbit/audio-pan/clipboard JSON export, scripts/doc_check.lust pure-Lust link checker, deterministic --bench & for/Iterable/EmitOptions differential fuzzing, scripts/package_vsix.sh + .vsix release job, scripts/install.ps1 + 5 release targets, PR benchmark deltas + macOS queue resilience)",
-            "v12.0-dev P0: shipped (Draft 2020-12 JSON Schemas via lust schema + schemas/*.schema.json, uniform --max-bytes/--cursor & MCP maxBytes/cursor token-budget pagination on check/inspect/doc/guide, additive Diagnostic relatedInformation/tags/why/fix.cost, and tests/schema_conformance.rs); P1-P3 planned (MCP outputSchema/annotations/resources/prompts/progress/batch, LSP 3.17 pull diagnostics/cancellation/rangeFormatting/agent-aware codeActions, shared sessionId/etag bridge & cross-protocol fuzzing)",
+            "v12.0-dev P0-P1: shipped (Draft 2020-12 JSON Schemas via lust schema + schemas/*.schema.json, uniform --max-bytes/--cursor & MCP maxBytes/cursor slicing, additive Diagnostic relatedInformation/tags/why/fix.cost, 25-tool MCP with outputSchema/annotations/resources/prompts/logging/progress/cancelled/batch, and tests/schema_conformance.rs); P2-P3 planned (LSP 3.17 pull diagnostics/cancellation/rangeFormatting/agent-aware codeActions, shared sessionId/etag bridge & cross-protocol fuzzing)",
         ]
         .iter()
         .map(|s| Value::String((*s).to_owned()))

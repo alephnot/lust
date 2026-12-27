@@ -8,6 +8,9 @@
 //! `schemaVersion: 1` envelope in both serialized text content and
 //! `structuredContent`.
 
+#[path = "mcp_protocol.rs"]
+mod mcp_protocol;
+
 use crate::cli::driver::{
     apply_library_emit, attach_backend_diagnostics_for_target, build_internal,
     compile_file_with_options,
@@ -36,6 +39,7 @@ pub fn serve() -> ExitCode {
     let stdin = std::io::stdin();
     let stdout = std::io::stdout();
     let mut output = stdout.lock();
+    let mut state = mcp_protocol::McpState::default();
     for line in stdin.lock().lines() {
         let line = match line {
             Ok(line) => line,
@@ -47,61 +51,106 @@ pub fn serve() -> ExitCode {
         if line.trim().is_empty() {
             continue;
         }
-        if let Some(response) = handle_line(&line) {
-            let serialized = serde_json::to_string(&response).expect("response serializes");
+        let messages = handle_line_with_state(&line, &mut state);
+        for message in messages {
+            let serialized = serde_json::to_string(&message).expect("response serializes");
             if writeln!(output, "{}", serialized).is_err() {
                 eprintln!("lust mcp: client closed stdout");
                 return ExitCode::FAILURE;
             }
-            if output.flush().is_err() {
-                return ExitCode::FAILURE;
-            }
+        }
+        if output.flush().is_err() {
+            return ExitCode::FAILURE;
         }
     }
     // EOF on stdin is the standard MCP shutdown signal.
     ExitCode::SUCCESS
 }
 
+#[cfg(test)]
 fn handle_line(line: &str) -> Option<Value> {
+    let mut state = mcp_protocol::McpState::default();
+    handle_line_with_state(line, &mut state).into_iter().last()
+}
+
+fn handle_line_with_state(line: &str, state: &mut mcp_protocol::McpState) -> Vec<Value> {
     let message: Value = match serde_json::from_str(line) {
         Ok(message) => message,
         Err(error) => {
-            return Some(json!({
+            return vec![json!({
                 "jsonrpc": "2.0",
                 "id": Value::Null,
                 "error": {
                     "code": -32700,
                     "message": format!("parse error: {}", error),
                 },
-            }));
+            })];
         }
     };
     let method = message.get("method").and_then(Value::as_str);
     let id = message.get("id").cloned();
-    let (Some(method), Some(id)) = (method, id) else {
-        // Notifications (no id) and non-request messages need no response.
-        return None;
-    };
     let params = message.get("params").cloned().unwrap_or(Value::Null);
-    let result = match method {
-        "initialize" => Ok(initialize_result()),
-        "ping" => Ok(json!({})),
-        "tools/list" => Ok(json!({ "tools": tool_definitions() })),
-        "tools/call" => call_tool(&params),
-        other => Err((-32601, format!("method not found: {}", other))),
+    let Some(method) = method else {
+        return Vec::new();
     };
-    match result {
-        Ok(value) => Some(json!({
+    let Some(id) = id else {
+        if method == "notifications/cancelled"
+            && let Some(req_id) = params.get("requestId")
+        {
+            state.cancel(req_id);
+        }
+        return Vec::new();
+    };
+    let mut outgoing: Vec<Value> = Vec::new();
+    let result = if state.take_cancelled(&id) {
+        Err((-32800, "request cancelled".to_owned()))
+    } else {
+        match method {
+            "initialize" => Ok(initialize_result()),
+            "ping" => Ok(json!({})),
+            "tools/list" => Ok(json!({ "tools": tool_definitions() })),
+            "tools/call" => {
+                let token = params.pointer("/_meta/progressToken").cloned();
+                call_tool(&params, &id, token.as_ref(), state, &mut outgoing)
+            }
+            "resources/list" => Ok(mcp_protocol::resources_list()),
+            "resources/templates/list" => Ok(mcp_protocol::resource_templates_list()),
+            "resources/read" => mcp_protocol::resources_read(&params),
+            "prompts/list" => Ok(mcp_protocol::prompts_list()),
+            "prompts/get" => mcp_protocol::prompts_get(&params),
+            "logging/setLevel" => {
+                let raw = params.get("level").and_then(Value::as_str).unwrap_or("");
+                match mcp_protocol::LogLevel::parse(raw) {
+                    Some(level) => {
+                        state.log_level = level;
+                        if state.log_level <= mcp_protocol::LogLevel::Info {
+                            outgoing.push(mcp_protocol::log_notification(
+                                mcp_protocol::LogLevel::Info,
+                                "lust-mcp",
+                                &format!("log level set to {}", level.as_str()),
+                            ));
+                        }
+                        Ok(json!({}))
+                    }
+                    None => Err((-32602, format!("invalid logging level '{raw}'"))),
+                }
+            }
+            other => Err((-32601, format!("method not found: {}", other))),
+        }
+    };
+    outgoing.push(match result {
+        Ok(value) => json!({
             "jsonrpc": "2.0",
             "id": id,
             "result": value,
-        })),
-        Err((code, message)) => Some(json!({
+        }),
+        Err((code, message)) => json!({
             "jsonrpc": "2.0",
             "id": id,
             "error": { "code": code, "message": message },
-        })),
-    }
+        }),
+    });
+    outgoing
 }
 
 fn initialize_result() -> Value {
@@ -109,25 +158,27 @@ fn initialize_result() -> Value {
         "protocolVersion": PROTOCOL_VERSION,
         "capabilities": {
             "tools": {},
+            "resources": { "subscribe": false, "listChanged": false },
+            "prompts": { "listChanged": false },
+            "logging": {},
         },
         "serverInfo": {
             "name": "lust",
             "version": env!("CARGO_PKG_VERSION"),
         },
         "instructions": concat!(
-            "Lust compiler tools (contract v1.0.0, frozen schemaVersion=1, 24 tools). ",
-            "Spans are UTF-8 byte offsets. Typical loop: inspect (includes persistentId, ",
-            "contentHash, effects, and ownershipHints) or check a file/project, apply ",
-            "mechanical/behavior-preserving repairs with fix or exact transactional edits ",
-            "with patch (include baseSha256 for optimistic concurrency), verify with test ",
-            "or run, and manage artifacts with cache and registry. Use guide before writing ",
-            "unfamiliar Lust syntax."
+            "Lust compiler tools (contract v1.0.0, frozen schemaVersion=1, 25 tools incl. batch). ",
+            "Advertises Draft 2020-12 outputSchema and safety annotations on every tool, ",
+            "resources (lust://guide/*, lust://diagnostics/*, lust://project/*, lust://file/*), ",
+            "prompts (fix-diagnostic, refactor-safe, review-ownership, write-deftest), ",
+            "logging/setLevel, notifications/progress, and notifications/cancelled. ",
+            "Spans are UTF-8 byte offsets; use maxBytes/cursor on check, inspect, doc, and guide."
         ),
     })
 }
 
 fn tool_definitions() -> Value {
-    json!([
+    mcp_protocol::enrich_tools(json!([
         {
             "name": "check",
             "description": "Parse, macro-expand, type-check, and rustc-check a Lust file or project (no main required, matching CLI lust check); returns structured LST diagnostics with per-file spans.",
@@ -502,12 +553,41 @@ fn tool_definitions() -> Value {
                 "required": ["path"],
             },
         },
-    ])
+        {
+            "name": "batch",
+            "description": "Execute multiple MCP tool calls sequentially in one round trip with optional progress notifications and stopOnError semantics.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "calls": {
+                        "type": "array",
+                        "description": "ordered list of { name, arguments? } tool calls (nested batch is rejected)",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "name": { "type": "string" },
+                                "arguments": { "type": "object" }
+                            },
+                            "required": ["name"]
+                        }
+                    },
+                    "stopOnError": { "type": "boolean", "description": "stop executing remaining calls after the first tool error (default true)" }
+                },
+                "required": ["calls"],
+            },
+        },
+    ]))
 }
 
 type ToolResult = Result<(Value, bool), (i64, String)>;
 
-fn call_tool(params: &Value) -> Result<Value, (i64, String)> {
+fn call_tool(
+    params: &Value,
+    request_id: &Value,
+    progress_token: Option<&Value>,
+    state: &mcp_protocol::McpState,
+    outgoing: &mut Vec<Value>,
+) -> Result<Value, (i64, String)> {
     let name = params
         .get("name")
         .and_then(Value::as_str)
@@ -523,8 +603,132 @@ fn call_tool(params: &Value) -> Result<Value, (i64, String)> {
             ));
         }
     };
+    if name == "batch" {
+        return batch_tool(arguments, request_id, progress_token, state, outgoing);
+    }
+    if let Some(tok) = progress_token
+        && matches!(name, "check" | "build" | "test")
+    {
+        outgoing.push(mcp_protocol::progress_notification(
+            tok,
+            0,
+            1,
+            &format!("starting {name}"),
+        ));
+    }
+    let (envelope, ok) = dispatch_single_tool(name, arguments)?;
+    if let Some(tok) = progress_token
+        && matches!(name, "check" | "build" | "test")
+    {
+        outgoing.push(mcp_protocol::progress_notification(
+            tok,
+            1,
+            1,
+            &format!("finished {name}"),
+        ));
+    }
+    let text = serde_json::to_string(&envelope).expect("envelope serializes");
+    Ok(json!({
+        "content": [{ "type": "text", "text": text }],
+        "structuredContent": envelope,
+        "isError": !ok,
+    }))
+}
 
-    let (envelope, ok) = match name {
+fn batch_tool(
+    arguments: &Map<String, Value>,
+    request_id: &Value,
+    progress_token: Option<&Value>,
+    state: &mcp_protocol::McpState,
+    outgoing: &mut Vec<Value>,
+) -> Result<Value, (i64, String)> {
+    let calls = arguments
+        .get("calls")
+        .and_then(Value::as_array)
+        .ok_or((-32602, "batch requires a \"calls\" array".to_owned()))?;
+    let stop_on_error = match arguments.get("stopOnError") {
+        None | Some(Value::Null) => true,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => return Err((-32602, "batch \"stopOnError\" must be a boolean".to_owned())),
+    };
+    let total = calls.len() as u64;
+    let mut results = Vec::with_capacity(calls.len());
+    let mut all_ok = true;
+    for (index, item) in calls.iter().enumerate() {
+        if state.is_cancelled(request_id) {
+            return Err((-32800, "batch cancelled".to_owned()));
+        }
+        let Some(call_obj) = item.as_object() else {
+            return Err((
+                -32602,
+                format!("batch calls[{index}] must be an object with \"name\""),
+            ));
+        };
+        let sub_name = call_obj
+            .get("name")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or((
+                -32602,
+                format!("batch calls[{index}] requires a non-empty \"name\""),
+            ))?;
+        if sub_name == "batch" {
+            return Err((-32602, "nested batch calls are not permitted".to_owned()));
+        }
+        let empty = Map::new();
+        let sub_args = match call_obj.get("arguments") {
+            None | Some(Value::Null) => &empty,
+            Some(Value::Object(m)) => m,
+            Some(_) => {
+                return Err((
+                    -32602,
+                    format!("batch calls[{index}].arguments must be an object"),
+                ));
+            }
+        };
+        let (env, ok) = dispatch_single_tool(sub_name, sub_args)?;
+        results.push(json!({
+            "index": index,
+            "name": sub_name,
+            "ok": ok,
+            "isError": !ok,
+            "result": env,
+        }));
+        if let Some(tok) = progress_token {
+            outgoing.push(mcp_protocol::progress_notification(
+                tok,
+                (index + 1) as u64,
+                total,
+                &format!("completed {sub_name} ({}/{total})", index + 1),
+            ));
+        }
+        if !ok {
+            all_ok = false;
+            if stop_on_error {
+                break;
+            }
+        }
+    }
+    let envelope = json!({
+        "schemaVersion": SCHEMA_VERSION,
+        "tool": { "name": "lust", "version": env!("CARGO_PKG_VERSION") },
+        "command": "batch",
+        "ok": all_ok,
+        "completed": results.len(),
+        "total": calls.len(),
+        "results": results,
+        "diagnostics": [],
+    });
+    let text = serde_json::to_string(&envelope).expect("batch envelope serializes");
+    Ok(json!({
+        "content": [{ "type": "text", "text": text }],
+        "structuredContent": envelope,
+        "isError": !all_ok,
+    }))
+}
+
+fn dispatch_single_tool(name: &str, arguments: &Map<String, Value>) -> ToolResult {
+    let pair = match name {
         "check" => check_tool(arguments)?,
         "inspect" => inspect_tool(arguments)?,
         "expand" => expand_tool(arguments)?,
@@ -597,13 +801,7 @@ fn call_tool(params: &Value) -> Result<Value, (i64, String)> {
         }
         other => return Err((-32602, format!("unknown tool: {}", other))),
     };
-
-    let text = serde_json::to_string(&envelope).expect("envelope serializes");
-    Ok(json!({
-        "content": [{ "type": "text", "text": text }],
-        "structuredContent": envelope,
-        "isError": !ok,
-    }))
+    Ok(pair)
 }
 
 fn required_str<'a>(
@@ -1489,7 +1687,24 @@ mod tests {
         assert_eq!(bad_reg["error"]["code"], -32602);
 
         let tools = tool_definitions();
-        assert_eq!(tools.as_array().unwrap().len(), 24);
+        assert_eq!(tools.as_array().unwrap().len(), 25);
+        for tool in tools.as_array().unwrap() {
+            assert!(
+                tool["outputSchema"].is_object(),
+                "missing outputSchema on {tool}"
+            );
+            for flag in [
+                "readOnlyHint",
+                "destructiveHint",
+                "idempotentHint",
+                "openWorldHint",
+            ] {
+                assert!(
+                    tool["annotations"][flag].is_boolean(),
+                    "missing {flag} on {tool}"
+                );
+            }
+        }
         let mcp_names: Vec<&str> = tools
             .as_array()
             .unwrap()

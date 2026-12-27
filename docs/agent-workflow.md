@@ -12,14 +12,21 @@ pagination (`truncated`, `omittedCount`, `nextCursor`, `maxBytes`).
 
 ## MCP Server (`lust mcp`)
 
-Exposes **24** tools over stdio JSON-RPC (lockstep-verified against
-`lust guide --section mcp --json`):
+Exposes **25** tools over stdio JSON-RPC (every tool advertises Draft 2020-12
+`outputSchema` and `readOnlyHint`/`destructiveHint`/`idempotentHint`/
+`openWorldHint`, lockstep-verified against `lust guide --section mcp --json`),
+plus `resources/list`, `resources/templates/list`, `resources/read`
+(`lust://guide/{section}`, `lust://diagnostics/{code}`, `lust://project/manifest`,
+`lust://project/graph`, `lust://file/{path}`), `prompts/list`, `prompts/get`
+(`fix-diagnostic`, `refactor-safe`, `review-ownership`, `write-deftest`),
+`logging/setLevel`, `notifications/progress`, and `notifications/cancelled`:
 
-- **Build & edit**: `check` (`errorsOnly`), `inspect` (filterable), `expand`,
+- **Build & edit**: `check` (`errorsOnly`, `maxBytes`, `cursor`), `inspect` (filterable, `maxBytes`, `cursor`), `expand`,
   `emit`, `build` (`separate`), `fix` (`hint`/`function`/`allHints`), `run`,
   `patch`, `fmt` (supports `range`), `test` (supports
   `parallel`/`jobs`/`snapshot`/`bench`), `new`, `cache`, `registry`
-  (`index`/`fetch`), `map-trace`, `guide` (supports `section`/`lookup`), `doc`
+  (`index`/`fetch`), `map-trace`, `guide` (`section`/`lookup`/`maxBytes`/`cursor`),
+  `doc` (`maxBytes`/`cursor`), `batch` (`calls`, `stopOnError`)
 - **Compact queries (`< 10 KB` on `webgpu_game`, in-process for symbol/ref/callgraph)**:
   `symbol`, `references`, `callers`, `callees`, `explain`, `tree`, `outdated`,
   `audit`

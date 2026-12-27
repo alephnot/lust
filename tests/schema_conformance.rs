@@ -259,3 +259,234 @@ fn live_cli_and_mcp_envelopes_conform_and_respect_max_bytes_and_diagnostic_enric
     drop(stdin);
     let _ = child.wait();
 }
+
+#[test]
+fn v12_p1_mcp_resources_prompts_logging_progress_cancel_and_batch() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let sample = root.join("hello.lust");
+    fs::write(&sample, "(defn main () unit (println \"hi\"))\n").unwrap();
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_lust"))
+        .arg("mcp")
+        .current_dir(root)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut reader = BufReader::new(child.stdout.take().unwrap());
+    let send = |stdin: &mut std::process::ChildStdin, msg: &Value| {
+        writeln!(stdin, "{}", serde_json::to_string(msg).unwrap()).unwrap();
+        stdin.flush().unwrap();
+    };
+    let recv_id =
+        |reader: &mut BufReader<std::process::ChildStdout>, want_id: i64| -> (Vec<Value>, Value) {
+            let mut notifications = Vec::new();
+            loop {
+                let mut line = String::new();
+                assert!(reader.read_line(&mut line).unwrap() > 0);
+                let msg: Value = serde_json::from_str(&line).unwrap();
+                if msg.get("id").and_then(Value::as_i64) == Some(want_id) {
+                    return (notifications, msg);
+                }
+                notifications.push(msg);
+            }
+        };
+
+    // 1. Capabilities advertise resources, prompts, logging, and tools.
+    send(
+        &mut stdin,
+        &json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}),
+    );
+    let (_, init) = recv_id(&mut reader, 1);
+    assert!(init["result"]["capabilities"]["resources"].is_object());
+    assert!(init["result"]["capabilities"]["prompts"].is_object());
+    assert!(init["result"]["capabilities"]["logging"].is_object());
+
+    // 2. Every tool carries Draft 2020-12 outputSchema and all 4 safety annotations.
+    send(
+        &mut stdin,
+        &json!({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}),
+    );
+    let (_, list) = recv_id(&mut reader, 2);
+    let tools = list["result"]["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 25);
+    for t in tools {
+        assert!(t["outputSchema"].is_object(), "missing outputSchema: {t}");
+        for k in [
+            "readOnlyHint",
+            "destructiveHint",
+            "idempotentHint",
+            "openWorldHint",
+        ] {
+            assert!(t["annotations"][k].is_boolean(), "missing {k}: {t}");
+        }
+    }
+
+    // 3. Resources: list, templates, read guide/diagnostic/file, reject traversal.
+    send(
+        &mut stdin,
+        &json!({"jsonrpc":"2.0","id":3,"method":"resources/list","params":{}}),
+    );
+    let (_, rlist) = recv_id(&mut reader, 3);
+    assert!(
+        rlist["result"]["resources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["uri"] == "lust://guide/all")
+    );
+    send(
+        &mut stdin,
+        &json!({"jsonrpc":"2.0","id":4,"method":"resources/templates/list","params":{}}),
+    );
+    let (_, tlist) = recv_id(&mut reader, 4);
+    assert_eq!(
+        tlist["result"]["resourceTemplates"]
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
+
+    send(
+        &mut stdin,
+        &json!({"jsonrpc":"2.0","id":5,"method":"resources/read","params":{"uri":"lust://diagnostics/LST3502"}}),
+    );
+    let (_, diag_res) = recv_id(&mut reader, 5);
+    let diag_text = diag_res["result"]["contents"][0]["text"].as_str().unwrap();
+    assert!(diag_text.contains("LST3502"), "{diag_res}");
+
+    send(
+        &mut stdin,
+        &json!({"jsonrpc":"2.0","id":6,"method":"resources/read","params":{"uri":"lust://file/hello.lust"}}),
+    );
+    let (_, file_res) = recv_id(&mut reader, 6);
+    assert!(
+        file_res["result"]["contents"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("println")
+    );
+
+    send(
+        &mut stdin,
+        &json!({"jsonrpc":"2.0","id":7,"method":"resources/read","params":{"uri":"lust://file/../escape.lust"}}),
+    );
+    let (_, trav_err) = recv_id(&mut reader, 7);
+    assert_eq!(trav_err["error"]["code"], -32602, "{trav_err}");
+
+    // 4. Prompts: list + get.
+    send(
+        &mut stdin,
+        &json!({"jsonrpc":"2.0","id":8,"method":"prompts/list","params":{}}),
+    );
+    let (_, plist) = recv_id(&mut reader, 8);
+    assert_eq!(plist["result"]["prompts"].as_array().unwrap().len(), 4);
+    send(
+        &mut stdin,
+        &json!({"jsonrpc":"2.0","id":9,"method":"prompts/get","params":{"name":"fix-diagnostic","arguments":{"path":"hello.lust","code":"LST3502"}}}),
+    );
+    let (_, pget) = recv_id(&mut reader, 9);
+    assert!(
+        pget["result"]["messages"][0]["content"]["text"]
+            .as_str()
+            .unwrap()
+            .contains("lust://diagnostics/LST3502")
+    );
+
+    // 5. Logging setLevel emits info notification when lowered to debug.
+    send(
+        &mut stdin,
+        &json!({"jsonrpc":"2.0","id":10,"method":"logging/setLevel","params":{"level":"debug"}}),
+    );
+    let (log_notes, log_ok) = recv_id(&mut reader, 10);
+    assert_eq!(log_ok["result"], json!({}));
+    assert!(
+        log_notes
+            .iter()
+            .any(|n| n["method"] == "notifications/message"),
+        "{log_notes:?}"
+    );
+    send(
+        &mut stdin,
+        &json!({"jsonrpc":"2.0","id":11,"method":"logging/setLevel","params":{"level":"bogus"}}),
+    );
+    let (_, log_bad) = recv_id(&mut reader, 11);
+    assert_eq!(log_bad["error"]["code"], -32602);
+
+    // 6. Batch tool with progress notifications + stopOnError.
+    send(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 12,
+            "method": "tools/call",
+            "params": {
+                "name": "batch",
+                "_meta": { "progressToken": "tok-1" },
+                "arguments": {
+                    "stopOnError": true,
+                    "calls": [
+                        { "name": "explain", "arguments": { "code": "LST3502" } },
+                        { "name": "check", "arguments": { "path": sample.to_str().unwrap(), "frontendOnly": true } },
+                    ]
+                }
+            }
+        }),
+    );
+    let (prog_notes, batch_ok) = recv_id(&mut reader, 12);
+    assert_eq!(
+        batch_ok["result"]["structuredContent"]["ok"], true,
+        "{batch_ok}"
+    );
+    assert_eq!(batch_ok["result"]["structuredContent"]["completed"], 2);
+    assert_eq!(
+        prog_notes
+            .iter()
+            .filter(|n| n["method"] == "notifications/progress")
+            .count(),
+        2,
+        "{prog_notes:?}"
+    );
+
+    send(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 13,
+            "method": "tools/call",
+            "params": {
+                "name": "batch",
+                "arguments": {
+                    "stopOnError": true,
+                    "calls": [
+                        { "name": "explain", "arguments": { "code": "LST9999" } },
+                        { "name": "explain", "arguments": { "code": "LST3502" } },
+                    ]
+                }
+            }
+        }),
+    );
+    let (_, batch_stop) = recv_id(&mut reader, 13);
+    assert_eq!(batch_stop["result"]["isError"], true);
+    assert_eq!(batch_stop["result"]["structuredContent"]["completed"], 1);
+    assert_eq!(batch_stop["result"]["structuredContent"]["total"], 2);
+
+    // 7. Cancellation notification skips queued request id with -32800.
+    send(
+        &mut stdin,
+        &json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":14}}),
+    );
+    send(
+        &mut stdin,
+        &json!({"jsonrpc":"2.0","id":14,"method":"tools/call","params":{"name":"explain","arguments":{"code":"LST3502"}}}),
+    );
+    let (_, cancelled) = recv_id(&mut reader, 14);
+    assert_eq!(cancelled["error"]["code"], -32800, "{cancelled}");
+
+    drop(stdin);
+    assert!(child.wait().unwrap().success());
+}

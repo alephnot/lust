@@ -458,10 +458,10 @@ Grounded in live post-`v11.0` measurements:
 
 ### P1 — MCP Protocol Depth (Resources, Prompts, Annotations & Streaming)
 
-- [ ] Add `outputSchema` and safety annotations (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`) on all 24 tools in `src/mcp_server.rs`, lockstep-tested with `src/guide.rs`.
-- [ ] Implement `resources/list` + `resources/read` (`lust://guide/{section}`, `lust://diagnostics/{code}`, `lust://project/manifest`, `lust://project/graph`, `lust://file/{path}`).
-- [ ] Implement `prompts/list` + `prompts/get` for curated agent workflows (`fix-diagnostic`, `refactor-safe`, `review-ownership`, `write-deftest`).
-- [ ] Implement `logging/setLevel`, `notifications/progress` for long `build`/`test`/`check` calls, `notifications/cancelled`, and a transactional `batch` MCP tool reducing agent round trips, backed by stdio conformance tests.
+- [x] Add `outputSchema` (Draft 2020-12) and full safety annotations (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`) on all 25 tools via `src/mcp_protocol.rs`, lockstep-tested with `src/guide.rs`.
+- [x] Implement `resources/list`, `resources/templates/list`, and `resources/read` (`lust://guide/{section}`, `lust://guide/all`, `lust://diagnostics/{code}`, `lust://project/manifest`, `lust://project/graph`, `lust://file/{path}` with traversal rejection).
+- [x] Implement `prompts/list` + `prompts/get` for curated agent workflows (`fix-diagnostic`, `refactor-safe`, `review-ownership`, `write-deftest`).
+- [x] Implement `logging/setLevel`, `notifications/progress` for `check`/`build`/`test`/`batch`, `notifications/cancelled` (`-32800`), and the sequential `batch` MCP tool (`stopOnError`, nested-batch guard), backed by stdio conformance tests in `tests/schema_conformance.rs`.
 
 ### P2 — LSP Pull Diagnostics, Cancellation, Range Formatting & Agent-Aware Actions
 

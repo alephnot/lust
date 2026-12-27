@@ -441,13 +441,14 @@ fn v4_p2_mcp_parity_and_persistent_inspect_ids() {
         "tree",
         "outdated",
         "audit",
+        "batch",
     ] {
         assert!(
             tool_names.contains(&expected),
             "missing {expected} in {tool_names:?}"
         );
     }
-    assert_eq!(tool_names.len(), 24, "{tool_names:?}");
+    assert_eq!(tool_names.len(), 25, "{tool_names:?}");
     assert_eq!(lines[1]["result"]["isError"], false, "{:?}", lines[1]);
     assert_eq!(lines[2]["result"]["isError"], false, "{:?}", lines[2]);
     assert_eq!(lines[3]["result"]["isError"], false, "{:?}", lines[3]);
