@@ -417,6 +417,27 @@ pub enum TypedPattern {
         fields: Vec<TypedPattern>,
         span: Span,
     },
+    Struct {
+        struct_name: String,
+        fields: Vec<(String, TypedPattern)>,
+        rest: bool,
+        span: Span,
+    },
+    Tuple {
+        elements: Vec<TypedPattern>,
+        span: Span,
+    },
+    Array {
+        elements: Vec<TypedPattern>,
+        span: Span,
+    },
+    Range {
+        start: LiteralPatternValue,
+        end: LiteralPatternValue,
+        inclusive: bool,
+        ty: Type,
+        span: Span,
+    },
     Binding(TypedPatternBinding),
     Wildcard {
         span: Span,
@@ -444,6 +465,10 @@ impl TypedPattern {
     pub fn span(&self) -> Span {
         match self {
             TypedPattern::Variant { span, .. }
+            | TypedPattern::Struct { span, .. }
+            | TypedPattern::Tuple { span, .. }
+            | TypedPattern::Array { span, .. }
+            | TypedPattern::Range { span, .. }
             | TypedPattern::Wildcard { span }
             | TypedPattern::Literal { span, .. }
             | TypedPattern::Or { span, .. } => *span,
@@ -452,10 +477,14 @@ impl TypedPattern {
     }
 
     pub fn is_catch_all(&self) -> bool {
-        matches!(
-            self,
-            TypedPattern::Binding(_) | TypedPattern::Wildcard { .. }
-        )
+        match self {
+            TypedPattern::Binding(_) | TypedPattern::Wildcard { .. } => true,
+            TypedPattern::Struct { fields, .. } => fields.iter().all(|(_, p)| p.is_catch_all()),
+            TypedPattern::Tuple { elements, .. } | TypedPattern::Array { elements, .. } => {
+                elements.iter().all(TypedPattern::is_catch_all)
+            }
+            _ => false,
+        }
     }
 }
 

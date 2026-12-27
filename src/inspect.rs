@@ -1334,6 +1334,17 @@ fn inspect_pattern(
                 inspect_pattern(field, owner, file, scopes, inspection);
             }
         }
+        TypedPattern::Struct { fields, .. } => {
+            for (_, field) in fields {
+                inspect_pattern(field, owner, file, scopes, inspection);
+            }
+        }
+        TypedPattern::Tuple { elements, .. } | TypedPattern::Array { elements, .. } => {
+            for elem in elements {
+                inspect_pattern(elem, owner, file, scopes, inspection);
+            }
+        }
+        TypedPattern::Range { .. } => {}
         TypedPattern::Or { patterns, .. } => {
             for alternative in patterns {
                 inspect_pattern(alternative, owner, file, scopes, inspection);

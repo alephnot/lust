@@ -3756,6 +3756,50 @@ fn render_pattern_string(pattern: &TypedPattern) -> String {
                 format!("{}({})", head, inner.join(", "))
             }
         }
+        TypedPattern::Struct {
+            struct_name,
+            fields,
+            rest,
+            ..
+        } => {
+            let mut parts: Vec<String> = fields
+                .iter()
+                .map(|(name, pat)| {
+                    format!("{}: {}", rust_value_ident(name), render_pattern_string(pat))
+                })
+                .collect();
+            if *rest {
+                parts.push("..".to_owned());
+            }
+            format!("{} {{ {} }}", rust_type_path(struct_name), parts.join(", "))
+        }
+        TypedPattern::Tuple { elements, .. } => {
+            let inner: Vec<String> = elements.iter().map(render_pattern_string).collect();
+            format!("({})", inner.join(", "))
+        }
+        TypedPattern::Array { elements, .. } => {
+            let inner: Vec<String> = elements.iter().map(render_pattern_string).collect();
+            format!("[{}]", inner.join(", "))
+        }
+        TypedPattern::Range {
+            start,
+            end,
+            inclusive,
+            ..
+        } => {
+            let render_lit = |v: &crate::typed::LiteralPatternValue| match v {
+                crate::typed::LiteralPatternValue::Integer(raw) => raw.clone(),
+                crate::typed::LiteralPatternValue::Char(ch) => emit_char_literal(*ch),
+                crate::typed::LiteralPatternValue::Bool(flag) => flag.to_string(),
+                crate::typed::LiteralPatternValue::String(text) => escape_string(text),
+            };
+            format!(
+                "{}{}{}",
+                render_lit(start),
+                if *inclusive { "..=" } else { ".." },
+                render_lit(end)
+            )
+        }
         TypedPattern::Or { patterns, .. } => {
             let parts: Vec<String> = patterns.iter().map(render_pattern_string).collect();
             parts.join(" | ")
@@ -4466,6 +4510,17 @@ fn collect_pattern_names(pattern: &TypedPattern, out: &mut HashSet<String>) {
                 collect_pattern_names(field, out);
             }
         }
+        TypedPattern::Struct { fields, .. } => {
+            for (_, field) in fields {
+                collect_pattern_names(field, out);
+            }
+        }
+        TypedPattern::Tuple { elements, .. } | TypedPattern::Array { elements, .. } => {
+            for elem in elements {
+                collect_pattern_names(elem, out);
+            }
+        }
+        TypedPattern::Range { .. } => {}
         TypedPattern::Or { patterns, .. } => {
             for alt in patterns {
                 collect_pattern_names(alt, out);
@@ -6470,18 +6525,31 @@ impl Emitter {
                 // Borrowing the contents instead reproduces exactly the
                 // shared-reference scrutinee shape the checker types
                 // bindings against.
-                match &scrutinee.ty {
-                    Type::Rc(_) => {
-                        self.write("(&*");
+                {
+                    let mut cur = scrutinee.ty.strip_lifetimes();
+                    let mut has_rc = false;
+                    let mut derefs = 0usize;
+                    loop {
+                        match cur {
+                            Type::Ref { inner, .. } => {
+                                derefs += 1;
+                                cur = *inner;
+                            }
+                            Type::Rc(inner) => {
+                                has_rc = true;
+                                derefs += 1;
+                                cur = *inner;
+                            }
+                            _ => break,
+                        }
+                    }
+                    if has_rc {
+                        self.write(&format!("(&{}", "*".repeat(derefs)));
                         self.emit_expr(scrutinee);
                         self.write(")");
-                    }
-                    Type::Ref { inner, .. } if matches!(&**inner, Type::Rc(_)) => {
-                        self.write("(&**");
+                    } else {
                         self.emit_expr(scrutinee);
-                        self.write(")");
                     }
-                    _ => self.emit_expr(scrutinee),
                 }
                 self.write(
                     " {
@@ -6942,6 +7010,68 @@ impl Emitter {
                     }
                     self.write(")");
                 }
+            }
+            TypedPattern::Struct {
+                struct_name,
+                fields,
+                rest,
+                ..
+            } => {
+                self.write(&format!("{} {{ ", rust_type_path(struct_name)));
+                for (index, (name, pat)) in fields.iter().enumerate() {
+                    if index > 0 {
+                        self.write(", ");
+                    }
+                    self.write(&format!("{}: ", rust_value_ident(name)));
+                    self.emit_pattern_with_renames(pat, renames);
+                }
+                if *rest {
+                    if !fields.is_empty() {
+                        self.write(", ");
+                    }
+                    self.write("..");
+                }
+                self.write(" }");
+            }
+            TypedPattern::Tuple { elements, .. } => {
+                self.write("(");
+                for (index, elem) in elements.iter().enumerate() {
+                    if index > 0 {
+                        self.write(", ");
+                    }
+                    self.emit_pattern_with_renames(elem, renames);
+                }
+                self.write(")");
+            }
+            TypedPattern::Array { elements, .. } => {
+                self.write("[");
+                for (index, elem) in elements.iter().enumerate() {
+                    if index > 0 {
+                        self.write(", ");
+                    }
+                    self.emit_pattern_with_renames(elem, renames);
+                }
+                self.write("]");
+            }
+            TypedPattern::Range {
+                start,
+                end,
+                inclusive,
+                ..
+            } => {
+                let emit_lit = |this: &mut Self, v: &crate::typed::LiteralPatternValue| match v {
+                    crate::typed::LiteralPatternValue::Integer(raw) => this.write(raw),
+                    crate::typed::LiteralPatternValue::Char(ch) => {
+                        this.write(&crate::codegen::emit_char_literal(*ch))
+                    }
+                    crate::typed::LiteralPatternValue::Bool(flag) => this.write(&flag.to_string()),
+                    crate::typed::LiteralPatternValue::String(text) => {
+                        this.write(&crate::ast::escape_string(text))
+                    }
+                };
+                emit_lit(self, start);
+                self.write(if *inclusive { "..=" } else { ".." });
+                emit_lit(self, end);
             }
             TypedPattern::Binding(binding) => {
                 let ident = if let Some(existing) = renames.get(&binding.name) {
@@ -8337,18 +8467,31 @@ impl Emitter {
             TypedExprKind::Match { scrutinee, arms } => {
                 self.write_indent();
                 self.write("match ");
-                match &scrutinee.ty {
-                    Type::Rc(_) => {
-                        self.write("(&*");
+                {
+                    let mut cur = scrutinee.ty.strip_lifetimes();
+                    let mut has_rc = false;
+                    let mut derefs = 0usize;
+                    loop {
+                        match cur {
+                            Type::Ref { inner, .. } => {
+                                derefs += 1;
+                                cur = *inner;
+                            }
+                            Type::Rc(inner) => {
+                                has_rc = true;
+                                derefs += 1;
+                                cur = *inner;
+                            }
+                            _ => break,
+                        }
+                    }
+                    if has_rc {
+                        self.write(&format!("(&{}", "*".repeat(derefs)));
                         self.emit_expr(scrutinee);
                         self.write(")");
-                    }
-                    Type::Ref { inner, .. } if matches!(&**inner, Type::Rc(_)) => {
-                        self.write("(&**");
+                    } else {
                         self.emit_expr(scrutinee);
-                        self.write(")");
                     }
-                    _ => self.emit_expr(scrutinee),
                 }
                 self.writeln(" {");
                 self.indent += 1;

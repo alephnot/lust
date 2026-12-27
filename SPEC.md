@@ -1097,6 +1097,8 @@ Module-level constants `(defconst pub? name Type expr)` emit `SCREAMING_SNAKE_CA
 
 First-class tuples `(tuple A B ...)` (arity >= 2, `LST2002` otherwise) lower directly to Rust tuples `(A, B, ...)`. Construct with `(tuple e1 e2 ...)` (with element-wise expected-type propagation), project with `(tuple-get t idx)` (literal index bounds-checked), and destructure with `(tuple p1 p2 ...)` in `let`/`let*`/internal `define`/`for`. Struct construction supports update syntax `(make Struct (.. prev) (field val) ...)`, filling omitted fields from `prev` via Rust's `Struct { field: val, ..prev }` (duplicate bases report `LST3007`; `rustc` enforces move/`Copy` rules on remaining fields).
 
+`match` supports scrutinees behind arbitrary `ref`/`mutref`/`rc` depth (with shared borrowing winning whenever any layer is shared or `rc`) and destructuring patterns for structs (`(Struct field (field pat) ..)`), tuples (`(tuple pat ...)`), fixed-size arrays (`(array pat ...)`), exclusive/inclusive integer and char ranges (`(range lo hi)` / `(range= lo hi)`), enum variants, literals, `or`-patterns, wildcards, and guards. Irrefutable struct/tuple/array patterns satisfy exhaustiveness directly; refutable struct matches without a catch-all report `LST3029`.
+
 ### Browser build and serve pipeline
 
 `lust build --web [-o DIR]` implies `wasm32-unknown-unknown`, validates the wasm magic/version, and emits a self-contained bundle:

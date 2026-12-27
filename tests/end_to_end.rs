@@ -15438,3 +15438,102 @@ fn v4_p0_tuples_and_struct_update() {
         "{bad_j}"
     );
 }
+
+#[test]
+fn v4_p0_match_structs_arrays_tuples_ranges_and_deep_refs() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+
+    let source = dir.join("p0_match.lust");
+    write(
+        &source,
+        r#"(defstruct Point (derive Copy)
+  (x i64)
+  (y i64))
+
+(defn classify-pt ((p Point)) i64
+  (match p
+    ((Point (x 0) (y 0)) 0)
+    ((Point (x 0) ..) 1)
+    ((Point x y) (+ x y))))
+
+(defn classify-arr ((a (array i64 3))) i64
+  (match a
+    ((array 1 2 3) 100)
+    ((array x _ z) (+ x z))))
+
+(defn classify-tuple ((t (tuple bool i64))) i64
+  (match t
+    ((tuple true n) n)
+    ((tuple false _) -1)))
+
+(defn classify-num ((n i64)) str
+  (match n
+    ((range 0 10) "digit")
+    ((range= 10 20) "teens")
+    (_ "other")))
+
+(defn classify-ch ((c char)) str
+  (match c
+    ((range= 'a' 'z') "lower")
+    (_ "other")))
+
+(defn match-deep ((r (ref (ref (Maybe i64))))) i64
+  (match r
+    ((Some v) (deref v))
+    ((None) 0)))
+
+(defn main () unit
+  (assert (= (classify-pt (make Point (x 0) (y 0))) 0))
+  (assert (= (classify-pt (make Point (x 0) (y 9))) 1))
+  (assert (= (classify-pt (make Point (x 3) (y 4))) 7))
+  (assert (= (classify-arr (array i64 1 2 3)) 100))
+  (assert (= (classify-arr (array i64 10 99 5)) 15))
+  (assert (= (classify-tuple (tuple true 42)) 42))
+  (assert (= (classify-tuple (tuple false 42)) -1))
+  (assert (= (classify-num 5) "digit"))
+  (assert (= (classify-num 10) "teens"))
+  (assert (= (classify-num 20) "teens"))
+  (assert (= (classify-num 21) "other"))
+  (assert (= (classify-ch 'm') "lower"))
+  (assert (= (classify-ch 'Z') "other"))
+  (let ((m (Maybe i64) (Some 77)))
+    (let ((r1 (ref (Maybe i64)) (ref m)))
+      (let ((r2 (ref (ref (Maybe i64))) (ref r1)))
+        (assert (= (match-deep r2) 77)))))
+  (let ((pt Point (make Point (x 8) (y 9))))
+    (assert (= (match (ref pt) ((Point x y) (+ (deref x) (deref y)))) 17))))
+"#,
+    );
+    let run = run_lust(&["run", source.to_str().unwrap()], dir);
+    assert!(
+        run.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr)
+    );
+
+    // Non-exhaustive struct match is caught by the frontend (LST3029).
+    let non_ex = dir.join("non_ex_struct.lust");
+    write(
+        &non_ex,
+        "(defstruct P (x i64) (y i64))\n(defn f ((p P)) i64 (match p ((P (x 0) ..) 1)))\n(defn main () unit pass)\n",
+    );
+    let ne_j = json_stdout(&run_lust(
+        &[
+            "check",
+            non_ex.to_str().unwrap(),
+            "--frontend-only",
+            "--json",
+        ],
+        dir,
+    ));
+    assert!(
+        ne_j["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["code"] == "LST3029"),
+        "{ne_j}"
+    );
+}

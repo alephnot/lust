@@ -13512,75 +13512,67 @@ impl Checker {
                     | Type::InferFloat
             )
         }
-        let (scrutinee_pattern_type, match_reference_mutability) = match scrutinee
-            .ty
-            .strip_lifetimes()
-        {
-            ty if ty.named_parts().is_some() => (ty, None),
-            ty if is_scalar_matchable(&ty) => (ty, None),
-            Type::Ref { mutable, inner } if inner.named_parts().is_some() => {
-                (*inner, Some(mutable))
-            }
-            // Shared ownership matches exactly like a shared reference:
-            // nothing can move out of an Rc, so bindings are borrows into
-            // the shared contents — rustc is the lifetime authority on how
-            // long they may live. A reference around the rc is the same
-            // shape once removed: the reference layer is the scrutinee
-            // borrow, and the rc inside still cannot move its contents out.
-            Type::Rc(inner) if inner.named_parts().is_some() => (*inner, Some(false)),
-            Type::Ref { inner, .. } if matches!(&*inner, Type::Rc(rc_inner) if rc_inner.named_parts().is_some()) => {
-                match *inner {
-                    Type::Rc(rc_inner) => (*rc_inner, Some(false)),
-                    _ => unreachable!(),
+        let mut cur_ty = scrutinee.ty.strip_lifetimes();
+        let mut match_reference_mutability: Option<bool> = None;
+        loop {
+            match cur_ty {
+                Type::Ref { mutable, inner } => {
+                    match_reference_mutability = Some(match match_reference_mutability {
+                        Some(prev) => prev && mutable,
+                        None => mutable,
+                    });
+                    cur_ty = *inner;
+                }
+                Type::Rc(inner) => {
+                    match_reference_mutability = Some(false);
+                    cur_ty = *inner;
+                }
+                other => {
+                    cur_ty = other;
+                    break;
                 }
             }
-            Type::Ref { .. } => {
-                self.diagnostics.push(
-                    Diagnostic::error(
-                        "LST3025",
-                        "match supports at most one reference layer, and references only over enums, in v0",
-                        Some(args[0].span),
-                    )
-                    .actual(scrutinee.ty.to_string())
-                    .help("match an enum value, (ref enum-value), or a scalar value directly"),
-                );
-                return TypedExpr::error(expression.span);
+        }
+        let scrutinee_pattern_type = match cur_ty {
+            ty if ty.named_parts().is_some()
+                || is_scalar_matchable(&ty)
+                || matches!(ty, Type::Tuple(_) | Type::Array(_, _)) =>
+            {
+                ty
             }
             other => {
                 self.diagnostics.push(
                     Diagnostic::error(
                         "LST3025",
-                        "match requires an enum value or a scalar value",
+                        "match requires an enum, struct, tuple, array, or scalar value",
                         Some(args[0].span),
                     )
                     .actual(other.to_string())
-                    .help("patterns match enum variants, integer/string/bool literals, bindings, and wildcards"),
+                    .help("patterns match enum variants, structs, tuples, arrays, ranges, literals, bindings, and wildcards"),
                 );
                 return TypedExpr::error(expression.span);
             }
         };
-        // Enum scrutinees resolve their definition for constructor checking
-        // and variant-directed exhaustiveness reporting. Structs are not
-        // enums; scalars have no definition to resolve.
+        // Enum scrutinees resolve their definition for variant-directed
+        // exhaustiveness reporting; structs, tuples, arrays, and scalars are
+        // validated directly by their pattern checkers.
         let mut enum_def = None;
         if let Some((name, _)) = scrutinee_pattern_type
             .named_parts()
             .map(|(name, args)| (name.to_owned(), args.to_vec()))
         {
-            let enum_name = name;
-            match self.enums.get(&enum_name).cloned() {
-                Some(definition) => enum_def = Some(definition),
-                None => {
-                    self.diagnostics.push(
-                        Diagnostic::error(
-                            "LST3025",
-                            format!("type '{}' is not an enum", enum_name),
-                            Some(args[0].span),
-                        )
-                        .help("use field access for structs or define the type with defenum"),
-                    );
-                    return TypedExpr::error(expression.span);
-                }
+            if let Some(definition) = self.enums.get(&name).cloned() {
+                enum_def = Some(definition);
+            } else if !self.structs.contains_key(&name) {
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        "LST3025",
+                        format!("type '{}' cannot be matched", name),
+                        Some(args[0].span),
+                    )
+                    .help("define the type with defenum or defstruct"),
+                );
+                return TypedExpr::error(expression.span);
             }
         }
 
@@ -14021,6 +14013,258 @@ impl Checker {
             }
             return Some(TypedPattern::Or {
                 patterns: alternatives,
+                span: pattern_expr.span,
+            });
+        }
+
+        // Range patterns: `(range lo hi)` (exclusive) or `(range= lo hi)`
+        // (inclusive) over integer or char literals.
+        if head_name == "range" || head_name == "range=" {
+            let inclusive = head_name == "range=";
+            if items.len() != 3 {
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        "LST3003",
+                        format!("{} pattern requires start and end literals", head_name),
+                        Some(pattern_expr.span),
+                    )
+                    .expected(format!("({} lo hi)", head_name)),
+                );
+                return None;
+            }
+            let parse_bound = |expr: &Expr, expected_ty: &Type| -> Option<LiteralPatternValue> {
+                match &expr.kind {
+                    crate::ast::ExprKind::Integer(raw)
+                        if expected_ty.is_integer()
+                            || matches!(expected_ty, Type::InferInt | Type::Error) =>
+                    {
+                        Some(LiteralPatternValue::Integer(raw.clone()))
+                    }
+                    crate::ast::ExprKind::Char(ch)
+                        if matches!(expected_ty, Type::Char | Type::Error) =>
+                    {
+                        Some(LiteralPatternValue::Char(*ch))
+                    }
+                    _ => None,
+                }
+            };
+            let (Some(start), Some(end)) = (
+                parse_bound(&items[1], expected_type),
+                parse_bound(&items[2], expected_type),
+            ) else {
+                self.diagnostics.push(Diagnostic::error(
+                    "LST3031",
+                    format!(
+                        "{} pattern bounds must be integer or char literals matching {}",
+                        head_name, expected_type
+                    ),
+                    Some(pattern_expr.span),
+                ));
+                return None;
+            };
+            return Some(TypedPattern::Range {
+                start,
+                end,
+                inclusive,
+                ty: expected_type.clone(),
+                span: pattern_expr.span,
+            });
+        }
+
+        // Tuple patterns: `(tuple pat1 pat2 ...)`.
+        if head_name == "tuple" {
+            let Type::Tuple(elem_tys) = expected_type else {
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        "LST3031",
+                        "tuple pattern requires a tuple-typed value",
+                        Some(pattern_expr.span),
+                    )
+                    .actual(expected_type.to_string()),
+                );
+                return None;
+            };
+            if items.len() - 1 != elem_tys.len() {
+                self.diagnostics.push(Diagnostic::error(
+                    "LST3003",
+                    format!(
+                        "tuple pattern expects {} element(s), received {}",
+                        elem_tys.len(),
+                        items.len() - 1
+                    ),
+                    Some(pattern_expr.span),
+                ));
+                return None;
+            }
+            let mut elements = Vec::with_capacity(elem_tys.len());
+            for (elem_expr, elem_ty) in items[1..].iter().zip(elem_tys.iter()) {
+                let pat = self
+                    .check_pattern(elem_expr, elem_ty, reference_mutability, binding_names, env)
+                    .unwrap_or(TypedPattern::Wildcard {
+                        span: elem_expr.span,
+                    });
+                elements.push(pat);
+            }
+            return Some(TypedPattern::Tuple {
+                elements,
+                span: pattern_expr.span,
+            });
+        }
+
+        // Fixed-size array patterns: `(array pat1 pat2 ...)`.
+        if head_name == "array" {
+            let Type::Array(elem_ty, arr_len) = expected_type else {
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        "LST3031",
+                        "array pattern requires a fixed-size array value",
+                        Some(pattern_expr.span),
+                    )
+                    .actual(expected_type.to_string()),
+                );
+                return None;
+            };
+            if items.len() - 1 != *arr_len {
+                self.diagnostics.push(Diagnostic::error(
+                    "LST3003",
+                    format!(
+                        "array pattern expects {} element(s), received {}",
+                        arr_len,
+                        items.len() - 1
+                    ),
+                    Some(pattern_expr.span),
+                ));
+                return None;
+            }
+            let mut elements = Vec::with_capacity(*arr_len);
+            for elem_expr in &items[1..] {
+                let pat = self
+                    .check_pattern(elem_expr, elem_ty, reference_mutability, binding_names, env)
+                    .unwrap_or(TypedPattern::Wildcard {
+                        span: elem_expr.span,
+                    });
+                elements.push(pat);
+            }
+            return Some(TypedPattern::Array {
+                elements,
+                span: pattern_expr.span,
+            });
+        }
+
+        // Struct patterns: `(StructName field1 (field2 nested-pat) ..)`.
+        if let Some((pattern_struct_name, pattern_type_args)) = expected_type
+            .named_parts()
+            .map(|(name, args)| (name.to_owned(), args.to_vec()))
+            && let Some(struct_def) = self.structs.get(&pattern_struct_name).cloned()
+        {
+            let expected_key = canonical_key(&self.root_module, &self.current_module, &head_name);
+            let resolved_head = self.resolve_reexport(&expected_key);
+            if resolved_head != pattern_struct_name && head_name != struct_def.name {
+                self.diagnostics.push(Diagnostic::error(
+                    "LST3004",
+                    format!(
+                        "struct pattern '{}' does not match value of type '{}'",
+                        head_name, pattern_struct_name
+                    ),
+                    Some(items[0].span),
+                ));
+                return None;
+            }
+            if struct_def.opaque_path.is_some() {
+                self.diagnostics.push(Diagnostic::error(
+                    "LST2050",
+                    format!(
+                        "'{}' is an opaque type and cannot be destructured",
+                        pattern_struct_name
+                    ),
+                    Some(pattern_expr.span),
+                ));
+                return None;
+            }
+            let substitutions =
+                instantiate_type_arguments(&struct_def.type_params, &pattern_type_args);
+            let mut seen_fields = HashSet::new();
+            let mut fields = Vec::new();
+            let mut rest = false;
+            for entry in &items[1..] {
+                if entry.is_symbol("..") {
+                    rest = true;
+                    continue;
+                }
+                let (field_name, field_span, nested_expr) = if let Some(sym) = entry.as_symbol() {
+                    (sym.to_owned(), entry.span, entry)
+                } else if let Some(pair) = entry.as_list()
+                    && pair.len() == 2
+                    && let Some(sym) = pair[0].as_symbol()
+                {
+                    (sym.to_owned(), pair[0].span, &pair[1])
+                } else {
+                    self.diagnostics.push(Diagnostic::error(
+                        "LST3003",
+                        "struct match field must be a field name, (field pattern), or ..",
+                        Some(entry.span),
+                    ));
+                    continue;
+                };
+                if !seen_fields.insert(field_name.clone()) {
+                    self.diagnostics.push(Diagnostic::error(
+                        "LST3007",
+                        format!("duplicate field '{}' in struct pattern", field_name),
+                        Some(field_span),
+                    ));
+                    continue;
+                }
+                let Some(field_def) = struct_def.fields.iter().find(|f| f.name == field_name)
+                else {
+                    self.diagnostics.push(Diagnostic::error(
+                        "LST3006",
+                        format!(
+                            "struct '{}' has no field '{}'",
+                            pattern_struct_name, field_name
+                        ),
+                        Some(field_span),
+                    ));
+                    continue;
+                };
+                self.member_references.push(MemberReference {
+                    kind: MemberReferenceKind::Field,
+                    name: field_name.clone(),
+                    owner_type: pattern_struct_name.clone(),
+                    span: field_span,
+                    module: self.current_module.clone(),
+                });
+                let field_ty = substitute_type(&field_def.ty, &substitutions);
+                let pat = self
+                    .check_pattern(
+                        nested_expr,
+                        &field_ty,
+                        reference_mutability,
+                        binding_names,
+                        env,
+                    )
+                    .unwrap_or(TypedPattern::Wildcard {
+                        span: nested_expr.span,
+                    });
+                fields.push((field_name, pat));
+            }
+            if !rest {
+                for field_def in &struct_def.fields {
+                    if !seen_fields.contains(&field_def.name) {
+                        self.diagnostics.push(Diagnostic::error(
+                            "LST3008",
+                            format!(
+                                "missing field '{}' in struct pattern (or add ..)",
+                                field_def.name
+                            ),
+                            Some(pattern_expr.span),
+                        ));
+                    }
+                }
+            }
+            return Some(TypedPattern::Struct {
+                struct_name: pattern_struct_name,
+                fields,
+                rest,
                 span: pattern_expr.span,
             });
         }
@@ -19092,6 +19336,64 @@ fn pattern_matrix_exhaustive(
     if matches!(first_type, Type::Error) {
         return true;
     }
+    if let Type::Tuple(elem_tys) = first_type {
+        let mut specialized_matrix = Vec::new();
+        for row in &matrix {
+            if row.is_empty() {
+                continue;
+            }
+            match &row[0] {
+                TypedPattern::Tuple { elements, .. } if elements.len() == elem_tys.len() => {
+                    let mut next = elements.clone();
+                    next.extend(row[1..].iter().cloned());
+                    specialized_matrix.push(next);
+                }
+                p if p.is_catch_all() => {
+                    let mut next = vec![
+                        TypedPattern::Wildcard {
+                            span: Span::default(),
+                        };
+                        elem_tys.len()
+                    ];
+                    next.extend(row[1..].iter().cloned());
+                    specialized_matrix.push(next);
+                }
+                _ => {}
+            }
+        }
+        let mut specialized_types = elem_tys.clone();
+        specialized_types.extend(types[1..].iter().cloned());
+        return pattern_matrix_exhaustive(specialized_matrix, &specialized_types, enums, depth + 1);
+    }
+    if let Type::Array(elem_ty, arr_len) = first_type {
+        let mut specialized_matrix = Vec::new();
+        for row in &matrix {
+            if row.is_empty() {
+                continue;
+            }
+            match &row[0] {
+                TypedPattern::Array { elements, .. } if elements.len() == *arr_len => {
+                    let mut next = elements.clone();
+                    next.extend(row[1..].iter().cloned());
+                    specialized_matrix.push(next);
+                }
+                p if p.is_catch_all() => {
+                    let mut next = vec![
+                        TypedPattern::Wildcard {
+                            span: Span::default(),
+                        };
+                        *arr_len
+                    ];
+                    next.extend(row[1..].iter().cloned());
+                    specialized_matrix.push(next);
+                }
+                _ => {}
+            }
+        }
+        let mut specialized_types = vec![(**elem_ty).clone(); *arr_len];
+        specialized_types.extend(types[1..].iter().cloned());
+        return pattern_matrix_exhaustive(specialized_matrix, &specialized_types, enums, depth + 1);
+    }
     if matches!(first_type, Type::Bool) {
         // bool is a two-constructor type: both literal values must be
         // covered for the match to be exhaustive without a catch-all.
@@ -19107,7 +19409,7 @@ fn pattern_matrix_exhaustive(
         return false;
     };
     let Some(enum_def) = enums.get(enum_name) else {
-        return true;
+        return false;
     };
     let substitutions = instantiate_type_arguments(&enum_def.type_params, type_args);
 
@@ -20020,6 +20322,17 @@ fn collect_pattern_binding_names(pattern: &TypedPattern, out: &mut Vec<String>) 
                 collect_pattern_binding_names(field, out);
             }
         }
+        TypedPattern::Struct { fields, .. } => {
+            for (_, field) in fields {
+                collect_pattern_binding_names(field, out);
+            }
+        }
+        TypedPattern::Tuple { elements, .. } | TypedPattern::Array { elements, .. } => {
+            for elem in elements {
+                collect_pattern_binding_names(elem, out);
+            }
+        }
+        TypedPattern::Range { .. } => {}
         TypedPattern::Or { patterns, .. } => {
             for alt in patterns {
                 collect_pattern_binding_names(alt, out);
@@ -20421,6 +20734,20 @@ fn collect_pattern_type_and_lifetime_refs(
             for field in fields {
                 collect_pattern_type_and_lifetime_refs(field, type_params, lifetimes);
             }
+        }
+        TypedPattern::Struct { fields, .. } => {
+            for (_, field) in fields {
+                collect_pattern_type_and_lifetime_refs(field, type_params, lifetimes);
+            }
+        }
+        TypedPattern::Tuple { elements, .. } | TypedPattern::Array { elements, .. } => {
+            for elem in elements {
+                collect_pattern_type_and_lifetime_refs(elem, type_params, lifetimes);
+            }
+        }
+        TypedPattern::Range { ty, .. } => {
+            collect_type_param_names(ty, type_params);
+            collect_lifetime_names(ty, lifetimes);
         }
         TypedPattern::Or { patterns, .. } => {
             for alt in patterns {
@@ -21006,23 +21333,16 @@ mod tests {
     }
 
     #[test]
-    fn rejects_nested_reference_matching_in_v0() {
+    fn allows_nested_reference_matching() {
         let output = check(
             "(defenum (Opt T) (None) (Some T))
              (defn main () unit
-               (let ((value Opt (make (Opt i64) (Some 1))))
+               (let ((value (Opt i64) (make (Opt i64) (Some 1))))
                  (match (ref (ref value))
-                   ((Some x) (println x))
+                   ((Some x) (println (deref x)))
                    ((None) pass))))",
         );
-        assert!(
-            output.diagnostics.iter().any(|diagnostic| {
-                diagnostic.code == "LST3025"
-                    && diagnostic.message.contains("at most one reference layer")
-            }),
-            "{:?}",
-            output.diagnostics
-        );
+        assert!(output.diagnostics.is_empty(), "{:?}", output.diagnostics);
     }
     #[test]
     fn checks_nested_patterns_with_complementary_coverage() {
