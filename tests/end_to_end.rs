@@ -15071,3 +15071,132 @@ fn v4_p0_bitwise_overflow_euclid_float_predicates_and_formatter() {
         "formatted output must be idempotent:\n{formatted}"
     );
 }
+
+#[test]
+fn v4_p0_collections_at_mut_and_utf8_bytes() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+
+    let source = dir.join("p0_coll.lust");
+    write(
+        &source,
+        r#"(defn bump-first ((xs (mutref (vec i64)))) unit
+  (let ((slot (mutref i64) (at-mut xs 0)))
+    (set! (deref slot) (+ (deref slot) 10))))
+
+(defn main () unit
+  (let ((mut xs (vec i64) (vec-with-capacity i64 8)))
+    (push! xs 1)
+    (push! xs 2)
+    (push! xs 3)
+    (bump-first (mutref xs))
+    (assert (= (at xs 0) 11))
+    (vec-insert! xs 1 99)
+    (assert (= (len xs) 4))
+    (assert (= (at xs 1) 99))
+    (let ((removed i64 (vec-remove! xs 1)))
+      (assert (= removed 99)))
+    (vec-reverse! xs)
+    (assert (= (at xs 0) 3))
+    (assert (vec-contains? (ref xs) 11))
+    (assert (not (vec-contains? (ref xs) 42)))
+    (let ((extra (vec i64) (vector i64 7 8)))
+      (vec-extend! xs extra))
+    (assert (= (len xs) 5))
+    (vec-truncate! xs 4)
+    (assert (= (len xs) 4))
+    (vec-clear! xs)
+    (assert (= (len xs) 0)))
+
+  (let ((mut words (vec string) (vector string "alpha" "beta")))
+    (assert (vec-contains? (ref words) "beta"))
+    (assert (not (vec-contains? (ref words) "gamma")))
+    (let ((removed string (vec-remove! words 0)))
+      (assert (= (ref removed) "alpha"))))
+
+  (let ((mut m (hashmap string i64) (hashmap string i64)))
+    (map-insert! m "a" 1)
+    (map-insert! m "b" 2)
+    (let ((mut ks (vec string) (map-keys (ref m)))
+          (mut vs (vec i64) (map-values (ref m))))
+      (sort! ks)
+      (sort! vs)
+      (assert (= (len ks) 2))
+      (assert (= (ref (at-ref ks 0)) "a"))
+      (assert (= (at vs 1) 2))))
+
+  (let ((bytes (vec u8) (str-as-bytes "hello!")))
+    (assert (= (len bytes) 6))
+    (let ((sub (vec u8) (bytes-slice (ref bytes) 0 5))
+          (tail (vec u8) (bytes-slice (ref bytes) 5)))
+      (assert (= (len sub) 5))
+      (assert (= (len tail) 1))
+      (let ((ok-s (Result string string) (from-utf8 sub)))
+        (assert (= (unwrap ok-s) "hello")))
+      (let ((ok-owned (Result string string) (from-utf8 (bytes-slice (ref bytes) 0 2))))
+        (assert (= (unwrap ok-owned) "he")))))
+
+  (let ((bad (vec u8) (vector u8 255 254)))
+    (let ((res (Result string string) (from-utf8 (ref bad))))
+      (match res
+        ((Ok _) (panic "invalid utf8 must fail"))
+        ((Err msg) (assert (contains (ref msg) "from-utf8")))))))
+"#,
+    );
+    let run = run_lust(&["run", source.to_str().unwrap()], dir);
+    assert!(
+        run.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr)
+    );
+
+    // Shared reference mutation refusal (LST3005) and macro-shadowing (LST4006).
+    let bad_mut = dir.join("bad_mut.lust");
+    write(
+        &bad_mut,
+        "(defn ro ((xs (ref (vec i64)))) unit\n  (vec-clear! xs)\n  (let ((_s (mutref i64) (at-mut xs 0))) pass))\n(defn main () unit pass)\n",
+    );
+    let bad_j = json_stdout(&run_lust(
+        &[
+            "check",
+            bad_mut.to_str().unwrap(),
+            "--frontend-only",
+            "--json",
+        ],
+        dir,
+    ));
+    let codes: Vec<_> = bad_j["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| d["code"].as_str().unwrap())
+        .collect();
+    assert!(
+        codes.iter().filter(|c| **c == "LST3005").count() >= 2,
+        "{bad_j}"
+    );
+
+    let shadow = dir.join("shadow_coll.lust");
+    write(
+        &shadow,
+        "(defmacro map-keys (m) (quasiquote (unquote m)))\n(defn main () unit pass)\n",
+    );
+    let shadow_j = json_stdout(&run_lust(
+        &[
+            "check",
+            shadow.to_str().unwrap(),
+            "--frontend-only",
+            "--json",
+        ],
+        dir,
+    ));
+    assert!(
+        shadow_j["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["code"] == "LST4006"),
+        "{shadow_j}"
+    );
+}

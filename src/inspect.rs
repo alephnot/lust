@@ -798,6 +798,18 @@ fn inspect_expr(
                 inspect_expr(arg, owner, file, scopes, inspection);
             }
         }
+        TypedExprKind::CollOp { op, args, .. } => {
+            if op.mutates_first_arg() && !args.is_empty() {
+                inspect_assignment_target(&args[0], owner, file, scopes, inspection);
+                for arg in &args[1..] {
+                    inspect_expr(arg, owner, file, scopes, inspection);
+                }
+            } else {
+                for arg in args {
+                    inspect_expr(arg, owner, file, scopes, inspection);
+                }
+            }
+        }
         TypedExprKind::IncludeStr(_)
         | TypedExprKind::IncludeBytes(_)
         | TypedExprKind::SizeOf(_)
@@ -1206,6 +1218,10 @@ fn inspect_expr(
         }
         TypedExprKind::Index { vector, index } | TypedExprKind::IndexRef { vector, index } => {
             inspect_expr(vector, owner, file, scopes, inspection);
+            inspect_expr(index, owner, file, scopes, inspection);
+        }
+        TypedExprKind::IndexMut { vector, index } => {
+            inspect_assignment_target(vector, owner, file, scopes, inspection);
             inspect_expr(index, owner, file, scopes, inspection);
         }
         TypedExprKind::Push { vector, value } => {

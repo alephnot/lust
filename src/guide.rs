@@ -168,6 +168,8 @@ pub fn guide_json() -> Value {
             "vector": "(vector Type element ...)",
             "at": "(at vector index); any integer index type widens to usize mechanically; reading requires copy element types, but at is a valid mutable assignment place for any element type",
             "at-ref": "(at-ref vector index) returns (ref T)",
+            "at-mut": "(at-mut mutable-vector-place index) returns (mutref T)",
+            "collectionsAndBytes": ["(vec-with-capacity T cap)", "(vec-clear! place)", "(vec-truncate! place len)", "(vec-insert! place idx val)", "(vec-remove! place idx) -> T", "(vec-reverse! place)", "(vec-contains? v val) -> bool", "(vec-extend! place other-vec)", "(map-keys m) -> (vec K)", "(map-values m) -> (vec V)", "(str-as-bytes s) -> (vec u8)", "(from-utf8 bytes) -> (Result string string)", "(bytes-slice bytes lo [hi]) -> (vec u8)"],
             "push!": "(push! mutable-vector-place value)",
             "pop!": "(pop! mutable-vector-place) removes and returns the last element; panics on empty",
             "swap!": "(swap! mutable-vector-place index index) exchanges two elements in place; the only way to reorder non-copy elements",

@@ -1091,6 +1091,8 @@ Pass `--lib` to `lust build` or `lust emit`:
 
 Bitwise and explicit-overflow integer primitives cover `bit-and`, `bit-or`, `bit-xor`, `bit-not`, `shl`, `shr` (shift count defaults to `u32`), `popcount`/`leading-zeros`/`trailing-zeros` (returning `u32`), `div-euclid`/`rem-euclid`, `wrapping-add`/`wrapping-sub`/`wrapping-mul`, `saturating-add`/`saturating-sub`/`saturating-mul`, and `checked-add`/`checked-sub`/`checked-mul` (returning `(Maybe T)` with expected-type propagation). Float constants and predicates cover `(inf)`, `(neg-inf)` (`f64` default, `f32` under float context), `is-nan?`, `is-finite?`, and `is-infinite?` (returning `bool`).
 
+Collection, buffer, and UTF-8 helpers cover `(at-mut place idx)` returning `(mutref T)`, `(vec-with-capacity T cap)`, `(vec-clear! place)`, `(vec-truncate! place len)`, `(vec-insert! place idx val)`, `(vec-remove! place idx)`, `(vec-reverse! place)`, `(vec-contains? v val)` (matching `str` against `string` elements zero-cost without allocating), `(vec-extend! place other)` (explicit move), `(map-keys m)` / `(map-values m)` (explicitly cloning keys/values; generic parameters require `Clone`, `LST3034`), `(str-as-bytes s)` -> `(vec u8)`, `(from-utf8 bytes)` -> `(Result string string)` (zero-copy `String::from_utf8` on owned `(vec u8)`, borrowing `std::str::from_utf8` on references), and `(bytes-slice bytes lo [hi])` -> `(vec u8)` (explicit copy, coherent with `slice`).
+
 ### Browser build and serve pipeline
 
 `lust build --web [-o DIR]` implies `wasm32-unknown-unknown`, validates the wasm magic/version, and emits a self-contained bundle:

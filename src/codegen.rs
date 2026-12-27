@@ -701,6 +701,16 @@ fn scan_program_tower_usage(program: &CheckedProgram) -> (bool, bool, bool, bool
                     scan_expr(a, big, rat, cx, sx, plist, pmap);
                 }
             }
+            TypedExprKind::CollOp {
+                elem_type, args, ..
+            } => {
+                if let Some(ty) = elem_type {
+                    scan_ty(ty, big, rat, cx, sx, plist, pmap);
+                }
+                for a in args {
+                    scan_expr(a, big, rat, cx, sx, plist, pmap);
+                }
+            }
             TypedExprKind::Vector {
                 element_type,
                 elements,
@@ -5960,6 +5970,142 @@ impl Emitter {
                 self.write("[");
                 self.emit_expr(index);
                 self.write("])");
+            }
+            TypedExprKind::IndexMut { vector, index } => {
+                self.write("(&mut ");
+                self.emit_expr(vector);
+                self.write("[");
+                self.emit_expr(index);
+                self.write("])");
+            }
+            TypedExprKind::CollOp {
+                op,
+                elem_type,
+                args,
+            } => {
+                use crate::typed::CollOp::*;
+                match op {
+                    VecWithCapacity => {
+                        let ty = elem_type
+                            .as_ref()
+                            .map(Type::rust_name)
+                            .unwrap_or_else(|| "_".to_owned());
+                        self.write(&format!("Vec::<{}>::with_capacity(", ty));
+                        self.emit_expr(&args[0]);
+                        self.write(")");
+                    }
+                    VecClear => {
+                        self.write("(");
+                        self.emit_expr(&args[0]);
+                        self.write(").clear()");
+                    }
+                    VecReverse => {
+                        self.write("(");
+                        self.emit_expr(&args[0]);
+                        self.write(").reverse()");
+                    }
+                    VecTruncate => {
+                        self.write("(");
+                        self.emit_expr(&args[0]);
+                        self.write(").truncate(");
+                        self.emit_expr(&args[1]);
+                        self.write(")");
+                    }
+                    VecRemove => {
+                        self.write("(");
+                        self.emit_expr(&args[0]);
+                        self.write(").remove(");
+                        self.emit_expr(&args[1]);
+                        self.write(")");
+                    }
+                    VecInsert => {
+                        self.write("(");
+                        self.emit_expr(&args[0]);
+                        self.write(").insert(");
+                        self.emit_expr(&args[1]);
+                        self.write(", ");
+                        self.emit_expr(&args[2]);
+                        self.write(")");
+                    }
+                    VecExtend => {
+                        self.write("(");
+                        self.emit_expr(&args[0]);
+                        self.write(").extend(");
+                        self.emit_expr(&args[1]);
+                        self.write(")");
+                    }
+                    VecContains => {
+                        let mut vty = &args[0].ty;
+                        while let Type::Ref { inner, .. } = vty {
+                            vty = inner;
+                        }
+                        let mut nty = &args[1].ty;
+                        let mut nrefs = 0usize;
+                        while let Type::Ref { inner, .. } = nty {
+                            nrefs += 1;
+                            nty = inner;
+                        }
+                        let is_str_against_string = matches!(vty, Type::Vec(inner) if matches!(inner.as_ref(), Type::String))
+                            && matches!(nty, Type::Str);
+                        self.write("(");
+                        self.emit_expr(&args[0]);
+                        if is_str_against_string {
+                            self.write(").iter().any(|__lust_e| __lust_e.as_str() == ");
+                            self.write(&"*".repeat(nrefs));
+                            self.write("(");
+                            self.emit_expr(&args[1]);
+                            self.write("))");
+                        } else if nrefs == 1 {
+                            self.write(").contains(");
+                            self.emit_expr(&args[1]);
+                            self.write(")");
+                        } else {
+                            self.write(").contains(&(");
+                            self.write(&"*".repeat(nrefs));
+                            self.write("(");
+                            self.emit_expr(&args[1]);
+                            self.write(")))");
+                        }
+                    }
+                    MapKeys => {
+                        self.write("(");
+                        self.emit_expr(&args[0]);
+                        self.write(").keys().cloned().collect::<Vec<_>>()");
+                    }
+                    MapValues => {
+                        self.write("(");
+                        self.emit_expr(&args[0]);
+                        self.write(").values().cloned().collect::<Vec<_>>()");
+                    }
+                    StrAsBytes => {
+                        self.write("(");
+                        self.emit_expr(&args[0]);
+                        self.write(").as_bytes().to_vec()");
+                    }
+                    FromUtf8 => {
+                        let owned = matches!(&args[0].ty, Type::Vec(_));
+                        if owned {
+                            self.write("match String::from_utf8(");
+                            self.emit_expr(&args[0]);
+                            self.write(") { Ok(__lust_s) => crate::Result::Ok(__lust_s), Err(__lust_e) => crate::Result::Err(format!(\"from-utf8: {}\", __lust_e)) }");
+                        } else {
+                            self.write("match std::str::from_utf8(");
+                            self.emit_expr(&args[0]);
+                            self.write(") { Ok(__lust_s) => crate::Result::Ok(__lust_s.to_owned()), Err(__lust_e) => crate::Result::Err(format!(\"from-utf8: {}\", __lust_e)) }");
+                        }
+                    }
+                    BytesSlice => {
+                        self.write("(");
+                        self.emit_expr(&args[0]);
+                        self.write("[");
+                        self.emit_expr(&args[1]);
+                        self.write("..");
+                        if let Some(hi) = args.get(2) {
+                            self.emit_expr(hi);
+                        }
+                        self.write("]).to_vec()");
+                    }
+                }
             }
             TypedExprKind::Len(value) => {
                 self.write("(");

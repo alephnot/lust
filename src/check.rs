@@ -6138,6 +6138,12 @@ impl Checker {
             "vector" => self.check_vector(expression, args, env),
             "at" => self.check_index(expression, args, env, false),
             "at-ref" => self.check_index(expression, args, env, true),
+            "at-mut" => self.check_at_mut(expression, args, env),
+            "vec-with-capacity" | "vec-clear!" | "vec-truncate!" | "vec-insert!"
+            | "vec-remove!" | "vec-reverse!" | "vec-contains?" | "vec-extend!" | "map-keys"
+            | "map-values" | "str-as-bytes" | "from-utf8" | "bytes-slice" => {
+                self.check_coll_op(expression, head, args, env)
+            }
             "len" => self.check_len(expression, args, env),
             "push!" => self.check_push(expression, args, env),
             "pop!" => self.check_pop(expression, args, env),
@@ -11702,6 +11708,334 @@ impl Checker {
             },
             ty: Type::Unit,
             span: expression.span,
+        }
+    }
+
+    fn require_mutable_vec_place(
+        &mut self,
+        form: &str,
+        arg: &Expr,
+        env: &mut Env,
+    ) -> Option<(TypedExpr, Type)> {
+        let vector = self.check_place(arg, env)?;
+        let Some(element_type) = vector_element_type(&vector.ty) else {
+            self.diagnostics.push(
+                Diagnostic::error(
+                    "LST3004",
+                    format!("{} requires a vector place or reference", form),
+                    Some(arg.span),
+                )
+                .actual(vector.ty.to_string()),
+            );
+            return None;
+        };
+        let mutable_access = match &vector.ty {
+            Type::Ref { mutable: true, .. } => true,
+            Type::Ref { mutable: false, .. } => {
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        "LST3005",
+                        format!("cannot {} through a shared vector reference", form),
+                        Some(arg.span),
+                    )
+                    .help("use mutref at the original call site when mutation is intentional"),
+                );
+                false
+            }
+            _ => self.validate_mutable_place(&vector, env),
+        };
+        mutable_access.then_some((vector, element_type))
+    }
+
+    fn check_at_mut(&mut self, expression: &Expr, args: &[Expr], env: &mut Env) -> TypedExpr {
+        if args.len() != 2 {
+            return self.arity_error(expression, "at-mut", 2, args.len());
+        }
+        let Some((vector, element_type)) = self.require_mutable_vec_place("at-mut", &args[0], env)
+        else {
+            return TypedExpr::error(expression.span);
+        };
+        let index = self.check_index_operand(&args[1], env);
+        TypedExpr {
+            kind: TypedExprKind::IndexMut {
+                vector: Box::new(vector),
+                index: Box::new(index),
+            },
+            ty: Type::Ref {
+                mutable: true,
+                inner: Box::new(element_type),
+            },
+            span: expression.span,
+        }
+    }
+
+    fn check_coll_op(
+        &mut self,
+        expression: &Expr,
+        head: &str,
+        args: &[Expr],
+        env: &mut Env,
+    ) -> TypedExpr {
+        use crate::typed::CollOp::*;
+        let make = |op, elem_type, args, ty| TypedExpr {
+            kind: TypedExprKind::CollOp {
+                op,
+                elem_type,
+                args,
+            },
+            ty,
+            span: expression.span,
+        };
+        match head {
+            "vec-with-capacity" => {
+                if args.len() != 2 {
+                    return self.arity_error(expression, head, 2, args.len());
+                }
+                let elem_ty = match self.parse_scoped_type(&args[0]) {
+                    Ok(t) => t,
+                    Err(diag) => {
+                        self.diagnostics.push(diag);
+                        return TypedExpr::error(expression.span);
+                    }
+                };
+                let cap = self.check_index_operand(&args[1], env);
+                make(
+                    VecWithCapacity,
+                    Some(elem_ty.clone()),
+                    vec![cap],
+                    Type::Vec(Box::new(elem_ty)),
+                )
+            }
+            "vec-clear!" => {
+                if args.len() != 1 {
+                    return self.arity_error(expression, head, 1, args.len());
+                }
+                let Some((vector, _)) = self.require_mutable_vec_place(head, &args[0], env) else {
+                    return TypedExpr::error(expression.span);
+                };
+                make(VecClear, None, vec![vector], Type::Unit)
+            }
+            "vec-reverse!" => {
+                if args.len() != 1 {
+                    return self.arity_error(expression, head, 1, args.len());
+                }
+                let Some((vector, _)) = self.require_mutable_vec_place(head, &args[0], env) else {
+                    return TypedExpr::error(expression.span);
+                };
+                make(VecReverse, None, vec![vector], Type::Unit)
+            }
+            "vec-truncate!" => {
+                if args.len() != 2 {
+                    return self.arity_error(expression, head, 2, args.len());
+                }
+                let Some((vector, _)) = self.require_mutable_vec_place(head, &args[0], env) else {
+                    return TypedExpr::error(expression.span);
+                };
+                let new_len = self.check_index_operand(&args[1], env);
+                make(VecTruncate, None, vec![vector, new_len], Type::Unit)
+            }
+            "vec-remove!" => {
+                if args.len() != 2 {
+                    return self.arity_error(expression, head, 2, args.len());
+                }
+                let Some((vector, element_type)) =
+                    self.require_mutable_vec_place(head, &args[0], env)
+                else {
+                    return TypedExpr::error(expression.span);
+                };
+                let index = self.check_index_operand(&args[1], env);
+                make(VecRemove, None, vec![vector, index], element_type)
+            }
+            "vec-insert!" => {
+                if args.len() != 3 {
+                    return self.arity_error(expression, head, 3, args.len());
+                }
+                let Some((vector, element_type)) =
+                    self.require_mutable_vec_place(head, &args[0], env)
+                else {
+                    return TypedExpr::error(expression.span);
+                };
+                let index = self.check_index_operand(&args[1], env);
+                let mut value = self.check_expr(&args[2], env, Some(&element_type));
+                unify_or_report(
+                    &mut self.diagnostics,
+                    &value.ty,
+                    &element_type,
+                    args[2].span,
+                    "inserted vector element",
+                );
+                force_type(&mut value, &element_type);
+                default_inference(&mut value);
+                box_coerce(
+                    &mut value,
+                    env,
+                    &mut self.stored_fn_params,
+                    self.in_impl_method,
+                    &mut self.diagnostics,
+                );
+                make(VecInsert, None, vec![vector, index, value], Type::Unit)
+            }
+            "vec-extend!" => {
+                if args.len() != 2 {
+                    return self.arity_error(expression, head, 2, args.len());
+                }
+                let Some((vector, element_type)) =
+                    self.require_mutable_vec_place(head, &args[0], env)
+                else {
+                    return TypedExpr::error(expression.span);
+                };
+                let expected_other = Type::Vec(Box::new(element_type));
+                let mut other = self.check_expr(&args[1], env, Some(&expected_other));
+                default_inference(&mut other);
+                unify_or_report(
+                    &mut self.diagnostics,
+                    &other.ty,
+                    &expected_other,
+                    args[1].span,
+                    "vec-extend! source",
+                );
+                make(VecExtend, None, vec![vector, other], Type::Unit)
+            }
+            "vec-contains?" => {
+                if args.len() != 2 {
+                    return self.arity_error(expression, head, 2, args.len());
+                }
+                let vector = self.check_expr(&args[0], env, None);
+                let Some(element_type) = vector_element_type(&vector.ty) else {
+                    if !matches!(vector.ty, Type::Error) {
+                        self.diagnostics.push(
+                            Diagnostic::error(
+                                "LST3004",
+                                "vec-contains? requires a vector",
+                                Some(args[0].span),
+                            )
+                            .expected("(vec T) or a reference to one")
+                            .actual(vector.ty.to_string()),
+                        );
+                    }
+                    return TypedExpr::error(expression.span);
+                };
+                let hint = (!matches!(element_type, Type::String)).then_some(&element_type);
+                let mut needle = self.check_expr(&args[1], env, hint);
+                default_inference(&mut needle);
+                let peeled = peel_references(&needle.ty);
+                let str_match = matches!(element_type, Type::String) && matches!(peeled, Type::Str);
+                if !str_match && !matches!(needle.ty, Type::Error) {
+                    unify_or_report(
+                        &mut self.diagnostics,
+                        &peeled,
+                        &element_type,
+                        args[1].span,
+                        "vec-contains? needle",
+                    );
+                }
+                make(VecContains, None, vec![vector, needle], Type::Bool)
+            }
+            "map-keys" | "map-values" => {
+                if args.len() != 1 {
+                    return self.arity_error(expression, head, 1, args.len());
+                }
+                let map = self.check_expr(&args[0], env, None);
+                let Some((key_ty, val_ty)) = hashmap_parts(&map.ty) else {
+                    if !matches!(map.ty, Type::Error) {
+                        self.diagnostics.push(
+                            Diagnostic::error(
+                                "LST3004",
+                                format!("{} requires a hashmap", head),
+                                Some(args[0].span),
+                            )
+                            .expected("(hashmap K V) or a reference to one")
+                            .actual(map.ty.to_string()),
+                        );
+                    }
+                    return TypedExpr::error(expression.span);
+                };
+                let (op, item_ty) = if head == "map-keys" {
+                    (MapKeys, key_ty)
+                } else {
+                    (MapValues, val_ty)
+                };
+                if contains_type_param(&item_ty) && !self.capability_satisfied(&item_ty, "Clone") {
+                    self.diagnostics.push(
+                        Diagnostic::error(
+                            "LST3034",
+                            format!("{} requires a Clone bound on {}", head, item_ty),
+                            Some(args[0].span),
+                        )
+                        .help("add a Clone bound to the type parameter"),
+                    );
+                }
+                make(op, None, vec![map], Type::Vec(Box::new(item_ty)))
+            }
+            "str-as-bytes" => {
+                if args.len() != 1 {
+                    return self.arity_error(expression, head, 1, args.len());
+                }
+                let text = self.check_expr(&args[0], env, None);
+                let peeled = peel_references(&text.ty);
+                if !matches!(peeled, Type::Str | Type::String | Type::Error) {
+                    self.diagnostics.push(
+                        Diagnostic::error(
+                            "LST3004",
+                            "str-as-bytes requires a str or string",
+                            Some(args[0].span),
+                        )
+                        .actual(text.ty.to_string()),
+                    );
+                }
+                make(StrAsBytes, None, vec![text], Type::Vec(Box::new(Type::U8)))
+            }
+            "from-utf8" => {
+                if args.len() != 1 {
+                    return self.arity_error(expression, head, 1, args.len());
+                }
+                let bytes = self.check_expr(&args[0], env, None);
+                let peeled = peel_references(&bytes.ty);
+                let is_byte_vec =
+                    matches!(peeled, Type::Vec(ref inner) if matches!(inner.as_ref(), Type::U8));
+                if !is_byte_vec && !matches!(bytes.ty, Type::Error) {
+                    self.diagnostics.push(
+                        Diagnostic::error(
+                            "LST3004",
+                            "from-utf8 requires a (vec u8) or reference to one",
+                            Some(args[0].span),
+                        )
+                        .actual(bytes.ty.to_string()),
+                    );
+                }
+                make(
+                    FromUtf8,
+                    None,
+                    vec![bytes],
+                    result_type(Type::String, Type::String),
+                )
+            }
+            "bytes-slice" => {
+                if args.len() != 2 && args.len() != 3 {
+                    return self.arity_error(expression, head, 2, args.len());
+                }
+                let bytes = self.check_expr(&args[0], env, None);
+                let peeled = peel_references(&bytes.ty);
+                let is_byte_vec =
+                    matches!(peeled, Type::Vec(ref inner) if matches!(inner.as_ref(), Type::U8));
+                if !is_byte_vec && !matches!(bytes.ty, Type::Error) {
+                    self.diagnostics.push(
+                        Diagnostic::error(
+                            "LST3004",
+                            "bytes-slice requires a (vec u8) or reference to one",
+                            Some(args[0].span),
+                        )
+                        .actual(bytes.ty.to_string()),
+                    );
+                }
+                let lo = self.check_index_operand(&args[1], env);
+                let mut checked = vec![bytes, lo];
+                if let Some(hi_expr) = args.get(2) {
+                    checked.push(self.check_index_operand(hi_expr, env));
+                }
+                make(BytesSlice, None, checked, Type::Vec(Box::new(Type::U8)))
+            }
+            _ => unreachable!(),
         }
     }
 
@@ -18382,7 +18716,7 @@ fn default_inference(expression: &mut TypedExpr) {
         | TypedExprKind::BlockOn(inner) => {
             default_inference(inner);
         }
-        TypedExprKind::Math { args, .. } => {
+        TypedExprKind::Math { args, .. } | TypedExprKind::CollOp { args, .. } => {
             for arg in args {
                 default_inference(arg);
             }
@@ -18528,7 +18862,9 @@ fn default_inference(expression: &mut TypedExpr) {
                 default_inference(element);
             }
         }
-        TypedExprKind::Index { vector, index } | TypedExprKind::IndexRef { vector, index } => {
+        TypedExprKind::Index { vector, index }
+        | TypedExprKind::IndexRef { vector, index }
+        | TypedExprKind::IndexMut { vector, index } => {
             default_inference(vector);
             default_inference(index);
         }
@@ -18732,7 +19068,9 @@ fn mark_place_mut(expr: &TypedExpr, local_scope: &HashSet<String>, ctx: &mut Cap
         TypedExprKind::Field { base, .. } | TypedExprKind::Deref(base) => {
             mark_place_mut(base, local_scope, ctx);
         }
-        TypedExprKind::Index { vector, index } | TypedExprKind::IndexRef { vector, index } => {
+        TypedExprKind::Index { vector, index }
+        | TypedExprKind::IndexRef { vector, index }
+        | TypedExprKind::IndexMut { vector, index } => {
             mark_place_mut(vector, local_scope, ctx);
             walk_expr_captures(index, local_scope, ctx);
         }
@@ -18784,6 +19122,18 @@ fn walk_expr_captures(expr: &TypedExpr, local_scope: &HashSet<String>, ctx: &mut
         TypedExprKind::Math { args, .. } => {
             for arg in args {
                 walk_expr_captures(arg, local_scope, ctx);
+            }
+        }
+        TypedExprKind::CollOp { op, args, .. } => {
+            if op.mutates_first_arg() && !args.is_empty() {
+                mark_place_mut(&args[0], local_scope, ctx);
+                for arg in &args[1..] {
+                    walk_expr_captures(arg, local_scope, ctx);
+                }
+            } else {
+                for arg in args {
+                    walk_expr_captures(arg, local_scope, ctx);
+                }
             }
         }
         TypedExprKind::ArrayLiteral { elements, .. } => {
@@ -18954,6 +19304,10 @@ fn walk_expr_captures(expr: &TypedExpr, local_scope: &HashSet<String>, ctx: &mut
             index: right,
         }
         | TypedExprKind::IndexRef {
+            vector: left,
+            index: right,
+        }
+        | TypedExprKind::IndexMut {
             vector: left,
             index: right,
         }
@@ -19211,6 +19565,17 @@ fn collect_expr_type_and_lifetime_refs(
                 collect_expr_type_and_lifetime_refs(arg, type_params, lifetimes);
             }
         }
+        TypedExprKind::CollOp {
+            elem_type, args, ..
+        } => {
+            if let Some(ty) = elem_type {
+                collect_type_param_names(ty, type_params);
+                collect_lifetime_names(ty, lifetimes);
+            }
+            for arg in args {
+                collect_expr_type_and_lifetime_refs(arg, type_params, lifetimes);
+            }
+        }
         TypedExprKind::WithRestarts {
             max_retries,
             action,
@@ -19358,6 +19723,10 @@ fn collect_expr_type_and_lifetime_refs(
             index: b,
         }
         | TypedExprKind::IndexRef {
+            vector: a,
+            index: b,
+        }
+        | TypedExprKind::IndexMut {
             vector: a,
             index: b,
         }

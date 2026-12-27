@@ -13,7 +13,7 @@
   <img alt="Roadmap" src="https://img.shields.io/badge/v3.0-WebGPU%20browser%20games-38bdf8?style=flat-square">
   <img alt="Backend" src="https://img.shields.io/badge/backend-rustc%20(native)-1e293b?style=flat-square">
   <img alt="Protocol" src="https://img.shields.io/badge/protocol-JSON%20%C2%B7%20MCP%20%C2%B7%20LSP-a855f7?style=flat-square">
-  <img alt="Tests" src="https://img.shields.io/badge/tests-127%20unit%20%2B%20257%20e2e-22c55e?style=flat-square">
+  <img alt="Tests" src="https://img.shields.io/badge/tests-127%20unit%20%2B%20258%20e2e-22c55e?style=flat-square">
 </p>
 
 ---
@@ -55,7 +55,7 @@ It is not merely parentheses around Rust syntax, and it does not reimplement a g
 - immutable shared ownership `(rc T)` and single-threaded interior mutability `(rc-mut T)` with scoped `with-ref`/`with-mut`/`rc-set!`
 - thread-safe `(arc T)` / `(arc-mut T)` / `(thread T)` with `thread-spawn`, `thread-join`, `with-lock`, `arc-set!`, and `rustc`-enforced `Send`/`'static` safety
 - buffered streaming I/O (`reader`/`writer`, `open-reader`/`open-writer`/`open-appender`/`stdin-reader`, `read-line!`/`read-rest!`/`write-string!`/`write-line!`/`flush!`, `eprint`/`eprintln`), filesystem/process/env/time/path ops (`read-file`, `read-dir`, `write-file`, `create-dir-all`, `remove-file`, `file-exists?`, `is-dir?`, `is-file?`, `path-*`, `env-var`, `unix-time-ms`, `mono-time-ms`, `sleep-ms`, `args`, `exit`, deadlock-free `run-program`)
-- strings, chars, vectors, and tables: `lines`, `split`, `split-whitespace`, `join`, `trim`, `replace`, `contains`, `starts-with`, `ends-with`, `uppercase`, `lowercase`, `parse-int`, `int-parses?`, char-indexed `slice`/`char-len`/`index-of`, `chars`, `digit?`/`alphabetic?`/`whitespace?`, `push!`/`pop!`/`swap!`, `zip`/`enumerate`, `cmp`/`sort!`/`sort-by!` (refusing floats to keep NaN policy explicit), and zero-cost `str` lookup on `hashmap`/`hashset`
+- strings, chars, vectors, bytes, and tables: `lines`, `split`, `split-whitespace`, `join`, `trim`, `replace`, `contains`, `starts-with`, `ends-with`, `uppercase`, `lowercase`, `parse-int`, `int-parses?`, char-indexed `slice`/`char-len`/`index-of`, `chars`, `digit?`/`alphabetic?`/`whitespace?`, `push!`/`pop!`/`swap!`, `at-mut`, `vec-with-capacity`/`vec-clear!`/`vec-truncate!`/`vec-insert!`/`vec-remove!`/`vec-reverse!`/`vec-contains?`/`vec-extend!`, `str-as-bytes`/`from-utf8`/`bytes-slice`, `zip`/`enumerate`, `cmp`/`sort!`/`sort-by!` (refusing floats to keep NaN policy explicit), and zero-cost `str` lookup plus `map-keys`/`map-values` on `hashmap`/`hashset`
 
 ### Modules, packages, and Cargo interop
 
@@ -264,7 +264,7 @@ Full local validation and benchmark regression check:
 python3 bench/run.py --check
 ```
 
-`./verify` runs the full `cargo test` suite (124 lib + 3 bin + 257 e2e tests) and includes the browser smoke when `node`, a Chromium/Chrome executable, and the `wasm32-unknown-unknown` Rust target are installed; GitHub Actions installs the wasm target and uses the runner's Chrome. The smoke uses software WebGPU/WebGL flags (SwiftShader for ANGLE and Dawn/Vulkan) and a throwaway browser profile, so it requires no GPU or display server.
+`./verify` runs the full `cargo test` suite (124 lib + 3 bin + 258 e2e tests) and includes the browser smoke when `node`, a Chromium/Chrome executable, and the `wasm32-unknown-unknown` Rust target are installed; GitHub Actions installs the wasm target and uses the runner's Chrome. The smoke uses software WebGPU/WebGL flags (SwiftShader for ANGLE and Dawn/Vulkan) and a throwaway browser profile, so it requires no GPU or display server.
 
 ## Versioning (SemVer)
 

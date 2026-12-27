@@ -523,6 +523,37 @@ pub enum MathOp {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CollOp {
+    VecWithCapacity,
+    VecClear,
+    VecTruncate,
+    VecInsert,
+    VecRemove,
+    VecReverse,
+    VecContains,
+    VecExtend,
+    MapKeys,
+    MapValues,
+    StrAsBytes,
+    FromUtf8,
+    BytesSlice,
+}
+
+impl CollOp {
+    pub fn mutates_first_arg(self) -> bool {
+        matches!(
+            self,
+            Self::VecClear
+                | Self::VecTruncate
+                | Self::VecInsert
+                | Self::VecRemove
+                | Self::VecReverse
+                | Self::VecExtend
+        )
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BuiltinOp {
     /// `(lines s)` — split into lines, owned results.
     Lines,
@@ -988,6 +1019,15 @@ pub enum TypedExprKind {
     IndexRef {
         vector: Box<TypedExpr>,
         index: Box<TypedExpr>,
+    },
+    IndexMut {
+        vector: Box<TypedExpr>,
+        index: Box<TypedExpr>,
+    },
+    CollOp {
+        op: CollOp,
+        elem_type: Option<Type>,
+        args: Vec<TypedExpr>,
     },
     Len(Box<TypedExpr>),
     Push {
