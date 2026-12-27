@@ -282,10 +282,10 @@ pub fn validate_entrypoint(result: &CompileResult) -> Vec<Diagnostic> {
             }
             if main.return_type != crate::types::Type::Unit {
                 diagnostics.push(
-                    Diagnostic::error("LST2013", "main must return unit in v0", Some(main.span))
+                    Diagnostic::error("LST2013", "main must return unit", Some(main.span))
                         .expected("unit")
                         .actual(main.return_type.to_string())
-                        .help("use process-exit and result-oriented entrypoints when they are added; for now print or panic instead"),
+                        .help("return unit from main and call (exit code) to terminate with a non-zero status"),
                 );
             }
         }

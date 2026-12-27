@@ -6871,7 +6871,7 @@ impl Checker {
                             Some(parameter.span),
                         )
                         .actual(owner.to_owned())
-                        .help("rename the type parameter; shadowing user-defined types is rejected in v0 to keep type applications unambiguous"),
+                        .help("rename the type parameter; shadowing user-defined types is rejected to keep type applications unambiguous"),
                     );
                     }
                 }
@@ -7856,7 +7856,7 @@ impl Checker {
                         "closure parameter must be a (name Type) list",
                         Some(param_expr.span),
                     )
-                    .help("closure parameters always require type annotations in v0"),
+                    .help("add explicit (name Type) annotations, or pass an unannotated closure in a context expecting a concrete (fn ...) type"),
                 );
                 continue;
             }
@@ -18578,8 +18578,8 @@ impl Checker {
     ) -> TypedExpr {
         if args.len() != 2 {
             self.diagnostics.push(
-                Diagnostic::error("LST3003", format!("{} requires exactly two operands in v0", head), Some(expression.span))
-                    .help("variadic chained comparisons are planned once temporaries preserve ownership semantics"),
+                Diagnostic::error("LST3003", format!("{} currently requires exactly two operands", head), Some(expression.span))
+                    .help("variadic chained comparisons are not yet implemented; combine binary comparisons with `and`"),
             );
             return TypedExpr::error(expression.span);
         }
@@ -19650,7 +19650,7 @@ impl Checker {
                         ),
                         Some(expression.span),
                     )
-                    .help("type parameters that occur only in the return type require an expected typed context in v0"),
+                    .help("type parameters that occur only in the return type require an expected typed context"),
                 );
             }
             substitutions.insert(type_param.name.clone(), Type::Error);

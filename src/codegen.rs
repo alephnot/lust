@@ -3781,7 +3781,7 @@ fn mutual_letrec_eligible<'a>(
 }
 
 /// Choose the implicit lifetime rendering for a function-like signature.
-/// Surface lifetimes are erased in v0. When a return type contains a borrow
+/// When surface lifetimes are omitted and a return type contains a borrow
 /// and at least one input does, every syntactically visible borrow shares
 /// one synthetic lifetime — a conservative analogue of writing the same
 /// lifetime on the relevant Rust parameters. If no input can provide the

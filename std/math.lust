@@ -1,25 +1,40 @@
-(defstruct pub Vec2 (repr C) (derive Copy)
+(defstruct pub
+  Vec2
+  (repr C)
+  (derive Copy)
   (x f32)
   (y f32))
 
-(defstruct pub Vec3 (repr C) (derive Copy)
+(defstruct pub
+  Vec3
+  (repr C)
+  (derive Copy)
   (x f32)
   (y f32)
   (z f32))
 
-(defstruct pub Vec4 (repr C) (derive Copy)
+(defstruct pub
+  Vec4
+  (repr C)
+  (derive Copy)
   (x f32)
   (y f32)
   (z f32)
   (w f32))
 
-(defstruct pub Quat (repr C) (derive Copy)
+(defstruct pub
+  Quat
+  (repr C)
+  (derive Copy)
   (x f32)
   (y f32)
   (z f32)
   (w f32))
 
-(defstruct pub Mat4 (repr C) (derive Copy)
+(defstruct pub
+  Mat4
+  (repr C)
+  (derive Copy)
   (cols (array f32 16)))
 
 (defn pub vec2 ((x f32) (y f32)) Vec2
@@ -42,21 +57,19 @@
 
 (defn pub vec2-norm ((a Vec2)) Vec2
   (let ((l f32 (vec2-len a)))
-    (if (> l 0.0) (vec2-scale a (/ 1.0 l)) (vec2 0.0 0.0))))
+    (if (> l 0.0)
+      (vec2-scale a (/ 1.0 l))
+      (vec2 0.0 0.0))))
 
 (defn pub vec3 ((x f32) (y f32) (z f32)) Vec3
   (make Vec3 (x x) (y y) (z z)))
 
 (defn pub vec3-add ((a Vec3) (b Vec3)) Vec3
-  (make Vec3
-    (x (+ (field a x) (field b x)))
-    (y (+ (field a y) (field b y)))
+  (make Vec3 (x (+ (field a x) (field b x))) (y (+ (field a y) (field b y)))
     (z (+ (field a z) (field b z)))))
 
 (defn pub vec3-sub ((a Vec3) (b Vec3)) Vec3
-  (make Vec3
-    (x (- (field a x) (field b x)))
-    (y (- (field a y) (field b y)))
+  (make Vec3 (x (- (field a x) (field b x))) (y (- (field a y) (field b y)))
     (z (- (field a z) (field b z)))))
 
 (defn pub vec3-scale ((a Vec3) (s f32)) Vec3
@@ -64,11 +77,10 @@
 
 (defn pub vec3-dot ((a Vec3) (b Vec3)) f32
   (+ (+ (* (field a x) (field b x)) (* (field a y) (field b y)))
-     (* (field a z) (field b z))))
+    (* (field a z) (field b z))))
 
 (defn pub vec3-cross ((a Vec3) (b Vec3)) Vec3
-  (make Vec3
-    (x (- (* (field a y) (field b z)) (* (field a z) (field b y))))
+  (make Vec3 (x (- (* (field a y) (field b z)) (* (field a z) (field b y))))
     (y (- (* (field a z) (field b x)) (* (field a x) (field b z))))
     (z (- (* (field a x) (field b y)) (* (field a y) (field b x))))))
 
@@ -77,7 +89,9 @@
 
 (defn pub vec3-norm ((a Vec3)) Vec3
   (let ((l f32 (vec3-len a)))
-    (if (> l 0.0) (vec3-scale a (/ 1.0 l)) (vec3 0.0 0.0 0.0))))
+    (if (> l 0.0)
+      (vec3-scale a (/ 1.0 l))
+      (vec3 0.0 0.0 0.0))))
 
 (defn pub vec4 ((x f32) (y f32) (z f32) (w f32)) Vec4
   (make Vec4 (x x) (y y) (z z) (w w)))
@@ -86,56 +100,206 @@
   (make Quat (x 0.0) (y 0.0) (z 0.0) (w 1.0)))
 
 (defn pub quat-from-axis-angle ((axis Vec3) (radians f32)) Quat
-  (let ((n Vec3 (vec3-norm axis))
-        (half f32 (* radians 0.5))
-        (s f32 (sin half))
-        (c f32 (cos half)))
+  (let
+    ((n Vec3 (vec3-norm axis)) (half f32 (* radians 0.5)) (s f32 (sin half))
+      (c f32 (cos half)))
     (make Quat (x (* (field n x) s)) (y (* (field n y) s)) (z (* (field n z) s)) (w c))))
 
 (defn pub mat4-identity () Mat4
   (make Mat4
-    (cols
-      (array f32
-        1.0 0.0 0.0 0.0
-        0.0 1.0 0.0 0.0
-        0.0 0.0 1.0 0.0
-        0.0 0.0 0.0 1.0))))
+    (cols (array f32 1.0 0.0 0.0 0.0 0.0 1.0 0.0 0.0 0.0 0.0 1.0 0.0 0.0 0.0 0.0 1.0))))
 
 (defn pub mat4-translation ((t Vec3)) Mat4
   (make Mat4
     (cols
-      (array f32
-        1.0 0.0 0.0 0.0
-        0.0 1.0 0.0 0.0
-        0.0 0.0 1.0 0.0
-        (field t x) (field t y) (field t z) 1.0))))
+      (array f32 1.0 0.0 0.0 0.0 0.0 1.0 0.0 0.0 0.0 0.0 1.0 0.0 (field t x) (field t y)
+        (field t z) 1.0))))
 
 (defn pub mat4-perspective ((fov-y f32) (aspect f32) (near f32) (far f32)) Mat4
-  (let ((f f32 (/ 1.0 (tan (* fov-y 0.5))))
-        (nf f32 (/ 1.0 (- near far))))
+  (let ((f f32 (/ 1.0 (tan (* fov-y 0.5)))) (nf f32 (/ 1.0 (- near far))))
     (make Mat4
       (cols
-        (array f32
-          (/ f aspect) 0.0 0.0 0.0
-          0.0 f 0.0 0.0
-          0.0 0.0 (* far nf) -1.0
-          0.0 0.0 (* (* far near) nf) 0.0)))))
+        (array f32 (/ f aspect) 0.0 0.0 0.0 0.0 f 0.0 0.0 0.0 0.0 (* far nf) -1.0 0.0 0.0
+          (* (* far near) nf) 0.0)))))
 
 (defn pub mat4-mul ((a Mat4) (b Mat4)) Mat4
-  (let ((ac (array f32 16) (field a cols))
-        (bc (array f32 16) (field b cols))
-        (mut out (array f32 16) (array-repeat f32 0.0 16))
-        (mut col usize 0))
+  (let
+    ((ac (array f32 16) (field a cols)) (bc (array f32 16) (field b cols))
+      (mut out (array f32 16) (array-repeat f32 0.0 16)) (mut col usize 0))
     (while (< col 4)
       (let ((mut row usize 0))
         (while (< row 4)
-          (let ((mut sum f32 0.0)
-                (mut k usize 0))
+          (let ((mut sum f32 0.0) (mut k usize 0))
             (while (< k 4)
-              (set! sum (+ sum (* (array-get ac (+ (* k 4) row))
-                                  (array-get bc (+ (* col 4) k)))))
+              (set! sum (+ sum (* (array-get ac (+ (* k 4) row)) (array-get bc (+ (* col 4) k)))))
               (set! k (+ k 1)))
             (array-set! out (+ (* col 4) row) sum))
           (set! row (+ row 1))))
-      (set! col (+ col 1)))
-    (make Mat4 (cols out))))
+      (set! col (+ col 1))) (make Mat4 (cols out))))
+
+(defn pub lerp-f32 ((a f32) (b f32) (t f32)) f32
+  (+ a (* (- b a) t)))
+
+(defn pub clamp-f32 ((x f32) (lo f32) (hi f32)) f32
+  (if (< x lo)
+    lo
+    (if (> x hi)
+      hi
+      x)))
+
+(defn pub vec3-lerp ((a Vec3) (b Vec3) (t f32)) Vec3
+  (make Vec3 (x (lerp-f32 (field a x) (field b x) t))
+    (y (lerp-f32 (field a y) (field b y) t)) (z (lerp-f32 (field a z) (field b z) t))))
+
+(defn quat-norm ((q Quat)) Quat
+  (let
+    ((qx f32 (field q x)) (qy f32 (field q y)) (qz f32 (field q z)) (qw f32 (field q w))
+      (l f32 (sqrt (+ (+ (* qx qx) (* qy qy)) (+ (* qz qz) (* qw qw))))))
+    (if (> l 0.0)
+      (let ((inv f32 (/ 1.0 l)))
+        (make Quat (x (* qx inv)) (y (* qy inv)) (z (* qz inv)) (w (* qw inv))))
+      (quat-identity))))
+
+(defn pub quat-mul ((a Quat) (b Quat)) Quat
+  (let
+    ((ax f32 (field a x)) (ay f32 (field a y)) (az f32 (field a z)) (aw f32 (field a w))
+      (bx f32 (field b x)) (by f32 (field b y)) (bz f32 (field b z))
+      (bw f32 (field b w)))
+    (make Quat (x (- (+ (+ (* aw bx) (* ax bw)) (* ay bz)) (* az by)))
+      (y (+ (+ (- (* aw by) (* ax bz)) (* ay bw)) (* az bx)))
+      (z (+ (- (+ (* aw bz) (* ax by)) (* ay bx)) (* az bw)))
+      (w (- (- (- (* aw bw) (* ax bx)) (* ay by)) (* az bz))))))
+
+(defn pub quat-slerp ((a Quat) (b Quat) (t f32)) Quat
+  (let
+    ((na Quat (quat-norm a)) (nb0 Quat (quat-norm b))
+      (dot0 f32
+        (+ (+ (* (field na x) (field nb0 x)) (* (field na y) (field nb0 y)))
+          (+ (* (field na z) (field nb0 z)) (* (field na w) (field nb0 w)))))
+      (neg bool (< dot0 0.0)) (dot f32 (if neg (- 0.0 dot0) dot0))
+      (nb Quat
+        (if neg
+          (make Quat (x (- 0.0 (field nb0 x))) (y (- 0.0 (field nb0 y))) (z (- 0.0 (field nb0 z)))
+            (w (- 0.0 (field nb0 w))))
+          nb0)))
+    (if (> dot 0.9995)
+      (quat-norm
+        (make Quat (x (lerp-f32 (field na x) (field nb x) t))
+          (y (lerp-f32 (field na y) (field nb y) t))
+          (z (lerp-f32 (field na z) (field nb z) t))
+          (w (lerp-f32 (field na w) (field nb w) t))))
+      (let
+        ((theta f32 (acos (clamp-f32 dot -1.0 1.0))) (sin-theta f32 (sin theta))
+          (w0 f32 (/ (sin (* (- 1.0 t) theta)) sin-theta))
+          (w1 f32 (/ (sin (* t theta)) sin-theta)))
+        (quat-norm
+          (make Quat (x (+ (* (field na x) w0) (* (field nb x) w1)))
+            (y (+ (* (field na y) w0) (* (field nb y) w1)))
+            (z (+ (* (field na z) w0) (* (field nb z) w1)))
+            (w (+ (* (field na w) w0) (* (field nb w) w1)))))))))
+
+(defn pub mat4-scale ((s Vec3)) Mat4
+  (make Mat4
+    (cols
+      (array f32 (field s x) 0.0 0.0 0.0 0.0 (field s y) 0.0 0.0 0.0 0.0 (field s z) 0.0 0.0
+        0.0 0.0 1.0))))
+
+(defn pub mat4-transpose ((m Mat4)) Mat4
+  (let
+    ((c (array f32 16) (field m cols)) (mut out (array f32 16) (array-repeat f32 0.0 16))
+      (mut col usize 0))
+    (while (< col 4)
+      (let ((mut row usize 0))
+        (while (< row 4)
+          (array-set! out (+ (* col 4) row) (array-get c (+ (* row 4) col)))
+          (set! row (+ row 1))))
+      (set! col (+ col 1))) (make Mat4 (cols out))))
+
+(defn pub mat4-from-quat ((q Quat)) Mat4
+  (let
+    ((n Quat (quat-norm q)) (x f32 (field n x)) (y f32 (field n y)) (z f32 (field n z))
+      (w f32 (field n w)) (x2 f32 (+ x x)) (y2 f32 (+ y y)) (z2 f32 (+ z z))
+      (xx f32 (* x x2)) (xy f32 (* x y2)) (xz f32 (* x z2)) (yy f32 (* y y2))
+      (yz f32 (* y z2)) (zz f32 (* z z2)) (wx f32 (* w x2)) (wy f32 (* w y2))
+      (wz f32 (* w z2)))
+    (make Mat4
+      (cols
+        (array f32 (- 1.0 (+ yy zz)) (+ xy wz) (- xz wy) 0.0 (- xy wz) (- 1.0 (+ xx zz))
+          (+ yz wx) 0.0 (+ xz wy) (- yz wx) (- 1.0 (+ xx yy)) 0.0 0.0 0.0 0.0 1.0)))))
+
+(defn pub mat4-transform-vec4 ((m Mat4) (v Vec4)) Vec4
+  (let
+    ((c (array f32 16) (field m cols)) (x f32 (field v x)) (y f32 (field v y))
+      (z f32 (field v z)) (w f32 (field v w)))
+    (make Vec4
+      (x
+        (+ (+ (* (array-get c 0) x) (* (array-get c 4) y))
+          (+ (* (array-get c 8) z) (* (array-get c 12) w))))
+      (y
+        (+ (+ (* (array-get c 1) x) (* (array-get c 5) y))
+          (+ (* (array-get c 9) z) (* (array-get c 13) w))))
+      (z
+        (+ (+ (* (array-get c 2) x) (* (array-get c 6) y))
+          (+ (* (array-get c 10) z) (* (array-get c 14) w))))
+      (w
+        (+ (+ (* (array-get c 3) x) (* (array-get c 7) y))
+          (+ (* (array-get c 11) z) (* (array-get c 15) w)))))))
+
+(defn pub mat4-look-at ((eye Vec3) (target Vec3) (up Vec3)) Mat4
+  (let
+    ((f Vec3 (vec3-norm (vec3-sub target eye))) (s Vec3 (vec3-norm (vec3-cross f up)))
+      (u Vec3 (vec3-cross s f)))
+    (make Mat4
+      (cols
+        (array f32 (field s x) (field u x) (- 0.0 (field f x)) 0.0 (field s y) (field u y)
+          (- 0.0 (field f y)) 0.0 (field s z) (field u z) (- 0.0 (field f z)) 0.0
+          (- 0.0 (vec3-dot s eye)) (- 0.0 (vec3-dot u eye)) (vec3-dot f eye) 1.0)))))
+
+(defn pub mat4-ortho
+  ((left f32) (right f32) (bottom f32) (top f32) (near f32) (far f32)) Mat4
+  (let
+    ((rl f32 (/ 1.0 (- right left))) (tb f32 (/ 1.0 (- top bottom)))
+      (nf f32 (/ 1.0 (- near far))))
+    (make Mat4
+      (cols
+        (array f32 (* 2.0 rl) 0.0 0.0 0.0 0.0 (* 2.0 tb) 0.0 0.0 0.0 0.0 nf 0.0
+          (* (- 0.0 (+ right left)) rl) (* (- 0.0 (+ top bottom)) tb) (* near nf) 1.0)))))
+
+(defn pub mat4-inverse ((m Mat4)) (Maybe Mat4)
+  (let
+    ((a (array f32 16) (field m cols)) (a0 f32 (array-get a 0)) (a1 f32 (array-get a 1))
+      (a2 f32 (array-get a 2)) (a3 f32 (array-get a 3)) (a4 f32 (array-get a 4))
+      (a5 f32 (array-get a 5)) (a6 f32 (array-get a 6)) (a7 f32 (array-get a 7))
+      (a8 f32 (array-get a 8)) (a9 f32 (array-get a 9)) (a10 f32 (array-get a 10))
+      (a11 f32 (array-get a 11)) (a12 f32 (array-get a 12)) (a13 f32 (array-get a 13))
+      (a14 f32 (array-get a 14)) (a15 f32 (array-get a 15)))
+    (let
+      ((s0 f32 (- (* a0 a5) (* a4 a1))) (s1 f32 (- (* a0 a6) (* a4 a2)))
+        (s2 f32 (- (* a0 a7) (* a4 a3))) (s3 f32 (- (* a1 a6) (* a5 a2)))
+        (s4 f32 (- (* a1 a7) (* a5 a3))) (s5 f32 (- (* a2 a7) (* a6 a3)))
+        (c5 f32 (- (* a10 a15) (* a14 a11))) (c4 f32 (- (* a9 a15) (* a13 a11)))
+        (c3 f32 (- (* a9 a14) (* a13 a10))) (c2 f32 (- (* a8 a15) (* a12 a11)))
+        (c1 f32 (- (* a8 a14) (* a12 a10))) (c0 f32 (- (* a8 a13) (* a12 a9))))
+      (let ((det f32 (+ (- (+ (+ (- (* s0 c5) (* s1 c4)) (* s2 c3)) (* s3 c2)) (* s4 c1)) (* s5 c0))))
+        (if (<= (abs det) 0.000000000001)
+          (None)
+          (let ((inv f32 (/ 1.0 det)))
+            (Some
+              (make Mat4
+                (cols
+                  (array f32 (* (+ (- (* a5 c5) (* a6 c4)) (* a7 c3)) inv)
+                    (* (- (+ (- 0.0 (* a1 c5)) (* a2 c4)) (* a3 c3)) inv)
+                    (* (+ (- (* a13 s5) (* a14 s4)) (* a15 s3)) inv)
+                    (* (- (+ (- 0.0 (* a9 s5)) (* a10 s4)) (* a11 s3)) inv)
+                    (* (- (+ (- 0.0 (* a4 c5)) (* a6 c2)) (* a7 c1)) inv)
+                    (* (+ (- (* a0 c5) (* a2 c2)) (* a3 c1)) inv)
+                    (* (- (+ (- 0.0 (* a12 s5)) (* a14 s2)) (* a15 s1)) inv)
+                    (* (+ (- (* a8 s5) (* a10 s2)) (* a11 s1)) inv)
+                    (* (+ (- (* a4 c4) (* a5 c2)) (* a7 c0)) inv)
+                    (* (- (+ (- 0.0 (* a0 c4)) (* a1 c2)) (* a3 c0)) inv)
+                    (* (+ (- (* a12 s4) (* a13 s2)) (* a15 s0)) inv)
+                    (* (- (+ (- 0.0 (* a8 s4)) (* a9 s2)) (* a11 s0)) inv)
+                    (* (- (+ (- 0.0 (* a4 c3)) (* a5 c1)) (* a6 c0)) inv)
+                    (* (+ (- (* a0 c3) (* a1 c1)) (* a2 c0)) inv)
+                    (* (- (+ (- 0.0 (* a12 s3)) (* a13 s1)) (* a14 s0)) inv)
+                    (* (+ (- (* a8 s3) (* a9 s1)) (* a10 s0)) inv)))))))))))

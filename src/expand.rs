@@ -263,7 +263,7 @@ impl Expander {
                     format!("macro '{}' attempts to shadow a core form", name),
                     Some(items[1].span),
                 )
-                .help("core forms are stable extension points and cannot be shadowed in v0"),
+                .help("core forms are stable extension points and cannot be shadowed"),
             );
             return None;
         }
@@ -452,7 +452,7 @@ impl Expander {
                     format!("macro '{}' attempts to shadow a core form", name),
                     Some(items[name_index].span),
                 )
-                .help("core forms are stable extension points and cannot be shadowed in v0"),
+                .help("core forms are stable extension points and cannot be shadowed"),
             );
             return None;
         }
@@ -599,7 +599,7 @@ impl Expander {
                     format!("macro '{}' attempts to shadow a core form", name),
                     Some(items[name_index].span),
                 )
-                .help("core forms are stable extension points and cannot be shadowed in v0"),
+                .help("core forms are stable extension points and cannot be shadowed"),
             );
             return None;
         }

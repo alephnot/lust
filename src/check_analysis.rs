@@ -219,7 +219,7 @@ fn validate_named_type_usage_in(
                         ),
                         Some(span),
                     )
-                    .help("higher-kinded type parameters are not supported in v0"),
+                    .help("higher-kinded type parameters are not supported"),
                 );
             } else {
                 let arity = structs

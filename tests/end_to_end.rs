@@ -16648,3 +16648,117 @@ fn read_bytes_mono_time_ns_and_cross_module_recursive_enum() {
     );
     assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "383");
 }
+
+#[test]
+fn v5_p0_std_math_3d_identities_and_invariants() {
+    let dir = tempfile::tempdir().unwrap();
+    let proj = dir.path();
+    fs::copy(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("std/math.lust"),
+        proj.join("math.lust"),
+    )
+    .unwrap();
+    fs::write(
+        proj.join("main.lust"),
+        r#"(mod math)
+
+(defn approx ((a f32) (b f32) (eps f32)) bool
+  (<= (abs (- a b)) eps))
+
+(defn mat4-approx ((a math/Mat4) (b math/Mat4) (eps f32)) bool
+  (let ((ac (array f32 16) (field a cols))
+        (bc (array f32 16) (field b cols))
+        (mut i usize 0))
+    (while (< i 16)
+      (if (not (approx (array-get ac i) (array-get bc i) eps))
+        (return false)
+        (set! i (+ i 1))))
+    true))
+
+(defn main () unit
+  (assert (approx (math/lerp-f32 2.0 10.0 0.25) 4.0 0.0001))
+  (assert (approx (math/clamp-f32 -3.0 0.0 5.0) 0.0 0.0001))
+  (assert (approx (math/clamp-f32 9.0 0.0 5.0) 5.0 0.0001))
+  (assert (approx (math/clamp-f32 2.5 0.0 5.0) 2.5 0.0001))
+
+  (let ((vlerp math/Vec3 (math/vec3-lerp (math/vec3 0.0 2.0 4.0) (math/vec3 10.0 6.0 0.0) 0.5)))
+    (assert (approx (field vlerp x) 5.0 0.0001))
+    (assert (approx (field vlerp y) 4.0 0.0001))
+    (assert (approx (field vlerp z) 2.0 0.0001)))
+
+  (let ((half-pi f32 (* (as (pi) f32) 0.5))
+        (qz math/Quat (math/quat-from-axis-angle (math/vec3 0.0 0.0 1.0) half-pi))
+        (q2 math/Quat (math/quat-mul qz qz))
+        (rz math/Mat4 (math/mat4-from-quat qz))
+        (px math/Vec4 (math/mat4-transform-vec4 rz (math/vec4 1.0 0.0 0.0 1.0))))
+    (assert (approx (field px x) 0.0 0.0001))
+    (assert (approx (field px y) 1.0 0.0001))
+    (assert (approx (field px z) 0.0 0.0001))
+    (let ((r180 math/Mat4 (math/mat4-from-quat q2))
+          (p2 math/Vec4 (math/mat4-transform-vec4 r180 (math/vec4 1.0 0.0 0.0 1.0))))
+      (assert (approx (field p2 x) -1.0 0.0001))
+      (assert (approx (field p2 y) 0.0 0.0001)))
+    (let ((qs math/Quat (math/quat-slerp (math/quat-identity) qz 0.5))
+          (rs math/Mat4 (math/mat4-from-quat qs))
+          (ps math/Vec4 (math/mat4-transform-vec4 rs (math/vec4 1.0 0.0 0.0 1.0)))
+          (inv-sqrt2 f32 (/ 1.0 (sqrt (as 2.0 f32)))))
+      (assert (approx (field ps x) inv-sqrt2 0.0001))
+      (assert (approx (field ps y) inv-sqrt2 0.0001)))
+    (let ((qneg math/Quat (make math/Quat
+                            (x (- 0.0 (field qz x)))
+                            (y (- 0.0 (field qz y)))
+                            (z (- 0.0 (field qz z)))
+                            (w (- 0.0 (field qz w)))))
+          (qs2 math/Quat (math/quat-slerp (math/quat-identity) qneg 0.5))
+          (rs2 math/Mat4 (math/mat4-from-quat qs2))
+          (ps2 math/Vec4 (math/mat4-transform-vec4 rs2 (math/vec4 1.0 0.0 0.0 1.0)))
+          (inv-sqrt2 f32 (/ 1.0 (sqrt (as 2.0 f32)))))
+      (assert (approx (field ps2 x) inv-sqrt2 0.0001))
+      (assert (approx (field ps2 y) inv-sqrt2 0.0001)))
+    (assert (mat4-approx (math/mat4-mul rz (math/mat4-transpose rz)) (math/mat4-identity) 0.0001)))
+
+  (let ((view math/Mat4 (math/mat4-look-at (math/vec3 0.0 0.0 5.0) (math/vec3 0.0 0.0 0.0) (math/vec3 0.0 1.0 0.0)))
+        (origin-view math/Vec4 (math/mat4-transform-vec4 view (math/vec4 0.0 0.0 0.0 1.0))))
+    (assert (approx (field origin-view x) 0.0 0.0001))
+    (assert (approx (field origin-view y) 0.0 0.0001))
+    (assert (approx (field origin-view z) -5.0 0.0001))
+    (assert (approx (field origin-view w) 1.0 0.0001))
+    (let ((ortho math/Mat4 (math/mat4-ortho -2.0 2.0 -1.0 1.0 1.0 9.0))
+          (p-near math/Vec4 (math/mat4-transform-vec4 ortho (math/vec4 2.0 1.0 -1.0 1.0)))
+          (p-far math/Vec4 (math/mat4-transform-vec4 ortho (math/vec4 -2.0 -1.0 -9.0 1.0))))
+      (assert (approx (field p-near x) 1.0 0.0001))
+      (assert (approx (field p-near y) 1.0 0.0001))
+      (assert (approx (field p-near z) 0.0 0.0001))
+      (assert (approx (field p-far x) -1.0 0.0001))
+      (assert (approx (field p-far y) -1.0 0.0001))
+      (assert (approx (field p-far z) 1.0 0.0001)))
+    (let ((tr math/Mat4 (math/mat4-translation (math/vec3 3.0 -2.0 7.0)))
+          (rot math/Mat4 (math/mat4-from-quat (math/quat-from-axis-angle (math/vec3 1.0 2.0 0.5) 0.9)))
+          (sc math/Mat4 (math/mat4-scale (math/vec3 2.0 3.0 0.5)))
+          (model math/Mat4 (math/mat4-mul (math/mat4-mul tr rot) sc))
+          (mvp math/Mat4 (math/mat4-mul (math/mat4-perspective 1.0 1.5 0.1 100.0) (math/mat4-mul view model))))
+      (match (math/mat4-inverse mvp)
+        ((Some inv)
+          (assert (mat4-approx (math/mat4-mul mvp inv) (math/mat4-identity) 0.001)))
+        ((None) (panic "expected invertible MVP matrix")))))
+
+  (let ((zero math/Mat4 (make math/Mat4 (cols (array-repeat f32 0.0 16)))))
+    (match (math/mat4-inverse zero)
+      ((Some _) (panic "expected singular matrix inverse to be None"))
+      ((None) pass)))
+
+  (println "std/math 3d ok"))
+"#,
+    )
+    .unwrap();
+    let out = run_lust(&["run", proj.join("main.lust").to_str().unwrap()], proj);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        "std/math 3d ok"
+    );
+}

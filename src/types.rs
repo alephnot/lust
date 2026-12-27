@@ -62,8 +62,8 @@ pub enum Type {
     /// Opt-in runtime s-expression value (`crate::LustSExpr`) for `quote` and
     /// value-level `quasiquote`.
     SExpr,
-    /// A borrowed string slice. Lifetimes are erased in the surface type
-    /// system in v0 and enforced by rustc on the generated Rust; string
+    /// A borrowed string slice. When no explicit lifetime is written,
+    /// lifetimes are inferred conservatively and enforced by rustc; string
     /// literals remain zero-copy because &'static str coerces into any
     /// shorter borrow.
     Str,
@@ -119,7 +119,7 @@ pub enum Type {
     /// First-class heterogeneous tuple (`(A, B, ...)`), arity >= 2.
     Tuple(Vec<Type>),
     /// A half-open integer range `[lo, hi)` — the numeric iteration value.
-    /// The type is internal-only in v0: range values appear as `for`
+    /// The type is internal-only: range values appear as `for`
     /// iterables but cannot be named in surface type annotations, since
     /// storage and passage patterns beyond iteration are unexplored.
     Range(Box<Type>),
@@ -581,7 +581,7 @@ impl Type {
     }
 
     /// Whether the type syntactically contains a lifetime-carrying borrow.
-    /// Surface lifetimes are erased in v0, so this is an emission/test
+    /// When surface lifetimes are omitted, this is an emission/test
     /// predicate rather than a precise ownership proof; rustc remains the
     /// authority for whether a particular use is valid.
     pub fn contains_borrow(&self) -> bool {
