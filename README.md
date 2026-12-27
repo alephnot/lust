@@ -10,7 +10,7 @@
 
 <p align="center">
   <a href="Cargo.toml"><img alt="Version" src="https://img.shields.io/badge/version-v1.0.0-f97316?style=flat-square"></a>
-  <img alt="Roadmap" src="https://img.shields.io/badge/v6.0--dev-in%20progress-38bdf8?style=flat-square">
+  <img alt="Roadmap" src="https://img.shields.io/badge/v6.0-shipped-38bdf8?style=flat-square">
   <img alt="Backend" src="https://img.shields.io/badge/backend-rustc%20%2B%20wasm32-1e293b?style=flat-square">
   <img alt="Protocol" src="https://img.shields.io/badge/protocol-JSON%20%C2%B7%20MCP%20%C2%B7%20LSP-a855f7?style=flat-square">
   <img alt="Tests" src="https://img.shields.io/badge/tests-135%20unit%20%C2%B7%20299%20integration%20%C2%B7%204%20wgpu-22c55e?style=flat-square">
@@ -49,7 +49,7 @@ For browser WebGPU projects, `lust new my_game --webgpu` scaffolds a self-contai
 | **Language & types** | `defn` (multi-arity, optional/default/rest params, TCO), `defconst`, `deftype`, `defstruct`/`defenum` (struct variants, `(repr C)`, derives), tuples, fixed arrays, futures, `deftrait`/`impl` (generics, supertraits, default & associated types, `(dyn Trait)`, inherent `impl`), explicit lifetimes (`'a`/`'static`/`'_`), bidirectional closure/variant inference, variadic comparisons, explicit `as` casts, no implicit numeric promotion |
 | **Ownership & effects** | Explicit `ref`, `mutref`, `deref`, `clone`; `(rc T)`/`(rc-mut T)`, `(arc T)`/`(arc-mut T)`, `(thread T)`, native `thread-scope`, typed `mpsc`/`oneshot` channels (`std/concurrency.lust`), cross-target `async-select`/`async-timeout`; transitive `(effects ...)` inference & enforcement (`LST3044`) across traits/`dyn Trait`/`FnValue`; `ownershipHints` + `LST3502` redundant-clone fix |
 | **Macros & opt-in runtimes** | Hygienic `defmacro`, R7RS `defsyntax` (`syntax-rules` + `x:ident`/`x:expr`/`x:ty`), sandboxed recursive `defproc`, `expansionStack` provenance; demand-emitted `bigint`/`rational`/`complex`, `sexpr`/`quote`/`quasiquote`, persistent `(plist)`/`(pvec)`/`(pmap)`/`(pset)`, lazy `defgen` iterators, `dynamic-wind`/`unwind-protect`, `Condition`/`Restart` |
-| **Browser, WASM & 3D** | `--target wasm32-unknown-unknown`, `cfg`/`cfg-if`, `include-str`/`include-bytes`, `naga`-validated `.wgsl` & `(wgsl "...")` (`LST6027`), `lust build --web` + `lust serve` (COOP/COEP + live-reload SSE), browser panic remapping, `LST6028` blocking-builtin guards; `std/math.lust` 3D math, `host/lust-wgpu` (explicit layouts, depth/stencil, MSAA resolve, viewports/scissors, mipmaps, indirect draws, query resolve, texture copy, `init_surface`), `host/lust-game` (rAF, input, Web Audio, fullscreen, pointer lock, `InputRecorder`) |
+| **Browser, WASM & 3D** | `--target wasm32-unknown-unknown`, `cfg`/`cfg-if`, `include-str`/`include-bytes`, `naga`-validated `.wgsl` & `(wgsl "...")` (`LST6027`), `lust build --web` + `lust serve` (COOP/COEP + live-reload SSE), browser panic remapping, `LST6028` blocking-builtin guards; `std/math.lust` 3D math, `host/lust-wgpu` (explicit layouts, depth/stencil, MSAA resolve, viewports/scissors, mipmaps, indirect draws, query resolve, texture copy, `init_surface`), `host/lust-game` (rAF, input, Web Audio gain/pan, fullscreen, pointer lock, Clipboard, ResizeObserver, `InputRecorder`) |
 | **Packages & cache** | `lust.toml` (`[package]`, `[build]`, `[workspace]`, `[dependencies]` path/registry/git, `[crates]` Cargo graph, `[extern]` rlib, `[web]`), deterministic `lust.lock` + `--locked`, `lust registry index|fetch` with offline cache fallback, `lust tree`/`outdated`/`audit`, content-addressed check/build/`.rlib` cache with `IncrementalDb` hit/miss stats and `LUSTCACHE1` offline bundles |
 | **Tooling & verification** | Comment-preserving `lust fmt` (`--range START:END`, atomic writes), `lust fix`, transactional multi-file `lust patch` (`rename` by `id`/`persistentId` incl. macros, `deftype`, `const`/`trait`/`impl-method` + shorthand pattern expansion, `convert-to-ref`, `extract-function`, `apply-hint`, `change-signature`, `inline-function`), `lust repl` (history + `:effects`/`:hints`/`:expand`/`:type`/`:doc`), `lust test` (`deftest`, doc-tests, property tests, `--parallel`, `--snapshot`, `--bench`), `--source-map` + `lust map-trace`, zero-Python pure-Lust verification/banner/bench/compositor tools |
 
@@ -59,7 +59,7 @@ Deep specifications and guides:
 - [`docs/getting-started.md`](docs/getting-started.md) — install, first project, and daily commands
 - [`docs/webgpu-3d.md`](docs/webgpu-3d.md) — 3D math, explicit layouts, depth/MSAA, and examples
 - [`docs/agent-workflow.md`](docs/agent-workflow.md) — MCP, LSP, and `inspect -> patch -> fix -> verify` loop
-- [`CHANGELOG.md`](CHANGELOG.md) & [`ROADMAP.md`](ROADMAP.md) — release notes, completed `v0.2.x`–`v5.0` history and the active `v6.0` agent-scale roadmap
+- [`CHANGELOG.md`](CHANGELOG.md) & [`ROADMAP.md`](ROADMAP.md) — release notes and completed `v0.2.x`–`v6.0` history
 
 ## Agent & IDE protocol
 

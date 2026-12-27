@@ -5,7 +5,7 @@ Lust follows [Semantic Versioning 2.0.0](https://semver.org/) for `Cargo.toml`
 Roadmap milestone series (`v2.0`–`v6.0`) track backwards-compatible additive
 capabilities.
 
-## `v6.0-dev` — Agent-Native Scale, Precision Context & Zero-Friction Repair
+## `v6.0` — Agent-Native Scale, Precision Context & Zero-Friction Repair
 
 - **Context efficiency & diagnostics (P0 complete)**:
   - Sliced/summary `lust inspect` (`--summary`, `--no-refs`, `--kind`,
@@ -45,6 +45,17 @@ capabilities.
     `tests/fuzz_and_mutation.rs`, `lust doc`, `lust watch`, full canonical
     `.lust` format sweep enforced in `./verify`, and live Chromium smoke for
     `examples/webgpu_3d/`.
+  - `host/lust-game` & `std/game.lust`: `StereoPannerNode` audio panning
+    (`audio-set-voice-pan`), async `Clipboard` read/write
+    (`clipboard-read-text`/`clipboard-write-text`), and persistent
+    `ResizeObserver` (`resize-observe`/`resize-take-changed?`/
+    `resize-last-width`/`resize-last-height`/`resize-unobserve`) using
+    already-cached `web-sys = "0.3.82"` features.
+  - Hardened `src/ownership.rs` (`mark_place_mutated`, exhaustive
+    `scan_param_uses` including `mutref` `match` bindings, exhaustive
+    `collect_called_functions`), eliminated redundant hashing/serialization
+    in `inspection_json_in_filtered`, skipped full `inspect_program` inside
+    `IncrementalDb::snapshot`, and removed duplicate LSP passes/scans.
 
 ## `v5.0` — Separate Compilation, IDE/Agent Excellence & Production 3D
 
@@ -131,4 +142,4 @@ validation, `examples/logtool`, `examples/webgpu_game`, and
 
 No breaking changes to `SCHEMA_VERSION` (`1`), `MCP_PROTOCOL_VERSION`
 (`"2025-06-18"`), CLI contracts, or registered `LSTxxxx` diagnostic codes were
-introduced in `v4.0`, `v5.0`, or `v6.0-dev`. `Cargo.toml` therefore remains at `1.0.0`.
+introduced in `v4.0`, `v5.0`, or `v6.0`. `Cargo.toml` therefore remains at `1.0.0`.

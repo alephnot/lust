@@ -96,6 +96,25 @@
 (defextern raw-audio-set-voice-gain "lust_game_host::audio_set_voice_gain"
   ((voice u32) (volume f32)) bool)
 
+(defextern raw-audio-set-voice-pan "lust_game_host::audio_set_voice_pan"
+  ((voice u32) (pan f32)) bool)
+
+(defextern raw-clipboard-write-text (async "lust_game_host::clipboard_write_text")
+  ((text string)) bool)
+
+(defextern raw-clipboard-read-text (async "lust_game_host::clipboard_read_text") ()
+  string)
+
+(defextern raw-resize-observe "lust_game_host::resize_observe" ((canvas-id str)) bool)
+
+(defextern raw-resize-take-changed "lust_game_host::resize_take_changed" () bool)
+
+(defextern raw-resize-last-width "lust_game_host::resize_last_width" () f64)
+
+(defextern raw-resize-last-height "lust_game_host::resize_last_height" () f64)
+
+(defextern raw-resize-unobserve "lust_game_host::resize_unobserve" () bool)
+
 (defextern raw-request-fullscreen "lust_game_host::request_fullscreen" ((canvas-id str))
   bool)
 
@@ -359,6 +378,30 @@
 
 (defn pub audio-set-voice-gain ((voice AudioVoice) (volume f32)) bool
   (raw-audio-set-voice-gain (field voice id) volume))
+
+(defn pub audio-set-voice-pan ((voice AudioVoice) (pan f32)) bool
+  (raw-audio-set-voice-pan (field voice id) pan))
+
+(defn pub clipboard-write-text ((text string)) (future bool)
+  (raw-clipboard-write-text text))
+
+(defn pub clipboard-read-text () (future string)
+  (raw-clipboard-read-text))
+
+(defn pub resize-observe ((canvas-id str)) bool
+  (raw-resize-observe canvas-id))
+
+(defn pub resize-take-changed? () bool
+  (raw-resize-take-changed))
+
+(defn pub resize-last-width () f64
+  (raw-resize-last-width))
+
+(defn pub resize-last-height () f64
+  (raw-resize-last-height))
+
+(defn pub resize-unobserve () bool
+  (raw-resize-unobserve))
 
 (defn pub request-fullscreen ((canvas-id str)) bool
   (raw-request-fullscreen canvas-id))

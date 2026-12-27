@@ -45,6 +45,7 @@ mod browser {
 
     type RafCallback = Rc<RefCell<dyn FnMut(f64)>>;
     type RafClosure = Closure<dyn FnMut(f64)>;
+    type ResizeObserverSlot = (web_sys::ResizeObserver, Closure<dyn FnMut(js_sys::Array)>);
 
     #[derive(Clone)]
     struct PointerState {
@@ -82,6 +83,7 @@ mod browser {
     struct Voice {
         _source: web_sys::AudioBufferSourceNode,
         _gain: web_sys::GainNode,
+        _panner: web_sys::StereoPannerNode,
         ends_at: f64,
         looping: bool,
     }
@@ -115,6 +117,10 @@ mod browser {
         static AUDIO_CONTEXT: RefCell<Option<web_sys::AudioContext>> = const { RefCell::new(None) };
         static MEDIA: RefCell<MediaState> = RefCell::new(MediaState::default());
         static FRAME_STATS: RefCell<FrameStats> = RefCell::new(FrameStats::default());
+        static RESIZE_OBSERVER: RefCell<Option<ResizeObserverSlot>> = const { RefCell::new(None) };
+        static RESIZE_DIRTY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        static RESIZE_LAST_W: std::cell::Cell<f64> = const { std::cell::Cell::new(0.0) };
+        static RESIZE_LAST_H: std::cell::Cell<f64> = const { std::cell::Cell::new(0.0) };
     }
 
     pub fn window() -> Option<web_sys::Window> {
@@ -769,19 +775,28 @@ mod browser {
             set_error(format!("unknown audio buffer handle {}", buffer_handle));
             return 0;
         };
-        let result = (|| -> Result<(web_sys::AudioBufferSourceNode, web_sys::GainNode), wasm_bindgen::JsValue> {
+        let result = (|| -> Result<
+            (
+                web_sys::AudioBufferSourceNode,
+                web_sys::GainNode,
+                web_sys::StereoPannerNode,
+            ),
+            wasm_bindgen::JsValue,
+        > {
             let source = context.create_buffer_source()?;
             let gain = context.create_gain()?;
+            let panner = web_sys::StereoPannerNode::new(context.as_ref())?;
             source.set_buffer(Some(&buffer));
             source.set_loop(looping);
             gain.gain().set_value(volume.clamp(0.0, 1.0));
             source.connect_with_audio_node(&gain)?;
-            gain.connect_with_audio_node(&context.destination())?;
+            gain.connect_with_audio_node(&panner)?;
+            panner.connect_with_audio_node(&context.destination())?;
             source.start()?;
-            Ok((source, gain))
+            Ok((source, gain, panner))
         })();
         match result {
-            Ok((source, gain)) => {
+            Ok((source, gain, panner)) => {
                 let handle = allocate_media_handle();
                 let ends_at = context.current_time() + buffer.duration();
                 MEDIA.with(|media| {
@@ -790,6 +805,7 @@ mod browser {
                         Voice {
                             _source: source,
                             _gain: gain,
+                            _panner: panner,
                             ends_at,
                             looping,
                         },
@@ -849,6 +865,130 @@ mod browser {
         gain.gain().set_value(volume.clamp(0.0, 1.0));
         clear_error();
         true
+    }
+
+    pub fn audio_set_voice_pan(voice_handle: u32, pan: f32) -> bool {
+        if !pan.is_finite() {
+            set_error("audio_set_voice_pan requires finite pan in [-1, 1]");
+            return false;
+        }
+        let panner = MEDIA.with(|media| {
+            media
+                .borrow()
+                .voices
+                .get(&voice_handle)
+                .map(|v| v._panner.clone())
+        });
+        let Some(panner) = panner else {
+            set_error(format!("unknown audio voice handle {}", voice_handle));
+            return false;
+        };
+        panner.pan().set_value(pan.clamp(-1.0, 1.0));
+        clear_error();
+        true
+    }
+
+    pub async fn clipboard_write_text(text: String) -> bool {
+        let Some(win) = window() else {
+            set_error("no browser window available");
+            return false;
+        };
+        let promise = win.navigator().clipboard().write_text(&text);
+        match wasm_bindgen_futures::JsFuture::from(promise).await {
+            Ok(_) => {
+                clear_error();
+                true
+            }
+            Err(error) => {
+                set_error(format!("clipboard_write_text failed: {error:?}"));
+                false
+            }
+        }
+    }
+
+    pub async fn clipboard_read_text() -> String {
+        let Some(win) = window() else {
+            set_error("no browser window available");
+            return String::new();
+        };
+        let promise = win.navigator().clipboard().read_text();
+        match wasm_bindgen_futures::JsFuture::from(promise).await {
+            Ok(value) => {
+                clear_error();
+                value.as_string().unwrap_or_default()
+            }
+            Err(error) => {
+                set_error(format!("clipboard_read_text failed: {error:?}"));
+                String::new()
+            }
+        }
+    }
+
+    /// Install a single persistent ResizeObserver on `canvas_id`. Does not
+    /// allocate JS closures per frame; poll with `resize_take_changed`.
+    pub fn resize_observe(canvas_id: &str) -> bool {
+        let Some(doc) = window().and_then(|w| w.document()) else {
+            set_error("no browser document available");
+            return false;
+        };
+        let Some(el) = doc.get_element_by_id(canvas_id) else {
+            set_error(format!("canvas element '{}' not found", canvas_id));
+            return false;
+        };
+        let callback = Closure::wrap(Box::new(|entries: js_sys::Array| {
+            if let Some(raw) = entries.iter().next()
+                && let Ok(entry) = raw.dyn_into::<web_sys::ResizeObserverEntry>()
+                && let Some(first_box) = entry.content_box_size().iter().next()
+                && let Ok(size) = first_box.dyn_into::<web_sys::ResizeObserverSize>()
+            {
+                RESIZE_LAST_W.with(|w| w.set(size.inline_size()));
+                RESIZE_LAST_H.with(|h| h.set(size.block_size()));
+                RESIZE_DIRTY.with(|d| d.set(true));
+            }
+        }) as Box<dyn FnMut(js_sys::Array)>);
+        let observer = match web_sys::ResizeObserver::new(callback.as_ref().unchecked_ref()) {
+            Ok(obs) => obs,
+            Err(error) => {
+                set_error(format!("ResizeObserver::new failed: {error:?}"));
+                return false;
+            }
+        };
+        observer.observe(&el);
+        RESIZE_OBSERVER.with(|slot| {
+            if let Some((prev, _)) = slot.borrow_mut().take() {
+                prev.disconnect();
+            }
+            *slot.borrow_mut() = Some((observer, callback));
+        });
+        clear_error();
+        true
+    }
+
+    pub fn resize_take_changed() -> bool {
+        RESIZE_DIRTY.with(|d| {
+            let changed = d.get();
+            d.set(false);
+            changed
+        })
+    }
+
+    pub fn resize_last_width() -> f64 {
+        RESIZE_LAST_W.with(std::cell::Cell::get)
+    }
+
+    pub fn resize_last_height() -> f64 {
+        RESIZE_LAST_H.with(std::cell::Cell::get)
+    }
+
+    pub fn resize_unobserve() -> bool {
+        let removed = RESIZE_OBSERVER.with(|slot| slot.borrow_mut().take());
+        if let Some((obs, _)) = removed {
+            obs.disconnect();
+            clear_error();
+            true
+        } else {
+            false
+        }
     }
 
     pub fn request_fullscreen(canvas_id: &str) -> bool {
@@ -1472,5 +1612,85 @@ pub fn exit_pointer_lock() -> bool {
 
 #[cfg(not(target_arch = "wasm32"))]
 pub fn exit_pointer_lock() -> bool {
+    false
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn audio_set_voice_pan(voice_handle: u32, pan: f32) -> bool {
+    browser::audio_set_voice_pan(voice_handle, pan)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn audio_set_voice_pan(_voice_handle: u32, _pan: f32) -> bool {
+    false
+}
+
+#[cfg(target_arch = "wasm32")]
+pub async fn clipboard_write_text(text: String) -> bool {
+    browser::clipboard_write_text(text).await
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub async fn clipboard_write_text(_text: String) -> bool {
+    false
+}
+
+#[cfg(target_arch = "wasm32")]
+pub async fn clipboard_read_text() -> String {
+    browser::clipboard_read_text().await
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub async fn clipboard_read_text() -> String {
+    String::new()
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn resize_observe(canvas_id: &str) -> bool {
+    browser::resize_observe(canvas_id)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn resize_observe(_canvas_id: &str) -> bool {
+    false
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn resize_take_changed() -> bool {
+    browser::resize_take_changed()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn resize_take_changed() -> bool {
+    false
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn resize_last_width() -> f64 {
+    browser::resize_last_width()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn resize_last_width() -> f64 {
+    0.0
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn resize_last_height() -> f64 {
+    browser::resize_last_height()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn resize_last_height() -> f64 {
+    0.0
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn resize_unobserve() -> bool {
+    browser::resize_unobserve()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn resize_unobserve() -> bool {
     false
 }
