@@ -644,29 +644,10 @@ pub(super) fn resolve_change_signature(
             let located = if !has_errors(&parsed.diagnostics)
                 && parsed.expressions.len() == 1
                 && let Some(def_items) = parsed.expressions[0].as_list()
-                && def_items.first().and_then(crate::ast::Expr::as_symbol) == Some("defn")
+                && let Some(header) = parse_defn_header(def_items)
             {
-                let pub_off = usize::from(def_items.get(1).is_some_and(|e| e.is_symbol("pub")));
-                let name_idx = 1 + pub_off;
-                let params_idx = if def_items.len() >= name_idx + 5
-                    && let Some(maybe_tp) = def_items.get(name_idx + 1).and_then(|e| e.as_list())
-                    && maybe_tp.iter().all(|item| {
-                        item.as_symbol().is_some_and(|s| {
-                            s.starts_with('\'')
-                                || s.bytes().next().is_some_and(|b| b.is_ascii_uppercase())
-                        }) || item.as_list().is_some()
-                    })
-                    && def_items
-                        .get(name_idx + 2)
-                        .and_then(|e| e.as_list())
-                        .is_some_and(|l| l.is_empty())
-                {
-                    name_idx + 2
-                } else {
-                    name_idx + 1
-                };
                 def_items
-                    .get(params_idx)
+                    .get(header.params_idx)
                     .filter(|e| e.as_list().is_some())
                     .map(|e| def.span.start + e.span.start + 1)
             } else {
@@ -832,9 +813,18 @@ pub(super) fn resolve_change_signature(
         ));
         return;
     }
-    let pub_off = usize::from(def_items.get(1).is_some_and(|e| e.is_symbol("pub")));
-    let name_idx = 1 + pub_off;
-    let Some(param_list_expr) = def_items.get(name_idx + 1) else {
+    let Some(header) = parse_defn_header(def_items) else {
+        diagnostics.push(op_error(
+            index,
+            "LST8007",
+            format!(
+                "change-signature does not support multi-arity or non-defn '{}'",
+                def.id
+            ),
+        ));
+        return;
+    };
+    let Some(param_list_expr) = def_items.get(header.params_idx) else {
         diagnostics.push(op_error(
             index,
             "LST8007",
@@ -850,14 +840,27 @@ pub(super) fn resolve_change_signature(
         ));
         return;
     };
-    if param_exprs.len() != existing_params.len() {
+    let has_rest = param_exprs.iter().any(|pe| {
+        pe.as_list()
+            .and_then(|list| list.first())
+            .is_some_and(|e| e.is_symbol("&"))
+    });
+    if has_rest {
         diagnostics.push(op_error(
             index,
             "LST8007",
             format!(
-                "change-signature remove/reorder does not support generic, lifetime, multi-arity, default, or rest parameters on '{}'",
+                "change-signature remove/reorder does not support rest parameters on '{}'",
                 def.id
             ),
+        ));
+        return;
+    }
+    if param_exprs.len() != existing_params.len() {
+        diagnostics.push(op_error(
+            index,
+            "LST8007",
+            format!("change-signature parameter count mismatch on '{}'", def.id),
         ));
         return;
     }
@@ -1069,48 +1072,22 @@ pub(super) fn resolve_inline_function(
         ));
         return;
     }
-    let pub_off = usize::from(items.get(1).is_some_and(|e| e.is_symbol("pub")));
-    let name_idx = 1 + pub_off;
-    if items
-        .get(name_idx)
-        .and_then(crate::ast::Expr::as_symbol)
-        .is_none()
-        || items.len() < name_idx + 4
-    {
+    let Some(header) = parse_defn_header(items) else {
         diagnostics.push(op_error(
             index,
             "LST8007",
             format!("inline-function does not support multi-arity '{}'", def.id),
         ));
         return;
-    }
+    };
     let existing_params: Vec<_> = inspection
         .definitions
         .iter()
         .filter(|d| d.kind == "parameter" && d.owner.as_deref() == Some(def.id.as_str()))
         .collect();
-    let mut type_params: Vec<String> = Vec::new();
-    let mut params_idx = name_idx + 1;
-    if let Some(maybe_tp) = items[name_idx + 1].as_list()
-        && !maybe_tp.is_empty()
-        && maybe_tp.iter().all(|item| {
-            item.as_symbol().is_some_and(|tp_name| {
-                !tp_name.starts_with('\'')
-                    && tp_name
-                        .bytes()
-                        .next()
-                        .is_some_and(|b| b.is_ascii_uppercase())
-            })
-        })
-        && items.len() >= name_idx + 5
-    {
-        for item in maybe_tp {
-            if let Some(tp_name) = item.as_symbol() {
-                type_params.push(tp_name.to_owned());
-            }
-        }
-        params_idx = name_idx + 2;
-    }
+    let type_params = header.type_params;
+    let lifetime_params = header.lifetimes;
+    let params_idx = header.params_idx;
     let Some(param_list) = items[params_idx].as_list() else {
         diagnostics.push(op_error(
             index,
@@ -1274,7 +1251,12 @@ pub(super) fn resolve_inline_function(
                 for ((_, pty), arg) in param_specs.iter().zip(args.iter()) {
                     let abs_start = open_pos + arg.span.start;
                     let abs_end = open_pos + arg.span.end;
-                    let inferred = if let Some(ref_ty) = inspection
+                    let inferred = if let Some(prog) = input.checked_program
+                        && let Some(ast_ty) =
+                            find_expr_type_by_span(prog, &ref_file, Span::new(abs_start, abs_end))
+                    {
+                        Some(ast_ty.to_string())
+                    } else if let Some(ref_ty) = inspection
                         .references
                         .iter()
                         .find(|rr| {
@@ -1304,23 +1286,28 @@ pub(super) fn resolve_inline_function(
                     } else {
                         None
                     };
-                    if let Some(arg_ty) = inferred
-                        && !match_type_pattern(
-                            pty.trim(),
+                    if let Some(arg_ty) = inferred {
+                        let pat_stripped = if lifetime_params.is_empty() {
+                            pty.trim().to_owned()
+                        } else {
+                            strip_callee_lifetimes(pty.trim(), &lifetime_params)
+                        };
+                        if !match_type_pattern(
+                            &pat_stripped,
                             arg_ty.trim(),
                             &tp_set,
                             &mut inferred_tps,
-                        )
-                    {
-                        diagnostics.push(op_error(
-                            index,
-                            "LST8007",
-                            format!(
-                                "inline-function encountered conflicting generic instantiation at call site of '{}'",
-                                def.id
-                            ),
-                        ));
-                        return;
+                        ) {
+                            diagnostics.push(op_error(
+                                index,
+                                "LST8007",
+                                format!(
+                                    "inline-function encountered conflicting generic instantiation at call site of '{}'",
+                                    def.id
+                                ),
+                            ));
+                            return;
+                        }
                     }
                 }
                 for tp in &type_params {
@@ -1352,6 +1339,11 @@ pub(super) fn resolve_inline_function(
                 } else {
                     substitute_type_text(pty, &inferred_tps)
                 };
+                let eff_ty = if lifetime_params.is_empty() {
+                    eff_ty
+                } else {
+                    strip_callee_lifetimes(&eff_ty, &lifetime_params)
+                };
                 bindings.push(format!("({} {} {})", pname, eff_ty, arg_slice));
             }
             format!("(let ({})\n  {})", bindings.join(" "), body_joined)
@@ -1373,6 +1365,106 @@ pub(super) fn resolve_inline_function(
             edit: deletion_edit_for_form(def_src, def.span.start, def.span.end),
         });
     }
+}
+
+struct DefnHeader {
+    params_idx: usize,
+    type_params: Vec<String>,
+    lifetimes: Vec<String>,
+}
+
+fn parse_defn_header(items: &[crate::ast::Expr]) -> Option<DefnHeader> {
+    if items.first().and_then(crate::ast::Expr::as_symbol) != Some("defn") {
+        return None;
+    }
+    let pub_off = usize::from(items.get(1).is_some_and(|e| e.is_symbol("pub")));
+    let name_idx = 1 + pub_off;
+    items.get(name_idx).and_then(crate::ast::Expr::as_symbol)?;
+    if items.len() < name_idx + 4 {
+        return None;
+    }
+    if items.len() >= name_idx + 5
+        && let Some(maybe_tp) = items.get(name_idx + 1).and_then(|e| e.as_list())
+        && !maybe_tp.is_empty()
+        && items.get(name_idx + 2).and_then(|e| e.as_list()).is_some()
+    {
+        let mut type_params = Vec::new();
+        let mut lifetimes = Vec::new();
+        let mut valid_header = true;
+        for entry in maybe_tp {
+            if let Some(sym) = entry.as_symbol() {
+                if sym.starts_with('\'') {
+                    lifetimes.push(sym.to_owned());
+                } else if sym.bytes().next().is_some_and(|b| b.is_ascii_uppercase()) {
+                    type_params.push(sym.to_owned());
+                } else {
+                    valid_header = false;
+                    break;
+                }
+            } else if let Some(bounded) = entry.as_list()
+                && bounded.len() >= 2
+                && let Some(tp_name) = bounded[0].as_symbol()
+                && tp_name
+                    .bytes()
+                    .next()
+                    .is_some_and(|b| b.is_ascii_uppercase())
+            {
+                type_params.push(tp_name.to_owned());
+            } else {
+                valid_header = false;
+                break;
+            }
+        }
+        if valid_header {
+            return Some(DefnHeader {
+                params_idx: name_idx + 2,
+                type_params,
+                lifetimes,
+            });
+        }
+    }
+    items.get(name_idx + 1).and_then(|e| e.as_list())?;
+    Some(DefnHeader {
+        params_idx: name_idx + 1,
+        type_params: Vec::new(),
+        lifetimes: Vec::new(),
+    })
+}
+
+fn strip_callee_lifetimes(ty_text: &str, lifetimes: &[String]) -> String {
+    let mut out = ty_text.to_owned();
+    for lt in lifetimes {
+        if lt == "'static" || lt == "'_" {
+            continue;
+        }
+        out = out.replace(&format!("(str {lt})"), "str");
+        out = out.replace(&format!("(ref {lt} "), "(ref ");
+        out = out.replace(&format!("(mutref {lt} "), "(mutref ");
+        let mut rebuilt = String::with_capacity(out.len());
+        let mut token = String::new();
+        let flush = |tok: &mut String, dst: &mut String| {
+            if tok.is_empty() {
+                return;
+            }
+            if tok == lt {
+                dst.push_str("'_");
+            } else {
+                dst.push_str(tok);
+            }
+            tok.clear();
+        };
+        for ch in out.chars() {
+            if ch.is_ascii_alphanumeric() || ch == '_' || ch == '\'' {
+                token.push(ch);
+            } else {
+                flush(&mut token, &mut rebuilt);
+                rebuilt.push(ch);
+            }
+        }
+        flush(&mut token, &mut rebuilt);
+        out = rebuilt;
+    }
+    out
 }
 
 fn match_type_pattern(

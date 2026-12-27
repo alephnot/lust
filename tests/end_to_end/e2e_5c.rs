@@ -433,12 +433,12 @@ fn v6_p2_inline_function_and_guards() {
     );
     assert_eq!(String::from_utf8_lossy(&run.stdout), "62\n");
 
-    // Reject recursive, bounded-generic, main, and fn-value-referenced definitions cleanly.
+    // Reject recursive, default-param, main, and fn-value-referenced definitions cleanly.
     let guarded = root.join("guarded.lust");
     let orig = r#"(defn rec ((n i64)) i64
   (if (<= n 0) 0 (rec (- n 1))))
 
-(defn gen ((T Clone)) ((x T)) T (clone x))
+(defn gen ((x i64 0)) i64 x)
 
 (defn cb ((x i64)) i64 (+ x 1))
 
@@ -2402,4 +2402,160 @@ fn v10_user_trait_iterable_for() {
         String::from_utf8_lossy(&run.stderr)
     );
     assert_eq!(String::from_utf8_lossy(&run.stdout), "42\n");
+}
+
+#[test]
+fn v11_p1_deep_refactors_and_tower_literals() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let root = temp.path();
+
+    // 1. Bounded-generic inline-function.
+    let bg = root.join("bounded_inline.lust");
+    fs::write(
+        &bg,
+        "(defn dup ((T Clone)) ((x (ref T))) T (clone (deref x)))\n(defn main () unit\n  (let ((n i64 42))\n    (println (dup (ref n)))))\n",
+    )
+    .unwrap();
+    let ops = root.join("bounded_ops.json");
+    fs::write(
+        &ops,
+        json!({
+            "schemaVersion": 1,
+            "operations": [{ "op": "inline-function", "id": "function/dup", "removeDef": true }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let p1 = json_stdout(&run_lust(
+        &[
+            "patch",
+            bg.to_str().unwrap(),
+            "--ops",
+            ops.to_str().unwrap(),
+            "--require-clean",
+            "--json",
+        ],
+        root,
+    ));
+    assert_eq!(p1["ok"], true, "{p1}");
+    assert_eq!(p1["verificationOk"], true, "{p1}");
+    let r1 = run_lust(&["run", bg.to_str().unwrap()], root);
+    assert!(
+        r1.status.success(),
+        "{}",
+        String::from_utf8_lossy(&r1.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&r1.stdout), "42\n");
+
+    // 2. Explicit-lifetime inline-function strips callee lifetime cleanly.
+    let lt = root.join("lt_inline.lust");
+    fs::write(
+        &lt,
+        "(defn first-str ('a) ((a (str 'a)) (b (str 'a))) (str 'a) a)\n(defn main () unit\n  (println (first-str \"hi\" \"bye\")))\n",
+    )
+    .unwrap();
+    let lt_ops = root.join("lt_ops.json");
+    fs::write(
+        &lt_ops,
+        json!({
+            "schemaVersion": 1,
+            "operations": [{ "op": "inline-function", "id": "function/first-str", "removeDef": true }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let p2 = json_stdout(&run_lust(
+        &[
+            "patch",
+            lt.to_str().unwrap(),
+            "--ops",
+            lt_ops.to_str().unwrap(),
+            "--require-clean",
+            "--json",
+        ],
+        root,
+    ));
+    assert_eq!(p2["ok"], true, "{p2}");
+    assert_eq!(p2["verificationOk"], true, "{p2}");
+    let r2 = run_lust(&["run", lt.to_str().unwrap()], root);
+    assert!(
+        r2.status.success(),
+        "{}",
+        String::from_utf8_lossy(&r2.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&r2.stdout), "hi\n");
+
+    // 3. Lifetime + generic change-signature reorderParams.
+    let cs = root.join("cs_gen_lt.lust");
+    fs::write(
+        &cs,
+        "(defn pick ('a T) ((a (ref 'a T)) (b i64)) i64 b)\n(defn main () unit\n  (let ((x i64 7))\n    (println (pick (ref x) 99))))\n",
+    )
+    .unwrap();
+    let cs_ops = root.join("cs_ops.json");
+    fs::write(
+        &cs_ops,
+        json!({
+            "schemaVersion": 1,
+            "operations": [{ "op": "change-signature", "id": "function/pick", "reorderParams": ["b", "a"] }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let p3 = json_stdout(&run_lust(
+        &[
+            "patch",
+            cs.to_str().unwrap(),
+            "--ops",
+            cs_ops.to_str().unwrap(),
+            "--require-clean",
+            "--json",
+        ],
+        root,
+    ));
+    assert_eq!(p3["ok"], true, "{p3}");
+    assert_eq!(p3["verificationOk"], true, "{p3}");
+    let r3 = run_lust(&["run", cs.to_str().unwrap()], root);
+    assert!(
+        r3.status.success(),
+        "{}",
+        String::from_utf8_lossy(&r3.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&r3.stdout), "99\n");
+
+    // 4. Type-directed numeric literals for bigint/rational/complex (variables still refuse implicit promotion).
+    let tl = root.join("tower_lits.lust");
+    fs::write(
+        &tl,
+        r#"(defn main () unit
+  (let ((b bigint 42)
+        (r rational 5)
+        (z complex 2.5)
+        (zi complex 3))
+    (println (big-to-string (ref b)))
+    (println (rat-to-string (ref r)))
+    (println (cx-re z))
+    (println (cx-re zi))))
+"#,
+    )
+    .unwrap();
+    let r4 = run_lust(&["run", tl.to_str().unwrap()], root);
+    assert!(
+        r4.status.success(),
+        "{}",
+        String::from_utf8_lossy(&r4.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&r4.stdout), "42\n5\n2.5\n3\n");
+
+    let bad_var = root.join("no_var_promo.lust");
+    fs::write(
+        &bad_var,
+        "(defn main () unit\n  (let ((n i64 42) (b bigint n))\n    (println (big-to-string (ref b)))))\n",
+    )
+    .unwrap();
+    let r5 = run_lust(&["check", bad_var.to_str().unwrap(), "--json"], root);
+    assert!(
+        !r5.status.success(),
+        "i64 variable must not implicitly promote to bigint"
+    );
 }

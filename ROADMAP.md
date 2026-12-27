@@ -421,10 +421,10 @@ Grounded in live post-`v10.0` measurements (`assets/banner.svg` remains `v10.0` 
 
 ### P1 — Deep AST-Driven Refactors & Ergonomics
 
-- [ ] Extend `inline-function` (`src/patch_refactors.rs`) to bounded generics and explicit-lifetime functions using checked-AST substitution, keeping explicit `LST8007` guards only for genuinely un-inlineable shapes (recursion, `main`, non-call refs).
-- [ ] Extend `change-signature` to AST-driven `appendParams`/`removeParams`/`reorderParams` on functions with lifetimes, optional/default params, and rest params (plus multi-arity diagnostics).
-- [ ] Add generic type-directed numeric literals for `bigint`/`rational`/`complex` bindings where expected type context already pins the target type (preserving zero implicit promotion between *variables*).
-- [ ] Split `src/check_analysis.rs` (`2,806` LOC) below `2,500` LOC via pure `#[path]` submodules (zero `include!`).
+- [x] Extend `inline-function` (`src/patch_refactors.rs`) to bounded generics and explicit-lifetime functions using checked-AST substitution (`find_expr_type_by_span` + `strip_callee_lifetimes`), keeping explicit `LST8007` guards only for genuinely un-inlineable shapes (recursion, default/rest/multi-arity, `main`, non-call refs).
+- [x] Extend `change-signature` to AST-driven `appendParams`/`removeParams`/`reorderParams` on functions with generics, lifetimes, and optional/default params (via shared `parse_defn_header`, with explicit `LST8007` guards on rest/multi-arity).
+- [x] Add generic type-directed numeric literals for `bigint`/`rational`/`complex` bindings where expected type context already pins the target type (`src/check_exprs.rs`, preserving zero implicit promotion between *variables*).
+- [x] Split `src/check_analysis.rs` (`2,806` LOC) below `2,500` LOC via pure `#[path]` submodule `src/check_captures.rs` (`1,807` + `1,001` LOC; zero `include!`).
 
 ### P2 — Interactive 3D Showcase & Real-World Dogfood App
 

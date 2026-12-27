@@ -1690,6 +1690,8 @@ mod check_analysis;
 mod check_builtins;
 #[path = "check_calls.rs"]
 mod check_calls;
+#[path = "check_captures.rs"]
+mod check_captures;
 #[path = "check_collections.rs"]
 mod check_collections;
 #[path = "check_control.rs"]
@@ -1707,7 +1709,8 @@ mod check_sigs;
 #[path = "check_traits.rs"]
 mod check_traits;
 use self::check_analysis::*;
-pub use self::check_analysis::{rust_type_ident, rust_value_ident};
+use self::check_captures::*;
+pub use self::check_captures::{rust_type_ident, rust_value_ident};
 
 #[cfg(test)]
 #[path = "check_tests.rs"]

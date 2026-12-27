@@ -1064,7 +1064,7 @@ fn guide_patching() -> Value {
         ),
         (
             "inline-function",
-            "{\"op\": \"inline-function\", \"id\": \"function/name\", \"removeDef\": true}; replaces call sites with a let-bound body across the project and optionally removes the definition (supports unbounded single- and multi-type-parameter generics; rejects recursive/bounded-generic/multi-arity/main and non-call refs with LST8007)",
+            "{\"op\": \"inline-function\", \"id\": \"function/name\", \"removeDef\": true}; replaces call sites with a let-bound body across the project and optionally removes the definition (supports unbounded/bounded single- and multi-type-parameter generics and explicit lifetimes via checked-AST type inference; rejects recursive/default/rest/multi-arity/main and non-call refs with LST8007)",
         ),
     ] {
         insert_str(&mut ops, k, v);

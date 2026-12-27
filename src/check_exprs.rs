@@ -247,6 +247,64 @@ impl Checker {
     ) -> TypedExpr {
         match &expression.kind {
             ExprKind::Integer(value) => {
+                if let Some(target) = expected.map(Type::strip_lifetimes) {
+                    if matches!(target, Type::BigInt) && value.parse::<i64>().is_ok() {
+                        return TypedExpr {
+                            kind: TypedExprKind::NumericTower {
+                                op: crate::typed::NumericTowerOp::BigIntFromInt,
+                                args: vec![TypedExpr {
+                                    kind: TypedExprKind::Integer(value.clone()),
+                                    ty: Type::I64,
+                                    span: expression.span,
+                                }],
+                            },
+                            ty: Type::BigInt,
+                            span: expression.span,
+                        };
+                    }
+                    if matches!(target, Type::Rational) && value.parse::<i64>().is_ok() {
+                        return TypedExpr {
+                            kind: TypedExprKind::NumericTower {
+                                op: crate::typed::NumericTowerOp::RationalFromInts,
+                                args: vec![
+                                    TypedExpr {
+                                        kind: TypedExprKind::Integer(value.clone()),
+                                        ty: Type::I64,
+                                        span: expression.span,
+                                    },
+                                    TypedExpr {
+                                        kind: TypedExprKind::Integer("1".to_owned()),
+                                        ty: Type::I64,
+                                        span: expression.span,
+                                    },
+                                ],
+                            },
+                            ty: Type::Rational,
+                            span: expression.span,
+                        };
+                    }
+                    if matches!(target, Type::Complex) {
+                        return TypedExpr {
+                            kind: TypedExprKind::NumericTower {
+                                op: crate::typed::NumericTowerOp::ComplexNew,
+                                args: vec![
+                                    TypedExpr {
+                                        kind: TypedExprKind::Float(format!("{value}.0")),
+                                        ty: Type::F64,
+                                        span: expression.span,
+                                    },
+                                    TypedExpr {
+                                        kind: TypedExprKind::Float("0.0".to_owned()),
+                                        ty: Type::F64,
+                                        span: expression.span,
+                                    },
+                                ],
+                            },
+                            ty: Type::Complex,
+                            span: expression.span,
+                        };
+                    }
+                }
                 let ty = expected
                     .filter(|ty| ty.is_integer())
                     .cloned()
@@ -258,6 +316,27 @@ impl Checker {
                 }
             }
             ExprKind::Float(value) => {
+                if matches!(expected.map(Type::strip_lifetimes), Some(Type::Complex)) {
+                    return TypedExpr {
+                        kind: TypedExprKind::NumericTower {
+                            op: crate::typed::NumericTowerOp::ComplexNew,
+                            args: vec![
+                                TypedExpr {
+                                    kind: TypedExprKind::Float(value.clone()),
+                                    ty: Type::F64,
+                                    span: expression.span,
+                                },
+                                TypedExpr {
+                                    kind: TypedExprKind::Float("0.0".to_owned()),
+                                    ty: Type::F64,
+                                    span: expression.span,
+                                },
+                            ],
+                        },
+                        ty: Type::Complex,
+                        span: expression.span,
+                    };
+                }
                 let ty = expected
                     .filter(|ty| ty.is_float())
                     .cloned()
