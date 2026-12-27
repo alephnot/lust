@@ -156,3 +156,21 @@
       (println "webgpu-3d ok")))
   (cfg wasm
     (spawn-local (boot-web))))
+
+(deftest webgpu-3d-pure-std-helpers
+  (let ((mut fs game/FixedStep (game/fixed-step 60.0 4)))
+    (assert (= (game/fixed-alpha (ref fs)) 0.0))
+    (assert (= (game/fixed-steps-needed (mutref fs) 0.025) 1))
+    (let ((alpha f64 (game/fixed-alpha (ref fs))))
+      (assert (and (> alpha 0.4) (< alpha 0.6)))))
+  (let ((mut rec game/InputRecorder (game/recorder-new)))
+    (game/recorder-push! (mutref rec) 1 "KeyW" true)
+    (game/recorder-push! (mutref rec) 1 "KeyP" false)
+    (game/recorder-push! (mutref rec) 2 "KeyR" true)
+    (assert (= (len (game/recorder-events-at (ref rec) 1)) 2))
+    (assert (= (len (game/recorder-events-at (ref rec) 2)) 1))
+    (assert (= (len (game/recorder-events-at (ref rec) 9)) 0)))
+  (let ((layout (vec u32) (vertex-layout)))
+    (assert (= (len layout) 13))
+    (assert (= (at layout 0) 1))
+    (assert (= (at layout 1) 32))))

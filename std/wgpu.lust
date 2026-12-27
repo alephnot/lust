@@ -749,3 +749,13 @@
 (defasync pub readback-checksum-window-async
   ((device Device) (x u32) (y u32) (width u32) (height u32)) u64
   (await (raw-readback-checksum-window-async (field device id) x y width height)))
+
+(deftest wgpu-layout-encoding
+  (let ((spec (vec u32) (vertex-buffer-spec 32 0 (vector u32 0 0 3 1 12 3 2 24 2))))
+    (assert (= (len spec) 12))
+    (assert (= (at spec 0) 32))
+    (assert (= (at spec 2) 3))
+    (let ((layout (vec u32) (encode-pipeline-layout (vector (vec u32) spec))))
+      (assert (= (len layout) 13))
+      (assert (= (at layout 0) 1))
+      (assert (= (at layout 1) 32)))))

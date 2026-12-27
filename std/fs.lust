@@ -1,0 +1,95 @@
+;; Pure-Lust recursive filesystem traversal and wildcard matching helpers.
+(defn pub glob-match? ((pattern str) (text str)) bool
+  (let
+    ((p (vec u8) (str-as-bytes pattern)) (t (vec u8) (str-as-bytes text))
+      (plen usize (len p)) (tlen usize (len t)) (mut pi usize 0) (mut ti usize 0)
+      (mut has-star bool false) (mut star-pi usize 0) (mut star-ti usize 0))
+    (while (< ti tlen)
+      (if (and (< pi plen) (or (= (at p pi) 63) (= (at p pi) (at t ti))))
+        (do
+          (set! pi (+ pi 1))
+          (set! ti (+ ti 1)))
+        (if (and (< pi plen) (= (at p pi) 42))
+          (do
+            (set! has-star true)
+            (set! star-pi pi)
+            (set! star-ti ti)
+            (set! pi (+ pi 1)))
+          (if has-star
+            (do
+              (set! star-ti (+ star-ti 1))
+              (set! ti star-ti)
+              (set! pi (+ star-pi 1)))
+            (return false)))))
+    (while (and (< pi plen) (= (at p pi) 42))
+      (set! pi (+ pi 1))) (= pi plen)))
+
+(defn walk-into ((dir str) (out (mutref (vec string)))) (Result unit string)
+  (let ((entries (vec string) (try (read-dir dir))))
+    (for ((name (ref string)) (ref entries))
+      (let ((full string (path-join dir (ref (deref name)))))
+        (if (is-dir? (ref full))
+          (try (walk-into (ref full) out))
+          (when (is-file? (ref full)) (push! (deref out) full)))))
+    (Ok pass)))
+
+(defn pub walk-files ((dir str)) (Result (vec string) string)
+  (let ((mut out (vec string) (vector string)))
+    (try (walk-into dir (mutref out)))
+    (sort! out)
+    (Ok out)))
+
+(defn pub find-by-ext ((dir str) (ext str)) (Result (vec string) string)
+  (let ((files (vec string) (try (walk-files dir))) (mut out (vec string) (vector string)))
+    (for ((file (ref string)) (ref files))
+      (match (path-extension (ref (deref file)))
+        ((Some found) (when (= found ext) (push! out (clone (deref file)))))
+        ((None) pass)))
+    (Ok out)))
+
+(defn pub find-matching ((dir str) (pattern str)) (Result (vec string) string)
+  (let ((files (vec string) (try (walk-files dir))) (mut out (vec string) (vector string)))
+    (for ((file (ref string)) (ref files))
+      (let
+        ((base string
+            (match (path-file-name (ref (deref file)))
+              ((Some s) s)
+              ((None) (clone (deref file))))))
+        (when (glob-match? pattern (ref base)) (push! out (clone (deref file))))))
+    (Ok out)))
+
+(deftest fs-glob-matching
+  (assert (glob-match? "*.lust" "main.lust"))
+  (assert (not (glob-match? "*.lust" "main.rs")))
+  (assert (glob-match? "a?c.txt" "abc.txt"))
+  (assert (not (glob-match? "a?c.txt" "abbc.txt")))
+  (assert (glob-match? "foo*bar*baz" "foo123bar456baz"))
+  (assert (glob-match? "***" "anything"))
+  (assert (glob-match? "" ""))
+  (assert (not (glob-match? "?*" ""))))
+
+(deftest fs-walk-and-filters
+  (let ((root string (fmt "/tmp/lust-std-fs-{}" (mono-time-ns))))
+    (let ((sub string (path-join (ref root) "nested")))
+      (let ((_d unit (unwrap (create-dir-all (ref sub)))))
+        (let
+          ((f1 string (path-join (ref root) "alpha.lust"))
+            (f2 string (path-join (ref sub) "beta.lust"))
+            (f3 string (path-join (ref sub) "notes.txt")))
+          (let
+            ((_w1 unit (unwrap (write-file (ref f1) "1")))
+              (_w2 unit (unwrap (write-file (ref f2) "2")))
+              (_w3 unit (unwrap (write-file (ref f3) "3"))))
+            (let ((all (vec string) (unwrap (walk-files (ref root)))))
+              (assert (= (len all) 3)))
+            (let ((lusts (vec string) (unwrap (find-by-ext (ref root) "lust"))))
+              (assert (= (len lusts) 2)))
+            (let ((txts (vec string) (unwrap (find-matching (ref root) "note*.txt"))))
+              (assert (= (len txts) 1)))
+            (let
+              ((_r1 unit (unwrap (remove-file (ref f1)))) (_r2 unit (unwrap (remove-file (ref f2))))
+                (_r3 unit (unwrap (remove-file (ref f3))))) pass))))))
+  (assert
+    (match (walk-files "/tmp/lust-std-fs-does-not-exist-99999")
+      ((Err _) true)
+      ((Ok _) false))))

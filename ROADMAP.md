@@ -415,9 +415,9 @@ Grounded in live post-`v10.0` measurements (`assets/banner.svg` remains `v10.0` 
 
 ### P0 — Generic Stdlib & Pure-Logic Coverage
 
-- [ ] Add generic `(T ...)` helpers alongside existing typed wrappers in `std/collections.lust` (`filter`, `map`, `fold`, `partition`, `dedup`, `unique`, `reverse`, `take`, `drop`) with `deftest` + `prop-check` suites.
-- [ ] Add `std/csv.lust` (RFC-4180 parser/serializer with typed `CsvError`) and `std/fs.lust` (walk/glob/extension filtering) backed by inline `deftest`s and wired into `./verify`.
-- [ ] Add pure-logic inline `deftest`s to `std/game.lust` (`fixed-alpha`, `InputRecorder`) and `std/wgpu.lust` (vertex layout encoding, handle/spec helpers) without requiring a GPU device.
+- [x] Add generic `(T ...)` helpers alongside existing typed wrappers in `std/collections.lust` (`filter`, `map`, `fold`, `partition`, `dedup`, `unique`, `reverse`, `take`, `drop`) with `deftest` + `prop-check` suites.
+- [x] Add `std/csv.lust` (RFC-4180 parser/serializer with typed `CsvError`) and `std/fs.lust` (walk/glob/extension filtering) backed by inline `deftest`s and wired into `./verify`.
+- [x] Add pure-logic inline `deftest`s to `std/game.lust` (`fixed-alpha`, `InputRecorder`) and `std/wgpu.lust` (vertex layout encoding, handle/spec helpers) without requiring a GPU device (executed via `lust test examples/webgpu_3d` in `./verify`).
 
 ### P1 — Deep AST-Driven Refactors & Ergonomics
 

@@ -443,3 +443,17 @@
               (down (field (deref e) down))))
           pass))
       (set! i (+ i 1))) out))
+
+(deftest game-fixed-step-and-recorder
+  (let ((mut fs FixedStep (fixed-step 60.0 4)))
+    (assert (= (fixed-alpha (ref fs)) 0.0))
+    (assert (= (fixed-steps-needed (mutref fs) 0.025) 1))
+    (let ((alpha f64 (fixed-alpha (ref fs))))
+      (assert (and (> alpha 0.4) (< alpha 0.6)))))
+  (let ((mut rec InputRecorder (recorder-new)))
+    (recorder-push! (mutref rec) 1 "KeyW" true)
+    (recorder-push! (mutref rec) 1 "KeyP" false)
+    (recorder-push! (mutref rec) 2 "KeyR" true)
+    (assert (= (len (recorder-events-at (ref rec) 1)) 2))
+    (assert (= (len (recorder-events-at (ref rec) 2)) 1))
+    (assert (= (len (recorder-events-at (ref rec) 9)) 0))))

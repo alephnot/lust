@@ -1,0 +1,143 @@
+;; Pure-Lust RFC-4180 CSV parser and serializer with typed error reporting.
+(defenum pub CsvError
+  (UnterminatedQuote string)
+  (InvalidQuote string))
+
+(defn pub csv-error-message ((err (ref CsvError))) string
+  (match err
+    ((UnterminatedQuote msg) (clone (deref msg)))
+    ((InvalidQuote msg) (clone (deref msg)))))
+
+(defn pub parse-csv-typed ((src str)) (Result (vec (vec string)) CsvError)
+  (let
+    ((bytes (vec u8) (str-as-bytes src)) (n usize (len bytes))
+      (mut rows (vec (vec string)) (vector (vec string))))
+    (when (= n 0) (return (Ok rows)))
+    (let
+      ((mut row (vec string) (vector string)) (mut field (vec u8) (vector u8)) (mut i usize 0)
+        (mut in-quotes bool false) (mut at-field-start bool true))
+      (while (< i n)
+        (let ((b u8 (at bytes i)))
+          (if in-quotes
+            (if (= b 34)
+              (if (and (< (+ i 1) n) (= (at bytes (+ i 1)) 34))
+                (do
+                  (push! field 34)
+                  (set! i (+ i 2)))
+                (do
+                  (set! in-quotes false)
+                  (set! i (+ i 1))
+                  (when
+                    (and (< i n) (not (or (= (at bytes i) 44) (or (= (at bytes i) 10) (= (at bytes i) 13)))))
+                    (return
+                      (Err (InvalidQuote (fmt "csv: unexpected character after closing quote at byte {}" i)))))))
+              (do
+                (push! field b)
+                (set! i (+ i 1))))
+            (if (= b 34)
+              (if at-field-start
+                (do
+                  (set! in-quotes true)
+                  (set! at-field-start false)
+                  (set! i (+ i 1)))
+                (return (Err (InvalidQuote (fmt "csv: unexpected quote inside field at byte {}" i)))))
+              (if (= b 44)
+                (let
+                  ((text string
+                      (match (from-utf8 field)
+                        ((Ok s) s)
+                        ((Err _) (string ""))))) (push! row text)
+                  (set! field (vector u8)) (set! at-field-start true) (set! i (+ i 1)))
+                (if (= b 10)
+                  (let
+                    ((text string
+                        (match (from-utf8 field)
+                          ((Ok s) s)
+                          ((Err _) (string ""))))) (push! row text) (push! rows row)
+                    (set! row (vector string)) (set! field (vector u8))
+                    (set! at-field-start true) (set! i (+ i 1)))
+                  (if (= b 13)
+                    (let
+                      ((text string
+                          (match (from-utf8 field)
+                            ((Ok s) s)
+                            ((Err _) (string ""))))) (push! row text) (push! rows row)
+                      (set! row (vector string)) (set! field (vector u8))
+                      (set! at-field-start true)
+                      (set! i
+                        (if (and (< (+ i 1) n) (= (at bytes (+ i 1)) 10))
+                          (+ i 2)
+                          (+ i 1))))
+                    (do
+                      (push! field b)
+                      (set! at-field-start false)
+                      (set! i (+ i 1))))))))))
+      (when in-quotes
+        (return (Err (UnterminatedQuote (string "csv: unterminated quoted field")))))
+      (when (or (> (len row) 0) (> (len field) 0) (not at-field-start))
+        (let ((text string (match (from-utf8 field) ((Ok s) s) ((Err _) (string "")))))
+          (push! row text)
+          (push! rows row))) (Ok rows))))
+
+(defn pub parse-csv ((src str)) (Result (vec (vec string)) string)
+  (match (parse-csv-typed src)
+    ((Ok rows) (Ok rows))
+    ((Err err) (Err (csv-error-message (ref err))))))
+
+(defn pub format-field ((val str)) string
+  (let
+    ((needs-quote bool
+        (or (contains val ",")
+          (or (contains val "\"") (or (contains val "\n") (contains val "\r"))))))
+    (if needs-quote
+      (fmt "\"{}\"" (replace val "\"" "\"\""))
+      (string val))))
+
+(defn pub format-row ((row (ref (vec string)))) string
+  (let ((mut out (vec string) (vector string)))
+    (for ((item (ref string)) row)
+      (push! out (format-field (ref (deref item)))))
+    (join out ",")))
+
+(defn pub format-csv ((rows (ref (vec (vec string))))) string
+  (let ((mut lines-out (vec string) (vector string)))
+    (for ((row (ref (vec string))) rows)
+      (push! lines-out (format-row row)))
+    (join lines-out "\n")))
+
+(deftest csv-parse-format-roundtrip
+  (let
+    ((src string
+        (string "name,note\r\n\"alice, a\",\"said \"\"hi\"\"\"\n\"bob\",\"line1\nline2\"\n")))
+    (let ((rows (vec (vec string)) (unwrap (parse-csv (ref src)))))
+      (assert (= (len rows) 3))
+      (let ((r1 (ref (vec string)) (at-ref rows 1)) (r2 (ref (vec string)) (at-ref rows 2)))
+        (assert (= (at-ref (deref r1) 0) "alice, a"))
+        (assert (= (at-ref (deref r1) 1) "said \"hi\""))
+        (assert (= (at-ref (deref r2) 1) "line1\nline2")))
+      (let ((encoded string (format-csv (ref rows))))
+        (let ((reparsed (vec (vec string)) (unwrap (parse-csv (ref encoded)))))
+          (assert (= reparsed rows)))))))
+
+(deftest csv-errors-and-empty
+  (assert (= (len (unwrap (parse-csv ""))) 0))
+  (assert
+    (match (parse-csv-typed "\"open")
+      ((Err (UnterminatedQuote _)) true)
+      (_ false)))
+  (assert (match (parse-csv-typed "\"ok\"bad") ((Err (InvalidQuote _)) true) (_ false)))
+  (assert (match (parse-csv-typed "ab\"cd") ((Err (InvalidQuote _)) true) (_ false)))
+  (match (parse-csv-typed "\"open")
+    ((Err e) (assert (> (len (csv-error-message (ref e))) 0)))
+    ((Ok _) (assert false))))
+
+(deftest csv-prop-roundtrip
+  (prop-check "csv-field-roundtrip" 40
+    (fn ((seed u64))
+      (let ((a string (prop-string seed 12)) (b string (prop-string (+ seed 7) 12)))
+        (let ((row (vec string) (vector string a b)))
+          (let ((rows (vec (vec string)) (vector (vec string) row)))
+            (let ((encoded string (format-csv (ref rows))))
+              (match (parse-csv (ref encoded))
+                ((Ok out) (= out rows))
+                ((Err _) false)))))))))

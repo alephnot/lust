@@ -126,6 +126,122 @@
         (when (not (set-contains? seen v)) (set-insert! seen v) (push! out v))))
     out))
 
+(defn pub filter ((T Clone)) ((xs (ref (vec T))) (pred (fn ((ref T)) bool)))
+  (vec T)
+  (let ((mut out (vec T) (vector T)))
+    (for ((x (ref T)) xs)
+      (when (pred x) (push! out (clone (deref x)))))
+    out))
+
+(defn pub map (T U) ((xs (ref (vec T))) (f (fn ((ref T)) U))) (vec U)
+  (let ((mut out (vec U) (vector U)))
+    (for ((x (ref T)) xs)
+      (push! out (f x)))
+    out))
+
+(defn pub fold (T U) ((xs (ref (vec T))) (init U) (f (fn (U (ref T)) U))) U
+  (let ((mut acc U init))
+    (for ((x (ref T)) xs)
+      (set! acc (f acc x)))
+    acc))
+
+(defn pub partition ((T Clone)) ((xs (ref (vec T))) (pred (fn ((ref T)) bool)))
+  (Pair (vec T) (vec T))
+  (let ((mut yes (vec T) (vector T)) (mut no (vec T) (vector T)))
+    (for ((x (ref T)) xs)
+      (if (pred x)
+        (push! yes (clone (deref x)))
+        (push! no (clone (deref x)))))
+    (make (Pair (vec T) (vec T)) (first yes) (second no))))
+
+(defn pub dedup ((T Clone Hash)) ((xs (ref (vec T))))
+  (vec T)
+  (let ((mut seen (hashset T) (hashset T)) (mut out (vec T) (vector T)))
+    (for ((x (ref T)) xs)
+      (when (not (set-contains? seen (deref x))) (set-insert! seen (clone (deref x)))
+        (push! out (clone (deref x)))))
+    out))
+
+(defn pub reverse ((T Clone)) ((xs (ref (vec T))))
+  (vec T)
+  (let ((n usize (len (deref xs))) (mut out (vec T) (vector T)) (mut i usize 0))
+    (while (< i n)
+      (push! out (clone (deref (at-ref (deref xs) (- (- n 1) i)))))
+      (set! i (+ i 1)))
+    out))
+
+(defn pub take ((T Clone)) ((xs (ref (vec T))) (n usize))
+  (vec T)
+  (let
+    ((limit usize (if (< n (len (deref xs))) n (len (deref xs))))
+      (mut out (vec T) (vector T)) (mut i usize 0))
+    (while (< i limit)
+      (push! out (clone (deref (at-ref (deref xs) i))))
+      (set! i (+ i 1))) out))
+
+(defn pub drop ((T Clone)) ((xs (ref (vec T))) (n usize))
+  (vec T)
+  (let ((mut out (vec T) (vector T)) (mut i usize n))
+    (while (< i (len (deref xs)))
+      (push! out (clone (deref (at-ref (deref xs) i))))
+      (set! i (+ i 1)))
+    out))
+
+(defn pub count-if (T) ((xs (ref (vec T))) (pred (fn ((ref T)) bool))) usize
+  (let ((mut count usize 0))
+    (for ((x (ref T)) xs)
+      (when (pred x) (set! count (+ count 1))))
+    count))
+
+(defn pub all? (T) ((xs (ref (vec T))) (pred (fn ((ref T)) bool))) bool
+  (for ((x (ref T)) xs)
+    (when (not (pred x)) (return false)))
+  true)
+
+(defn pub any? (T) ((xs (ref (vec T))) (pred (fn ((ref T)) bool))) bool
+  (for ((x (ref T)) xs)
+    (when (pred x) (return true)))
+  false)
+
+(deftest collections-generic-and-props
+  (let
+    ((words (vec string)
+        (vector string (string "pear") (string "fig") (string "pear") (string "kiwi"))))
+    (let ((short (vec string) (filter (ref words) (fn ((s (ref string))) (<= (len (deref s)) 4)))))
+      (assert (= (len short) 4)))
+    (let ((lens (vec usize) (map (ref words) (fn ((s (ref string))) (len (deref s))))))
+      (assert (= (at lens 0) 4))
+      (assert (= (at lens 1) 3)))
+    (assert
+      (=
+        (fold (ref words) 0 (fn ((acc i64) (s (ref string))) (+ acc (as (len (deref s)) i64))))
+        15))
+    (let
+      ((parts (Pair (vec string) (vec string))
+          (partition (ref words) (fn ((s (ref string))) (= (deref s) "pear")))))
+      (assert (= (len (field parts first)) 2)) (assert (= (len (field parts second)) 2)))
+    (let ((uniq (vec string) (dedup (ref words))))
+      (assert (= (len uniq) 3)))
+    (let ((rev (vec string) (reverse (ref words))))
+      (assert (= (at-ref rev 0) "kiwi"))
+      (assert (= (at-ref rev 3) "pear"))) (assert (= (len (take (ref words) 2)) 2))
+    (assert (= (len (drop (ref words) 2)) 2))
+    (assert (= (count-if (ref words) (fn ((s (ref string))) (= (deref s) "fig"))) 1))
+    (assert (all? (ref words) (fn ((s (ref string))) (> (len (deref s)) 0))))
+    (assert (any? (ref words) (fn ((s (ref string))) (= (deref s) "kiwi")))))
+  (prop-check "collections-generic-laws" 50
+    (fn ((seed u64))
+      (let
+        ((n usize (as (prop-int seed 0 12) usize)) (mut xs (vec i64) (vector i64))
+          (mut i usize 0))
+        (while (< i n)
+          (push! xs (as i i64))
+          (set! i (+ i 1)))
+        (let ((k usize (if (= n 0) 0 (as (prop-int (+ seed 1) 0 (as n i64)) usize))))
+          (let ((t (vec i64) (take (ref xs) k)) (d (vec i64) (drop (ref xs) k)))
+            (let ((rev2 (vec i64) (reverse (ref (reverse (ref xs))))))
+              (and (= (+ (len t) (len d)) (len xs)) (= rev2 xs)))))))))
+
 (deftest collections-transform-and-unique
   (let ((nums (vec i64) (vector i64 3 1 4 1 5 9)))
     (let ((evens (vec i64) (filter-i64 (ref nums) (fn ((x i64)) (= (% x 2) 0)))))
