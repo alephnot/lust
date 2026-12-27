@@ -1,6 +1,6 @@
 # Lust Roadmap
 
-Grounded path from **`v0.1.0`** through **`v1.0.0`**, **`v2.0`**, and **`v3.0`** (browser WebGPU games). `Cargo.toml` follows SemVer 2.0.0 (currently `1.0.0` for the frozen `v1.0` contract); section headings below track milestone series, and `scripts/generate_banner.py` automatically derives the `assets/banner.svg` pill from `Cargo.toml` and these checklists. All `v0.2.x`–`v1.0.0` milestones, **all Scheme Nice-to-Haves**, **all Tooling & Ecosystem** items, and the complete **`v3.0` Browser WebGPU Games / library / WASM platform** milestone are implemented and browser-verified; only the deeper `v2.0` compiler-architecture items below remain open.
+Grounded path from **`v0.1.0`** through **`v1.0.0`**, **`v2.0`**, **`v3.0`** (browser WebGPU games), and **`v4.0`** (language completeness, modular architecture, and production 3D/ecosystem scale). `Cargo.toml` follows SemVer 2.0.0 (currently `1.0.0` for the frozen `v1.0` contract); section headings below track milestone series, and `scripts/generate_banner.py` automatically derives the `assets/banner.svg` pill from `Cargo.toml` and these checklists. All `v0.2.x`–`v1.0.0` milestones, **all Scheme Nice-to-Haves**, **all Tooling & Ecosystem** items, and the complete **`v3.0` Browser WebGPU Games / library / WASM platform** milestone are implemented and browser-verified; the remaining `v2.0` compiler-architecture items are carried forward and sequenced inside **`v4.0`** below.
 
 ## `v0.2.x` — Compiler & Tooling Foundation
 
@@ -125,3 +125,44 @@ Goal: author, type-check, bundle, and run real 60 FPS **WebGPU games in the brow
 - [x] Headless WebGPU / software-adapter integration tests (`scripts/browser_smoke_test.sh` in `./verify` and GitHub Actions: wasm32 target, raw + wasm-bindgen boot, JS FFI, live render/asset/compute/panic/reload/canvas-compositor oracles under headless Chromium/Chrome SwiftShader)
 - [x] Frame-time & allocation-pressure profiler hooks (`game/performance-mark`, `game/performance-measure`, structured JSON frame telemetry with CPU/frame-interval/wasm-memory footprint, delta, and peak; memory fields are exact linear-memory samples, not fabricated allocation counts)
 - [x] Real runnable `examples/webgpu_game/` browser demo written in `.lust` (fixed-timestep loop, keyboard input, procedural sprite texture/sampler, instanced custom WGSL rendering, looping decoded audio, bundled asset, deterministic native/browser checksum oracles, built via `lust build --web --locked` and played via `lust serve`)
+
+## `v4.0` — Language Completeness, Modular Architecture & 3D WebGPU
+
+Triaged from the post-v3.0 language audit. Every item preserves Lust's core contract: explicit types and costs, zero hidden GC, Rust as the memory/ownership/codegen authority, and versioned machine-readable diagnostics. The 7 open `v2.0` Language & Compiler Architecture items above are sequenced into P1/P2 below.
+
+### P0 — Missing Core Primitives & Everyday Ergonomics (high leverage, low risk)
+
+- [x] Bitwise and explicit-overflow integer primitives: `bit-and`, `bit-or`, `bit-xor`, `bit-not`, `shl`, `shr`, `popcount`, `leading-zeros`, `trailing-zeros`, `div-euclid`, `rem-euclid`, and `wrapping-*`/`saturating-*`/`checked-*` arithmetic (unblocking codecs, ECS bitsets, RNGs, and binary protocols)
+- [x] Float predicates and constants: `is-nan?`, `is-finite?`, `is-infinite?`, `inf`, and `neg-inf`
+- [ ] Module-level constants (`(defconst pub? name Type expr)`) and type aliases (`(deftype pub? Name [(T ...)] Type)`), replacing zero-argument constant functions and repeated composite type annotations
+- [ ] Standard-library collection, buffer, and UTF-8 ergonomics: `vec-with-capacity`, `vec-clear!`, `vec-truncate!`, `vec-insert!`, `vec-remove!`, `vec-reverse!`, `vec-contains?`, `vec-extend!`, `at-mut`, `map-keys`, `map-values`, `str-as-bytes`, `from-utf8` (returning `(Result string string)`), and `bytes-slice`
+- [ ] First-class tuple types `(tuple A B ...)` beyond binary `(Pair A B)`, plus `defstruct` update syntax (`(make Point (.. prev) (x 2))`)
+- [ ] `match` destructuring over structs, fixed-size arrays, and ranges, plus relaxed reference-match depth beyond one enum layer (`LST3025`)
+- [x] Hygiene and formatter polish: update stale `defmacro` help text (`src/expand.rs:2624`), and add bespoke `src/format.rs` layout rules for `deftrait`, `impl`, `defgen`, `defsyntax`, `defproc`, `cfg`, `cfg-if`, and `defn pub` (`defextern`/`defopaque` stay flat single-line declarations)
+
+### P1 — Type System, Generics, Closures & FFI Depth (medium risk)
+
+- [ ] Richer bidirectional generic and closure inference (reducing intermediate annotations at nested call sites, return-only generics, and unambiguous unannotated closure parameters)
+- [ ] Trait system expansion: generic traits, generic `impl`s (`LST2037`), supertraits, trait objects (`dyn Trait`), default associated types, inherent `impl Type` methods, and `+ 'static` bounds on trait method closure parameters (`LST2031`)
+- [ ] Closures and `try` ergonomics: early `return`/`try` inside closures (`LST3012`), ergonomic error conversion/context wrapping (`with-context` / `try-map-err`) over `Result` (`LST3036`), and first-class `letrec` function values (`LST3001`)
+- [ ] Generic and lifetime-parameterized generators (`defgen`), plus `try` and nested `letrec` support inside generator state machines
+- [ ] Enum struct variants (`(Variant (field Type) ...)`) with exhaustive matching and type-directed `rename`
+- [ ] Richer `defexport js|c` signatures (UTF-8 strings, byte slices/buffers, and `#[repr(C)]` structs beyond concrete `i32`/`u32`/`f32`/`f64`/`unit`)
+- [ ] Macro expressiveness: allow `defproc` to invoke sibling/recursive pure helper procs within the step cap, and extend `defsyntax` with optional fragment specifiers (`ident`/`expr`/`ty`)
+
+### P2 — Compiler Architecture, Safety Metadata & Ecosystem Scale
+
+- [ ] Modularize monolithic compiler files into focused submodules (`src/check.rs` 20.4k LOC, `src/codegen.rs` 8.4k LOC, `src/expand.rs` 3.0k LOC, `tests/end_to_end.rs` 14.9k LOC) with zero behavior change
+- [ ] Separate/incremental compilation database with content-addressed definitions and per-module artifact reuse
+- [ ] Effect and capability annotations (`pure` / `io` / `fs` / `net` / `thread` / `gpu`) enforced at call boundaries for agent-safe automation
+- [ ] Ownership inference hints and automated borrow/lifetime tightening suggestions above the `rustc` safety floor (paired with expanded `lust fix` repairs)
+- [ ] Structured concurrency and cancellation scopes (`task-scope`, cooperative cancellation tokens, timeout, and `select` over `defasync` futures)
+- [ ] Central published package registry index with discovery metadata and separate-compilation binary package caching (building on v3's local-directory/git/path resolution and `lust.lock`)
+- [ ] Expand `lust mcp` parity where appropriate (`test`, `new`, `cache`, `map-trace`) or document explicit CLI-only scope, plus persistent content-hashed `inspect` IDs
+
+### P3 — Production 3D WebGPU & Native Windowing
+
+- [ ] 3D and multi-pass WebGPU capabilities in `host/lust-wgpu` + `std/wgpu.lust`: depth/stencil attachments and tests, `cull_mode`/`front_face`, custom blend modes, MSAA, mipmaps, render-to-texture targets, multi-pass encoders, storage textures, indirect draw, timestamp queries, and explicit bind-group layouts
+- [ ] WebGPU robustness fixes: configurable `strip_index_format` on strip topologies (replacing hardcoded `Uint32`), `destroy-device`, and device-lost / uncaptured-error callbacks surfaced through `last-error`
+- [ ] Optional native desktop windowing backend (`winit` surface host) sharing the same `std/wgpu.lust` and `std/game.lust` app code across desktop and browser
+- [ ] Evaluate a compiler-native compile-time WGSL translator once P1/P2 stabilize macro/const evaluation (external `.wgsl` remains primary until compile-time validation and spans stay exact)

@@ -1089,6 +1089,8 @@ Pass `--lib` to `lust build` or `lust emit`:
 
 `(include-str "path")` yields `str` and `(include-bytes "path")` yields `(vec u8)` at compile time. Paths are package/source-relative, reject parent traversal, and their canonical contents are hashed into the build cache key. `.wgsl` assets receive shader validation (below). `(repr C)` and `(repr transparent)` control Rust layout; `(derive Copy Pod Zeroable Default)` propagates validated extra derives. `(array T N)` lowers to `[T; N]` and supports literals, `array-repeat`, `array-len`, `array-get`, `array-set!`, `array-to-vec`, and `for` iteration. `size-of`, `align-of`, and safe `to-le-bytes` expose exact layout costs.
 
+Bitwise and explicit-overflow integer primitives cover `bit-and`, `bit-or`, `bit-xor`, `bit-not`, `shl`, `shr` (shift count defaults to `u32`), `popcount`/`leading-zeros`/`trailing-zeros` (returning `u32`), `div-euclid`/`rem-euclid`, `wrapping-add`/`wrapping-sub`/`wrapping-mul`, `saturating-add`/`saturating-sub`/`saturating-mul`, and `checked-add`/`checked-sub`/`checked-mul` (returning `(Maybe T)` with expected-type propagation). Float constants and predicates cover `(inf)`, `(neg-inf)` (`f64` default, `f32` under float context), `is-nan?`, `is-finite?`, and `is-infinite?` (returning `bool`).
+
 ### Browser build and serve pipeline
 
 `lust build --web [-o DIR]` implies `wasm32-unknown-unknown`, validates the wasm magic/version, and emits a self-contained bundle:

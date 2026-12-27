@@ -2,7 +2,8 @@
 ;; A trait declares method signatures; each method's first parameter is the
 ;; Self receiver. Impls provide the behavior per type, and generic functions
 ;; bounded by the trait dispatch over any implementing type.
-(deftrait Measurable (area ((value (ref Self))) f64)
+(deftrait Measurable
+  (area ((value (ref Self))) f64)
   (perimeter ((value (ref Self))) f64))
 
 (defstruct Circle

@@ -2621,7 +2621,7 @@ fn parse_quasiquote_template(expression: &Expr) -> Result<Expr, Diagnostic> {
             "macro body must be exactly (quasiquote template)",
             Some(expression.span),
         )
-        .help("v0 macros are template macros; procedural compile-time evaluation is deliberately not yet available"));
+        .help("use (defmacro name (params ...) (quasiquote template)), (defsyntax ...), or (defproc ...)"));
     }
     Ok(items[1].clone())
 }
@@ -2803,6 +2803,31 @@ fn is_reserved_form(name: &str) -> bool {
             | "to-degrees"
             | "pi"
             | "tau"
+            | "inf"
+            | "neg-inf"
+            | "is-nan?"
+            | "is-finite?"
+            | "is-infinite?"
+            | "bit-and"
+            | "bit-or"
+            | "bit-xor"
+            | "bit-not"
+            | "shl"
+            | "shr"
+            | "popcount"
+            | "leading-zeros"
+            | "trailing-zeros"
+            | "div-euclid"
+            | "rem-euclid"
+            | "wrapping-add"
+            | "wrapping-sub"
+            | "wrapping-mul"
+            | "saturating-add"
+            | "saturating-sub"
+            | "saturating-mul"
+            | "checked-add"
+            | "checked-sub"
+            | "checked-mul"
             | "defmacro"
             | "defsyntax"
             | "defproc"

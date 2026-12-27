@@ -6203,7 +6203,12 @@ impl Checker {
             "sqrt" => self.check_sqrt(expression, args, env, expected),
             "sin" | "cos" | "tan" | "asin" | "acos" | "atan" | "atan2" | "pow" | "exp" | "log"
             | "floor" | "ceil" | "round" | "abs" | "min" | "max" | "clamp" | "lerp"
-            | "to-radians" | "to-degrees" | "pi" | "tau" => {
+            | "to-radians" | "to-degrees" | "pi" | "tau" | "inf" | "neg-inf" | "is-nan?"
+            | "is-finite?" | "is-infinite?" | "bit-and" | "bit-or" | "bit-xor" | "bit-not"
+            | "shl" | "shr" | "popcount" | "leading-zeros" | "trailing-zeros" | "div-euclid"
+            | "rem-euclid" | "wrapping-add" | "wrapping-sub" | "wrapping-mul"
+            | "saturating-add" | "saturating-sub" | "saturating-mul" | "checked-add"
+            | "checked-sub" | "checked-mul" => {
                 self.check_math(expression, head, args, env, expected)
             }
             "include-str" => self.check_include_asset(expression, args, false),
@@ -14895,12 +14900,37 @@ impl Checker {
             "lerp" => (Lerp, 3),
             "pi" => (Pi, 0),
             "tau" => (Tau, 0),
+            "inf" => (Inf, 0),
+            "neg-inf" => (NegInf, 0),
+            "is-nan?" => (IsNan, 1),
+            "is-finite?" => (IsFinite, 1),
+            "is-infinite?" => (IsInfinite, 1),
+            "bit-and" => (BitAnd, 2),
+            "bit-or" => (BitOr, 2),
+            "bit-xor" => (BitXor, 2),
+            "bit-not" => (BitNot, 1),
+            "shl" => (Shl, 2),
+            "shr" => (Shr, 2),
+            "popcount" => (Popcount, 1),
+            "leading-zeros" => (LeadingZeros, 1),
+            "trailing-zeros" => (TrailingZeros, 1),
+            "div-euclid" => (DivEuclid, 2),
+            "rem-euclid" => (RemEuclid, 2),
+            "wrapping-add" => (WrappingAdd, 2),
+            "wrapping-sub" => (WrappingSub, 2),
+            "wrapping-mul" => (WrappingMul, 2),
+            "saturating-add" => (SaturatingAdd, 2),
+            "saturating-sub" => (SaturatingSub, 2),
+            "saturating-mul" => (SaturatingMul, 2),
+            "checked-add" => (CheckedAdd, 2),
+            "checked-sub" => (CheckedSub, 2),
+            "checked-mul" => (CheckedMul, 2),
             _ => unreachable!(),
         };
         if args.len() != arity {
             return self.arity_error(expression, head, arity, args.len());
         }
-        if matches!(op, Pi | Tau) {
+        if matches!(op, Pi | Tau | Inf | NegInf) {
             let ty = expected
                 .filter(|t| t.is_float())
                 .cloned()
@@ -14910,6 +14940,168 @@ impl Checker {
                     op,
                     args: Vec::new(),
                 },
+                ty,
+                span: expression.span,
+            };
+        }
+        if matches!(op, IsNan | IsFinite | IsInfinite) {
+            let mut val = self.check_expr(&args[0], env, Some(&Type::F64));
+            if matches!(val.ty, Type::InferFloat) {
+                force_type(&mut val, &Type::F64);
+            }
+            if !val.ty.is_float() && !matches!(val.ty, Type::Error) {
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        "LST3004",
+                        format!("{} requires a floating-point (f32 or f64) operand", head),
+                        Some(args[0].span),
+                    )
+                    .actual(val.ty.to_string()),
+                );
+            }
+            return TypedExpr {
+                kind: TypedExprKind::Math {
+                    op,
+                    args: vec![val],
+                },
+                ty: Type::Bool,
+                span: expression.span,
+            };
+        }
+        if matches!(op, Shl | Shr) {
+            let hint = expected.filter(|t| t.is_integer());
+            let mut lhs = self.check_expr(&args[0], env, hint);
+            if matches!(lhs.ty, Type::InferInt) {
+                force_type(&mut lhs, hint.unwrap_or(&Type::I64));
+            }
+            if !lhs.ty.is_integer() && !matches!(lhs.ty, Type::Error) {
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        "LST3004",
+                        format!("{} requires an integer operand", head),
+                        Some(args[0].span),
+                    )
+                    .actual(lhs.ty.to_string()),
+                );
+            }
+            let mut rhs = self.check_expr(&args[1], env, Some(&Type::U32));
+            if matches!(rhs.ty, Type::InferInt) {
+                force_type(&mut rhs, &Type::U32);
+            }
+            if !rhs.ty.is_integer() && !matches!(rhs.ty, Type::Error) {
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        "LST3004",
+                        format!("{} shift count must be an integer", head),
+                        Some(args[1].span),
+                    )
+                    .actual(rhs.ty.to_string()),
+                );
+            }
+            let ty = lhs.ty.clone();
+            return TypedExpr {
+                kind: TypedExprKind::Math {
+                    op,
+                    args: vec![lhs, rhs],
+                },
+                ty,
+                span: expression.span,
+            };
+        }
+        if matches!(op, Popcount | LeadingZeros | TrailingZeros) {
+            let mut val = self.check_expr(&args[0], env, None);
+            if matches!(val.ty, Type::InferInt) {
+                force_type(&mut val, &Type::I64);
+            }
+            if !val.ty.is_integer() && !matches!(val.ty, Type::Error) {
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        "LST3004",
+                        format!("{} requires an integer operand", head),
+                        Some(args[0].span),
+                    )
+                    .actual(val.ty.to_string()),
+                );
+            }
+            return TypedExpr {
+                kind: TypedExprKind::Math {
+                    op,
+                    args: vec![val],
+                },
+                ty: Type::U32,
+                span: expression.span,
+            };
+        }
+        let int_only = matches!(
+            op,
+            BitAnd
+                | BitOr
+                | BitXor
+                | BitNot
+                | DivEuclid
+                | RemEuclid
+                | WrappingAdd
+                | WrappingSub
+                | WrappingMul
+                | SaturatingAdd
+                | SaturatingSub
+                | SaturatingMul
+                | CheckedAdd
+                | CheckedSub
+                | CheckedMul
+        );
+        let wraps_maybe = matches!(op, CheckedAdd | CheckedSub | CheckedMul);
+        if int_only {
+            let unwrapped_expected = if wraps_maybe {
+                match expected {
+                    Some(Type::Generic { name, args })
+                        if name == "Maybe" && args.len() == 1 && args[0].is_integer() =>
+                    {
+                        Some(&args[0])
+                    }
+                    _ => None,
+                }
+            } else {
+                expected.filter(|t| t.is_integer())
+            };
+            let mut checked = Vec::with_capacity(args.len());
+            let mut common_ty = unwrapped_expected.cloned();
+            for (i, arg) in args.iter().enumerate() {
+                let mut val = self.check_expr(arg, env, common_ty.as_ref());
+                if matches!(val.ty, Type::InferInt) {
+                    force_type(&mut val, common_ty.as_ref().unwrap_or(&Type::I64));
+                }
+                if !val.ty.is_integer() && !matches!(val.ty, Type::Error) {
+                    self.diagnostics.push(
+                        Diagnostic::error(
+                            "LST3004",
+                            format!("{} requires an integer operand", head),
+                            Some(arg.span),
+                        )
+                        .actual(val.ty.to_string()),
+                    );
+                }
+                if i == 0 && !matches!(val.ty, Type::Error) {
+                    common_ty = Some(val.ty.clone());
+                } else if let Some(ref target_ty) = common_ty
+                    && !matches!(val.ty, Type::Error)
+                    && val.ty != *target_ty
+                {
+                    unify_or_report(&mut self.diagnostics, &val.ty, target_ty, arg.span, head);
+                }
+                checked.push(val);
+            }
+            let base_ty = common_ty.unwrap_or(Type::Error);
+            let ty = if wraps_maybe && !matches!(base_ty, Type::Error) {
+                Type::Generic {
+                    name: "Maybe".to_owned(),
+                    args: vec![base_ty],
+                }
+            } else {
+                base_ty
+            };
+            return TypedExpr {
+                kind: TypedExprKind::Math { op, args: checked },
                 ty,
                 span: expression.span,
             };

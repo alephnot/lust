@@ -413,42 +413,52 @@ impl Formatter<'_> {
     }
 }
 
+fn fn_header_body_start(head: &str, items: &[Expr]) -> Option<usize> {
+    let public = items.get(1).is_some_and(|item| item.is_symbol("pub"));
+    let base = usize::from(public);
+    if head != "defgen" && items.len() >= 3 + base && is_multi_arity_clause_fmt(&items[2 + base]) {
+        return Some(2 + base);
+    }
+    if items.len() < 5 + base {
+        return None;
+    }
+    let has_type_params = head != "defgen"
+        && items
+            .get(2 + base)
+            .and_then(Expr::as_list)
+            .is_some_and(|parameters| {
+                !parameters.is_empty()
+                    && parameters
+                        .iter()
+                        .all(|parameter| parameter.as_symbol().is_some())
+            });
+    let param_index = 2 + base + usize::from(has_type_params);
+    let body_index = param_index + 2;
+    (items.len() > body_index).then_some(body_index)
+}
+
 /// Where a special form's body items begin, mirroring the shapes the
 /// comment-free layout recognizes. The prefix is always the flat join of the
 /// items before the body.
 fn special_shape(items: &[Expr]) -> Option<usize> {
     let head = items.first()?.as_symbol()?;
     match head {
-        "defn" | "defasync" if items.len() >= 3 => {
-            let public = items.get(1).is_some_and(|item| item.is_symbol("pub"));
-            let base = usize::from(public);
-            if items.len() >= 3 + base && is_multi_arity_clause_fmt(&items[2 + base]) {
-                return Some(2 + base);
-            }
-            if items.len() < 5 {
-                return None;
-            }
-            let has_type_params = items
-                .get(2)
-                .and_then(Expr::as_list)
-                .is_some_and(|parameters| {
-                    !parameters.is_empty()
-                        && parameters
-                            .iter()
-                            .all(|parameter| parameter.as_symbol().is_some())
-                });
-            let param_index = if has_type_params { 3 } else { 2 };
-            let body_index = param_index + 2;
-            if items.len() > body_index {
-                Some(body_index)
-            } else {
-                None
-            }
-        }
+        "defn" | "defasync" | "defgen" if items.len() >= 3 => fn_header_body_start(head, items),
         // (defexport js|c name ((param Type) ...) ReturnType body ...)
         "defexport" if items.len() > 5 => Some(5),
-        "defstruct" | "defenum" | "deftest" | "defgen" if items.len() >= 2 => Some(2),
-        "defmacro" | "defsyntax" | "defproc" if items.len() == 4 => Some(3),
+        "deftrait" if items.len() >= 3 => {
+            let public = items[1].is_symbol("pub");
+            let body_index = if public { 3 } else { 2 };
+            (items.len() > body_index).then_some(body_index)
+        }
+        "impl" if items.len() > 4 && items[2].is_symbol("for") => Some(4),
+        "defstruct" | "defenum" | "deftest" | "cfg" if items.len() >= 2 => Some(2),
+        "cfg-if" if items.len() >= 2 => Some(1),
+        "defmacro" | "defsyntax" | "defproc" if items.len() == 4 || items.len() == 5 => {
+            let public = items[1].is_symbol("pub");
+            let body_index = if public { 4 } else { 3 };
+            (items.len() == body_index + 1).then_some(body_index)
+        }
         "if" if items.len() == 4 => Some(2),
         "match" | "case" | "while" | "for" | "let" | "let*" | "letrec" | "unwind-protect"
             if items.len() >= 3 =>
@@ -476,10 +486,13 @@ fn is_multi_arity_clause_fmt(expr: &Expr) -> bool {
 fn format_special(items: &[Expr], indent: usize) -> Option<String> {
     let head = items.first()?.as_symbol()?;
     match head {
-        "defn" | "defasync" if items.len() >= 3 => {
+        "defn" | "defasync" | "defgen" if items.len() >= 3 => {
             let public = items.get(1).is_some_and(|item| item.is_symbol("pub"));
             let base = usize::from(public);
-            if items.len() >= 3 + base && is_multi_arity_clause_fmt(&items[2 + base]) {
+            if head != "defgen"
+                && items.len() >= 3 + base
+                && is_multi_arity_clause_fmt(&items[2 + base])
+            {
                 let prefix = if public {
                     format!("({} pub {}", head, items[2].flat())
                 } else {
@@ -509,24 +522,8 @@ fn format_special(items: &[Expr], indent: usize) -> Option<String> {
                 output.push(')');
                 return Some(output);
             }
-            if items.len() < 5 {
-                return None;
-            }
-            let has_type_params = items
-                .get(2)
-                .and_then(Expr::as_list)
-                .is_some_and(|parameters| {
-                    !parameters.is_empty()
-                        && parameters
-                            .iter()
-                            .all(|parameter| parameter.as_symbol().is_some())
-                });
-            let param_index = if has_type_params { 3 } else { 2 };
-            let return_index = param_index + 1;
-            let body_index = return_index + 1;
-            if items.len() <= body_index {
-                return None;
-            }
+            let body_index = fn_header_body_start(head, items)?;
+            let return_index = body_index - 1;
             let mut prefix = format!("({} {}", head, items[1].flat());
             for item in &items[2..=return_index] {
                 prefix.push(' ');
@@ -563,7 +560,40 @@ fn format_special(items: &[Expr], indent: usize) -> Option<String> {
             }
             None
         }
-        "defstruct" | "defenum" | "deftest" if items.len() >= 2 => {
+        "deftrait" if items.len() >= 3 => {
+            let body_index = if items[1].is_symbol("pub") { 3 } else { 2 };
+            if items.len() <= body_index {
+                return None;
+            }
+            let prefix = if body_index == 3 {
+                format!("(deftrait pub {}", items[2].flat())
+            } else {
+                format!("(deftrait {}", items[1].flat())
+            };
+            let mut output = prefix;
+            for item in &items[body_index..] {
+                output.push('\n');
+                output.push_str(&"  ".repeat(indent + 1));
+                output.push_str(&format_expr(item, indent + 1));
+            }
+            output.push(')');
+            Some(output)
+        }
+        "impl" if items.len() > 4 && items[2].is_symbol("for") => {
+            let prefix = format!("(impl {} for {}", items[1].flat(), items[3].flat());
+            if prefix.len() + indent * 2 <= WIDTH {
+                let mut output = prefix;
+                for item in &items[4..] {
+                    output.push('\n');
+                    output.push_str(&"  ".repeat(indent + 1));
+                    output.push_str(&format_expr(item, indent + 1));
+                }
+                output.push(')');
+                return Some(output);
+            }
+            None
+        }
+        "defstruct" | "defenum" | "deftest" | "cfg" if items.len() >= 2 => {
             let mut output = format!("({} {}", head, items[1].flat());
             for field in &items[2..] {
                 output.push('\n');
@@ -573,13 +603,32 @@ fn format_special(items: &[Expr], indent: usize) -> Option<String> {
             output.push(')');
             Some(output)
         }
-        "defmacro" if items.len() == 4 => {
-            let prefix = format!("(defmacro {} {}", items[1].flat(), items[2].flat());
+        "cfg-if" if items.len() >= 2 => {
+            let mut output = "(cfg-if".to_owned();
+            for branch in &items[1..] {
+                output.push('\n');
+                output.push_str(&"  ".repeat(indent + 1));
+                output.push_str(&format_expr(branch, indent + 1));
+            }
+            output.push(')');
+            Some(output)
+        }
+        "defmacro" | "defsyntax" | "defproc" if items.len() == 4 || items.len() == 5 => {
+            let public = items[1].is_symbol("pub");
+            let body_index = if public { 4 } else { 3 };
+            if items.len() != body_index + 1 {
+                return None;
+            }
+            let mut prefix = format!("({} {}", head, items[1].flat());
+            for item in &items[2..body_index] {
+                prefix.push(' ');
+                prefix.push_str(&item.flat());
+            }
             if prefix.len() + indent * 2 <= WIDTH {
                 let mut output = prefix;
                 output.push('\n');
                 output.push_str(&"  ".repeat(indent + 1));
-                output.push_str(&format_expr(&items[3], indent + 1));
+                output.push_str(&format_expr(&items[body_index], indent + 1));
                 output.push(')');
                 return Some(output);
             }

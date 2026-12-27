@@ -9,13 +9,10 @@
 (defn square ((value f64)) f64
   (* value value))
 
-(defn pub distance-from-origin ((point Point))
-  f64
+(defn pub distance-from-origin ((point Point)) f64
   (sqrt (+ (square (field point x)) (square (field point y)))))
 
-(defn pub unwrap-or (T)
-  ((value (Maybe T)) (default T))
-  T
+(defn pub unwrap-or (T) ((value (Maybe T)) (default T)) T
   (match value
     ((Some x) x)
     ((None) default)))

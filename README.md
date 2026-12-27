@@ -13,7 +13,7 @@
   <img alt="Roadmap" src="https://img.shields.io/badge/v3.0-WebGPU%20browser%20games-38bdf8?style=flat-square">
   <img alt="Backend" src="https://img.shields.io/badge/backend-rustc%20(native)-1e293b?style=flat-square">
   <img alt="Protocol" src="https://img.shields.io/badge/protocol-JSON%20%C2%B7%20MCP%20%C2%B7%20LSP-a855f7?style=flat-square">
-  <img alt="Tests" src="https://img.shields.io/badge/tests-127%20unit%20%2B%20256%20e2e-22c55e?style=flat-square">
+  <img alt="Tests" src="https://img.shields.io/badge/tests-127%20unit%20%2B%20257%20e2e-22c55e?style=flat-square">
 </p>
 
 ---
@@ -33,7 +33,7 @@ It is not merely parentheses around Rust syntax, and it does not reimplement a g
 ### Core language, types, and control flow
 
 - explicitly typed `defn`, `defstruct`, `defenum`, `deftrait`, and `impl`, with generics on structs, enums, and functions (structural local inference, expected-type propagation, trait bounds including `(rust "crate::Trait")` external FFI bounds, default trait methods, and associated types with `(assoc T Item)` / `(assoc T Trait Item)` projections)
-- primitives and built-in types: `unit`, `bool`, `char`, `i8`–`i128`/`isize`, `u8`–`u128`/`usize`, `f32`/`f64`, `never`, `str`/`string`, `(vec T)`, `(array T N)`, `(hashmap K V)`/`(hashset T)`, `(ref T)`/`(mutref T)`, `(rc T)`/`(rc-mut T)`, `(arc T)`/`(arc-mut T)`/`(thread T)`, `reader`/`writer`, `(iter T)`, and `(future T)` — with no implicit numeric conversion (explicit `as` casts)
+- primitives and built-in types: `unit`, `bool`, `char`, `i8`–`i128`/`isize`, `u8`–`u128`/`usize`, `f32`/`f64` (with `inf`/`neg-inf` and `is-nan?`/`is-finite?`/`is-infinite?`), bitwise/shift/bit-count/euclid and explicit `wrapping-*`/`saturating-*`/`checked-*` integer ops, `never`, `str`/`string`, `(vec T)`, `(array T N)`, `(hashmap K V)`/`(hashset T)`, `(ref T)`/`(mutref T)`, `(rc T)`/`(rc-mut T)`, `(arc T)`/`(arc-mut T)`/`(thread T)`, `reader`/`writer`, `(iter T)`, and `(future T)` — with no implicit numeric conversion (explicit `as` casts)
 - explicit lifetimes (`'a`/`'static`/`'_`) on `defstruct`/`defenum`/`defn` and `(str 'a)`/`(ref 'a T)`/`(mutref 'a T)`, unblocking borrowed struct/enum fields while keeping unannotated borrows ergonomic and `rustc` as the lifetime authority
 - closures and first-class `defn` values: `(fn ((x T) ...) [-> R] body ...)`, `(fn move ...)`, bare `defn` and `pub module/fn` values (zero-overhead `impl Fn` in call positions, automatic `Box<dyn Fn>` + `+ 'static` inference for storage positions)
 - `let`/`let*` with irrefutable destructuring (`(pair a b)`, `(Struct field (mut f) (f pat) _)`, nested patterns across `let`/`let*`/internal `define`/`for`), internal `define` (value and mutually recursive function groups), `letrec` (zero-allocation inner `fn` lowering with capture forwarding), multi-arity `defn` clauses, and optional/default (`(name Type default)`) + rest (`(& name (vec T))`) parameters
@@ -264,7 +264,7 @@ Full local validation and benchmark regression check:
 python3 bench/run.py --check
 ```
 
-`./verify` runs the full `cargo test` suite (124 lib + 3 bin + 256 e2e tests) and includes the browser smoke when `node`, a Chromium/Chrome executable, and the `wasm32-unknown-unknown` Rust target are installed; GitHub Actions installs the wasm target and uses the runner's Chrome. The smoke uses software WebGPU/WebGL flags (SwiftShader for ANGLE and Dawn/Vulkan) and a throwaway browser profile, so it requires no GPU or display server.
+`./verify` runs the full `cargo test` suite (124 lib + 3 bin + 257 e2e tests) and includes the browser smoke when `node`, a Chromium/Chrome executable, and the `wasm32-unknown-unknown` Rust target are installed; GitHub Actions installs the wasm target and uses the runner's Chrome. The smoke uses software WebGPU/WebGL flags (SwiftShader for ANGLE and Dawn/Vulkan) and a throwaway browser profile, so it requires no GPU or display server.
 
 ## Versioning (SemVer)
 
@@ -278,11 +278,11 @@ Protocol and roadmap versions are tracked separately:
 
 - **JSON envelope & source maps** use `schemaVersion` (`1`), which permits additive optional fields; breaking changes increment `SCHEMA_VERSION` in `src/diagnostic.rs`.
 - **MCP server** tracks `MCP_PROTOCOL_VERSION` (`2025-06-18`).
-- **Pre-release banner** (`assets/banner.svg`) is auto-generated from `Cargo.toml` and `ROADMAP.md` by `scripts/generate_banner.py` (currently showing `v3.0` now that the v3 roadmap milestone is complete, and checked by `./verify`).
+- **Pre-release banner** (`assets/banner.svg`) is auto-generated from `Cargo.toml` and `ROADMAP.md` by `scripts/generate_banner.py` (showing `v4.0-dev` while `v4.0` P0 milestones are in progress, and checked by `./verify`).
 
 ## Roadmap
 
-All **`v0.2.x`–`v1.0.0`** milestones, **100% of `v2.0` Scheme Nice-to-Haves**, **100% of `v2.0` Tooling & Ecosystem**, and **100% of `v3.0` Browser WebGPU Games / Library System / WASM Platform** items are implemented and browser-verified on `master`. Remaining work is the deeper **`v2.0` Language & Compiler Architecture** track: separate/incremental compilation databases, ownership inference hints, effect/capability annotations, generic traits/supertraits/trait objects, broader bidirectional inference, a central published-package index with binary artifacts, and structured concurrency.
+All **`v0.2.x`–`v1.0.0`** milestones, **100% of `v2.0` Scheme Nice-to-Haves**, **100% of `v2.0` Tooling & Ecosystem**, and **100% of `v3.0` Browser WebGPU Games / Library System / WASM Platform** items are implemented and browser-verified on `master`. **`v4.0`** triages the remaining language completeness, compiler-architecture (carrying forward the 7 open `v2.0` items), and 3D WebGPU milestones into P0–P3 tracks.
 
 See `ROADMAP.md` for the full checklist and `SPEC.md` for the frozen `v1.0.0` contract plus shipped `v2.0` and `v3.0` extensions.
 

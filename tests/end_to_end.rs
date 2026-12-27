@@ -14901,3 +14901,173 @@ fn audit_repairs_spawn_local_expected_unit_inference() {
         "spawn-local should propagate expected (future unit): {j}"
     );
 }
+
+#[test]
+fn v4_p0_bitwise_overflow_euclid_float_predicates_and_formatter() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+
+    let source = dir.join("p0_nums.lust");
+    write(
+        &source,
+        r#"(defn main () unit
+  (let ((a u8 200)
+        (b u8 100)
+        (m u8 15))
+    (assert (= (bit-and a m) 8))
+    (assert (= (bit-or (as 12 u8) (as 3 u8)) 15))
+    (assert (= (bit-xor (as 12 u8) (as 10 u8)) 6))
+    (assert (= (bit-not (as 0 u8)) 255))
+    (assert (= (shl (as 1 u8) 4) 16))
+    (assert (= (shr (as 16 u8) 2) 4))
+    (assert (= (popcount (as 11 u8)) 3))
+    (assert (= (leading-zeros (as 1 u8)) 7))
+    (assert (= (trailing-zeros (as 8 u8)) 3))
+    (assert (= (div-euclid -7 3) -3))
+    (assert (= (rem-euclid -7 3) 2))
+    (assert (= (wrapping-add a b) 44))
+    (assert (= (wrapping-sub b a) 156))
+    (assert (= (wrapping-mul (as 20 u8) (as 20 u8)) 144))
+    (assert (= (saturating-add a b) 255))
+    (assert (= (saturating-sub b a) 0))
+    (assert (= (saturating-mul (as 20 u8) (as 20 u8)) 255))
+    (let ((ok-sum (Maybe u8) (checked-add (as 10 u8) (as 20 u8)))
+          (ov-sum (Maybe u8) (checked-add a b))
+          (ov-sub (Maybe u8) (checked-sub b a))
+          (ov-mul (Maybe u8) (checked-mul (as 20 u8) (as 20 u8))))
+      (assert (= ok-sum (Some (as 30 u8))))
+      (assert (= ov-sum (make (Maybe u8) (None))))
+      (assert (= ov-sub (make (Maybe u8) (None))))
+      (assert (= ov-mul (make (Maybe u8) (None)))))
+    (let ((pos-inf f64 (inf))
+          (n-inf f64 (neg-inf))
+          (pos-inf32 f32 (inf)))
+      (let ((nan-v f64 (+ pos-inf n-inf)))
+        (assert (is-infinite? pos-inf))
+        (assert (is-infinite? n-inf))
+        (assert (is-infinite? pos-inf32))
+        (assert (not (is-finite? pos-inf)))
+        (assert (is-finite? 3.5))
+        (assert (is-nan? nan-v))
+        (assert (not (is-nan? 1.0)))))))
+"#,
+    );
+    let run = run_lust(&["run", source.to_str().unwrap()], dir);
+    assert!(
+        run.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr)
+    );
+
+    // Type mismatch and macro-shadowing diagnostics remain precise.
+    let bad_type = dir.join("p0_bad.lust");
+    write(
+        &bad_type,
+        "(defn main () unit\n  (println (bit-and 1.5 2.0))\n  (println (is-nan? 1)))\n",
+    );
+    let bad_j = json_stdout(&run_lust(
+        &[
+            "check",
+            bad_type.to_str().unwrap(),
+            "--frontend-only",
+            "--json",
+        ],
+        dir,
+    ));
+    let codes: Vec<_> = bad_j["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| d["code"].as_str().unwrap())
+        .collect();
+    assert!(
+        codes.iter().filter(|c| **c == "LST3004").count() >= 2,
+        "{bad_j}"
+    );
+
+    let shadow = dir.join("p0_shadow.lust");
+    write(
+        &shadow,
+        "(defmacro bit-and (a b) (quasiquote (+ (unquote a) (unquote b))))\n(defn main () unit pass)\n",
+    );
+    let shadow_j = json_stdout(&run_lust(
+        &[
+            "check",
+            shadow.to_str().unwrap(),
+            "--frontend-only",
+            "--json",
+        ],
+        dir,
+    ));
+    assert!(
+        shadow_j["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["code"] == "LST4006"),
+        "{shadow_j}"
+    );
+
+    // Updated defmacro help text no longer claims procedural macros are absent.
+    let bad_mac = dir.join("bad_mac.lust");
+    write(&bad_mac, "(defmacro f (x) x)\n(defn main () unit pass)\n");
+    let mac_j = json_stdout(&run_lust(
+        &[
+            "check",
+            bad_mac.to_str().unwrap(),
+            "--frontend-only",
+            "--json",
+        ],
+        dir,
+    ));
+    assert!(
+        !mac_j.to_string().contains("deliberately not yet available"),
+        "{mac_j}"
+    );
+
+    // Bespoke canonical formatting for v2/v3 block forms and `defn pub`.
+    let fmt_file = dir.join("fmt_forms.lust");
+    write(
+        &fmt_file,
+        "(defn pub helper ((x i64)) i64 (+ x 1))\n(defgen pub count ((n i64)) i64 (yield n))\n(deftrait pub Draw (draw ((self (ref Self))) unit))\n(impl Draw for i64 (draw ((self (ref i64))) unit pass))\n(defproc pub mk (x) (quasiquote (unquote x)))\n(cfg wasm (defn w () unit pass))\n(cfg-if (wasm (defn a () unit pass)) (else (defn b () unit pass)))\n",
+    );
+    let fmt_out = run_lust(&["fmt", fmt_file.to_str().unwrap(), "--write"], dir);
+    assert!(fmt_out.status.success());
+    let formatted = fs::read_to_string(&fmt_file).unwrap();
+    assert!(
+        formatted.contains("(defn pub helper ((x i64)) i64\n  (+ x 1))"),
+        "{formatted}"
+    );
+    assert!(
+        formatted.contains("(defgen pub count ((n i64)) i64\n  (yield n))"),
+        "{formatted}"
+    );
+    assert!(
+        formatted.contains("(deftrait pub Draw\n  (draw ((self (ref Self))) unit))"),
+        "{formatted}"
+    );
+    assert!(
+        formatted.contains("(impl Draw for i64\n  (draw ((self (ref i64))) unit pass))"),
+        "{formatted}"
+    );
+    assert!(
+        formatted.contains("(defproc pub mk (x)\n  (quasiquote (unquote x)))"),
+        "{formatted}"
+    );
+    assert!(
+        formatted.contains("(cfg wasm\n  (defn w () unit\n    pass))"),
+        "{formatted}"
+    );
+    assert!(
+        formatted
+            .contains("(cfg-if\n  (wasm (defn a () unit pass))\n  (else (defn b () unit pass)))"),
+        "{formatted}"
+    );
+    assert!(
+        run_lust(&["fmt", fmt_file.to_str().unwrap(), "--check"], dir)
+            .status
+            .success(),
+        "formatted output must be idempotent:\n{formatted}"
+    );
+}

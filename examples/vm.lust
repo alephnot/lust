@@ -17,7 +17,8 @@
   (Ret)
   (Halt))
 
-(deftrait Describe (describe ((value (ref Self))) string))
+(deftrait Describe
+  (describe ((value (ref Self))) string))
 
 (impl Describe for Instr
   (describe ((value (ref Instr))) string

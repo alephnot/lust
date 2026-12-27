@@ -6560,6 +6560,82 @@ impl Emitter {
                     } else {
                         "std::f64::consts::TAU"
                     }),
+                    Inf => self.write(if is_f32 {
+                        "f32::INFINITY"
+                    } else {
+                        "f64::INFINITY"
+                    }),
+                    NegInf => self.write(if is_f32 {
+                        "f32::NEG_INFINITY"
+                    } else {
+                        "f64::NEG_INFINITY"
+                    }),
+                    BitNot => {
+                        self.write("!(");
+                        self.emit_expr(&args[0]);
+                        self.write(")");
+                    }
+                    BitAnd | BitOr | BitXor | Shl | Shr => {
+                        let sym = match op {
+                            BitAnd => "&",
+                            BitOr => "|",
+                            BitXor => "^",
+                            Shl => "<<",
+                            Shr => ">>",
+                            _ => unreachable!(),
+                        };
+                        self.write("((");
+                        self.emit_expr(&args[0]);
+                        self.write(&format!(") {} (", sym));
+                        self.emit_expr(&args[1]);
+                        self.write("))");
+                    }
+                    IsNan | IsFinite | IsInfinite | Popcount | LeadingZeros | TrailingZeros => {
+                        let method = match op {
+                            IsNan => "is_nan",
+                            IsFinite => "is_finite",
+                            IsInfinite => "is_infinite",
+                            Popcount => "count_ones",
+                            LeadingZeros => "leading_zeros",
+                            TrailingZeros => "trailing_zeros",
+                            _ => unreachable!(),
+                        };
+                        self.write("(");
+                        self.emit_expr(&args[0]);
+                        self.write(&format!(").{}()", method));
+                    }
+                    DivEuclid | RemEuclid | WrappingAdd | WrappingSub | WrappingMul
+                    | SaturatingAdd | SaturatingSub | SaturatingMul => {
+                        let method = match op {
+                            DivEuclid => "div_euclid",
+                            RemEuclid => "rem_euclid",
+                            WrappingAdd => "wrapping_add",
+                            WrappingSub => "wrapping_sub",
+                            WrappingMul => "wrapping_mul",
+                            SaturatingAdd => "saturating_add",
+                            SaturatingSub => "saturating_sub",
+                            SaturatingMul => "saturating_mul",
+                            _ => unreachable!(),
+                        };
+                        self.write("(");
+                        self.emit_expr(&args[0]);
+                        self.write(&format!(").{}(", method));
+                        self.emit_expr(&args[1]);
+                        self.write(")");
+                    }
+                    CheckedAdd | CheckedSub | CheckedMul => {
+                        let method = match op {
+                            CheckedAdd => "checked_add",
+                            CheckedSub => "checked_sub",
+                            CheckedMul => "checked_mul",
+                            _ => unreachable!(),
+                        };
+                        self.write("match (");
+                        self.emit_expr(&args[0]);
+                        self.write(&format!(").{}(", method));
+                        self.emit_expr(&args[1]);
+                        self.write(") { Some(__lust_v) => crate::Maybe::Some(__lust_v), None => crate::Maybe::None }");
+                    }
                     Sin | Cos | Tan | Asin | Acos | Atan | Exp | Log | Floor | Ceil | Round
                     | Abs | ToRadians | ToDegrees => {
                         let method = match op {
