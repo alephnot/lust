@@ -2225,3 +2225,65 @@ fn v9_p1_lsp_range_link_command_and_generic_inline() {
     );
     assert_eq!(String::from_utf8_lossy(&run.stdout), "42\n");
 }
+
+#[test]
+fn v10_persistent_for_and_cross_module_macro_auto_qualify() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let root = temp.path();
+
+    // (for ...) iterates persistent collections directly (plist, pvec, pmap, pset).
+    let pfor = root.join("pfor.lust");
+    fs::write(
+        &pfor,
+        r#"(defn main () unit
+  (let ((pl (plist i64) (plist i64 1 2))
+        (pv (pvec i64) (pvec i64 10 20))
+        (pm (pmap string i64) (pmap-insert (pmap string i64) (string "k") 7))
+        (ps (pset i64) (pset-insert (pset i64) 100))
+        (mut sum i64 0))
+    (for ((x i64) pl) (set! sum (+ sum x)))
+    (for ((x i64) (ref pv)) (set! sum (+ sum x)))
+    (for ((entry (Pair string i64)) pm) (set! sum (+ sum (field entry second))))
+    (for ((x i64) ps) (set! sum (+ sum x)))
+    (println sum)))
+"#,
+    )
+    .unwrap();
+    let run = run_lust(&["run", pfor.to_str().unwrap()], root);
+    assert!(
+        run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&run.stdout), "140\n");
+
+    // Cross-module pub defmacro and defsyntax auto-qualify bare pub sibling refs.
+    let mod_dir = root.join("macro_pkg");
+    fs::create_dir_all(&mod_dir).unwrap();
+    fs::write(
+        mod_dir.join("helper.lust"),
+        r#"(defn pub add-ten ((x i64)) i64 (+ x 10))
+(defmacro pub bump (v) (quasiquote (add-ten (unquote v))))
+(defsyntax pub double-bump ()
+  ((double-bump v) (add-ten (add-ten v))))
+"#,
+    )
+    .unwrap();
+    let entry = mod_dir.join("main.lust");
+    fs::write(
+        &entry,
+        r#"(mod helper)
+(defn main () unit
+  (println (helper/bump 5))
+  (println (helper/double-bump 5)))
+"#,
+    )
+    .unwrap();
+    let run2 = run_lust(&["run", entry.to_str().unwrap()], root);
+    assert!(
+        run2.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run2.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&run2.stdout), "15\n25\n");
+}

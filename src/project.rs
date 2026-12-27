@@ -181,10 +181,57 @@ pub fn load_project_with_options(
 /// then each file expands with the public macros of its direct imports
 /// seeded under module-qualified names. Because registration completes
 /// before any expansion, circular module graphs expand consistently.
+fn collect_module_pub_exports(expressions: &[crate::ast::Expr]) -> std::collections::HashSet<String> {
+    let mut exports = std::collections::HashSet::new();
+    for expr in expressions {
+        let Some(items) = expr.as_list() else {
+            continue;
+        };
+        let Some(head) = items.first().and_then(crate::ast::Expr::as_symbol) else {
+            continue;
+        };
+        if !matches!(
+            head,
+            "defn"
+                | "defgen"
+                | "defextern"
+                | "defopaque"
+                | "defasync"
+                | "defstruct"
+                | "defenum"
+                | "deftrait"
+                | "defconst"
+                | "deftype"
+                | "defmacro"
+                | "defsyntax"
+                | "defproc"
+        ) {
+            continue;
+        }
+        if !items.get(1).is_some_and(|e| e.is_symbol("pub")) {
+            continue;
+        }
+        let Some(name_expr) = items.get(2) else {
+            continue;
+        };
+        let name = name_expr.as_symbol().or_else(|| {
+            name_expr
+                .as_list()
+                .and_then(|list| list.first())
+                .and_then(crate::ast::Expr::as_symbol)
+        });
+        if let Some(name) = name {
+            exports.insert(name.to_owned());
+        }
+    }
+    exports
+}
+
 fn expand_project(project: &mut Project, cfg: &crate::target::CfgContext) {
     // Registration: module name -> macro name -> definition.
     let mut registry: HashMap<String, HashMap<String, crate::expand::MacroDef>> = HashMap::new();
     for module in &project.modules {
+        let pub_exports = collect_module_pub_exports(&module.expressions);
         let mut macros = HashMap::new();
         for expression in &module.expressions {
             if !matches!(
@@ -196,6 +243,7 @@ fn expand_project(project: &mut Project, cfg: &crate::target::CfgContext) {
             if let Some((name, mut def)) = crate::expand::parse_macro_definition(expression) {
                 def.def_module = Some(module.name.clone());
                 def.def_name = name.clone();
+                def.pub_exports = pub_exports.clone();
                 macros.insert(name, def);
             }
         }

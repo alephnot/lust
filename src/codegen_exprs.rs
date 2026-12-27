@@ -728,24 +728,46 @@ impl Emitter {
                 // Keys are always shared borrows in Rust's iter/iter_mut,
                 // which is exactly why in-place key corruption is impossible.
                 // Sets iterate their elements directly and need no adapter.
-                let adapter = match &iterable.ty {
-                    crate::types::Type::HashMap(..) => Some(".into_iter()"),
+                enum ForIterKind {
+                    Direct,
+                    Method(&'static str),
+                    HashMap(&'static str),
+                }
+                let iter_kind = match &iterable.ty {
+                    crate::types::Type::HashMap(..) => ForIterKind::HashMap(".into_iter()"),
+                    crate::types::Type::PList(_)
+                    | crate::types::Type::PVec(_)
+                    | crate::types::Type::PSet(_) => ForIterKind::Method(".to_vec()"),
+                    crate::types::Type::PMap(..) => ForIterKind::Method(".entries()"),
                     crate::types::Type::Ref { inner, mutable, .. } => match inner.as_ref() {
                         crate::types::Type::HashMap(..) => {
-                            Some(if *mutable { ".iter_mut()" } else { ".iter()" })
+                            ForIterKind::HashMap(if *mutable { ".iter_mut()" } else { ".iter()" })
                         }
-                        _ => None,
+                        crate::types::Type::PList(_)
+                        | crate::types::Type::PVec(_)
+                        | crate::types::Type::PSet(_) => ForIterKind::Method(".to_vec()"),
+                        crate::types::Type::PMap(..) => ForIterKind::Method(".entries()"),
+                        _ => ForIterKind::Direct,
                     },
-                    _ => None,
+                    _ => ForIterKind::Direct,
                 };
-                if let Some(adapter) = adapter {
-                    self.write("(");
-                    self.emit_expr(iterable);
-                    self.write(")");
-                    self.write(adapter);
-                    self.write(".map(|(__lust_k, __lust_v)| crate::Pair { first: __lust_k, second: __lust_v })");
-                } else {
-                    self.emit_expr(iterable);
+                match iter_kind {
+                    ForIterKind::HashMap(adapter) => {
+                        self.write("(");
+                        self.emit_expr(iterable);
+                        self.write(")");
+                        self.write(adapter);
+                        self.write(".map(|(__lust_k, __lust_v)| crate::Pair { first: __lust_k, second: __lust_v })");
+                    }
+                    ForIterKind::Method(method) => {
+                        self.write("(");
+                        self.emit_expr(iterable);
+                        self.write(")");
+                        self.write(method);
+                    }
+                    ForIterKind::Direct => {
+                        self.emit_expr(iterable);
+                    }
                 }
                 self.write(" ");
                 self.local_renames

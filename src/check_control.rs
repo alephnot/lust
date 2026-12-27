@@ -1000,11 +1000,11 @@ impl Checker {
                 self.diagnostics.push(
                     Diagnostic::error(
                         "LST3030",
-                        "for requires a vector, hashmap, hashset, or range",
+                        "for requires a vector, persistent collection, hashmap, hashset, or range",
                         Some(spec[1].span),
                     )
                     .expected(
-                        "(vec T), (hashmap K V), (hashset T), references to those, or (range lo hi)",
+                        "(vec T), (plist/pvec/pset T), (hashmap/pmap K V), (hashset T), references to those, or (range lo hi)",
                     )
                     .actual(iterable.ty.to_string()),
                 );
@@ -1101,11 +1101,11 @@ impl Checker {
             self.diagnostics.push(
                 Diagnostic::error(
                     "LST3030",
-                    "for requires a vector, hashmap, hashset, or range",
+                    "for requires a vector, persistent collection, hashmap, hashset, or range",
                     Some(spec[1].span),
                 )
                 .expected(
-                    "(vec T), (hashmap K V), (hashset T), references to those, or (range lo hi)",
+                    "(vec T), (plist/pvec/pset T), (hashmap/pmap K V), (hashset T), references to those, or (range lo hi)",
                 )
                 .actual(iterable.ty.to_string()),
             );

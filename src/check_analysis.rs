@@ -1180,8 +1180,9 @@ pub(super) fn hashset_element(ty: &Type) -> Option<Type> {
 pub(super) fn iteration_item_type(ty: &Type) -> Option<Type> {
     match ty {
         Type::Vec(inner) | Type::Array(inner, _) => Some((**inner).clone()),
+        Type::PList(inner) | Type::PVec(inner) | Type::PSet(inner) => Some((**inner).clone()),
         Type::Range(inner) | Type::Iter(inner) => Some((**inner).clone()),
-        Type::HashMap(key, value) => Some(Type::Generic {
+        Type::HashMap(key, value) | Type::PMap(key, value) => Some(Type::Generic {
             name: "Pair".to_owned(),
             args: vec![(**key).clone(), (**value).clone()],
         }),
@@ -1190,6 +1191,13 @@ pub(super) fn iteration_item_type(ty: &Type) -> Option<Type> {
             Type::Vec(element) | Type::Array(element, _) => Some(Type::Ref {
                 mutable: *mutable,
                 inner: Box::new((**element).clone()),
+            }),
+            Type::PList(element) | Type::PVec(element) | Type::PSet(element) if !mutable => {
+                Some((**element).clone())
+            }
+            Type::PMap(key, value) if !mutable => Some(Type::Generic {
+                name: "Pair".to_owned(),
+                args: vec![(**key).clone(), (**value).clone()],
             }),
             // Keys are always shared borrows — mutating a key in place
             // would corrupt the table's hashing invariants, so even

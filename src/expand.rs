@@ -108,6 +108,9 @@ pub struct MacroDef {
     pub def_module: Option<String>,
     /// Unqualified macro name in its defining module.
     pub def_name: String,
+    /// Public top-level item names exported by `def_module`, used to
+    /// auto-qualify bare template references during cross-module expansion.
+    pub pub_exports: std::collections::HashSet<String>,
     /// Prelude macros are defined in synthetic source, so their template
     /// spans are meaningless in user-file coordinates. Template-derived
     /// nodes of internal macros are retargeted to the invocation span —
@@ -497,6 +500,7 @@ impl Expander {
                 public,
                 def_module: None,
                 def_name: name,
+                pub_exports: std::collections::HashSet::new(),
                 internal,
             },
         ))
@@ -648,6 +652,7 @@ impl Expander {
                 public,
                 def_module: None,
                 def_name: name,
+                pub_exports: std::collections::HashSet::new(),
                 internal: false,
             },
         ))
@@ -765,6 +770,7 @@ impl Expander {
                 public,
                 def_module: None,
                 def_name: name,
+                pub_exports: std::collections::HashSet::new(),
                 internal: false,
             },
         ))
@@ -869,8 +875,19 @@ impl Expander {
                 };
                 self.hygiene_counter += 1;
                 let hygiene_id = self.hygiene_counter;
-                let hygienized_template =
+                let mut hygienized_template =
                     hygienize_template_except(&rule.template, hygiene_id, &rule.pat_vars);
+                if let Some(def_mod) = macro_def.def_module.as_deref()
+                    && self.home_module.as_deref() != Some(def_mod)
+                    && !macro_def.pub_exports.is_empty()
+                {
+                    hygienized_template = qualify_template_pub_refs(
+                        &hygienized_template,
+                        def_mod,
+                        &macro_def.pub_exports,
+                        &rule.pat_vars,
+                    );
+                }
                 expand_syn_template(&hygienized_template, &bindings, &mut self.diagnostics)
             } else {
                 let Some((clause, bindings)) =
@@ -880,7 +897,23 @@ impl Expander {
                 };
                 self.hygiene_counter += 1;
                 let hygiene_id = self.hygiene_counter;
-                let hygienized_template = hygienize_template(&clause.template, hygiene_id);
+                let mut hygienized_template = hygienize_template(&clause.template, hygiene_id);
+                if let Some(def_mod) = macro_def.def_module.as_deref()
+                    && self.home_module.as_deref() != Some(def_mod)
+                    && !macro_def.pub_exports.is_empty()
+                {
+                    let mut skip = std::collections::HashSet::new();
+                    skip.extend(clause.fixed_params.iter().cloned());
+                    if let Some(rest) = &clause.rest_param {
+                        skip.insert(rest.clone());
+                    }
+                    hygienized_template = qualify_template_pub_refs(
+                        &hygienized_template,
+                        def_mod,
+                        &macro_def.pub_exports,
+                        &skip,
+                    );
+                }
                 instantiate_template(
                     &hygienized_template,
                     &bindings,
@@ -1504,6 +1537,92 @@ fn is_reserved_form(name: &str) -> bool {
             | "unquote"
             | "unquote-splicing"
     )
+}
+
+fn qualify_template_pub_refs(
+    expr: &Expr,
+    def_module: &str,
+    pub_exports: &std::collections::HashSet<String>,
+    skip: &std::collections::HashSet<String>,
+) -> Expr {
+    match &expr.kind {
+        ExprKind::Symbol(sym) => {
+            if !sym.contains('/')
+                && !sym.starts_with("__lust_")
+                && !skip.contains(sym)
+                && !is_reserved_form(sym)
+                && pub_exports.contains(sym)
+            {
+                let mut out = Expr::new(
+                    ExprKind::Symbol(format!("{def_module}/{sym}")),
+                    expr.span,
+                );
+                out.provenance = expr.provenance.clone();
+                out
+            } else {
+                expr.clone()
+            }
+        }
+        ExprKind::List(items) => {
+            let head = items.first().and_then(Expr::as_symbol);
+            if matches!(head, Some("quote" | "unquote" | "unquote-splicing")) {
+                return expr.clone();
+            }
+            let out_items: Vec<Expr> = match head {
+                Some("field") if items.len() == 3 => vec![
+                    items[0].clone(),
+                    qualify_template_pub_refs(&items[1], def_module, pub_exports, skip),
+                    items[2].clone(),
+                ],
+                Some("make") if items.len() >= 2 => {
+                    let mut out = Vec::with_capacity(items.len());
+                    out.push(items[0].clone());
+                    out.push(qualify_template_pub_refs(
+                        &items[1],
+                        def_module,
+                        pub_exports,
+                        skip,
+                    ));
+                    for arg in &items[2..] {
+                        if let ExprKind::List(pair) = &arg.kind
+                            && pair.len() == 2
+                        {
+                            let mut p = Expr::new(
+                                ExprKind::List(vec![
+                                    pair[0].clone(),
+                                    qualify_template_pub_refs(
+                                        &pair[1],
+                                        def_module,
+                                        pub_exports,
+                                        skip,
+                                    ),
+                                ]),
+                                arg.span,
+                            );
+                            p.provenance = arg.provenance.clone();
+                            out.push(p);
+                        } else {
+                            out.push(qualify_template_pub_refs(
+                                arg,
+                                def_module,
+                                pub_exports,
+                                skip,
+                            ));
+                        }
+                    }
+                    out
+                }
+                _ => items
+                    .iter()
+                    .map(|item| qualify_template_pub_refs(item, def_module, pub_exports, skip))
+                    .collect(),
+            };
+            let mut rebuilt = Expr::new(ExprKind::List(out_items), expr.span);
+            rebuilt.provenance = expr.provenance.clone();
+            rebuilt
+        }
+        _ => expr.clone(),
+    }
 }
 
 #[cfg(test)]
