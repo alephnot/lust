@@ -18222,3 +18222,354 @@ fn v6_p2_change_signature_updates_def_and_call_sites() {
     assert!(after.contains("(add 10 0)"), "{after}");
     assert!(after.contains("(add 20 0)"), "{after}");
 }
+
+#[test]
+fn v6_p2_rename_deftype_macros_and_shorthand_patterns() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+
+    // 1. Cross-module deftype alias + defmacro + defsyntax + defproc rename.
+    let lib = root.join("defs.lust");
+    let main = root.join("main.lust");
+    fs::write(
+        &lib,
+        r#"(deftype pub Score i64)
+
+(deftype pub (Boxed T) (vec T))
+
+(defmacro pub bump (x)
+  (quasiquote (+ (unquote x) 1)))
+
+(defsyntax pub my-add
+  ()
+  ((my-add a b) (+ a b)))
+
+(defproc pub make-pair-sum (a b)
+  (quasiquote (+ (unquote a) (unquote b))))
+
+(defproc pub dbl-sum (a b)
+  (defs/make-pair-sum a b))
+"#,
+    )
+    .unwrap();
+    fs::write(
+        &main,
+        r#"(mod defs)
+
+(defn main () unit
+  (let ((s defs/Score (defs/bump 40))
+        (xs (defs/Boxed i64) (vector i64 1 2)))
+    (assert (= s 41))
+    (assert (= (defs/my-add s 1) 42))
+    (assert (= (defs/dbl-sum 20 22) 42))
+    (assert (= (len xs) 2))))
+"#,
+    )
+    .unwrap();
+
+    // Verify inspect surfaces type-alias and macro definitions and refs.
+    let insp = json_stdout(&run_lust(
+        &["inspect", main.to_str().unwrap(), "--json"],
+        root,
+    ));
+    assert_eq!(insp["ok"], true, "{insp}");
+    let defs = insp["definitions"].as_array().unwrap();
+    for id in [
+        "type-alias/defs/Score",
+        "type-alias/defs/Boxed",
+        "macro/defs/bump",
+        "macro/defs/my-add",
+        "macro/defs/make-pair-sum",
+        "macro/defs/dbl-sum",
+    ] {
+        assert!(defs.iter().any(|d| d["id"] == id), "missing {id} in {insp}");
+    }
+
+    // Invalid lowercase type-alias rename rejected with LST8009.
+    let bad_ops = root.join("bad_ops.json");
+    fs::write(
+        &bad_ops,
+        json!({
+            "schemaVersion": 1,
+            "operations": [{ "op": "rename", "id": "type-alias/defs/Score", "newName": "score" }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let bad_res = json_stdout(&run_lust(
+        &[
+            "patch",
+            main.to_str().unwrap(),
+            "--ops",
+            bad_ops.to_str().unwrap(),
+            "--dry-run",
+            "--json",
+        ],
+        root,
+    ));
+    assert!(
+        bad_res["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["code"] == "LST8009"),
+        "{bad_res}"
+    );
+
+    // Rename all of them in one multi-file transaction and run the result!
+    let ops = root.join("ops.json");
+    fs::write(
+        &ops,
+        json!({
+            "schemaVersion": 1,
+            "operations": [
+                { "op": "rename", "id": "type-alias/defs/Score", "newName": "Points" },
+                { "op": "rename", "id": "type-alias/defs/Boxed", "newName": "Items" },
+                { "op": "rename", "id": "macro/defs/bump", "newName": "inc-one" },
+                { "op": "rename", "id": "macro/defs/my-add", "newName": "sum-two" },
+                { "op": "rename", "id": "macro/defs/make-pair-sum", "newName": "pair-add" }
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let res = json_stdout(&run_lust(
+        &[
+            "patch",
+            main.to_str().unwrap(),
+            "--ops",
+            ops.to_str().unwrap(),
+            "--require-clean",
+            "--json",
+        ],
+        root,
+    ));
+    assert_eq!(res["ok"], true, "{res}");
+    assert_eq!(res["verificationOk"], true, "{res}");
+    let lib_after = fs::read_to_string(&lib).unwrap();
+    let main_after = fs::read_to_string(&main).unwrap();
+    assert!(
+        lib_after.contains("(deftype pub Points i64)"),
+        "{lib_after}"
+    );
+    assert!(
+        lib_after.contains("(deftype pub (Items T) (vec T))"),
+        "{lib_after}"
+    );
+    assert!(
+        lib_after.contains("(defmacro pub inc-one (x)"),
+        "{lib_after}"
+    );
+    assert!(lib_after.contains("(defsyntax pub sum-two"), "{lib_after}");
+    assert!(lib_after.contains("((sum-two a b) (+ a b))"), "{lib_after}");
+    assert!(
+        lib_after.contains("(defproc pub pair-add (a b)"),
+        "{lib_after}"
+    );
+    assert!(lib_after.contains("(defs/pair-add a b)"), "{lib_after}");
+    assert!(main_after.contains("defs/Points"), "{main_after}");
+    assert!(main_after.contains("defs/Items"), "{main_after}");
+    assert!(main_after.contains("defs/inc-one"), "{main_after}");
+    assert!(main_after.contains("defs/sum-two"), "{main_after}");
+    let run = run_lust(&["run", main.to_str().unwrap()], root);
+    assert!(
+        run.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr)
+    );
+
+    // 2. Shorthand struct and struct-variant pattern rename expansion.
+    let pat_file = root.join("shorthand.lust");
+    fs::write(
+        &pat_file,
+        r#"(defstruct Point (x i64) (y i64))
+
+(defenum Shape
+  (Circle (radius f64))
+  (Dot))
+
+(defn sum-pt ((p Point)) i64
+  (match p
+    ((Point x y) (+ x y))))
+
+(defn diam ((s Shape)) f64
+  (match s
+    ((Circle radius) (* radius 2.0))
+    ((Dot) 0.0)))
+
+(defn diam-explicit ((s Shape)) f64
+  (match s
+    ((Circle (radius r)) (* r 2.0))
+    ((Dot) 0.0)))
+
+(defn main () unit
+  (assert (= (sum-pt (make Point (x 10) (y 32))) 42))
+  (assert (= (diam (Circle (radius 3.0))) 6.0))
+  (assert (= (diam-explicit (Circle (radius 4.0))) 8.0)))
+"#,
+    )
+    .unwrap();
+    let pat_ops = root.join("pat_ops.json");
+    fs::write(
+        &pat_ops,
+        json!({
+            "schemaVersion": 1,
+            "operations": [
+                { "op": "rename", "id": "struct/Point/field/x", "newName": "px" },
+                { "op": "rename", "id": "enum/Shape/variant/Circle/field/radius", "newName": "rad" }
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let pat_res = json_stdout(&run_lust(
+        &[
+            "patch",
+            pat_file.to_str().unwrap(),
+            "--ops",
+            pat_ops.to_str().unwrap(),
+            "--require-clean",
+            "--json",
+        ],
+        root,
+    ));
+    assert_eq!(pat_res["ok"], true, "{pat_res}");
+    assert_eq!(pat_res["verificationOk"], true, "{pat_res}");
+    let pat_after = fs::read_to_string(&pat_file).unwrap();
+    assert!(
+        pat_after.contains("((Point (px x) y) (+ x y))"),
+        "{pat_after}"
+    );
+    assert!(
+        pat_after.contains("((Circle (rad radius)) (* radius 2.0))"),
+        "{pat_after}"
+    );
+    assert!(
+        pat_after.contains("((Circle (rad r)) (* r 2.0))"),
+        "{pat_after}"
+    );
+    let pat_run = run_lust(&["run", pat_file.to_str().unwrap()], root);
+    assert!(
+        pat_run.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&pat_run.stdout),
+        String::from_utf8_lossy(&pat_run.stderr)
+    );
+}
+
+#[test]
+fn v6_p2_inline_function_and_guards() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+
+    // Multi-file inline with parameters, (effects pure), and removeDef: true.
+    let math = root.join("math.lust");
+    let main = root.join("main.lust");
+    fs::write(
+        &math,
+        "(defn pub add-scaled ((x i64) (y i64)) i64\n  (effects pure)\n  (+ x (* y 2)))\n\n(defn pub zero-const () i64\n  42)\n",
+    )
+    .unwrap();
+    fs::write(
+        &main,
+        "(mod math)\n\n(defn main () unit\n  (println (+ (math/add-scaled 10 5) (math/zero-const))))\n",
+    )
+    .unwrap();
+
+    let ops = root.join("inline_ops.json");
+    fs::write(
+        &ops,
+        json!({
+            "schemaVersion": 1,
+            "operations": [
+                { "op": "inline-function", "id": "function/math/add-scaled" },
+                { "op": "inline-function", "id": "function/math/zero-const", "removeDef": false }
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let res = json_stdout(&run_lust(
+        &[
+            "patch",
+            main.to_str().unwrap(),
+            "--ops",
+            ops.to_str().unwrap(),
+            "--require-clean",
+            "--json",
+        ],
+        root,
+    ));
+    assert_eq!(res["ok"], true, "{res}");
+    assert_eq!(res["verificationOk"], true, "{res}");
+    let math_after = fs::read_to_string(&math).unwrap();
+    let main_after = fs::read_to_string(&main).unwrap();
+    assert!(!math_after.contains("add-scaled"), "{math_after}");
+    assert!(math_after.contains("zero-const"), "{math_after}");
+    assert!(main_after.contains("(+ x (* y 2))"), "{main_after}");
+    assert!(main_after.contains("42"), "{main_after}");
+    let run = run_lust(&["run", main.to_str().unwrap()], root);
+    assert!(
+        run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&run.stdout), "62\n");
+
+    // Reject recursive, generic, main, and fn-value-referenced definitions cleanly.
+    let guarded = root.join("guarded.lust");
+    let orig = r#"(defn rec ((n i64)) i64
+  (if (<= n 0) 0 (rec (- n 1))))
+
+(defn gen (T) ((x T)) T x)
+
+(defn cb ((x i64)) i64 (+ x 1))
+
+(defn apply-cb ((f (fn (i64) i64)) (v i64)) i64 (f v))
+
+(defn main () unit
+  (println (rec 1))
+  (println (gen 2))
+  (println (apply-cb cb 3)))
+"#;
+    fs::write(&guarded, orig).unwrap();
+    for bad_id in [
+        "function/rec",
+        "function/gen",
+        "function/main",
+        "function/cb",
+    ] {
+        let bad_ops = root.join("bad_inline.json");
+        fs::write(
+            &bad_ops,
+            json!({
+                "schemaVersion": 1,
+                "operations": [{ "op": "inline-function", "id": bad_id }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let bad = json_stdout(&run_lust(
+            &[
+                "patch",
+                guarded.to_str().unwrap(),
+                "--ops",
+                bad_ops.to_str().unwrap(),
+                "--dry-run",
+                "--json",
+            ],
+            root,
+        ));
+        assert_eq!(bad["ok"], false, "expected rejection for {bad_id}: {bad}");
+        assert!(
+            bad["diagnostics"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|d| d["code"] == "LST8007"),
+            "expected LST8007 for {bad_id}: {bad}"
+        );
+    }
+    assert_eq!(fs::read_to_string(&guarded).unwrap(), orig);
+}

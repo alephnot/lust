@@ -73,6 +73,10 @@ pub enum PatchOperation {
         id: String,
         append_params: Vec<(String, String, String)>,
     },
+    InlineFunction {
+        id: String,
+        remove_def: bool,
+    },
 }
 
 impl PatchOperation {
@@ -83,6 +87,7 @@ impl PatchOperation {
                 | PatchOperation::ConvertToRef { .. }
                 | PatchOperation::ApplyHint { .. }
                 | PatchOperation::ChangeSignature { .. }
+                | PatchOperation::InlineFunction { .. }
         )
     }
 
@@ -97,6 +102,7 @@ impl PatchOperation {
                 | PatchOperation::ExtractFunction { .. }
                 | PatchOperation::ApplyHint { .. }
                 | PatchOperation::ChangeSignature { .. }
+                | PatchOperation::InlineFunction { .. }
         )
     }
 }
@@ -596,13 +602,38 @@ fn parse_operation(index: usize, value: &Value) -> Result<PatchOperation, Vec<Di
                 Err(errors)
             }
         }
+        "inline-function" => {
+            let fn_id = id(&mut errors);
+            let remove_def = match object.get("removeDef") {
+                None => true,
+                Some(v) => match v.as_bool() {
+                    Some(b) => b,
+                    None => {
+                        errors.push(op_error(
+                            index,
+                            "LST8001",
+                            "inline-function \"removeDef\" must be a boolean",
+                        ));
+                        true
+                    }
+                },
+            };
+            if errors.is_empty() {
+                Ok(PatchOperation::InlineFunction {
+                    id: fn_id.expect("validated"),
+                    remove_def,
+                })
+            } else {
+                Err(errors)
+            }
+        }
         other => Err(vec![op_error(
             index,
             "LST8003",
             format!("unknown operation '{}'", other),
         )
         .expected(
-            "replace | insert | delete | replace-definition | insert-definition | delete-definition | rename | convert-to-ref | extract-function | apply-hint | change-signature",
+            "replace | insert | delete | replace-definition | insert-definition | delete-definition | rename | convert-to-ref | extract-function | apply-hint | change-signature | inline-function",
         )]),
     }
 }
@@ -631,6 +662,7 @@ fn scan_top_level_definitions(source: &SourceFile) -> (Vec<TopLevelDefinition>, 
             "defn" | "defextern" => Some("function"),
             "defstruct" => Some("struct"),
             "defenum" => Some("enum"),
+            "deftype" => Some("type-alias"),
             "defmacro" | "defsyntax" | "defproc" => Some("macro"),
             _ => None,
         };
@@ -1301,6 +1333,367 @@ fn resolve_operation(
                 });
             }
         }
+        PatchOperation::InlineFunction { id, remove_def } => {
+            resolve_inline_function(index, id, *remove_def, input, edits, diagnostics);
+        }
+    }
+}
+
+fn resolve_inline_function(
+    index: usize,
+    id: &str,
+    remove_def: bool,
+    input: &ResolveInput<'_>,
+    edits: &mut Vec<ResolvedEdit>,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    let text = input.text;
+    let primary = input.path;
+    let Some(inspection) = input.inspection else {
+        diagnostics.push(op_error(
+            index,
+            "LST8011",
+            "inline-function requires a resolved symbol graph",
+        ));
+        return;
+    };
+    let Some(def) = resolve_def_by_id_or_pid(
+        inspection,
+        id,
+        text,
+        primary,
+        input.foreign_files,
+        index,
+        diagnostics,
+    ) else {
+        return;
+    };
+    if def.kind != "function" {
+        diagnostics.push(op_error(
+            index,
+            "LST8007",
+            format!(
+                "inline-function requires a function definition, got {}",
+                def.kind
+            ),
+        ));
+        return;
+    }
+    if def.name == "main" {
+        diagnostics.push(op_error(
+            index,
+            "LST8007",
+            "inline-function cannot inline main",
+        ));
+        return;
+    }
+    let def_file = if def.file.is_empty() {
+        primary.to_owned()
+    } else {
+        def.file.clone()
+    };
+    let content_of = |file: &str| -> Option<&str> {
+        if file == primary {
+            Some(text)
+        } else {
+            input.foreign_files.get(file).map(|sf| sf.text.as_str())
+        }
+    };
+    let Some(def_src) = content_of(&def_file) else {
+        diagnostics.push(op_error(
+            index,
+            "LST8004",
+            format!("source unavailable for '{}'", def_file),
+        ));
+        return;
+    };
+    let Some(def_slice) = def_src.get(def.span.start..def.span.end) else {
+        diagnostics.push(invalid_span_diagnostic(
+            index,
+            def.span.start,
+            def.span.end,
+            def_src.len(),
+        ));
+        return;
+    };
+    let parsed_def = parse_source(&SourceFile::new(def_file.clone(), def_slice.to_owned()));
+    if has_errors(&parsed_def.diagnostics) || parsed_def.expressions.len() != 1 {
+        diagnostics.push(op_error(
+            index,
+            "LST8007",
+            format!("could not parse definition for '{}'", def.id),
+        ));
+        return;
+    }
+    let Some(items) = parsed_def.expressions[0].as_list() else {
+        diagnostics.push(op_error(
+            index,
+            "LST8007",
+            format!("definition '{}' is not a defn form", def.id),
+        ));
+        return;
+    };
+    if items.first().and_then(crate::ast::Expr::as_symbol) != Some("defn") {
+        diagnostics.push(op_error(
+            index,
+            "LST8007",
+            format!("inline-function only supports defn forms ('{}')", def.id),
+        ));
+        return;
+    }
+    let pub_off = usize::from(items.get(1).is_some_and(|e| e.is_symbol("pub")));
+    let name_idx = 1 + pub_off;
+    if items
+        .get(name_idx)
+        .and_then(crate::ast::Expr::as_symbol)
+        .is_none()
+        || items.len() < name_idx + 4
+    {
+        diagnostics.push(op_error(
+            index,
+            "LST8007",
+            format!("inline-function does not support multi-arity '{}'", def.id),
+        ));
+        return;
+    }
+    let existing_params: Vec<_> = inspection
+        .definitions
+        .iter()
+        .filter(|d| d.kind == "parameter" && d.owner.as_deref() == Some(def.id.as_str()))
+        .collect();
+    let Some(param_list) = items[name_idx + 1].as_list() else {
+        diagnostics.push(op_error(
+            index,
+            "LST8007",
+            format!(
+                "inline-function could not read parameter list for '{}'",
+                def.id
+            ),
+        ));
+        return;
+    };
+    if param_list.len() != existing_params.len() {
+        diagnostics.push(op_error(
+            index,
+            "LST8007",
+            format!(
+                "inline-function does not yet support generic, lifetime, default, or rest parameters on '{}'",
+                def.id
+            ),
+        ));
+        return;
+    }
+    let mut param_specs: Vec<(String, String)> = Vec::with_capacity(param_list.len());
+    for (p_expr, p_def) in param_list.iter().zip(existing_params.iter()) {
+        let Some(pair) = p_expr.as_list() else {
+            diagnostics.push(op_error(
+                index,
+                "LST8007",
+                format!("unsupported parameter shape in '{}'", def.id),
+            ));
+            return;
+        };
+        if pair.len() != 2 || pair[0].as_symbol() != Some(p_def.name.as_str()) {
+            diagnostics.push(op_error(
+                index,
+                "LST8007",
+                format!(
+                    "inline-function does not support default, rest, or generic parameters on '{}'",
+                    def.id
+                ),
+            ));
+            return;
+        }
+        let Some(ty_slice) = def_slice.get(pair[1].span.start..pair[1].span.end) else {
+            diagnostics.push(op_error(
+                index,
+                "LST8004",
+                format!("parameter type span out of bounds in '{}'", def.id),
+            ));
+            return;
+        };
+        param_specs.push((p_def.name.clone(), ty_slice.to_owned()));
+    }
+    let mut body_start = name_idx + 3;
+    if items
+        .get(body_start)
+        .and_then(crate::ast::Expr::head_symbol)
+        == Some("effects")
+    {
+        body_start += 1;
+    }
+    let body_exprs = &items[body_start..];
+    if body_exprs.is_empty() {
+        diagnostics.push(op_error(
+            index,
+            "LST8007",
+            format!("function '{}' has no body to inline", def.id),
+        ));
+        return;
+    }
+    let mut body_slices: Vec<&str> = Vec::with_capacity(body_exprs.len());
+    for b in body_exprs {
+        let Some(slice) = def_slice.get(b.span.start..b.span.end) else {
+            diagnostics.push(op_error(
+                index,
+                "LST8004",
+                format!("body span out of bounds in '{}'", def.id),
+            ));
+            return;
+        };
+        body_slices.push(slice);
+    }
+    let mut call_refs = Vec::new();
+    for r in &inspection.references {
+        if r.target.as_deref() != Some(def.id.as_str()) {
+            continue;
+        }
+        if r.owner == def.id {
+            diagnostics.push(op_error(
+                index,
+                "LST8007",
+                format!(
+                    "inline-function cannot inline recursive function '{}'",
+                    def.id
+                ),
+            ));
+            return;
+        }
+        if r.kind != "call" {
+            if remove_def {
+                diagnostics.push(op_error(
+                    index,
+                    "LST8007",
+                    format!(
+                        "cannot remove '{}' while non-call {} reference exists in {}",
+                        def.id, r.kind, r.owner
+                    ),
+                ));
+                return;
+            }
+            continue;
+        }
+        call_refs.push(r);
+    }
+    for r in call_refs {
+        let ref_file = if r.file.is_empty() {
+            primary.to_owned()
+        } else {
+            r.file.clone()
+        };
+        let Some(rs) = content_of(&ref_file) else {
+            diagnostics.push(op_error(
+                index,
+                "LST8004",
+                format!("source unavailable for '{}'", ref_file),
+            ));
+            return;
+        };
+        let mut open_pos = r.span.start;
+        let bytes = rs.as_bytes();
+        while open_pos > 0 && bytes[open_pos - 1].is_ascii_whitespace() {
+            open_pos -= 1;
+        }
+        if open_pos == 0 || !matches!(bytes[open_pos - 1], b'(' | b'[') {
+            diagnostics.push(op_error(
+                index,
+                "LST8008",
+                format!(
+                    "could not locate opening parenthesis for call to '{}'",
+                    def.id
+                ),
+            ));
+            return;
+        }
+        open_pos -= 1;
+        let Some(close_pos) = find_enclosing_close_paren(rs, r.span.end) else {
+            diagnostics.push(op_error(
+                index,
+                "LST8008",
+                format!(
+                    "could not locate closing parenthesis for call to '{}'",
+                    def.id
+                ),
+            ));
+            return;
+        };
+        let Some(call_slice) = rs.get(open_pos..=close_pos) else {
+            diagnostics.push(invalid_span_diagnostic(
+                index,
+                open_pos,
+                close_pos + 1,
+                rs.len(),
+            ));
+            return;
+        };
+        let parsed_call = parse_source(&SourceFile::new(ref_file.clone(), call_slice.to_owned()));
+        let Some(call_items) = parsed_call
+            .expressions
+            .first()
+            .and_then(crate::ast::Expr::as_list)
+            .filter(|_| {
+                !has_errors(&parsed_call.diagnostics) && parsed_call.expressions.len() == 1
+            })
+        else {
+            diagnostics.push(op_error(
+                index,
+                "LST8008",
+                format!("could not parse call site for '{}'", def.id),
+            ));
+            return;
+        };
+        let args = &call_items[1..];
+        if args.len() != param_specs.len() {
+            diagnostics.push(op_error(
+                index,
+                "LST8007",
+                format!(
+                    "call site arity {} does not match '{}' parameter count {}",
+                    args.len(),
+                    def.id,
+                    param_specs.len()
+                ),
+            ));
+            return;
+        }
+        let body_joined = body_slices.join("\n  ");
+        let replacement = if param_specs.is_empty() {
+            if body_slices.len() == 1 {
+                body_slices[0].to_owned()
+            } else {
+                format!("(do\n  {})", body_joined)
+            }
+        } else {
+            let mut bindings = Vec::with_capacity(param_specs.len());
+            for ((pname, pty), arg) in param_specs.iter().zip(args.iter()) {
+                let Some(arg_slice) = call_slice.get(arg.span.start..arg.span.end) else {
+                    diagnostics.push(op_error(
+                        index,
+                        "LST8004",
+                        format!("call argument span out of bounds for '{}'", def.id),
+                    ));
+                    return;
+                };
+                bindings.push(format!("({} {} {})", pname, pty, arg_slice));
+            }
+            format!("(let ({})\n  {})", bindings.join(" "), body_joined)
+        };
+        edits.push(ResolvedEdit {
+            operation: index,
+            file: ref_file,
+            edit: TextEdit {
+                start: open_pos,
+                end: close_pos + 1,
+                replacement,
+            },
+        });
+    }
+    if remove_def {
+        edits.push(ResolvedEdit {
+            operation: index,
+            file: def_file,
+            edit: deletion_edit_for_form(def_src, def.span.start, def.span.end),
+        });
     }
 }
 
@@ -1465,6 +1858,8 @@ fn resolve_rename(
             | "impl-method"
             | "const"
             | "trait"
+            | "type-alias"
+            | "macro"
             | "lifetime"
     );
     if !renameable {
@@ -1477,12 +1872,12 @@ fn resolve_rename(
                     definition.kind
                 ),
             )
-            .help("rename supports functions, consts, letrec functions, parameters, locals, match/for bindings, structs, enums, fields, enum variants, variant fields, traits, trait methods, impl methods, trait associated types, and lifetimes"),
+            .help("rename supports functions, macros, consts, letrec functions, parameters, locals, match/for bindings, structs, enums, type aliases, fields, enum variants, variant fields, traits, trait methods, impl methods, trait associated types, and lifetimes"),
         );
         return;
     }
     let valid_name = match definition.kind {
-        "struct" | "enum" | "enum-variant" | "trait" | "trait-assoc-type" => {
+        "struct" | "enum" | "enum-variant" | "trait" | "trait-assoc-type" | "type-alias" => {
             crate::types::is_type_name(new_name)
         }
         "lifetime" => crate::types::is_decl_lifetime_name(new_name),
@@ -1490,7 +1885,7 @@ fn resolve_rename(
     };
     if !valid_name {
         let (what, hint) = match definition.kind {
-            "struct" | "enum" | "enum-variant" | "trait" | "trait-assoc-type" => (
+            "struct" | "enum" | "enum-variant" | "trait" | "trait-assoc-type" | "type-alias" => (
                 "type identifier",
                 "use ASCII UpperCamelCase names such as ParseTree or TokenKind",
             ),
@@ -1623,14 +2018,49 @@ fn resolve_rename(
         return;
     }
 
-    for (file, span, _) in narrowed {
+    let shorthand_bindings: std::collections::HashSet<(String, Span)> =
+        if matches!(definition.kind, "field" | "variant-field") {
+            inspection
+                .definitions
+                .iter()
+                .filter(|d| {
+                    matches!(
+                        d.kind,
+                        "match-binding"
+                            | "local"
+                            | "mutable-local"
+                            | "for-binding"
+                            | "mutable-for-binding"
+                    ) && d.name == *old_name
+                })
+                .filter_map(|d| {
+                    let s = d.name_span?;
+                    let f = if d.file.is_empty() {
+                        path.to_owned()
+                    } else {
+                        d.file.clone()
+                    };
+                    Some((f, s))
+                })
+                .collect()
+        } else {
+            std::collections::HashSet::new()
+        };
+
+    for (file, span, origin) in narrowed {
+        let replacement =
+            if origin != "definition" && shorthand_bindings.contains(&(file.clone(), span)) {
+                format!("({} {})", new_name, old_name)
+            } else {
+                new_name.to_owned()
+            };
         edits.push(ResolvedEdit {
             operation: index,
             file,
             edit: TextEdit {
                 start: span.start,
                 end: span.end,
-                replacement: new_name.to_owned(),
+                replacement,
             },
         });
     }

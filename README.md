@@ -13,7 +13,7 @@
   <img alt="Roadmap" src="https://img.shields.io/badge/v6.0--dev-in%20progress-38bdf8?style=flat-square">
   <img alt="Backend" src="https://img.shields.io/badge/backend-rustc%20%2B%20wasm32-1e293b?style=flat-square">
   <img alt="Protocol" src="https://img.shields.io/badge/protocol-JSON%20%C2%B7%20MCP%20%C2%B7%20LSP-a855f7?style=flat-square">
-  <img alt="Tests" src="https://img.shields.io/badge/tests-135%20unit%20%C2%B7%20294%20integration%20%C2%B7%204%20wgpu-22c55e?style=flat-square">
+  <img alt="Tests" src="https://img.shields.io/badge/tests-135%20unit%20%C2%B7%20296%20integration%20%C2%B7%204%20wgpu-22c55e?style=flat-square">
 </p>
 
 ---
@@ -51,7 +51,7 @@ For browser WebGPU projects, `lust new my_game --webgpu` scaffolds a self-contai
 | **Macros & opt-in runtimes** | Hygienic `defmacro`, R7RS `defsyntax` (`syntax-rules` + `x:ident`/`x:expr`/`x:ty`), sandboxed recursive `defproc`, `expansionStack` provenance; demand-emitted `bigint`/`rational`/`complex`, `sexpr`/`quote`/`quasiquote`, persistent `(plist)`/`(pvec)`/`(pmap)`/`(pset)`, lazy `defgen` iterators, `dynamic-wind`/`unwind-protect`, `Condition`/`Restart` |
 | **Browser, WASM & 3D** | `--target wasm32-unknown-unknown`, `cfg`/`cfg-if`, `include-str`/`include-bytes`, `naga`-validated `.wgsl` & `(wgsl "...")` (`LST6027`), `lust build --web` + `lust serve` (COOP/COEP + live-reload SSE), browser panic remapping, `LST6028` blocking-builtin guards; `std/math.lust` 3D math, `host/lust-wgpu` (explicit layouts, depth/stencil, MSAA resolve, viewports/scissors, mipmaps, indirect draws, query resolve, texture copy, `init_surface`), `host/lust-game` (rAF, input, Web Audio, fullscreen, pointer lock, `InputRecorder`) |
 | **Packages & cache** | `lust.toml` (`[package]`, `[build]`, `[workspace]`, `[dependencies]` path/registry/git, `[crates]` Cargo graph, `[extern]` rlib, `[web]`), deterministic `lust.lock` + `--locked`, `lust registry index|fetch` with offline cache fallback, `lust tree`/`outdated`/`audit`, content-addressed check/build/`.rlib` cache with `IncrementalDb` hit/miss stats and `LUSTCACHE1` offline bundles |
-| **Tooling & verification** | Comment-preserving `lust fmt` (`--range START:END`, atomic writes), `lust fix`, transactional multi-file `lust patch` (`rename` by `id`/`persistentId` incl. `const`/`trait`/`impl-method`, `convert-to-ref`, `extract-function`, `apply-hint`, `change-signature`), `lust repl` (history + `:effects`/`:hints`/`:expand`/`:type`/`:doc`), `lust test` (`deftest`, doc-tests, property tests, `--parallel`, `--snapshot`, `--bench`), `--source-map` + `lust map-trace`, zero-Python pure-Lust verification/banner/bench/compositor tools |
+| **Tooling & verification** | Comment-preserving `lust fmt` (`--range START:END`, atomic writes), `lust fix`, transactional multi-file `lust patch` (`rename` by `id`/`persistentId` incl. macros, `deftype`, `const`/`trait`/`impl-method` + shorthand pattern expansion, `convert-to-ref`, `extract-function`, `apply-hint`, `change-signature`, `inline-function`), `lust repl` (history + `:effects`/`:hints`/`:expand`/`:type`/`:doc`), `lust test` (`deftest`, doc-tests, property tests, `--parallel`, `--snapshot`, `--bench`), `--source-map` + `lust map-trace`, zero-Python pure-Lust verification/banner/bench/compositor tools |
 
 Deep specifications and guides:
 
@@ -65,7 +65,7 @@ Deep specifications and guides:
 
 1. `lust check FILE --json` — normalized frontend + `rustc` diagnostics (`LSTxxxx`, spans, expected/actual, fixes).
 2. `lust inspect FILE --json` — resolved symbol/reference graph with `id`, `persistentId`, `contentHash`, `effects`, and `ownershipHints`.
-3. `lust patch FILE --ops ops.json` — atomic multi-file byte/definition edits, graph-aware `rename` by `id`/`persistentId`, `convert-to-ref`, `extract-function`, `apply-hint`, and `change-signature`, recompiled with `verificationOk` and `patchedSha256` chaining.
+3. `lust patch FILE --ops ops.json` — atomic multi-file byte/definition edits, graph-aware `rename` by `id`/`persistentId` (including macros, `deftype`, and shorthand pattern expansion), `convert-to-ref`, `extract-function`, `apply-hint`, `change-signature`, and `inline-function`, recompiled with `verificationOk` and `patchedSha256` chaining.
 4. `lust fix FILE --dry-run --json` — mechanical and `behavior-preserving` (`LST3502`) repairs translated back into surface `.lust`; ownership backend suggestions stay `manual-review` by default.
 5. `lust mcp` — **23** stdio JSON-RPC tools (`check`, `inspect`, `expand`, `emit`, `build`, `fix`, `run`, `patch`, `fmt`, `test`, `new`, `cache`, `registry`, `map-trace`, `guide`, `symbol`, `references`, `callers`, `callees`, `explain`, `tree`, `outdated`, `audit`).
 6. `lust lsp` — zero-dependency Content-Length stdio server (`textDocumentSync: 2` incremental `didChange`, `completion`, `signatureHelp`, `codeAction`, `inlayHint`, `semanticTokens/full`, `workspace/symbol`, `hover`, `definition`, `references`, `rename`, `formatting`).
@@ -97,7 +97,7 @@ Deep specifications and guides:
 | `lust fmt FILE\|DIR\|- [--check\|--write] [--stdin] [--range START:END] [--json]` | comment-preserving canonical formatting for files, directory trees, or stdin |
 | `lust fix FILE [--dry-run] [--fix-id ID] [--apply-reviewed] [--json]` | structured repair & re-verification |
 | `lust inspect FILE [--summary\|--symbol Q\|--callers Q\|--callees Q\|--effects-only\|--hints-only] [--json]` | full or context-efficient sliced symbol/reference graph, effects, and ownership hints |
-| `lust patch FILE [--ops FILE\|-] [--dry-run] [--require-clean] [--frontend-only] [--json]` | atomic span/definition edits plus rename, `convert-to-ref`, `extract-function`, `apply-hint`, and `change-signature` |
+| `lust patch FILE [--ops FILE\|-] [--dry-run] [--require-clean] [--frontend-only] [--json]` | atomic span/definition edits plus rename, `convert-to-ref`, `extract-function`, `apply-hint`, `change-signature`, and `inline-function` |
 | `lust map-trace --map MAP.json [--trace FILE] [--json]` | remap Rust panic/DWARF/PDB frames to `.lust` |
 | `lust cache [status\|prune\|clear\|export\|import] [BUNDLE] [--dir D] [--max-entries N] [--json]` | cache, `.rlib`, `incrementalDb`, and `LUSTCACHE1` bundle management |
 | `lust registry index\|fetch DIR_OR_URL [-o PATH] [--json]` | generate or fetch static `index.json` catalogs (offline fallback) |
@@ -135,7 +135,7 @@ Compile latency overhead vs bare `rustc --emit=metadata` on synthetic programs m
 - `std/` — `math.lust`, `ecs.lust`, `wgsl.lust`, `wgpu.lust`, `game.lust`, `concurrency.lust`
 - `host/` — `lust-wgpu` (headless, browser, and `init_surface` desktop support) and `lust-game`
 - `examples/` — 21 standalone `.lust` programs + `logtool/`, `webgpu_game/`, `webgpu_compute/`, `webgpu_3d/`, `desktop_game/`
-- `tests/` — `end_to_end.rs` (`291` tests) and `fuzz_and_mutation.rs` (`3` tests including a `500`-seed grammar fuzzer, mutation tests, and patch rollback invariants)
+- `tests/` — `end_to_end.rs` (`293` tests) and `fuzz_and_mutation.rs` (`3` tests including a `500`-seed grammar fuzzer, mutation tests, and patch rollback invariants)
 - `scripts/` — pure-Lust `json.lust`, `verify_json.lust`, `generate_banner.lust`, `bench.lust`, `smoke_oracle.lust`, plus `browser_smoke.mjs` / `browser_smoke_test.sh` (zero Python dependency)
 - `docs/`, `CHANGELOG.md`, `ROADMAP.md`, `SPEC.md`, `verify`, `bench/`
 
@@ -152,7 +152,7 @@ cargo clippy --all-targets -- -D warnings
 ./bench/run --check
 ```
 
-Full `./verify` runs banner validation (`scripts/generate_banner.lust --check`), license-copy sync, `cargo fmt --check`, native + `wasm32-unknown-unknown` clippy for main and both host crates, all tests (`130` lib + `5` bin + `291` e2e + `3` fuzz), live browser smoke including `examples/webgpu_3d/` and compositor oracle (when `node`, Chromium/Chrome, and `wasm32-unknown-unknown` are installed), and check + `lust fmt --check` across all examples, `std/*.lust`, `scripts/*.lust`, `bench/kernels/*.lust`, and all 5 multi-file packages.
+Full `./verify` runs banner validation (`scripts/generate_banner.lust --check`), license-copy sync, `cargo fmt --check`, native + `wasm32-unknown-unknown` clippy for main and both host crates, all tests (`130` lib + `5` bin + `293` e2e + `3` fuzz), live browser smoke including `examples/webgpu_3d/` and compositor oracle (when `node`, Chromium/Chrome, and `wasm32-unknown-unknown` are installed), and check + `lust fmt --check` across all examples, `std/*.lust`, `scripts/*.lust`, `bench/kernels/*.lust`, and all 5 multi-file packages.
 
 ## Versioning & license
 

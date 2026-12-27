@@ -36,6 +36,8 @@ pub fn compile_source(path: impl Into<String>, text: impl Into<String>) -> Compi
     let mut checked = None;
     let mut rust = None;
 
+    let mut macro_defs = Vec::new();
+    let mut macro_refs = Vec::new();
     if !has_errors(&diagnostics) {
         let cfg = crate::target::CfgContext::default();
         let (filtered, cfg_diags) = crate::target::filter_cfg_forms(&parsed.expressions, &cfg);
@@ -47,13 +49,17 @@ pub fn compile_source(path: impl Into<String>, text: impl Into<String>) -> Compi
             .iter()
             .map(|expr| crate::target::eval_cfg_in_expr(expr, &cfg, &mut nested_cfg_diags))
             .collect();
+        macro_defs = expansion.macro_defs;
+        macro_refs = expansion.macro_refs;
         diagnostics.extend(expansion.diagnostics);
         diagnostics.extend(nested_cfg_diags);
     }
 
     let mut files = std::collections::HashMap::new();
     if !has_errors(&diagnostics) {
-        let check_output = check_program(&expanded);
+        let mut check_output = check_program(&expanded);
+        check_output.program.macro_defs = macro_defs;
+        check_output.program.macro_references = macro_refs;
         diagnostics.extend(check_output.diagnostics.clone());
         validate_embedded_shaders(&check_output, &mut files, &mut diagnostics);
         if !has_errors(&diagnostics) {
@@ -196,13 +202,23 @@ pub fn compile_project_with_options(
                 expressions: &module.expressions,
             })
             .collect();
-        let check_output = crate::check::check_modules_with_options(
+        let mut check_output = crate::check::check_modules_with_options(
             &inputs,
             crate::check::CheckOptions {
                 browser_abi: project.browser_abi,
                 wasm_bindgen_futures: project.wasm_bindgen_futures,
             },
         );
+        for module in &project.modules {
+            check_output
+                .program
+                .macro_defs
+                .extend(module.macro_defs.iter().cloned());
+            check_output
+                .program
+                .macro_references
+                .extend(module.macro_refs.iter().cloned());
+        }
         diagnostics.extend(check_output.diagnostics.clone());
         validate_embedded_shaders(&check_output, &mut files, &mut diagnostics);
         if !has_errors(&diagnostics) {

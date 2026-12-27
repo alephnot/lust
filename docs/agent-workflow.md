@@ -37,8 +37,9 @@ Zero-dependency Content-Length stdio server supporting incremental ranged
    directly on `E0382`/`E0499`/`E0502`/`E0505`/`E0506`/`E0507`/`E0597`/`E0373`/
    `E0716`/`E0277`.
 4. **Patch atomically**: apply `replace`/`insert`/`delete`/`*-definition`,
-   `rename` (by `id` or `persistentId`, incl. `const`/`trait`/`impl-method`),
-   `convert-to-ref`, `extract-function`, `apply-hint`, or `change-signature`;
+   `rename` (by `id` or `persistentId`, incl. macros, `deftype`, `const`,
+   `trait`, `impl-method`, and shorthand pattern expansion), `convert-to-ref`,
+   `extract-function`, `apply-hint`, `change-signature`, or `inline-function`;
    chain `patchedSha256` as the next `baseSha256`.
 5. **Fix & verify**: run `lust fix`, `lust fmt [DIR|--stdin]`, `lust check
    [WORKSPACE --member NAME]`, `lust test --parallel --json`, or `lust watch

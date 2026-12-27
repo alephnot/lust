@@ -1466,6 +1466,8 @@ impl Checker {
             traits: sorted_traits,
             impls: checked_impls,
             reexports: std::mem::take(&mut self.checked_reexports),
+            macro_defs: Vec::new(),
+            macro_references: Vec::new(),
         };
         self.diagnostics
             .extend(crate::effects::check_declared_effects(&program));

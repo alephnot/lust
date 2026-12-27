@@ -55,6 +55,24 @@ pub struct CheckedTypeAlias {
 }
 
 #[derive(Clone, Debug)]
+pub struct MacroDefRecord {
+    pub name: String,
+    pub module: String,
+    pub form: &'static str,
+    pub public: bool,
+    pub span: Span,
+    pub name_span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub struct MacroRefRecord {
+    pub target_name: String,
+    pub target_module: String,
+    pub span: Span,
+    pub module: String,
+}
+
+#[derive(Clone, Debug)]
 pub struct CheckedProgram {
     /// Name of the crate-root module; its definitions use bare keys.
     pub root_module: String,
@@ -67,6 +85,12 @@ pub struct CheckedProgram {
     pub traits: Vec<CheckedTrait>,
     pub impls: Vec<CheckedImpl>,
     pub reexports: Vec<CheckedReexport>,
+    /// Macro definitions (`defmacro`/`defsyntax`/`defproc`) preserved for
+    /// `inspect` and graph-aware `rename`.
+    pub macro_defs: Vec<MacroDefRecord>,
+    /// Macro reference sites (invocations, `defsyntax` rule heads, and
+    /// `defproc` calls) preserved for `inspect` and graph-aware `rename`.
+    pub macro_references: Vec<MacroRefRecord>,
     /// Every user-type name occurrence in type syntax, in no particular
     /// order; macro-duplicated annotations may repeat a span.
     pub type_references: Vec<TypeNameRef>,

@@ -177,6 +177,43 @@ pub fn inspect_program(program: &CheckedProgram) -> Inspection {
             }
         }
     }
+    for alias_def in &program.type_aliases {
+        let params_text = if alias_def.type_params.is_empty() {
+            String::new()
+        } else {
+            format!("({}) ", alias_def.type_params.join(" "))
+        };
+        inspection.definitions.push(DefinitionInfo {
+            id: format!(
+                "type-alias/{}",
+                qualified(root, &alias_def.module, &alias_def.name)
+            ),
+            kind: "type-alias",
+            name: alias_def.name.clone(),
+            owner: None,
+            signature: Some(format!("{}{}", params_text, alias_def.target)),
+            span: alias_def.span,
+            name_span: Some(alias_def.name_span),
+            file: file_of(&alias_def.module),
+        });
+    }
+    for macro_def in &program.macro_defs {
+        let mod_name = if macro_def.module.is_empty() {
+            root.as_str()
+        } else {
+            macro_def.module.as_str()
+        };
+        inspection.definitions.push(DefinitionInfo {
+            id: format!("macro/{}", qualified(root, mod_name, &macro_def.name)),
+            kind: "macro",
+            name: macro_def.name.clone(),
+            owner: None,
+            signature: Some(macro_def.form.to_owned()),
+            span: macro_def.span,
+            name_span: Some(macro_def.name_span),
+            file: file_of(mod_name),
+        });
+    }
     let mut overload_base_map: HashMap<String, String> = HashMap::new();
     let mut overload_signatures: HashMap<String, Vec<String>> = HashMap::new();
     let mut emitted_overload_defs: std::collections::HashSet<String> =
@@ -545,6 +582,11 @@ pub fn inspect_program(program: &CheckedProgram) -> Inspection {
         .filter(|enum_def| !is_prelude_type(&enum_def.name))
         .map(|enum_def| qualified(root, &enum_def.module, &enum_def.name))
         .collect();
+    let type_alias_names: std::collections::HashSet<String> = program
+        .type_aliases
+        .iter()
+        .map(|alias_def| qualified(root, &alias_def.module, &alias_def.name))
+        .collect();
     let trait_assoc_names: HashMap<String, Vec<String>> = program
         .traits
         .iter()
@@ -679,6 +721,8 @@ pub fn inspect_program(program: &CheckedProgram) -> Inspection {
             format!("struct/{}", reference.name)
         } else if enum_names.contains(&reference.name) {
             format!("enum/{}", reference.name)
+        } else if type_alias_names.contains(&reference.name) {
+            format!("type-alias/{}", reference.name)
         } else {
             // A type parameter occurrence, compiler prelude type, or a name
             // that failed validation; none is a renameable graph target.
@@ -692,6 +736,31 @@ pub fn inspect_program(program: &CheckedProgram) -> Inspection {
             ty: reference.name.clone(),
             span: reference.span,
             file: file_of(&reference.module),
+        });
+    }
+    for macro_ref in &program.macro_references {
+        let ref_mod = if macro_ref.module.is_empty() {
+            root.as_str()
+        } else {
+            macro_ref.module.as_str()
+        };
+        let target_mod = if macro_ref.target_module.is_empty() {
+            root.as_str()
+        } else {
+            macro_ref.target_module.as_str()
+        };
+        let target = format!(
+            "macro/{}",
+            qualified(root, target_mod, &macro_ref.target_name)
+        );
+        inspection.references.push(ReferenceInfo {
+            kind: "macro",
+            name: macro_ref.target_name.clone(),
+            target: Some(target),
+            owner: owner_of(ref_mod, macro_ref.span),
+            ty: "macro".to_owned(),
+            span: macro_ref.span,
+            file: file_of(ref_mod),
         });
     }
     for lt_def in &program.lifetime_defs {

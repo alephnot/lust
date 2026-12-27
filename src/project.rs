@@ -34,6 +34,8 @@ pub struct ModuleUnit {
     pub expressions: Vec<crate::ast::Expr>,
     /// Parse/expansion/module-resolution diagnostics, all local to this file.
     pub diagnostics: Vec<Diagnostic>,
+    pub macro_defs: Vec<crate::typed::MacroDefRecord>,
+    pub macro_refs: Vec<crate::typed::MacroRefRecord>,
 }
 
 pub struct Project {
@@ -139,6 +141,8 @@ pub fn load_project_with_options(
                 imports: Vec::new(),
                 expressions: Vec::new(),
                 diagnostics: Vec::new(),
+                macro_defs: Vec::new(),
+                macro_refs: Vec::new(),
             }],
             manifest,
             manifest_diagnostics,
@@ -189,7 +193,9 @@ fn expand_project(project: &mut Project, cfg: &crate::target::CfgContext) {
             ) {
                 continue;
             }
-            if let Some((name, def)) = crate::expand::parse_macro_definition(expression) {
+            if let Some((name, mut def)) = crate::expand::parse_macro_definition(expression) {
+                def.def_module = Some(module.name.clone());
+                def.def_name = name.clone();
                 macros.insert(name, def);
             }
         }
@@ -226,6 +232,8 @@ fn expand_project(project: &mut Project, cfg: &crate::target::CfgContext) {
             .collect();
         let module = &mut project.modules[index];
         module.expressions = expressions;
+        module.macro_defs = expansion.macro_defs;
+        module.macro_refs = expansion.macro_refs;
         module.diagnostics.extend(expansion.diagnostics);
         module.diagnostics.extend(cfg_diagnostics);
     }
@@ -297,6 +305,8 @@ impl Loader {
             imports: Vec::new(),
             expressions: Vec::new(),
             diagnostics: Vec::new(),
+            macro_defs: Vec::new(),
+            macro_refs: Vec::new(),
         });
 
         let overlaid = self.overlay.get(&path.display().to_string()).cloned();

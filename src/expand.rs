@@ -1,11 +1,14 @@
 use crate::ast::{Expr, ExprKind, MacroProvenance};
 use crate::diagnostic::Diagnostic;
 use crate::source::Span;
+use crate::typed::{MacroDefRecord, MacroRefRecord};
 use std::collections::HashMap;
 
 pub struct ExpandOutput {
     pub expressions: Vec<Expr>,
     pub diagnostics: Vec<Diagnostic>,
+    pub macro_defs: Vec<MacroDefRecord>,
+    pub macro_refs: Vec<MacroRefRecord>,
 }
 
 pub fn expand_program(expressions: &[Expr]) -> ExpandOutput {
@@ -101,6 +104,10 @@ pub struct MacroDef {
     /// Whether importers may invoke this macro qualified. Irrelevant within
     /// the defining file, where every macro is visible regardless.
     pub public: bool,
+    /// Defining module name (None for single-file/prelude macros).
+    pub def_module: Option<String>,
+    /// Unqualified macro name in its defining module.
+    pub def_name: String,
     /// Prelude macros are defined in synthetic source, so their template
     /// spans are meaningless in user-file coordinates. Template-derived
     /// nodes of internal macros are retargeted to the invocation span —
@@ -124,6 +131,8 @@ struct Expander {
     /// Monotonic counter for hygienic alpha-renaming of template-introduced
     /// local bindings (`let`, `for`, `fn`, and `match` pattern binders).
     hygiene_counter: usize,
+    macro_defs: Vec<MacroDefRecord>,
+    macro_refs: Vec<MacroRefRecord>,
 }
 
 impl Expander {
@@ -133,6 +142,8 @@ impl Expander {
             diagnostics: Vec::new(),
             home_module: None,
             hygiene_counter: 0,
+            macro_defs: Vec::new(),
+            macro_refs: Vec::new(),
         };
         let prelude = r#"
 (defmacro when (condition body ...)
@@ -190,30 +201,113 @@ impl Expander {
 
     fn expand_program(mut self, expressions: &[Expr]) -> ExpandOutput {
         let mut output = Vec::new();
+        let mut proc_bodies: Vec<(MacroDefRecord, Expr, Vec<String>)> = Vec::new();
         for expression in expressions {
-            if matches!(
-                expression.head_symbol(),
-                Some("defmacro" | "defsyntax" | "defproc")
-            ) {
-                let parsed = match expression.head_symbol() {
-                    Some("defmacro") => self.parse_macro(expression, false),
-                    Some("defsyntax") => self.parse_syntax(expression),
+            if let Some(form) = expression
+                .head_symbol()
+                .filter(|h| matches!(*h, "defmacro" | "defsyntax" | "defproc"))
+            {
+                let form_static: &'static str = match form {
+                    "defmacro" => "defmacro",
+                    "defsyntax" => "defsyntax",
+                    _ => "defproc",
+                };
+                let parsed = match form_static {
+                    "defmacro" => self.parse_macro(expression, false),
+                    "defsyntax" => self.parse_syntax(expression),
                     _ => self.parse_proc(expression),
                 };
-                if let Some(macro_def) = parsed {
+                if let Some((name, mut macro_def)) = parsed {
+                    macro_def.def_module = self.home_module.clone();
+                    macro_def.def_name = name.clone();
+                    let cur_mod = self.home_module.clone().unwrap_or_default();
+                    if let Some(items) = expression.as_list() {
+                        let name_index = if items.get(1).is_some_and(|e| e.is_symbol("pub")) {
+                            2
+                        } else {
+                            1
+                        };
+                        if let Some(name_expr) = items.get(name_index) {
+                            let rec = MacroDefRecord {
+                                name: name.clone(),
+                                module: cur_mod.clone(),
+                                form: form_static,
+                                public: macro_def.public,
+                                span: expression.span,
+                                name_span: name_expr.span,
+                            };
+                            if form_static == "defsyntax" {
+                                for rule_expr in items.iter().skip(name_index + 2) {
+                                    if let Some(pair) = rule_expr.as_list()
+                                        && let Some(pat_items) =
+                                            pair.first().and_then(Expr::as_list)
+                                        && let Some(head_expr) = pat_items.first()
+                                        && head_expr.is_symbol(&name)
+                                    {
+                                        self.macro_refs.push(MacroRefRecord {
+                                            target_name: name.clone(),
+                                            target_module: cur_mod.clone(),
+                                            span: head_expr.span,
+                                            module: cur_mod.clone(),
+                                        });
+                                    }
+                                }
+                            } else if form_static == "defproc"
+                                && let Some(proc_def) = &macro_def.proc_macro
+                            {
+                                let mut params = proc_def.fixed_params.clone();
+                                if let Some(rest) = &proc_def.rest_param {
+                                    params.push(rest.clone());
+                                }
+                                proc_bodies.push((rec.clone(), proc_def.body.clone(), params));
+                            }
+                            self.macro_defs.push(rec);
+                        }
+                    }
                     if let Some(home) = &self.home_module {
                         self.macros
-                            .insert(format!("{}/{}", home, macro_def.0), macro_def.1.clone());
+                            .insert(format!("{}/{}", home, name), macro_def.clone());
                     }
-                    self.macros.insert(macro_def.0, macro_def.1);
+                    self.macros.insert(name, macro_def);
                 }
             } else {
                 output.push(self.expand_expr(expression, 0));
             }
         }
+        let cur_mod = self.home_module.clone().unwrap_or_default();
+        for (_rec, body, params) in proc_bodies {
+            let shadowed: std::collections::HashSet<String> = params.into_iter().collect();
+            collect_proc_macro_refs(
+                &body,
+                &self.macros,
+                &cur_mod,
+                &shadowed,
+                &mut self.macro_refs,
+            );
+        }
+        self.macro_refs.sort_by_key(|r| {
+            (
+                r.module.clone(),
+                r.span.start,
+                r.span.end,
+                r.target_module.clone(),
+                r.target_name.clone(),
+            )
+        });
+        self.macro_refs.dedup_by_key(|r| {
+            (
+                r.module.clone(),
+                r.span.start,
+                r.span.end,
+                r.target_module.clone(),
+                r.target_name.clone(),
+            )
+        });
         ExpandOutput {
             expressions: output,
             diagnostics: self.diagnostics,
+            macro_defs: self.macro_defs,
+            macro_refs: self.macro_refs,
         }
     }
 
@@ -395,12 +489,14 @@ impl Expander {
             return None;
         }
         Some((
-            name,
+            name.clone(),
             MacroDef {
                 clauses,
                 syntax_rules: Vec::new(),
                 proc_macro: None,
                 public,
+                def_module: None,
+                def_name: name,
                 internal,
             },
         ))
@@ -544,12 +640,14 @@ impl Expander {
             return None;
         }
         Some((
-            name,
+            name.clone(),
             MacroDef {
                 clauses: Vec::new(),
                 syntax_rules,
                 proc_macro: None,
                 public,
+                def_module: None,
+                def_name: name,
                 internal: false,
             },
         ))
@@ -655,7 +753,7 @@ impl Expander {
             Expr::new(ExprKind::List(seq), expression.span)
         };
         Some((
-            name,
+            name.clone(),
             MacroDef {
                 clauses: Vec::new(),
                 syntax_rules: Vec::new(),
@@ -665,6 +763,8 @@ impl Expander {
                     body,
                 }),
                 public,
+                def_module: None,
+                def_name: name,
                 internal: false,
             },
         ))
@@ -689,6 +789,14 @@ impl Expander {
         if let Some(head) = items.first().and_then(Expr::as_symbol)
             && let Some(macro_def) = self.macros.get(head).cloned()
         {
+            if !macro_def.internal && !macro_def.def_name.is_empty() {
+                self.macro_refs.push(MacroRefRecord {
+                    target_name: macro_def.def_name.clone(),
+                    target_module: macro_def.def_module.clone().unwrap_or_default(),
+                    span: items[0].span,
+                    module: self.home_module.clone().unwrap_or_default(),
+                });
+            }
             let args = &items[1..];
             let mut expanded = if let Some(proc_def) = &macro_def.proc_macro {
                 let fixed_len = proc_def.fixed_params.len();
@@ -901,6 +1009,92 @@ fn proc_expect_arity(
 #[path = "expand_proc.rs"]
 mod expand_proc;
 use self::expand_proc::eval_proc_expr;
+
+fn collect_proc_macro_refs(
+    expr: &Expr,
+    macros: &HashMap<String, MacroDef>,
+    cur_mod: &str,
+    shadowed: &std::collections::HashSet<String>,
+    out: &mut Vec<MacroRefRecord>,
+) {
+    let Some(items) = expr.as_list() else {
+        return;
+    };
+    let Some(head) = items.first().and_then(Expr::as_symbol) else {
+        for item in items {
+            collect_proc_macro_refs(item, macros, cur_mod, shadowed, out);
+        }
+        return;
+    };
+    match head {
+        "quote" => {}
+        "quasiquote" => {
+            if let Some(tpl) = items.get(1) {
+                collect_proc_quasiquote_refs(tpl, macros, cur_mod, shadowed, out);
+            }
+        }
+        "let" => {
+            let mut inner = shadowed.clone();
+            if let Some(bindings) = items.get(1).and_then(Expr::as_list) {
+                for b in bindings {
+                    if let Some(pair) = b.as_list()
+                        && pair.len() == 2
+                    {
+                        collect_proc_macro_refs(&pair[1], macros, cur_mod, &inner, out);
+                        if let Some(sym) = pair[0].as_symbol() {
+                            inner.insert(sym.to_owned());
+                        }
+                    }
+                }
+            }
+            for body in items.iter().skip(2) {
+                collect_proc_macro_refs(body, macros, cur_mod, &inner, out);
+            }
+        }
+        _ => {
+            if !shadowed.contains(head)
+                && let Some(def) = macros.get(head)
+                && def.proc_macro.is_some()
+                && !def.internal
+                && !def.def_name.is_empty()
+            {
+                out.push(MacroRefRecord {
+                    target_name: def.def_name.clone(),
+                    target_module: def.def_module.clone().unwrap_or_default(),
+                    span: items[0].span,
+                    module: cur_mod.to_owned(),
+                });
+            }
+            for arg in &items[1..] {
+                collect_proc_macro_refs(arg, macros, cur_mod, shadowed, out);
+            }
+        }
+    }
+}
+
+fn collect_proc_quasiquote_refs(
+    expr: &Expr,
+    macros: &HashMap<String, MacroDef>,
+    cur_mod: &str,
+    shadowed: &std::collections::HashSet<String>,
+    out: &mut Vec<MacroRefRecord>,
+) {
+    let Some(items) = expr.as_list() else {
+        return;
+    };
+    if matches!(
+        items.first().and_then(Expr::as_symbol),
+        Some("unquote" | "unquote-splicing")
+    ) {
+        if let Some(inner) = items.get(1) {
+            collect_proc_macro_refs(inner, macros, cur_mod, shadowed, out);
+        }
+        return;
+    }
+    for item in items {
+        collect_proc_quasiquote_refs(item, macros, cur_mod, shadowed, out);
+    }
+}
 
 fn compile_syn_pat(
     expr: &Expr,

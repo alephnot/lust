@@ -35,7 +35,9 @@ capabilities.
 - **Caching, refactoring, fuzzing & DX (P2/P3)**:
   - Per-project `IncrementalDb` keying (`incremental-db-<hash>.json`) with
     cumulative `totalRlibHits`/`totalRlibMisses`, `LUSTCACHE1` `rlibs/` bundle
-    parity, `change-signature` multi-file patch op, extended
+    parity, `change-signature` and `inline-function` multi-file patch ops,
+    `rename` for `defmacro`/`defsyntax`/`defproc` and `deftype` aliases,
+    shorthand struct/variant-pattern rename expansion, extended
     `tests/fuzz_and_mutation.rs`, `lust doc`, `lust watch`, full canonical
     `.lust` format sweep enforced in `./verify`, and live Chromium smoke for
     `examples/webgpu_3d/`.
