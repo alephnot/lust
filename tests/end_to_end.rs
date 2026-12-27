@@ -17488,3 +17488,89 @@ fn v5_p1_repl_commands_history_and_test_parallel_snapshot_bench() {
         "{snap_fail}"
     );
 }
+
+#[test]
+fn v5_p2_patch_const_rename_convert_to_ref_and_extract() {
+    let dir = tempfile::tempdir().unwrap();
+    let proj = dir.path();
+    let file = proj.join("main.lust");
+    let src = "(defconst answer i64 42)\n(defn show ((s string)) usize (len s))\n(defn main () unit\n  (println (+ answer 1))\n  (println (show (string \"hi\"))))\n";
+    fs::write(&file, src).unwrap();
+
+    let ops_rename = serde_json::json!({
+        "schemaVersion": 1,
+        "operations": [{ "op": "rename", "id": "const/answer", "newName": "magic" }]
+    });
+    let ops_path = proj.join("ops.json");
+    fs::write(&ops_path, ops_rename.to_string()).unwrap();
+    let res1 = json_stdout(&run_lust(
+        &[
+            "patch",
+            file.to_str().unwrap(),
+            "--ops",
+            ops_path.to_str().unwrap(),
+            "--require-clean",
+            "--json",
+        ],
+        proj,
+    ));
+    assert_eq!(res1["ok"], true, "{res1}");
+    assert_eq!(res1["verificationOk"], true, "{res1}");
+    let after1 = fs::read_to_string(&file).unwrap();
+    assert!(after1.contains("(defconst magic i64 42)"), "{after1}");
+    assert!(after1.contains("(+ magic 1)"), "{after1}");
+
+    let ops_ref = serde_json::json!({
+        "schemaVersion": 1,
+        "operations": [{ "op": "convert-to-ref", "id": "function/show", "param": "s" }]
+    });
+    fs::write(&ops_path, ops_ref.to_string()).unwrap();
+    let res2 = json_stdout(&run_lust(
+        &[
+            "patch",
+            file.to_str().unwrap(),
+            "--ops",
+            ops_path.to_str().unwrap(),
+            "--dry-run",
+            "--json",
+        ],
+        proj,
+    ));
+    assert_eq!(res2["ok"], true, "{res2}");
+    assert!(
+        res2["patchedSource"]
+            .as_str()
+            .is_some_and(|s| s.contains("(s (ref string))")),
+        "{res2}"
+    );
+
+    let start = after1.find("(+ magic 1)").unwrap();
+    let end = start + "(+ magic 1)".len();
+    let ops_ext = serde_json::json!({
+        "schemaVersion": 1,
+        "operations": [{
+            "op": "extract-function",
+            "span": { "startByte": start, "endByte": end },
+            "name": "next-magic",
+            "params": [],
+            "returnType": "i64"
+        }]
+    });
+    fs::write(&ops_path, ops_ext.to_string()).unwrap();
+    let res3 = json_stdout(&run_lust(
+        &[
+            "patch",
+            file.to_str().unwrap(),
+            "--ops",
+            ops_path.to_str().unwrap(),
+            "--require-clean",
+            "--json",
+        ],
+        proj,
+    ));
+    assert_eq!(res3["ok"], true, "{res3}");
+    assert_eq!(res3["verificationOk"], true, "{res3}");
+    let after3 = fs::read_to_string(&file).unwrap();
+    assert!(after3.contains("(defn next-magic () i64"), "{after3}");
+    assert!(after3.contains("(println (next-magic))"), "{after3}");
+}

@@ -55,11 +55,25 @@ pub enum PatchOperation {
         id: String,
         new_name: String,
     },
+    ConvertToRef {
+        id: String,
+        param: String,
+    },
+    ExtractFunction {
+        start: usize,
+        end: usize,
+        name: String,
+        params: Vec<(String, String)>,
+        return_type: String,
+    },
 }
 
 impl PatchOperation {
     fn needs_graph(&self) -> bool {
-        matches!(self, PatchOperation::Rename { .. })
+        matches!(
+            self,
+            PatchOperation::Rename { .. } | PatchOperation::ConvertToRef { .. }
+        )
     }
 
     fn needs_definitions(&self) -> bool {
@@ -69,6 +83,8 @@ impl PatchOperation {
                 | PatchOperation::InsertDefinition { .. }
                 | PatchOperation::DeleteDefinition { .. }
                 | PatchOperation::Rename { .. }
+                | PatchOperation::ConvertToRef { .. }
+                | PatchOperation::ExtractFunction { .. }
         )
     }
 }
@@ -419,13 +435,104 @@ fn parse_operation(index: usize, value: &Value) -> Result<PatchOperation, Vec<Di
                 Err(errors)
             }
         }
+        "convert-to-ref" => {
+            let fn_id = id(&mut errors);
+            let param = match object.get("param").and_then(Value::as_str) {
+                Some(name) if !name.is_empty() => Some(name.to_owned()),
+                _ => {
+                    errors.push(op_error(
+                        index,
+                        "LST8001",
+                        "convert-to-ref requires a non-empty \"param\" string",
+                    ));
+                    None
+                }
+            };
+            if errors.is_empty() {
+                Ok(PatchOperation::ConvertToRef {
+                    id: fn_id.expect("validated"),
+                    param: param.expect("validated"),
+                })
+            } else {
+                Err(errors)
+            }
+        }
+        "extract-function" => {
+            let span = object
+                .get("span")
+                .and_then(Value::as_object)
+                .and_then(|s| {
+                    Some((
+                        s.get("startByte")?.as_u64()? as usize,
+                        s.get("endByte")?.as_u64()? as usize,
+                    ))
+                });
+            if span.is_none() {
+                errors.push(op_error(
+                    index,
+                    "LST8001",
+                    "extract-function requires a \"span\" object with startByte/endByte",
+                ));
+            }
+            let name = match object.get("name").and_then(Value::as_str) {
+                Some(n) if is_value_ident(n) => Some(n.to_owned()),
+                _ => {
+                    errors.push(op_error(
+                        index,
+                        "LST8009",
+                        "extract-function requires a valid value identifier \"name\"",
+                    ));
+                    None
+                }
+            };
+            let return_type = match object.get("returnType").and_then(Value::as_str) {
+                Some(t) if !t.trim().is_empty() => Some(t.to_owned()),
+                _ => {
+                    errors.push(op_error(
+                        index,
+                        "LST8001",
+                        "extract-function requires a non-empty \"returnType\" string",
+                    ));
+                    None
+                }
+            };
+            let mut params = Vec::new();
+            if let Some(arr) = object.get("params").and_then(Value::as_array) {
+                for item in arr {
+                    if let (Some(pn), Some(pt)) = (
+                        item.get("name").and_then(Value::as_str),
+                        item.get("type").and_then(Value::as_str),
+                    ) {
+                        params.push((pn.to_owned(), pt.to_owned()));
+                    } else {
+                        errors.push(op_error(
+                            index,
+                            "LST8001",
+                            "extract-function params entries require name and type strings",
+                        ));
+                    }
+                }
+            }
+            if errors.is_empty() {
+                let (start, end) = span.expect("validated");
+                Ok(PatchOperation::ExtractFunction {
+                    start,
+                    end,
+                    name: name.expect("validated"),
+                    params,
+                    return_type: return_type.expect("validated"),
+                })
+            } else {
+                Err(errors)
+            }
+        }
         other => Err(vec![op_error(
             index,
             "LST8003",
             format!("unknown operation '{}'", other),
         )
         .expected(
-            "replace | insert | delete | replace-definition | insert-definition | delete-definition | rename",
+            "replace | insert | delete | replace-definition | insert-definition | delete-definition | rename | convert-to-ref | extract-function",
         )]),
     }
 }
@@ -857,6 +964,118 @@ fn resolve_operation(
         PatchOperation::Rename { id, new_name } => {
             resolve_rename(index, id, new_name, input, edits, diagnostics);
         }
+        PatchOperation::ConvertToRef { id, param } => {
+            let Some(inspection) = input.inspection else {
+                diagnostics.push(op_error(
+                    index,
+                    "LST8011",
+                    "convert-to-ref requires a resolved symbol graph",
+                ));
+                return;
+            };
+            let Some(param_def) = inspection.definitions.iter().find(|d| {
+                d.kind == "parameter" && d.owner.as_deref() == Some(id.as_str()) && d.name == *param
+            }) else {
+                diagnostics.push(op_error(
+                    index,
+                    "LST8005",
+                    format!("parameter '{}' not found on '{}'", param, id),
+                ));
+                return;
+            };
+            let Some(slice) = text.get(param_def.span.start..param_def.span.end) else {
+                diagnostics.push(op_error(
+                    index,
+                    "LST8004",
+                    format!("parameter span out of bounds for '{}'", param),
+                ));
+                return;
+            };
+            let replacement = if let Some(ty) = param_def.signature.as_deref() {
+                if ty.starts_with("(ref ") || ty.starts_with("(mutref ") {
+                    diagnostics.push(op_error(
+                        index,
+                        "LST8007",
+                        format!("parameter '{}' is already a reference ({})", param, ty),
+                    ));
+                    return;
+                }
+                format!("({} (ref {}))", param, ty)
+            } else {
+                let inner = slice
+                    .trim_matches(|c| c == '(' || c == ')')
+                    .split_once(char::is_whitespace)
+                    .map(|(_, t)| t.trim())
+                    .unwrap_or("");
+                if inner.is_empty() {
+                    diagnostics.push(op_error(
+                        index,
+                        "LST8007",
+                        format!("could not determine type for parameter '{}'", param),
+                    ));
+                    return;
+                }
+                format!("({} (ref {}))", param, inner)
+            };
+            push(TextEdit {
+                start: param_def.span.start,
+                end: param_def.span.end,
+                replacement,
+            });
+        }
+        PatchOperation::ExtractFunction {
+            start,
+            end,
+            name,
+            params,
+            return_type,
+        } => {
+            if !valid_span(text, *start, *end) || *start == *end {
+                diagnostics.push(invalid_span_diagnostic(index, *start, *end, text.len()));
+                return;
+            }
+            let Some(enclosing) = top_level
+                .iter()
+                .find(|d| d.span.start <= *start && *end <= d.span.end)
+            else {
+                diagnostics.push(op_error(
+                    index,
+                    "LST8004",
+                    "extract-function span must lie inside a single top-level definition",
+                ));
+                return;
+            };
+            let body = text[*start..*end].trim();
+            let param_list = params
+                .iter()
+                .map(|(pn, pt)| format!("({} {})", pn, pt))
+                .collect::<Vec<_>>()
+                .join(" ");
+            let call_args = params
+                .iter()
+                .map(|(pn, _)| pn.as_str())
+                .collect::<Vec<_>>()
+                .join(" ");
+            let new_fn = format!(
+                "(defn {} ({}) {}\n  {})\n\n",
+                name, param_list, return_type, body
+            );
+            let call_site = if call_args.is_empty() {
+                format!("({})", name)
+            } else {
+                format!("({} {})", name, call_args)
+            };
+            push(TextEdit {
+                start: enclosing.span.start,
+                end: enclosing.span.start,
+                replacement: new_fn,
+            });
+            push(TextEdit {
+                start: *start,
+                end: *end,
+                replacement: call_site,
+            });
+        }
     }
 }
 
@@ -911,6 +1130,9 @@ fn resolve_rename(
             | "variant-field"
             | "trait-method"
             | "trait-assoc-type"
+            | "impl-method"
+            | "const"
+            | "trait"
             | "lifetime"
     );
     if !renameable {
@@ -923,12 +1145,12 @@ fn resolve_rename(
                     definition.kind
                 ),
             )
-            .help("rename supports functions, letrec functions, parameters, locals, match/for bindings, structs, enums, fields, enum variants, variant fields, trait methods, trait associated types, and lifetimes"),
+            .help("rename supports functions, consts, letrec functions, parameters, locals, match/for bindings, structs, enums, fields, enum variants, variant fields, traits, trait methods, impl methods, trait associated types, and lifetimes"),
         );
         return;
     }
     let valid_name = match definition.kind {
-        "struct" | "enum" | "enum-variant" | "trait-assoc-type" => {
+        "struct" | "enum" | "enum-variant" | "trait" | "trait-assoc-type" => {
             crate::types::is_type_name(new_name)
         }
         "lifetime" => crate::types::is_decl_lifetime_name(new_name),
@@ -936,7 +1158,7 @@ fn resolve_rename(
     };
     if !valid_name {
         let (what, hint) = match definition.kind {
-            "struct" | "enum" | "enum-variant" | "trait-assoc-type" => (
+            "struct" | "enum" | "enum-variant" | "trait" | "trait-assoc-type" => (
                 "type identifier",
                 "use ASCII UpperCamelCase names such as ParseTree or TokenKind",
             ),
