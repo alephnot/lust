@@ -29,7 +29,7 @@
 <path d="M48 53 C52 59 54 64 52 70 C51 73 49 75 48 76 C47 75 45 73 44 70 C42 64 44 59 48 53 Z" fill="#fef9c3" opacity=".9"/>
 </g>
 <g transform="translate(600,268)" font-size="13">
-<rect x="-344" y="-14" width="136" height="28" rx="14" fill="#1e293b" stroke="#334155"/><text x="-276" y="5" fill="#f8fafc">v7.0-dev</text>
+<rect x="-344" y="-14" width="136" height="28" rx="14" fill="#1e293b" stroke="#334155"/><text x="-276" y="5" fill="#f8fafc">v7.0</text>
 <rect x="-192" y="-14" width="163" height="28" rx="14" fill="#1e293b" stroke="#334155"/><text x="-111" y="5" fill="#7dd3fc">Rust ownership</text>
 <rect x="-14" y="-14" width="179" height="28" rx="14" fill="#1e293b" stroke="#334155"/><text x="76" y="5" fill="#fdba74">JSON &#183; MCP &#183; LSP</text>
 <rect x="182" y="-14" width="163" height="28" rx="14" fill="#1e293b" stroke="#334155"/><text x="263" y="5" fill="#86efac">Zero hidden GC</text>

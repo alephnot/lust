@@ -4241,7 +4241,7 @@ fn v6_p1_mcp_query_tools_and_fmt_dir_stdin() {
         Path::new(env!("CARGO_MANIFEST_DIR")),
     ));
     assert_eq!(fmt_dir["ok"], true, "{fmt_dir}");
-    assert_eq!(fmt_dir["checked"], 6, "{fmt_dir}");
+    assert_eq!(fmt_dir["checked"], 7, "{fmt_dir}");
 
     let mut fmt_child = Command::new(env!("CARGO_BIN_EXE_lust"))
         .args(["fmt", "--stdin"])
@@ -5624,4 +5624,169 @@ fn v7_p2_smart_extract_cli_dx_and_completions() {
             "{shell}: {txt}"
         );
     }
+}
+
+#[test]
+fn v7_p3_lsp_navigation_and_call_hierarchy() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::process::Stdio;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let file = root.join("nav.lust");
+    let src =
+        "(defn helper ((x i64)) i64\n  (+ x 1))\n\n(defn main () unit\n  (println (helper 41)))\n";
+    fs::write(&file, src).unwrap();
+    let uri = format!("file://{}", file.display());
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_lust"))
+        .arg("lsp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut reader = BufReader::new(child.stdout.take().unwrap());
+
+    let send = |stdin: &mut std::process::ChildStdin, msg: &Value| {
+        let body = serde_json::to_vec(msg).unwrap();
+        write!(stdin, "Content-Length: {}\r\n\r\n", body.len()).unwrap();
+        stdin.write_all(&body).unwrap();
+        stdin.flush().unwrap();
+    };
+    let recv_id = |reader: &mut BufReader<std::process::ChildStdout>, want_id: i64| -> Value {
+        loop {
+            let mut len = 0usize;
+            loop {
+                let mut line = String::new();
+                assert!(reader.read_line(&mut line).unwrap() > 0);
+                let t = line.trim();
+                if t.is_empty() {
+                    break;
+                }
+                if let Some(v) = t.strip_prefix("Content-Length:") {
+                    len = v.trim().parse().unwrap();
+                }
+            }
+            let mut buf = vec![0u8; len];
+            reader.read_exact(&mut buf).unwrap();
+            let v: Value = serde_json::from_slice(&buf).unwrap();
+            if v.get("id").and_then(Value::as_i64) == Some(want_id) {
+                return v;
+            }
+        }
+    };
+
+    send(
+        &mut stdin,
+        &json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} }),
+    );
+    let init = recv_id(&mut reader, 1);
+    assert_eq!(
+        init["result"]["capabilities"]["documentHighlightProvider"],
+        true
+    );
+    assert_eq!(init["result"]["capabilities"]["foldingRangeProvider"], true);
+    assert_eq!(
+        init["result"]["capabilities"]["selectionRangeProvider"],
+        true
+    );
+    assert_eq!(
+        init["result"]["capabilities"]["callHierarchyProvider"],
+        true
+    );
+
+    send(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didOpen",
+            "params": { "textDocument": { "uri": uri, "languageId": "lust", "version": 1, "text": src } }
+        }),
+    );
+    send(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0", "id": 2, "method": "textDocument/documentHighlight",
+            "params": { "textDocument": { "uri": uri }, "position": { "line": 4, "character": 13 } }
+        }),
+    );
+    let hl = recv_id(&mut reader, 2);
+    assert_eq!(hl["result"].as_array().unwrap().len(), 2, "{hl}");
+
+    send(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0", "id": 3, "method": "textDocument/foldingRange",
+            "params": { "textDocument": { "uri": uri } }
+        }),
+    );
+    let fold = recv_id(&mut reader, 3);
+    assert!(fold["result"].as_array().unwrap().len() >= 2, "{fold}");
+
+    send(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0", "id": 4, "method": "textDocument/selectionRange",
+            "params": { "textDocument": { "uri": uri }, "positions": [{ "line": 4, "character": 13 }] }
+        }),
+    );
+    let sel = recv_id(&mut reader, 4);
+    assert!(sel["result"][0]["parent"].is_object(), "{sel}");
+
+    send(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0", "id": 5, "method": "textDocument/prepareCallHierarchy",
+            "params": { "textDocument": { "uri": uri }, "position": { "line": 0, "character": 7 } }
+        }),
+    );
+    let prep = recv_id(&mut reader, 5);
+    let item = prep["result"][0].clone();
+    assert_eq!(item["name"], "helper", "{prep}");
+
+    send(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0", "id": 6, "method": "callHierarchy/incomingCalls",
+            "params": { "item": item }
+        }),
+    );
+    let inc = recv_id(&mut reader, 6);
+    assert_eq!(inc["result"][0]["from"]["name"], "main", "{inc}");
+
+    send(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0", "id": 7, "method": "textDocument/prepareCallHierarchy",
+            "params": { "textDocument": { "uri": uri }, "position": { "line": 3, "character": 7 } }
+        }),
+    );
+    let main_item = recv_id(&mut reader, 7)["result"][0].clone();
+    send(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0", "id": 8, "method": "callHierarchy/outgoingCalls",
+            "params": { "item": main_item }
+        }),
+    );
+    let out = recv_id(&mut reader, 8);
+    assert_eq!(out["result"][0]["to"]["name"], "helper", "{out}");
+
+    send(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0", "method": "workspace/didChangeWatchedFiles", "params": { "changes": [] }
+        }),
+    );
+    send(
+        &mut stdin,
+        &json!({ "jsonrpc": "2.0", "id": 9, "method": "shutdown", "params": {} }),
+    );
+    let _ = recv_id(&mut reader, 9);
+    send(
+        &mut stdin,
+        &json!({ "jsonrpc": "2.0", "method": "exit", "params": {} }),
+    );
+    assert!(child.wait().unwrap().success());
 }

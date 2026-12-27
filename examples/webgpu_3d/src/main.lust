@@ -132,7 +132,11 @@
 (cfg wasm
   (defasync boot-web () unit
     (let ((device wgpu/Device (await (wgpu/init-canvas "lust-canvas" 640 480))))
+      (assert (game/resize-observe "lust-canvas"))
       (render-scene device 640 480)
+      (when (game/resize-take-changed?)
+        (let ((w f64 (game/resize-last-width)) (h f64 (game/resize-last-height)))
+          (when (and (> w 0.0) (> h 0.0)) (assert (wgpu/resize device (as w u32) (as h u32))))))
       (assert (game/set-status "running"))
       (println "webgpu-3d browser ok"))))
 

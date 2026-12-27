@@ -2,8 +2,43 @@
 
 `lust` follows [Semantic Versioning 2.0.0](https://semver.org/) for `Cargo.toml`
 (currently `1.0.0`, keeping the `v1.0.0` JSON/MCP/CLI contract frozen).
-Roadmap milestone series (`v2.0`–`v6.0`) track backwards-compatible additive
+Roadmap milestone series (`v2.0`–`v7.0`) track backwards-compatible additive
 capabilities.
+
+## `v7.0` — Modular Compiler Core, Cached IDE Velocity & Stdlib Depth
+
+- **Exhaustive analysis & cached LSP (P0)**:
+  - Removed all remaining `_ => {}` catch-alls over `TypedExprKind` and
+    `BuiltinOp` in `src/effects.rs` and `src/ownership.rs`
+    (`collect_redundant_clones`, `collect_unused_lets`).
+  - Added `ownership::redundant_lifetime_edits` wired into
+    `inspect --hints-only`, `patch apply-hint`, and LSP `codeAction`.
+  - Added per-revision `Arc<CompileResult>` + `Arc<Inspection>` caching in
+    `src/lsp_server.rs` (`compile_and_inspect`), invalidated on document
+    events, `workspace/didChangeWatchedFiles`, and non-open disk mtimes.
+- **Modular compiler core (P1, zero `include!`)**:
+  - Split `src/check.rs` (`20,345` -> `1,717` LOC, 9 submodules),
+    `src/codegen.rs` (`7,727` -> `1,503` LOC, 4 submodules, byte-identical
+    emit across all 21 examples), `tests/end_to_end.rs` (`19,190` -> ~125
+    LOC root + 5 `tests/end_to_end/e2e_*.rs` submodules), `src/patch.rs`
+    (`3,222` -> `1,482`), `src/expand.rs` (`2,567` -> `1,515`), and
+    `host/lust-wgpu/src/lib.rs` (`3,329` -> `2,195` + `frame.rs`).
+- **Smart refactoring, CLI DX & shared prelude `.rlib` (P2)**:
+  - `extract-function` now infers omitted `params` and `returnType` from
+    the inspection graph and checked `TypedProgram`.
+  - Added `lust fix FILE --hint <fixId> [--function <id>]`,
+    `lust check --errors-only`, and zero-dep `lust completions bash|zsh|fish`.
+  - Added `LUST_PRELUDE_RS`, `compile_cached_prelude_rlib`, and
+    `compile_cached_rlib_with_externs` in `src/backend.rs`.
+- **LSP navigation, `std/json.lust`, 3D & fuzzing (P3)**:
+  - Added `documentHighlight`, `foldingRange`, `selectionRange`,
+    `prepareCallHierarchy`/`incomingCalls`/`outgoingCalls`, and
+    `workspace/didChangeWatchedFiles` to `lust lsp`.
+  - Promoted `scripts/json.lust` to `std/json.lust`, wired
+    `game/resize-observe` + `game/resize-take-changed?` into
+    `examples/webgpu_3d/`, and expanded `tests/fuzz_and_mutation.rs` with
+    effect soundness, inferred `extract-function`, and 200-trial Unicode
+    `line_col` monotonicity fuzzing.
 
 ## `v6.0` — Agent-Native Scale, Precision Context & Zero-Friction Repair
 
@@ -142,4 +177,4 @@ validation, `examples/logtool`, `examples/webgpu_game`, and
 
 No breaking changes to `SCHEMA_VERSION` (`1`), `MCP_PROTOCOL_VERSION`
 (`"2025-06-18"`), CLI contracts, or registered `LSTxxxx` diagnostic codes were
-introduced in `v4.0`, `v5.0`, or `v6.0`. `Cargo.toml` therefore remains at `1.0.0`.
+introduced in `v4.0`, `v5.0`, `v6.0`, or `v7.0`. `Cargo.toml` therefore remains at `1.0.0`.

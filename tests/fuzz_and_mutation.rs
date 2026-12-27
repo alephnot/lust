@@ -262,3 +262,60 @@ fn patch_rollback_and_trait_thread_scope_fuzz_invariants() {
         let _ = compile_source("fuzz_patch.lust", s);
     }
 }
+
+#[test]
+fn v7_p3_effects_soundness_and_extract_roundtrip_invariants() {
+    let mut rng = Rng(0x7000_cafe_1337_beef);
+    // Effect soundness: IO inside unwind-protect cleanup must propagate transitively.
+    let src = "(defn log-it () unit (println \"x\"))\n(defn wrap () unit (unwind-protect pass (log-it)))\n(defn main () unit (wrap))\n";
+    let compiled = compile_source("eff.lust", src);
+    assert!(!compiled.has_errors(), "{:?}", compiled.diagnostics);
+    let effects = lust::effects::infer_program_effects(&compiled.checked.unwrap().program);
+    assert_ne!(
+        effects.get("wrap").copied().unwrap_or(0) & lust::effects::EFFECT_IO,
+        0
+    );
+
+    // Extract-function inferred params + returnType round-trips cleanly.
+    let ex_src =
+        "(defn f ((a i64) (b i64)) i64 (+ a (* b 3)))\n(defn main () unit (println (f 2 4)))\n";
+    let start = ex_src.find("(+ a (* b 3))").unwrap();
+    let end = start + "(+ a (* b 3))".len();
+    let doc_j = serde_json::json!({
+        "schemaVersion": 1,
+        "operations": [{
+            "op": "extract-function",
+            "span": { "startByte": start, "endByte": end },
+            "name": "lin"
+        }]
+    });
+    let (doc, diags) = lust::patch::parse_patch_document(&doc_j);
+    assert!(diags.is_empty(), "{diags:?}");
+    let out = lust::patch::patch_source("ex.lust", ex_src, &doc.unwrap());
+    assert!(out.diagnostics.is_empty(), "{:?}", out.diagnostics);
+    let patched = out.patched_text.unwrap();
+    assert!(
+        patched.contains("(defn lin ((a i64) (b i64)) i64"),
+        "{patched}"
+    );
+
+    // SourceFile::line_col stays monotonic across 200 random Unicode + ASCII inputs.
+    let alphabet = ['a', 'é', '🔥', '\n', '(', ')', ' ', 'λ'];
+    for _ in 0..200 {
+        let len = rng.range(64) + 1;
+        let mut s = String::new();
+        for _ in 0..len {
+            s.push(alphabet[rng.range(alphabet.len())]);
+        }
+        let sf = SourceFile::new("u.lust", s);
+        let mut prev = (1usize, 1usize);
+        for (idx, _) in sf.text.char_indices() {
+            let cur = sf.line_col(idx);
+            assert!(
+                cur >= prev,
+                "non-monotonic line_col at {idx}: {prev:?} > {cur:?}"
+            );
+            prev = cur;
+        }
+    }
+}

@@ -87,6 +87,10 @@ pub fn serve() -> ExitCode {
                             },
                             "full": true
                         },
+                        "documentHighlightProvider": true,
+                        "foldingRangeProvider": true,
+                        "selectionRangeProvider": true,
+                        "callHierarchyProvider": true,
                         "renameProvider": { "prepareProvider": true }
                     },
                     "serverInfo": {
@@ -226,6 +230,45 @@ pub fn serve() -> ExitCode {
             "textDocument/prepareRename" => {
                 if let Some(id) = id {
                     let result = handle_prepare_rename(&state, &params);
+                    let _ = write_response(&mut writer, id, result);
+                }
+            }
+            "workspace/didChangeWatchedFiles" => {
+                state.invalidate();
+            }
+            "textDocument/documentHighlight" => {
+                if let Some(id) = id {
+                    let result = handle_document_highlight(&state, &params);
+                    let _ = write_response(&mut writer, id, result);
+                }
+            }
+            "textDocument/foldingRange" => {
+                if let Some(id) = id {
+                    let result = handle_folding_range(&state, &params);
+                    let _ = write_response(&mut writer, id, result);
+                }
+            }
+            "textDocument/selectionRange" => {
+                if let Some(id) = id {
+                    let result = handle_selection_range(&state, &params);
+                    let _ = write_response(&mut writer, id, result);
+                }
+            }
+            "textDocument/prepareCallHierarchy" => {
+                if let Some(id) = id {
+                    let result = handle_prepare_call_hierarchy(&state, &params);
+                    let _ = write_response(&mut writer, id, result);
+                }
+            }
+            "callHierarchy/incomingCalls" => {
+                if let Some(id) = id {
+                    let result = handle_incoming_calls(&state, &params);
+                    let _ = write_response(&mut writer, id, result);
+                }
+            }
+            "callHierarchy/outgoingCalls" => {
+                if let Some(id) = id {
+                    let result = handle_outgoing_calls(&state, &params);
                     let _ = write_response(&mut writer, id, result);
                 }
             }
@@ -1610,6 +1653,279 @@ fn handle_workspace_symbols(state: &LspState, params: &Value) -> Value {
                     "uri": path_to_uri(Path::new(&file)),
                     "range": index.range_json(def.name_span.unwrap_or(def.span)),
                 },
+            }));
+        }
+    }
+    Value::Array(out)
+}
+
+fn handle_document_highlight(state: &LspState, params: &Value) -> Value {
+    let Some((path, result, inspection, byte)) = inspect_at(state, params) else {
+        return json!([]);
+    };
+    let Some(hit) = find_target_at(&inspection, &path, byte) else {
+        return json!([]);
+    };
+    let target_id = match hit {
+        CursorTarget::Def(def) => def.id.as_str(),
+        CursorTarget::Ref {
+            target_id: Some(t), ..
+        } => t,
+        _ => return json!([]),
+    };
+    let text = text_for(state, &result, &path.display().to_string());
+    let index = LineIndex::new(text);
+    let mut out = Vec::new();
+    if let Some(def) = inspection
+        .definitions
+        .iter()
+        .find(|d| d.id == target_id && file_matches(&d.file, &path))
+    {
+        out.push(json!({
+            "range": index.range_json(def.name_span.unwrap_or(def.span)),
+            "kind": 3,
+        }));
+    }
+    for r in &inspection.references {
+        if r.target.as_deref() == Some(target_id) && file_matches(&r.file, &path) {
+            out.push(json!({
+                "range": index.range_json(r.span),
+                "kind": if r.kind == "write" { 3 } else { 2 },
+            }));
+        }
+    }
+    Value::Array(out)
+}
+
+fn handle_folding_range(state: &LspState, params: &Value) -> Value {
+    let Some(uri) = params.pointer("/textDocument/uri").and_then(Value::as_str) else {
+        return json!([]);
+    };
+    let Some(path) = uri_to_path(uri) else {
+        return json!([]);
+    };
+    let Some(text) = doc_text(state, &path) else {
+        return json!([]);
+    };
+    let sf = SourceFile::new(path.display().to_string(), text.clone());
+    let parsed = parse_source(&sf);
+    let index = LineIndex::new(&text);
+    let mut ranges = Vec::new();
+    fn collect(expr: &lust::ast::Expr, index: &LineIndex<'_>, out: &mut Vec<Value>) {
+        if let Some(items) = expr.as_list() {
+            let (sl, _) = index.pos_pair(expr.span.start);
+            let (el, _) = index.pos_pair(expr.span.end);
+            if el > sl {
+                out.push(json!({
+                    "startLine": sl,
+                    "endLine": el,
+                    "kind": "region",
+                }));
+            }
+            for item in items {
+                collect(item, index, out);
+            }
+        }
+    }
+    for expr in &parsed.expressions {
+        collect(expr, &index, &mut ranges);
+    }
+    Value::Array(ranges)
+}
+
+fn handle_selection_range(state: &LspState, params: &Value) -> Value {
+    let Some(uri) = params.pointer("/textDocument/uri").and_then(Value::as_str) else {
+        return json!([]);
+    };
+    let Some(path) = uri_to_path(uri) else {
+        return json!([]);
+    };
+    let Some(text) = doc_text(state, &path) else {
+        return json!([]);
+    };
+    let positions = params
+        .get("positions")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let sf = SourceFile::new(path.display().to_string(), text.clone());
+    let parsed = parse_source(&sf);
+    let index = LineIndex::new(&text);
+    fn collect_chain(expr: &lust::ast::Expr, byte: usize, out: &mut Vec<Span>) {
+        if expr.span.start <= byte && byte <= expr.span.end {
+            out.push(expr.span);
+            if let Some(items) = expr.as_list() {
+                for item in items {
+                    collect_chain(item, byte, out);
+                }
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for pos in positions {
+        let line = pos.get("line").and_then(Value::as_u64).unwrap_or(0);
+        let ch = pos.get("character").and_then(Value::as_u64).unwrap_or(0);
+        let byte = lsp_pos_to_byte(&text, line, ch);
+        let mut chain = Vec::new();
+        for expr in &parsed.expressions {
+            collect_chain(expr, byte, &mut chain);
+        }
+        chain.dedup();
+        let mut node = Value::Null;
+        for span in chain {
+            let mut cur = json!({ "range": index.range_json(span) });
+            if !node.is_null() {
+                cur["parent"] = node;
+            }
+            node = cur;
+        }
+        if !node.is_null() {
+            out.push(node);
+        }
+    }
+    Value::Array(out)
+}
+
+fn call_hierarchy_item(def: &DefinitionInfo, file: &str, index: &LineIndex<'_>) -> Value {
+    json!({
+        "name": def.name,
+        "kind": 12,
+        "uri": path_to_uri(Path::new(file)),
+        "range": index.range_json(def.span),
+        "selectionRange": index.range_json(def.name_span.unwrap_or(def.span)),
+        "data": { "id": def.id, "path": file },
+    })
+}
+
+fn handle_prepare_call_hierarchy(state: &LspState, params: &Value) -> Value {
+    let Some((path, result, inspection, byte)) = inspect_at(state, params) else {
+        return Value::Null;
+    };
+    let Some(hit) = find_target_at(&inspection, &path, byte) else {
+        return Value::Null;
+    };
+    let target_id = match hit {
+        CursorTarget::Def(def) => def.id.as_str(),
+        CursorTarget::Ref {
+            target_id: Some(t), ..
+        } => t,
+        _ => return Value::Null,
+    };
+    let Some(def) = inspection
+        .definitions
+        .iter()
+        .find(|d| d.id == target_id && matches!(d.kind, "function" | "trait-method" | "test"))
+    else {
+        return Value::Null;
+    };
+    let file = if def.file.is_empty() {
+        path.display().to_string()
+    } else {
+        def.file.clone()
+    };
+    let index = LineIndex::new(text_for(state, &result, &file));
+    json!([call_hierarchy_item(def, &file, &index)])
+}
+
+fn handle_incoming_calls(state: &LspState, params: &Value) -> Value {
+    let Some(uri) = params.pointer("/item/uri").and_then(Value::as_str) else {
+        return json!([]);
+    };
+    let Some(id) = params.pointer("/item/data/id").and_then(Value::as_str) else {
+        return json!([]);
+    };
+    let Some(path) = uri_to_path(uri) else {
+        return json!([]);
+    };
+    let (result, Some(inspection)) = compile_and_inspect(state, &path, false) else {
+        return json!([]);
+    };
+    let mut indices: HashMap<String, LineIndex<'_>> = HashMap::new();
+    let mut by_caller: HashMap<&str, Vec<Value>> = HashMap::new();
+    for r in &inspection.references {
+        if r.target.as_deref() == Some(id) && r.kind == "call" {
+            let rfile = if r.file.is_empty() {
+                path.display().to_string()
+            } else {
+                r.file.clone()
+            };
+            let idx = indices
+                .entry(rfile.clone())
+                .or_insert_with(|| LineIndex::new(text_for(state, &result, &rfile)));
+            by_caller
+                .entry(r.owner.as_str())
+                .or_default()
+                .push(idx.range_json(r.span));
+        }
+    }
+    let mut out = Vec::new();
+    for (caller_id, from_ranges) in by_caller {
+        if let Some(def) = inspection.definitions.iter().find(|d| d.id == caller_id) {
+            let file = if def.file.is_empty() {
+                path.display().to_string()
+            } else {
+                def.file.clone()
+            };
+            let idx = indices
+                .entry(file.clone())
+                .or_insert_with(|| LineIndex::new(text_for(state, &result, &file)));
+            out.push(json!({
+                "from": call_hierarchy_item(def, &file, idx),
+                "fromRanges": from_ranges,
+            }));
+        }
+    }
+    Value::Array(out)
+}
+
+fn handle_outgoing_calls(state: &LspState, params: &Value) -> Value {
+    let Some(uri) = params.pointer("/item/uri").and_then(Value::as_str) else {
+        return json!([]);
+    };
+    let Some(id) = params.pointer("/item/data/id").and_then(Value::as_str) else {
+        return json!([]);
+    };
+    let Some(path) = uri_to_path(uri) else {
+        return json!([]);
+    };
+    let (result, Some(inspection)) = compile_and_inspect(state, &path, false) else {
+        return json!([]);
+    };
+    let mut indices: HashMap<String, LineIndex<'_>> = HashMap::new();
+    let mut by_callee: HashMap<&str, Vec<Value>> = HashMap::new();
+    for r in &inspection.references {
+        if r.owner == id
+            && r.kind == "call"
+            && let Some(target) = r.target.as_deref()
+        {
+            let rfile = if r.file.is_empty() {
+                path.display().to_string()
+            } else {
+                r.file.clone()
+            };
+            let idx = indices
+                .entry(rfile.clone())
+                .or_insert_with(|| LineIndex::new(text_for(state, &result, &rfile)));
+            by_callee
+                .entry(target)
+                .or_default()
+                .push(idx.range_json(r.span));
+        }
+    }
+    let mut out = Vec::new();
+    for (callee_id, from_ranges) in by_callee {
+        if let Some(def) = inspection.definitions.iter().find(|d| d.id == callee_id) {
+            let file = if def.file.is_empty() {
+                path.display().to_string()
+            } else {
+                def.file.clone()
+            };
+            let idx = indices
+                .entry(file.clone())
+                .or_insert_with(|| LineIndex::new(text_for(state, &result, &file)));
+            out.push(json!({
+                "to": call_hierarchy_item(def, &file, idx),
+                "fromRanges": from_ranges,
             }));
         }
     }

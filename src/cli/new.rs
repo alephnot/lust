@@ -19,6 +19,7 @@ const STD_GAME_LUST: &str = include_str!("../../std/game.lust");
 const MITNC_LICENSE: &str = include_str!("../../LICENSE");
 const HOST_WGPU_CARGO: &str = include_str!("../../host/lust-wgpu/Cargo.toml");
 const HOST_WGPU_LIB: &str = include_str!("../../host/lust-wgpu/src/lib.rs");
+const HOST_WGPU_FRAME: &str = include_str!("../../host/lust-wgpu/src/frame.rs");
 const HOST_GAME_CARGO: &str = include_str!("../../host/lust-game/Cargo.toml");
 const HOST_GAME_LIB: &str = include_str!("../../host/lust-game/src/lib.rs");
 
@@ -84,6 +85,7 @@ fn render_files(pkg_name: &str, kind: TemplateKind) -> Vec<(&'static str, String
             ("host/lust-wgpu/Cargo.toml", HOST_WGPU_CARGO.to_owned()),
             ("host/lust-wgpu/LICENSE", MITNC_LICENSE.to_owned()),
             ("host/lust-wgpu/src/lib.rs", HOST_WGPU_LIB.to_owned()),
+            ("host/lust-wgpu/src/frame.rs", HOST_WGPU_FRAME.to_owned()),
             ("host/lust-game/Cargo.toml", HOST_GAME_CARGO.to_owned()),
             ("host/lust-game/LICENSE", MITNC_LICENSE.to_owned()),
             ("host/lust-game/src/lib.rs", HOST_GAME_LIB.to_owned()),
