@@ -43,3 +43,79 @@
     (assert (has-flag? (ref argv) "--tail"))
     (assert (match (flag-value (ref argv) "--tail") ((None) true) ((Some _) false)))
     (assert (= (len (positionals (ref argv))) 0))))
+
+(defenum pub ArgError
+  (MissingFlag string)
+  (MissingValue string)
+  (InvalidValue string))
+
+(defn pub arg-error-message ((err (ref ArgError))) string
+  (match err
+    ((MissingFlag msg) (clone (deref msg)))
+    ((MissingValue msg) (clone (deref msg)))
+    ((InvalidValue msg) (clone (deref msg)))))
+
+(defn pub require-flag ((argv (ref (vec string))) (flag str)) (Result unit ArgError)
+  (if (has-flag? argv flag)
+    (Ok pass)
+    (Err (MissingFlag (fmt "missing required flag '{}'" flag)))))
+
+(defn pub flag-value-typed ((argv (ref (vec string))) (flag str))
+  (Result string ArgError)
+  (let ((mut i usize 1))
+    (while (< i (len (deref argv)))
+      (when (= (at-ref (deref argv) i) flag)
+        (if (< (+ i 1) (len (deref argv)))
+          (return (Ok (string (at-ref (deref argv) (+ i 1)))))
+          (return (Err (MissingValue (fmt "flag '{}' requires a value" flag))))))
+      (set! i (+ i 1)))
+    (Err (MissingFlag (fmt "missing required flag '{}'" flag)))))
+
+(defn pub flag-i64-typed ((argv (ref (vec string))) (flag str)) (Result i64 ArgError)
+  (let ((raw string (try (flag-value-typed argv flag))))
+    (match (parse-int (ref raw))
+      ((Ok n) (Ok n))
+      ((Err _) (Err (InvalidValue (fmt "flag '{}' expected integer, got '{}'" flag raw)))))))
+
+(deftest args-typed-errors
+  (let
+    ((argv (vec string)
+        (vector string (string "prog") (string "--count") (string "42") (string "--neg")
+          (string "-7") (string "--bad") (string "abc") (string "--tail"))))
+    (assert (match (require-flag (ref argv) "--tail") ((Ok _) true) (_ false)))
+    (assert
+      (match (require-flag (ref argv) "--nope")
+        ((Err (MissingFlag _)) true)
+        (_ false)))
+    (assert
+      (match (flag-value-typed (ref argv) "--nope")
+        ((Err (MissingFlag _)) true)
+        (_ false)))
+    (assert
+      (match (flag-value-typed (ref argv) "--tail")
+        ((Err (MissingValue _)) true)
+        (_ false)))
+    (match (flag-value-typed (ref argv) "--count")
+      ((Ok v) (assert (= v "42")))
+      ((Err _) (assert false)))
+    (match (flag-i64-typed (ref argv) "--count")
+      ((Ok n) (assert (= n 42)))
+      ((Err _) (assert false)))
+    (match (flag-i64-typed (ref argv) "--neg")
+      ((Ok n) (assert (= n -7)))
+      ((Err _) (assert false)))
+    (assert
+      (match (flag-i64-typed (ref argv) "--bad")
+        ((Err (InvalidValue _)) true)
+        (_ false)))
+    (assert
+      (match (flag-i64-typed (ref argv) "--tail")
+        ((Err (MissingValue _)) true)
+        (_ false)))
+    (assert
+      (match (flag-i64-typed (ref argv) "--nope")
+        ((Err (MissingFlag _)) true)
+        (_ false)))
+    (match (flag-i64-typed (ref argv) "--bad")
+      ((Err e) (assert (> (len (arg-error-message (ref e))) 0)))
+      ((Ok _) (assert false)))))

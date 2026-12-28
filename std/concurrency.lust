@@ -185,3 +185,136 @@
       (assert (match (channel-try-recv! (ref rx)) ((Some v) (= v 10)) ((None) false)))
       (assert (match (channel-try-recv! (ref rx)) ((Some v) (= v 20)) ((None) false)))
       (assert (match (channel-try-recv! (ref rx)) ((None) true) ((Some _) false))))))
+
+(defenum pub ConcurrencyError
+  (Cancelled string)
+  (DeadlineExceeded string)
+  (ChannelClosed string)
+  (AlreadySent string)
+  (Failed string))
+
+(defn pub concurrency-error-message ((err (ref ConcurrencyError))) string
+  (match err
+    ((Cancelled msg) (clone (deref msg)))
+    ((DeadlineExceeded msg) (clone (deref msg)))
+    ((ChannelClosed msg) (clone (deref msg)))
+    ((AlreadySent msg) (clone (deref msg)))
+    ((Failed msg) (clone (deref msg)))))
+
+(defn classify-concurrency-error ((msg string)) ConcurrencyError
+  (if (= (ref msg) "cancelled")
+    (Cancelled msg)
+    (if (= (ref msg) "deadline exceeded")
+      (DeadlineExceeded msg)
+      (if (= (ref msg) "channel closed")
+        (ChannelClosed msg)
+        (if (= (ref msg) "oneshot already sent")
+          (AlreadySent msg)
+          (Failed msg))))))
+
+(defn pub check-cancelled-typed ((tok (ref CancelToken))) (Result unit ConcurrencyError)
+  (match (check-cancelled tok)
+    ((Ok _) (Ok pass))
+    ((Err msg) (Err (classify-concurrency-error msg)))))
+
+(defn pub check-deadline-typed ((deadline-ms i64)) (Result unit ConcurrencyError)
+  (match (check-deadline deadline-ms)
+    ((Ok _) (Ok pass))
+    ((Err msg) (Err (classify-concurrency-error msg)))))
+
+(defn pub poll-until-typed
+  ((tok (ref CancelToken)) (deadline-ms i64) (step-ms i64) (done-fn (fn () bool)))
+  (Result unit ConcurrencyError)
+  (match (poll-until tok deadline-ms step-ms done-fn)
+    ((Ok _) (Ok pass))
+    ((Err msg) (Err (classify-concurrency-error msg)))))
+
+(defn pub join-all-typed (T) ((handles (vec (thread T))))
+  (Result (vec T) ConcurrencyError)
+  (match (join-all! handles)
+    ((Ok vals) (make (Result (vec T) ConcurrencyError) (Ok vals)))
+    ((Err msg)
+      (make (Result (vec T) ConcurrencyError) (Err (classify-concurrency-error msg))))))
+
+(defn pub join-timeout-ms-typed (T) ((handle (thread T)) (timeout-ms i64) (step-ms i64))
+  (Result T ConcurrencyError)
+  (match (join-timeout-ms handle timeout-ms step-ms)
+    ((Ok val) (make (Result T ConcurrencyError) (Ok val)))
+    ((Err msg) (make (Result T ConcurrencyError) (Err (classify-concurrency-error msg))))))
+
+(defn pub select-first-typed (T) ((first (thread T)) (second (thread T)) (step-ms i64))
+  (Result T ConcurrencyError)
+  (match (select-first first second step-ms)
+    ((Ok val) (make (Result T ConcurrencyError) (Ok val)))
+    ((Err msg) (make (Result T ConcurrencyError) (Err (classify-concurrency-error msg))))))
+
+(defn pub channel-send-typed! (T) ((tx (ref (Sender T))) (value T))
+  (Result unit ConcurrencyError)
+  (match (channel-send! tx value)
+    ((Ok _) (make (Result unit ConcurrencyError) (Ok pass)))
+    ((Err msg) (make (Result unit ConcurrencyError) (Err (classify-concurrency-error msg))))))
+
+(cfg native
+  (defn pub channel-recv-timeout-ms-typed (T)
+    ((rx (ref (Receiver T))) (timeout-ms i64) (step-ms i64)) (Result T ConcurrencyError)
+    (match (channel-recv-timeout-ms rx timeout-ms step-ms)
+      ((Ok val) (make (Result T ConcurrencyError) (Ok val)))
+      ((Err msg) (make (Result T ConcurrencyError) (Err (classify-concurrency-error msg)))))))
+
+(defn pub oneshot-send-typed! (T) ((tx (ref (OneshotSender T))) (value T))
+  (Result unit ConcurrencyError)
+  (match (oneshot-send! tx value)
+    ((Ok _) (make (Result unit ConcurrencyError) (Ok pass)))
+    ((Err msg) (make (Result unit ConcurrencyError) (Err (classify-concurrency-error msg))))))
+
+(deftest concurrency-typed-errors
+  (let ((tok CancelToken (cancel-token)))
+    (assert (match (check-cancelled-typed (ref tok)) ((Ok _) true) (_ false)))
+    (cancel! (ref tok))
+    (assert
+      (match (check-cancelled-typed (ref tok))
+        ((Err (Cancelled _)) true)
+        (_ false)))
+    (match (check-cancelled-typed (ref tok))
+      ((Err e) (assert (= (concurrency-error-message (ref e)) "cancelled")))
+      ((Ok _) (assert false)))
+    (assert
+      (match (poll-until-typed (ref tok) (deadline-from-now 500) 1 (fn () false))
+        ((Err (Cancelled _)) true)
+        (_ false))))
+  (assert
+    (match (check-deadline-typed (- (mono-time-ms) 1))
+      ((Err (DeadlineExceeded _)) true)
+      (_ false)))
+  (let ((ch (Pair (Sender i64) (Receiver i64)) (mpsc-channel)))
+    (let ((tx (Sender i64) (field ch first)) (rx (Receiver i64) (field ch second)))
+      (assert
+        (match (channel-recv-timeout-ms-typed (ref rx) 0 1)
+          ((Err (DeadlineExceeded _)) true)
+          (_ false)))
+      (channel-close! (ref tx))
+      (assert
+        (match (channel-send-typed! (ref tx) 1)
+          ((Err (ChannelClosed _)) true)
+          (_ false)))))
+  (let ((os (Pair (OneshotSender i64) (OneshotReceiver i64)) (oneshot-channel)))
+    (let ((tx (OneshotSender i64) (field os first)))
+      (assert (match (oneshot-send-typed! (ref tx) 42) ((Ok _) true) (_ false)))
+      (assert
+        (match (oneshot-send-typed! (ref tx) 99)
+          ((Err (AlreadySent _)) true)
+          (_ false)))))
+  (let ((h1 (thread i64) (thread-spawn (fn () 1))) (h2 (thread i64) (thread-spawn (fn () 2))))
+    (let ((hs (vec (thread i64)) (vector (thread i64) h1 h2)))
+      (assert (match (join-all-typed hs) ((Ok vals) (= (len vals) 2)) (_ false)))))
+  (let ((h (thread i64) (thread-spawn (fn () 7))))
+    (assert (match (join-timeout-ms-typed h 2000 1) ((Ok v) (= v 7)) (_ false))))
+  (let ((a (thread i64) (thread-spawn (fn () 11))) (b (thread i64) (thread-spawn (fn () 22))))
+    (assert
+      (match (select-first-typed a b 1)
+        ((Ok v) (or (= v 11) (= v 22)))
+        (_ false))))
+  (assert
+    (match (classify-concurrency-error (string "boom"))
+      ((Failed _) true)
+      (_ false))))

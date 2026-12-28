@@ -93,3 +93,62 @@
     (match (walk-files "/tmp/lust-std-fs-does-not-exist-99999")
       ((Err _) true)
       ((Ok _) false))))
+
+(defenum pub FsError
+  (NotFound string)
+  (PermissionDenied string)
+  (Failed string))
+
+(defn pub fs-error-message ((err (ref FsError))) string
+  (match err
+    ((NotFound msg) (clone (deref msg)))
+    ((PermissionDenied msg) (clone (deref msg)))
+    ((Failed msg) (clone (deref msg)))))
+
+(defn classify-fs-error ((msg string)) FsError
+  (if (or (contains (ref msg) "No such file") (contains (ref msg) "cannot find"))
+    (NotFound msg)
+    (if (contains (ref msg) "Permission denied")
+      (PermissionDenied msg)
+      (Failed msg))))
+
+(defn pub walk-files-typed ((dir str)) (Result (vec string) FsError)
+  (match (walk-files dir)
+    ((Ok items) (Ok items))
+    ((Err msg) (Err (classify-fs-error msg)))))
+
+(defn pub find-by-ext-typed ((dir str) (ext str)) (Result (vec string) FsError)
+  (match (find-by-ext dir ext)
+    ((Ok items) (Ok items))
+    ((Err msg) (Err (classify-fs-error msg)))))
+
+(defn pub find-matching-typed ((dir str) (pattern str)) (Result (vec string) FsError)
+  (match (find-matching dir pattern)
+    ((Ok items) (Ok items))
+    ((Err msg) (Err (classify-fs-error msg)))))
+
+(deftest fs-typed-errors
+  (let ((missing string (fmt "/tmp/lust-std-fs-missing-{}" (mono-time-ns))))
+    (assert
+      (match (walk-files-typed (ref missing))
+        ((Err (NotFound _)) true)
+        (_ false)))
+    (assert
+      (match (find-by-ext-typed (ref missing) "lust")
+        ((Err (NotFound _)) true)
+        (_ false)))
+    (assert
+      (match (find-matching-typed (ref missing) "*.lust")
+        ((Err (NotFound _)) true)
+        (_ false)))
+    (match (walk-files-typed (ref missing))
+      ((Err e) (assert (> (len (fs-error-message (ref e))) 0)))
+      ((Ok _) (assert false))))
+  (assert
+    (match (classify-fs-error (string "Permission denied"))
+      ((PermissionDenied _) true)
+      (_ false)))
+  (assert
+    (match (classify-fs-error (string "other failure"))
+      ((Failed _) true)
+      (_ false))))
