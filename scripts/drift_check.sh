@@ -41,13 +41,13 @@ fi
 
 # 4. Documented std/example/host counts stay synced with README.md and tests.svg.
 std_mods="$(ls std/*.lust | wc -l | tr -d ' ')"
-std_tests="$(rg -c '^\(deftest ' std/*.lust | awk -F: '{s+=$2} END{print s}')"
+std_tests="$(grep -c '^(deftest ' std/*.lust | awk -F: '{s+=$2} END{print s}')"
 pkg_count="$(find examples -mindepth 1 -maxdepth 1 -type d | wc -l | tr -d ' ')"
 standalone_count="$(ls examples/*.lust | wc -l | tr -d ' ')"
-wgpu_tests="$(rg -c '^\s*#\[test\]' host/lust-wgpu/src/lib.rs)"
-http_tests="$(rg -c '^\s*#\[test\]' host/lust-http/src/lib.rs)"
+wgpu_tests="$(grep -c '^[[:space:]]*#[[]test[]]' host/lust-wgpu/src/lib.rs)"
+http_tests="$(grep -c '^[[:space:]]*#[[]test[]]' host/lust-http/src/lib.rs)"
 host_tests="$((wgpu_tests + http_tests))"
-e2e_tests="$(rg -c '#\[test\]' tests/end_to_end/*.rs tests/end_to_end.rs | awk -F: '{s+=$2} END{print s}')"
+e2e_tests="$(grep -cF '#[test]' tests/end_to_end/*.rs tests/end_to_end.rs | awk -F: '{s+=$2} END{print s}')"
 
 grep -q "\`${std_mods}\` modules, \`${std_tests}\` inline \`deftest\`s" README.md || {
   echo "drift_check: README.md std count out of sync (expected ${std_mods} modules, ${std_tests} deftests)" >&2
