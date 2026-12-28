@@ -1,0 +1,16 @@
+[package]
+name = "repo_index"
+version = "1.0.0"
+entry = "src/main.lust"
+
+[build]
+edition = "2024"
+
+[dependencies]
+fs = { path = "../../std/fs.lust" }
+io = { path = "../../std/io.lust" }
+json = { path = "../../std/json.lust" }
+csv = { path = "../../std/csv.lust" }
+args = { path = "../../std/args.lust" }
+path = { path = "../../std/path.lust" }
+time = { path = "../../std/time.lust" }

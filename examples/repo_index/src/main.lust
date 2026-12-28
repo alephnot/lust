@@ -1,0 +1,40 @@
+;; Multi-module pure-Lust repository indexer CLI.
+;; Dogfoods std/fs, std/io, std/json, std/csv, std/args, std/path, std/time,
+;; and typed error enums (FsError, IoError, ArgError, PathError).
+(mod scanner)
+
+(mod report)
+
+(mod args)
+
+(mod path)
+
+(mod time)
+
+(defn opt-or ((argv (ref (vec string))) (flag str) (default str)) string
+  (match (args/flag-value-typed argv flag)
+    ((Ok v) v)
+    ((Err _) (string default))))
+
+(defn main () unit
+  (let ((sw time/Stopwatch (time/stopwatch-start)) (argv (vec string) (args)))
+    (let
+      ((dir string (opt-or (ref argv) "--dir" "std"))
+        (ext string (opt-or (ref argv) "--ext" "lust"))
+        (format string (opt-or (ref argv) "--format" "human")))
+      (match (path/validate-relative-path (ref dir))
+        ((Ok _) pass)
+        ((Err pe)
+          (do
+            (eprintln (fmt "error: {}" (path/path-error-message (ref pe))))
+            (exit 1))))
+      (match (scanner/scan-ext (ref dir) (ref ext))
+        ((Err se)
+          (do
+            (eprintln (fmt "error: {}" (scanner/scan-error-message (ref se))))
+            (exit 1)))
+        ((Ok stats)
+          (let ((ms f64 (time/duration-to-ms (time/stopwatch-elapsed (ref sw)))))
+            (cond ((= (ref format) "json") (println (report/format-json (ref stats) ms)))
+              ((= (ref format) "csv") (print (report/format-csv-report (ref stats))))
+              (true (println (report/format-human (ref stats) ms))))))))))

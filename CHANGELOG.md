@@ -2,8 +2,74 @@
 
 `lust` follows [Semantic Versioning 2.0.0](https://semver.org/) for `Cargo.toml`
 (currently `1.0.0`, keeping the `v1.0.0` JSON/MCP/CLI contract frozen).
-Roadmap milestone series (`v2.0`–`v12.0`) track backwards-compatible additive
+Roadmap milestone series (`v2.0`–`v14.0-dev`) track backwards-compatible additive
 capabilities.
+
+## `v14.0-dev` — Wasm32 Hygiene, Continuous Fuzzing, Production Web Tooling & Refactors
+
+- **Wasm32 stdlib parity, fuzz CI & module splits (P0)**:
+  - Gated native-only threading helpers and thread assertions in
+    `std/concurrency.lust` under `(cfg native ...)` so
+    `lust check std/concurrency.lust --target wasm32-unknown-unknown` passes.
+  - Added weekly scheduled and manual `.github/workflows/fuzz.yml` across
+    `lexer`, `parser`, `formatter`, and `schema_max_bytes` (uploading crash
+    artifacts on failure).
+  - Extracted `src/inspect_budget.rs` (`src/inspect.rs` `2,434` → `2,028`
+    LOC), `src/patch_multi_arity.rs` (`src/patch_refactors.rs` `2,676` →
+    `2,198` LOC), and `src/patch_typed_error.rs` (`540` LOC).
+- **Web production tooling, diagnostics & guide (P1)**:
+  - Extended `lust build --web --prod` to precompress `index.html`,
+    `loader.js`, and bindgen `{stem}.js` alongside `.wasm` and clean stale
+    `.lustmap.json`/`.br`/`.gz` artifacts across dev/`--prod` switches.
+  - Added `[web].max_wasm_bytes`/`max_wasm_br_bytes` and
+    `lust build --web --verify-budgets` (`LST6029`).
+  - Added encoding-specific `ETag` + `If-None-Match` (`304 Not Modified`) and
+    `Cache-Control: no-cache` in `lust serve`, plus `Vary: Accept-Encoding` on
+    identity fallbacks and wildcard `*` negotiation.
+  - Added targeted `E0502` read-before-mutate hints (`src/backend.rs`),
+    `LST1002` opener line/column hints (`src/parser.rs`), and synced
+    `src/guide.rs` (incl. `cond`/`let*`/`lerp`/`fract`/`clamp01`, 4 checked
+    cookbook snippets, and the `25-tool` MCP count).
+- **Refactors, cache telemetry & stdlib error parity (P2)**:
+  - Added `change-signature` optional `"arity": N` targeting with collision
+    guards, `extract-constant`, and `convert-to-typed-error` (`"mapper"` or
+    `"variant"`), and updated stale `LST8003` / MCP `patch` op lists.
+  - Added `lust cache stats [--json]` with `incrementalDb.hitRate` /
+    `totalHitRate`.
+  - Added `PathError` + `validate-relative-path` in `std/path.lust`
+    (all 7 error-enum modules match `<Mod>Error` + `<mod>-error-message` +
+    inline `deftest`, `34` inline `deftest`s across `14` tracked `std/*.lust`
+    modules).
+- **Packaging, static docs site & dogfooding (P3)**:
+  - Added `packaging/homebrew/lust.rb` and `packaging/scoop/lust.json`
+    templates automatically rendered and validated in `release.yml`.
+  - Added pure-Lust `scripts/build_docs_site.lust` emitting a link-verified
+    static HTML API docs and cookbook site (`verify`-tested).
+  - Added multi-module pure-Lust `examples/repo_index/` CLI indexing files to
+    human/JSON/CSV (`std/fs`, `std/io`, `std/json`, `std/csv`, `std/args`,
+    `std/path`, `std/time`, typed errors; `verify`-tested).
+
+## `v13.0` (in progress) — WebGL2 Tablet Safety, Web Build/Serve, Fuzzing & Typed Errors
+
+- **WebGL2 safety & CI (P0)**: `downlevel_webgl2_defaults()` on `Backend::Gl`,
+  `max_texture_dimension_2d` clamp, `GlFenceBehavior::AutoFinish` on wasm,
+  `surface_is_srgb` / `choose_surface_format`, diagnosable
+  `browser_smoke_test.sh` + `--disable-unsafe-webgpu` WebGL2 pass, `aarch64`
+  artifact checks in `release.yml`, `> 10%` benchmark warnings in `ci.yml`,
+  and `assets/banner.svg` synced to `v13.0-dev`/`v14.0-dev`.
+- **Web/serve, ABI, math & diagnostics (P1)**: `lust build --web --prod`
+  (omits `.lustmap.json`, precompresses `.wasm`), `lust serve` `.webmanifest`
+  MIME + `Accept-Encoding` negotiation, multiline TOML `[web]` arrays (basic +
+  literal strings), widened `js`/`c` `defextern` ABI, `std/math.lust`
+  `fract`/`clamp01` (+`f32`), `LST1001` innermost-unclosed hint, and `E0499`
+  multi-`mutref` hint.
+- **Fuzzing, `--max-bytes`, typed errors & refactors (P2)**: added standalone
+  `fuzz/` libFuzzer crate (fixing 2 UTF-8 lexer panics), cut
+  `inspect webgpu_game --max-bytes` from `71 ms` to `42 ms` (CLI + MCP parity
+  via LUT `json_len`, delta accounting, stack-buffered `sha256_hex`, and
+  `inspect::apply_inspection_budget`), added `FsError`, `ConcurrencyError`,
+  and `ArgError`, and added default-param & unambiguous multi-arity support
+  to `change-signature` / `inline-function`.
 
 ## `v12.0` — Agent Communication: MCP, JSON & LSP
 

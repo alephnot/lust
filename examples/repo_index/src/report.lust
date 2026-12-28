@@ -1,0 +1,89 @@
+;; Human, JSON, and CSV formatters for repo_index results.
+(mod scanner)
+
+(mod json)
+
+(mod csv)
+
+(defn pub total-lines ((stats (ref (vec scanner/FileStat)))) usize
+  (let ((mut total usize 0))
+    (for ((st (ref scanner/FileStat)) (ref (deref stats)))
+      (set! total (+ total (field (deref st) lines))))
+    total))
+
+(defn pub total-defns ((stats (ref (vec scanner/FileStat)))) usize
+  (let ((mut total usize 0))
+    (for ((st (ref scanner/FileStat)) (ref (deref stats)))
+      (set! total (+ total (field (deref st) defns))))
+    total))
+
+(defn pub total-tests ((stats (ref (vec scanner/FileStat)))) usize
+  (let ((mut total usize 0))
+    (for ((st (ref scanner/FileStat)) (ref (deref stats)))
+      (set! total (+ total (field (deref st) tests))))
+    total))
+
+(defn pub format-human ((stats (ref (vec scanner/FileStat))) (elapsed-ms f64)) string
+  (let ((mut out string (string "")))
+    (for ((st (ref scanner/FileStat)) (ref (deref stats)))
+      (set! out
+        (fmt "{}{}  {} lines  {} defn  {} deftest\n" out (field (deref st) file)
+          (field (deref st) lines) (field (deref st) defns) (field (deref st) tests))))
+    (fmt "{}total: {} files, {} lines, {} defns, {} deftests ({}ms)" out (len (deref stats))
+      (total-lines stats) (total-defns stats) (total-tests stats) elapsed-ms)))
+
+(defn pub format-json ((stats (ref (vec scanner/FileStat))) (elapsed-ms f64)) string
+  (let ((mut items (vec json/Json) (vector json/Json)))
+    (for ((st (ref scanner/FileStat)) (ref (deref stats)))
+      (let
+        ((fields (vec (Pair string json/Json))
+            (vector (Pair string json/Json)
+              (make (Pair string json/Json) (first (string "file"))
+                (second (json/j-str (ref (field (deref st) file)))))
+              (make (Pair string json/Json) (first (string "bytes"))
+                (second (json/j-num (as (field (deref st) bytes) f64))))
+              (make (Pair string json/Json) (first (string "lines"))
+                (second (json/j-num (as (field (deref st) lines) f64))))
+              (make (Pair string json/Json) (first (string "defns"))
+                (second (json/j-num (as (field (deref st) defns) f64))))
+              (make (Pair string json/Json) (first (string "tests"))
+                (second (json/j-num (as (field (deref st) tests) f64)))))))
+        (push! items (json/j-obj fields))))
+    (let
+      ((root (vec (Pair string json/Json))
+          (vector (Pair string json/Json)
+            (make (Pair string json/Json) (first (string "files")) (second (json/j-arr items)))
+            (make (Pair string json/Json) (first (string "totalLines"))
+              (second (json/j-num (as (total-lines stats) f64))))
+            (make (Pair string json/Json) (first (string "totalDefns"))
+              (second (json/j-num (as (total-defns stats) f64))))
+            (make (Pair string json/Json) (first (string "totalTests"))
+              (second (json/j-num (as (total-tests stats) f64))))
+            (make (Pair string json/Json) (first (string "elapsedMs"))
+              (second (json/j-num elapsed-ms))))))
+      (let ((obj json/Json (json/j-obj root)))
+        (json/stringify (ref obj))))))
+
+(defn pub format-csv-report ((stats (ref (vec scanner/FileStat)))) string
+  (let
+    ((mut rows (vec (vec string)) (vector (vec string)))
+      (header (vec string)
+        (vector string (string "file") (string "bytes") (string "lines") (string "defns")
+          (string "tests")))) (push! rows header)
+    (for ((st (ref scanner/FileStat)) (ref (deref stats)))
+      (let
+        ((row (vec string)
+            (vector string (clone (field (deref st) file)) (fmt "{}" (field (deref st) bytes))
+              (fmt "{}" (field (deref st) lines)) (fmt "{}" (field (deref st) defns))
+              (fmt "{}" (field (deref st) tests))))) (push! rows row)))
+    (csv/format-csv (ref rows))))
+
+(deftest repo-index-formats-json-and-csv
+  (let
+    ((mut stats (vec scanner/FileStat) (vector scanner/FileStat))
+      (s1 scanner/FileStat (scanner/analyze-text "a.lust" "(defn x () i64 1)\n")))
+    (push! stats s1)
+    (let ((j string (format-json (ref stats) 1.5)) (c string (format-csv-report (ref stats))))
+      (assert (contains (ref j) "\"totalDefns\":1"))
+      (assert (contains (ref c) "file,bytes,lines,defns,tests"))
+      (assert (contains (ref c) "a.lust,18,1,1,0")))))

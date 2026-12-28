@@ -64,7 +64,7 @@ for f in bench/kernels/*.lust; do
   "$lust_bin" check "$f" --json >"$verify_json"
   "$verify_json_bin" "$verify_json"
 done
-for pkg in examples/logtool examples/webgpu_game examples/webgpu_compute examples/webgpu_3d examples/desktop_game; do
+for pkg in examples/logtool examples/repo_index examples/webgpu_game examples/webgpu_compute examples/webgpu_3d examples/desktop_game; do
   echo "checking $pkg"
   "$lust_bin" check "$pkg" --json >"$verify_json"
   "$verify_json_bin" "$verify_json"
@@ -80,6 +80,8 @@ for std_mod in std/args.lust std/collections.lust std/concurrency.lust std/csv.l
 done
 echo "testing examples/webgpu_3d (pure std/game + std/wgpu + std/json deftests)"
 "$lust_bin" test examples/webgpu_3d
+echo "testing examples/repo_index"
+"$lust_bin" test examples/repo_index --filter repo-index
 echo "testing scripts/doc_check.lust"
 "$lust_bin" test scripts/doc_check.lust --filter doc-check
 echo "testing scripts/build_docs_site.lust"

@@ -1,0 +1,54 @@
+;; File scanning and lightweight source statistics for repo_index.
+(mod fs)
+
+(mod io)
+
+(defstruct pub FileStat
+  (file string)
+  (bytes usize)
+  (lines usize)
+  (defns usize)
+  (tests usize))
+
+(defenum pub ScanError
+  (Fs fs/FsError)
+  (Io io/IoError))
+
+(defn pub scan-error-message ((err (ref ScanError))) string
+  (match err
+    ((Fs e) (fs/fs-error-message e))
+    ((Io e) (io/io-error-message e))))
+
+(defn count-prefix-lines ((text str) (prefix str)) usize
+  (let ((all (vec string) (lines text)) (mut count usize 0))
+    (for ((line (ref string)) (ref all))
+      (when (starts-with (trim (ref (deref line))) prefix) (set! count (+ count 1))))
+    count))
+
+(defn pub analyze-text ((file str) (text str)) FileStat
+  (let ((all (vec string) (lines text)))
+    (make FileStat (file (string file)) (bytes (len text)) (lines (len all))
+      (defns (count-prefix-lines text "(defn "))
+      (tests (count-prefix-lines text "(deftest ")))))
+
+(defn pub scan-ext ((dir str) (ext str)) (Result (vec FileStat) ScanError)
+  (let
+    ((files (vec string)
+        (try (map-error (fs/find-by-ext-typed dir ext) (fn ((e fs/FsError)) (Fs e)))))
+      (mut out (vec FileStat) (vector FileStat)))
+    (for ((file (ref string)) (ref files))
+      (let
+        ((text string
+            (try (map-error (io/read-file-typed (ref (deref file))) (fn ((e io/IoError)) (Io e))))))
+        (push! out (analyze-text (ref (deref file)) (ref text))))) (Ok out)))
+
+(deftest repo-index-analyze-text-counts-forms
+  (let
+    ((sample str
+        ";; header\n(defn foo () i64\n  1)\n\n(deftest check-foo\n  (assert (= (foo) 1)))\n"))
+    (let ((st FileStat (analyze-text "demo.lust" sample)))
+      (assert (= (field st file) "demo.lust"))
+      (assert (= (field st lines) 6))
+      (assert (= (field st defns) 1))
+      (assert (= (field st tests) 1))
+      (assert (= (field st bytes) (len sample))))))
