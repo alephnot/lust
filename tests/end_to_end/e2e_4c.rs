@@ -1997,6 +1997,42 @@ fn v3_web_prod_bundle_omits_source_map_and_precompresses() {
         assert!(sibling.is_file(), "missing {sibling:?}");
         assert!(fs::metadata(&sibling).unwrap().len() < wasm.len() as u64);
     }
+
+    // Switching prod -> dev removes stale precompressed siblings; switching
+    // dev -> prod removes the stale source map.
+    let dev_report = lust::web::emit_web_bundle(
+        &web_dir,
+        "prod_game",
+        &good_wasm,
+        &emitted,
+        "main.rs",
+        "main.lust",
+        &std::collections::HashMap::new(),
+        &[],
+        &[],
+        false,
+    )
+    .unwrap();
+    assert!(dev_report.source_map.is_some());
+    assert!(web_dir.join("prod_game.lustmap.json").is_file());
+    assert!(!web_dir.join("prod_game.wasm.br").exists());
+    assert!(!web_dir.join("prod_game.wasm.gz").exists());
+
+    let prod_again = lust::web::emit_web_bundle(
+        &web_dir,
+        "prod_game",
+        &good_wasm,
+        &emitted,
+        "main.rs",
+        "main.lust",
+        &std::collections::HashMap::new(),
+        &[],
+        &[],
+        true,
+    )
+    .unwrap();
+    assert!(prod_again.source_map.is_none());
+    assert!(!web_dir.join("prod_game.lustmap.json").exists());
 }
 
 #[test]

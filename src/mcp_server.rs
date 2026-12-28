@@ -1070,6 +1070,26 @@ fn inspect_tool(arguments: &Map<String, Value>) -> ToolResult {
             hints_only: optional_bool(arguments, "hintsOnly", "inspect")?,
             max_items,
         };
+        let max_bytes = optional_usize(arguments, "maxBytes", "inspect")?;
+        let cursor = optional_usize(arguments, "cursor", "inspect")?;
+        if filter.is_empty()
+            && result.diagnostics.is_empty()
+            && (!inspection.definitions.is_empty() || !inspection.references.is_empty())
+            && let Some(limit) = max_bytes
+        {
+            let (mut env, ok) = result_envelope("inspect", &file, &result, Map::new());
+            if let Some(obj) = env.as_object_mut() {
+                lust::inspect::apply_inspection_budget(
+                    obj,
+                    &result.files,
+                    &result.source,
+                    &inspection,
+                    limit,
+                    cursor,
+                );
+            }
+            return Ok((env, ok));
+        }
         let filtered =
             inspection_json_in_filtered(&result.files, &result.source, &inspection, &filter);
         if let Value::Object(graph) = filtered {

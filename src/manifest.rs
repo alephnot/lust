@@ -774,29 +774,26 @@ struct LustDepTable {
     tag: Option<String>,
 }
 
-/// Net `[`/`{` depth of `text` outside strings. Manifest values are already
-/// comment-stripped, so `#` only survives inside quoted strings where it is
-/// inert. A positive result means the value continues onto following lines.
+/// Net `[`/`{` depth of `text` outside TOML basic (`"..."`) and literal
+/// (`'...'`) strings. Manifest values are already comment-stripped, so `#`
+/// only survives inside quoted strings where it is inert. A positive result
+/// means the value continues onto following lines.
 fn toml_value_depth(text: &str) -> i32 {
     let mut depth = 0i32;
-    let mut in_string = false;
+    let mut quote: Option<char> = None;
     let mut escaped = false;
     for ch in text.chars() {
-        if in_string {
-            if escaped {
-                escaped = false;
-            } else if ch == '\\' {
-                escaped = true;
-            } else if ch == '"' {
-                in_string = false;
-            }
-            continue;
-        }
-        match ch {
-            '"' => in_string = true,
-            '[' | '{' => depth += 1,
-            ']' | '}' => depth -= 1,
-            _ => {}
+        match quote {
+            Some('"') if escaped => escaped = false,
+            Some('"') if ch == '\\' => escaped = true,
+            Some(q) if ch == q => quote = None,
+            Some(_) => {}
+            None => match ch {
+                '"' | '\'' => quote = Some(ch),
+                '[' | '{' => depth += 1,
+                ']' | '}' => depth -= 1,
+                _ => {}
+            },
         }
     }
     depth
@@ -914,21 +911,17 @@ fn parse_extern_spec(raw: &str) -> Result<String, String> {
 }
 
 fn strip_comment(line: &str) -> &str {
-    let mut in_string = false;
+    let mut quote: Option<char> = None;
     let mut escaped = false;
     for (idx, ch) in line.char_indices() {
-        if in_string {
-            if escaped {
-                escaped = false;
-            } else if ch == '\\' {
-                escaped = true;
-            } else if ch == '"' {
-                in_string = false;
-            }
-        } else if ch == '"' {
-            in_string = true;
-        } else if ch == '#' {
-            return &line[..idx];
+        match quote {
+            Some('"') if escaped => escaped = false,
+            Some('"') if ch == '\\' => escaped = true,
+            Some(q) if ch == q => quote = None,
+            Some(_) => {}
+            None if matches!(ch, '"' | '\'') => quote = Some(ch),
+            None if ch == '#' => return &line[..idx],
+            None => {}
         }
     }
     line
@@ -1080,4 +1073,27 @@ fn validate_version_req(name: &str, raw: &str) -> Result<(), String> {
             name, raw, error
         )
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn toml_helpers_handle_literal_strings_and_multiline_arrays() {
+        assert_eq!(strip_comment("a = 'foo#bar' # trail"), "a = 'foo#bar' ");
+        assert_eq!(
+            strip_comment(r##"a = "x\"#y" # trail"##),
+            r##"a = "x\"#y" "##
+        );
+        assert_eq!(toml_value_depth("['a[b', 'c\\']"), 0);
+        assert_eq!(toml_value_depth("['a[b',"), 1);
+
+        let manifest = "assets = [\n  'a#1.png', # inline comment\n  \"b[2].png\",\n]\n";
+        let lines = logical_manifest_lines(manifest);
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].0.contains("'a#1.png'"));
+        assert!(lines[0].0.contains("\"b[2].png\""));
+        assert!(!lines[0].0.contains("inline comment"));
+    }
 }

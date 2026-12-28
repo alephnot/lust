@@ -177,11 +177,12 @@ fn drain_request_headers(reader: &mut BufReader<TcpStream>) -> Option<Vec<u8>> {
     None
 }
 
-/// Content codings the client accepts, parsed loosely from the raw header
-/// block: `br` and `gzip`/`x-gzip` tokens, honoring `;q=0` exclusions.
-fn accepted_encodings(headers: &[u8]) -> Vec<String> {
+/// Content codings parsed from the raw header block as `(accepted, rejected)`,
+/// lowercased and honoring `;q=0` exclusions (including wildcard `*`).
+fn accepted_encodings(headers: &[u8]) -> (Vec<String>, Vec<String>) {
     let text = String::from_utf8_lossy(headers);
-    let mut encodings = Vec::new();
+    let mut accepted = Vec::new();
+    let mut rejected = Vec::new();
     for line in text.lines() {
         let Some((name, value)) = line.split_once(':') else {
             continue;
@@ -192,18 +193,34 @@ fn accepted_encodings(headers: &[u8]) -> Vec<String> {
         for part in value.split(',') {
             let mut pieces = part.split(';');
             let coding = pieces.next().unwrap_or("").trim().to_ascii_lowercase();
-            let rejected = pieces.any(|param| {
+            let q_zero = pieces.any(|param| {
                 let mut kv = param.splitn(2, '=');
                 let name = kv.next().unwrap_or("").trim();
                 let q = kv.next().unwrap_or("").trim();
                 name.eq_ignore_ascii_case("q") && q.parse::<f32>().is_ok_and(|weight| weight <= 0.0)
             });
-            if !coding.is_empty() && !rejected {
-                encodings.push(coding);
+            if coding.is_empty() {
+                continue;
+            }
+            if q_zero {
+                rejected.push(coding);
+            } else {
+                accepted.push(coding);
             }
         }
     }
-    encodings
+    (accepted, rejected)
+}
+
+fn coding_accepted(accepted: &[String], rejected: &[String], coding: &str) -> bool {
+    let matches_coding = |list: &[String]| {
+        list.iter()
+            .any(|item| item == coding || (coding == "gzip" && item == "x-gzip"))
+    };
+    if matches_coding(rejected) {
+        return false;
+    }
+    matches_coding(accepted) || accepted.iter().any(|item| item == "*")
 }
 
 /// `path` with a precompression suffix appended to the whole file name
@@ -217,29 +234,31 @@ fn suffixed_sibling(path: &Path, suffix: &str) -> PathBuf {
 /// Pick a `{file}.br`/`{file}.gz` sibling when the client accepts the coding
 /// (brotli preferred) and the sibling stays inside the served root — the
 /// same canonicalize-prefix guard `resolve_safe_path` applies to requests,
-/// so a symlinked `.br` cannot escape the bundle directory.
+/// so a symlinked `.br` cannot escape the bundle directory. Also reports
+/// whether any safe precompressed sibling exists so `Vary: Accept-Encoding`
+/// is emitted on negotiated identity fallbacks too.
 fn precompressed_variant(
     file_path: &Path,
     canon_root: &Path,
-    encodings: &[String],
-) -> (PathBuf, Option<&'static str>) {
+    encodings: &(Vec<String>, Vec<String>),
+) -> (PathBuf, Option<&'static str>, bool) {
+    let (accepted, rejected) = encodings;
+    let mut any_variant = false;
     for (coding, suffix) in [("br", ".br"), ("gzip", ".gz")] {
-        let accepted = encodings
-            .iter()
-            .any(|accepted| accepted == coding || (coding == "gzip" && accepted == "x-gzip"));
-        if !accepted {
-            continue;
-        }
         let candidate = suffixed_sibling(file_path, suffix);
         let inside = candidate
             .canonicalize()
             .ok()
             .is_some_and(|resolved| resolved.is_file() && resolved.starts_with(canon_root));
-        if inside {
-            return (candidate, Some(coding));
+        if !inside {
+            continue;
+        }
+        any_variant = true;
+        if coding_accepted(accepted, rejected, coding) {
+            return (candidate, Some(coding), true);
         }
     }
-    (file_path.to_path_buf(), None)
+    (file_path.to_path_buf(), None, any_variant)
 }
 
 fn handle_client(mut stream: TcpStream, root: PathBuf) {
@@ -303,7 +322,7 @@ fn handle_client(mut stream: TcpStream, root: PathBuf) {
     // `lust build --web --prod` or any precompressor); Content-Type still
     // describes the decoded entity.
     let canon_root = root.canonicalize().unwrap_or_else(|_| root.clone());
-    let (serve_path, content_encoding) =
+    let (serve_path, content_encoding, any_variant) =
         precompressed_variant(&file_path, &canon_root, &accepted_encodings(&headers));
     match fs::read(&serve_path) {
         Ok(bytes) => {
@@ -321,6 +340,7 @@ fn handle_client(mut stream: TcpStream, root: PathBuf) {
             };
             let encoding_headers = match content_encoding {
                 Some(coding) => format!("Content-Encoding: {coding}\r\nVary: Accept-Encoding\r\n"),
+                None if any_variant => "Vary: Accept-Encoding\r\n".to_owned(),
                 None => String::new(),
             };
             let header = format!(
@@ -394,9 +414,11 @@ mod tests {
     #[test]
     fn accepted_encodings_honor_q_zero_and_case() {
         let headers = b"GET /x HTTP/1.1\r\nHost: h\r\nAccept-Encoding: BR, gzip;q=0.5, deflate;q=0, x-GZIP\r\n\r\n";
-        let encodings = accepted_encodings(headers);
-        assert_eq!(encodings, vec!["br", "gzip", "x-gzip"]);
-        assert!(accepted_encodings(b"GET / HTTP/1.1\r\n\r\n").is_empty());
+        let (accepted, rejected) = accepted_encodings(headers);
+        assert_eq!(accepted, vec!["br", "gzip", "x-gzip"]);
+        assert_eq!(rejected, vec!["deflate"]);
+        let (empty_acc, empty_rej) = accepted_encodings(b"GET / HTTP/1.1\r\n\r\n");
+        assert!(empty_acc.is_empty() && empty_rej.is_empty());
     }
 
     #[test]
@@ -408,27 +430,43 @@ mod tests {
         fs::write(suffixed_sibling(&wasm, ".br"), b"br").unwrap();
         fs::write(suffixed_sibling(&wasm, ".gz"), b"gz").unwrap();
 
-        let (path, coding) = precompressed_variant(&wasm, &root, &["gzip".to_owned()]);
+        let (path, coding, any) =
+            precompressed_variant(&wasm, &root, &(vec!["gzip".into()], vec![]));
         assert_eq!(path, suffixed_sibling(&wasm, ".gz"));
         assert_eq!(coding, Some("gzip"));
+        assert!(any);
 
-        let (path, coding) =
-            precompressed_variant(&wasm, &root, &["gzip".to_owned(), "br".to_owned()]);
+        let (path, coding, any) =
+            precompressed_variant(&wasm, &root, &(vec!["gzip".into(), "br".into()], vec![]));
         assert_eq!(path, suffixed_sibling(&wasm, ".br"));
         assert_eq!(coding, Some("br"));
+        assert!(any);
 
-        // x-gzip is an accepted alias for the .gz sibling.
-        let (path, coding) = precompressed_variant(&wasm, &root, &["x-gzip".to_owned()]);
+        // Wildcard `*` accepts br unless explicitly excluded with `;q=0`.
+        let (path, coding, any) =
+            precompressed_variant(&wasm, &root, &(vec!["*".into()], vec!["br".into()]));
         assert_eq!(path, suffixed_sibling(&wasm, ".gz"));
         assert_eq!(coding, Some("gzip"));
+        assert!(any);
 
-        // No acceptable coding (or none advertised) serves identity.
-        let (path, coding) = precompressed_variant(&wasm, &root, &["deflate".to_owned()]);
+        // x-gzip is an accepted alias for the .gz sibling.
+        let (path, coding, any) =
+            precompressed_variant(&wasm, &root, &(vec!["x-gzip".into()], vec![]));
+        assert_eq!(path, suffixed_sibling(&wasm, ".gz"));
+        assert_eq!(coding, Some("gzip"));
+        assert!(any);
+
+        // No acceptable coding (or none advertised) serves identity while still
+        // flagging `any_variant` so caches receive `Vary: Accept-Encoding`.
+        let (path, coding, any) =
+            precompressed_variant(&wasm, &root, &(vec!["deflate".into()], vec![]));
         assert_eq!(path, wasm);
         assert_eq!(coding, None);
-        let (path, coding) = precompressed_variant(&wasm, &root, &[]);
+        assert!(any);
+        let (path, coding, any) = precompressed_variant(&wasm, &root, &(vec![], vec![]));
         assert_eq!(path, wasm);
         assert_eq!(coding, None);
+        assert!(any);
     }
 
     #[cfg(unix)]
@@ -444,9 +482,11 @@ mod tests {
         let outside = dir.path().join("outside.br");
         fs::write(&outside, b"evil").unwrap();
         std::os::unix::fs::symlink(&outside, suffixed_sibling(&wasm, ".br")).unwrap();
-        let (path, coding) = precompressed_variant(&wasm, &canon_root, &["br".to_owned()]);
+        let (path, coding, any) =
+            precompressed_variant(&wasm, &canon_root, &(vec!["br".into()], vec![]));
         assert_eq!(path, wasm);
         assert_eq!(coding, None);
+        assert!(!any);
     }
 
     #[test]
@@ -494,6 +534,7 @@ mod tests {
 
         let (headers, body) = probe("identity");
         assert!(!headers.contains("Content-Encoding"), "{headers}");
+        assert!(headers.contains("Vary: Accept-Encoding"), "{headers}");
         assert_eq!(body, b"identity-bytes");
     }
 

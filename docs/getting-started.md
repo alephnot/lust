@@ -29,6 +29,8 @@ lust test hello_app
 - `lust inspect FILE --json` — symbols, references, `persistentId`, `effects`, `ownershipHints`; add `--summary`, `--symbol`, `--callers`, `--callees`, `--effects-only`, `--hints-only`, or `--max-items` to bound agent context
 - `lust explain CODE [--json]` — explain `LSTxxxx` and common remapped `rustc` diagnostics in Lust vocabulary
 - `lust check|build|test WORKSPACE --member NAME` — operate on one package inside a `[workspace]` root (`lust build --separate` links root binaries against cached `.rlib`s)
+- `lust build PKG --web [--prod]` — emit a browser bundle (`--prod` omits `.lustmap.json`, skips eager source-map fetch, and precompresses `.wasm` to `.br`/`.gz` when `brotli`/`gzip` are installed; switching between dev and `--prod` removes stale artifacts). `[web].scripts`/`[web].assets` accept multiline TOML arrays, and `js` `defextern` imports accept `bool`, `char`, `str` (param-only), `string`, and scalar `(vec T)`.
+- `lust serve DIR [--port N]` — local dev server with COOP/COEP headers, `.webmanifest` (`application/manifest+json`) MIME type, live-reload SSE, and `Accept-Encoding` negotiation (`.br`/`.gz` siblings with `Content-Encoding` and `Vary: Accept-Encoding`).
 - `lust doc PATH` / `lust watch PATH [--test]` — generate Markdown API docs or re-run verification on source changes
 - `lust completions bash|zsh|fish` — emit zero-dependency shell completion scripts
 - `lust repl [--load FILE] [--json]` — warm REPL with persistent history and `:effects`/`:hints`/`:doc`
@@ -54,4 +56,4 @@ Standard library modules live under `std/` (`args.lust`, `collections.lust`, `co
 ./bench/run --ide
 ```
 
-Both suites are completely Python-free and dogfood pure-Lust tools under `scripts/`.
+Both suites are completely Python-free and dogfood pure-Lust tools under `scripts/`. Optional libFuzzer targets (`lexer`, `parser`, `formatter`, `schema_max_bytes`) live in the standalone `fuzz/` crate (`cargo +nightly fuzz run <target>`).

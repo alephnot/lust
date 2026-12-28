@@ -8,7 +8,7 @@ rendering (`host/lust-wgpu` + `std/wgpu.lust`).
 
 Right-handed, column-major, WebGPU `[0, 1]` depth convention:
 
-- Vectors & scalars: `vec2`, `vec3`, `vec4`, `vec3-lerp`, `lerp-f32`, `clamp-f32`
+- Vectors & scalars: `vec2`, `vec3`, `vec4`, `vec3-lerp`, `lerp`, `lerp-f32`, `clamp-f32`, `clamp01`, `clamp01-f32`, `fract`, `fract-f32`
 - Quaternions: `quat-identity`, `quat-from-axis-angle`, `quat-mul`, `quat-slerp`
 - Matrices: `mat4-identity`, `mat4-translation`, `mat4-scale`, `mat4-from-quat`,
   `mat4-look-at`, `mat4-perspective`, `mat4-ortho`, `mat4-mul`, `mat4-transpose`,

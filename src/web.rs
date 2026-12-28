@@ -425,6 +425,11 @@ pub fn emit_web_bundle(
     };
 
     let wasm_opt_used = run_wasm_opt(&wasm_file);
+    // Remove stale precompressed siblings before (re)compressing or switching
+    // back to a dev build so `lust serve` never serves an outdated wasm.
+    for suffix in [".br", ".gz"] {
+        let _ = fs::remove_file(suffixed_sibling(&wasm_file, suffix));
+    }
     let wasm_encodings = if prod {
         precompress_wasm(&wasm_file)
     } else {
@@ -434,17 +439,18 @@ pub fn emit_web_bundle(
     // `--prod` drops the panic source map entirely: on a real game it is
     // megabytes — larger than the wasm itself — and only ever fetched for
     // panic remapping. The loader skips the fetch when the URL is empty.
+    let map_path = bundle_dir.join(format!("{stem}.lustmap.json"));
     let source_map = if prod {
+        let _ = fs::remove_file(&map_path);
         None
     } else {
-        let path = bundle_dir.join(format!("{stem}.lustmap.json"));
         let map_val = rust.source_map_json(root_rs_name, root_lust_file, module_sources);
         // Browser bundles are machine artifacts: compact JSON meaningfully reduces
         // startup download cost for large games without changing the schema.
         let map_json = serde_json::to_string(&map_val).expect("source map serializes");
-        crate::fsutil::write_file_atomic(&path, map_json.as_bytes())
+        crate::fsutil::write_file_atomic(&map_path, map_json.as_bytes())
             .map_err(|e| io_error("failed to write web source map", &e))?;
-        Some(path)
+        Some(map_path)
     };
 
     let copied_scripts = copy_web_entries(web_scripts, bundle_dir, "script")?;
