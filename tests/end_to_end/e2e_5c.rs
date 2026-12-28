@@ -433,12 +433,12 @@ fn v6_p2_inline_function_and_guards() {
     );
     assert_eq!(String::from_utf8_lossy(&run.stdout), "62\n");
 
-    // Reject recursive, default-param, main, and fn-value-referenced definitions cleanly.
+    // Reject recursive, rest-param, main, and fn-value-referenced definitions cleanly.
     let guarded = root.join("guarded.lust");
     let orig = r#"(defn rec ((n i64)) i64
   (if (<= n 0) 0 (rec (- n 1))))
 
-(defn gen ((x i64 0)) i64 x)
+(defn gen ((& xs (vec i64))) i64 0)
 
 (defn cb ((x i64)) i64 (+ x 1))
 
@@ -2557,5 +2557,192 @@ fn v11_p1_deep_refactors_and_tower_literals() {
     assert!(
         !r5.status.success(),
         "i64 variable must not implicitly promote to bigint"
+    );
+}
+
+#[test]
+fn v13_p2_default_param_and_multi_arity_refactors() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+
+    let patch_file = |file: &std::path::Path, ops: Value| -> Value {
+        let ops_path = root.join(format!(
+            "ops_{}.json",
+            file.file_stem().unwrap().to_string_lossy()
+        ));
+        fs::write(&ops_path, ops.to_string()).unwrap();
+        json_stdout(&run_lust(
+            &[
+                "patch",
+                file.to_str().unwrap(),
+                "--ops",
+                ops_path.to_str().unwrap(),
+                "--require-clean",
+                "--json",
+            ],
+            root,
+        ))
+    };
+
+    // 1. change-signature appendParams normalizes omitted trailing defaults.
+    let def_append = root.join("def_append.lust");
+    fs::write(
+        &def_append,
+        "(defn add ((a i64) (b i64 10)) i64 (+ a b))\n(defn main () unit\n  (println (add 1))\n  (println (add 1 2)))\n",
+    )
+    .unwrap();
+    let p1 = patch_file(
+        &def_append,
+        json!({
+            "schemaVersion": 1,
+            "operations": [{
+                "op": "change-signature",
+                "id": "function/add",
+                "appendParams": [{ "name": "c", "type": "i64", "default": "100" }]
+            }]
+        }),
+    );
+    assert_eq!(p1["ok"], true, "{p1}");
+    assert_eq!(p1["verificationOk"], true, "{p1}");
+    let updated = fs::read_to_string(&def_append).unwrap();
+    assert!(updated.contains("(add 1 10 100)"), "{updated}");
+    assert!(updated.contains("(add 1 2 100)"), "{updated}");
+    assert!(updated.contains("(c i64 100)"), "{updated}");
+
+    // 2. change-signature removeParams handles an unused default param with omitted call args.
+    let def_remove = root.join("def_remove.lust");
+    fs::write(
+        &def_remove,
+        "(defn keep ((a i64) (unused i64 9)) i64 (+ a 1))\n(defn main () unit\n  (println (keep 4))\n  (println (keep 4 5)))\n",
+    )
+    .unwrap();
+    let p2 = patch_file(
+        &def_remove,
+        json!({
+            "schemaVersion": 1,
+            "operations": [{
+                "op": "change-signature",
+                "id": "function/keep",
+                "removeParams": ["unused"]
+            }]
+        }),
+    );
+    assert_eq!(p2["ok"], true, "{p2}");
+    let r2 = run_lust(&["run", def_remove.to_str().unwrap()], root);
+    assert!(
+        r2.status.success(),
+        "{}",
+        String::from_utf8_lossy(&r2.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&r2.stdout), "5\n5\n");
+
+    // 3. inline-function supports default params (incl. default referencing an earlier param).
+    let def_inline = root.join("def_inline.lust");
+    fs::write(
+        &def_inline,
+        "(defn scale ((x i64) (y i64 x)) i64 (+ x y))\n(defn main () unit\n  (println (scale 6))\n  (println (scale 6 4)))\n",
+    )
+    .unwrap();
+    let p3 = patch_file(
+        &def_inline,
+        json!({
+            "schemaVersion": 1,
+            "operations": [{
+                "op": "inline-function",
+                "id": "function/scale",
+                "removeDef": true
+            }]
+        }),
+    );
+    assert_eq!(p3["ok"], true, "{p3}");
+    let r3 = run_lust(&["run", def_inline.to_str().unwrap()], root);
+    assert!(
+        r3.status.success(),
+        "{}",
+        String::from_utf8_lossy(&r3.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&r3.stdout), "12\n10\n");
+
+    // 4. inline-function handles unambiguous multi-arity definitions (0, 1, 2).
+    let multi = root.join("multi_inline.lust");
+    fs::write(
+        &multi,
+        "(defn calc\n  (() i64 42)\n  (((x i64)) i64 (+ x 1))\n  (((x i64) (y i64)) i64 (+ x y)))\n(defn main () unit\n  (println (calc))\n  (println (calc 10))\n  (println (calc 10 20)))\n",
+    )
+    .unwrap();
+    let p4 = patch_file(
+        &multi,
+        json!({
+            "schemaVersion": 1,
+            "operations": [{
+                "op": "inline-function",
+                "id": "function/calc",
+                "removeDef": true
+            }]
+        }),
+    );
+    assert_eq!(p4["ok"], true, "{p4}");
+    let r4 = run_lust(&["run", multi.to_str().unwrap()], root);
+    assert!(
+        r4.status.success(),
+        "{}",
+        String::from_utf8_lossy(&r4.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&r4.stdout), "42\n11\n30\n");
+
+    // 5. change-signature appendParams refuses multi-arity cleanly with LST8007.
+    let multi_cs = root.join("multi_cs.lust");
+    fs::write(
+        &multi_cs,
+        "(defn m\n  (((x i64)) i64 (+ x 1))\n  (((x i64) (y i64)) i64 (+ x y)))\n(defn main () unit\n  (println (m 1)))\n",
+    )
+    .unwrap();
+    let p5 = patch_file(
+        &multi_cs,
+        json!({
+            "schemaVersion": 1,
+            "operations": [{
+                "op": "change-signature",
+                "id": "function/m",
+                "appendParams": [{ "name": "z", "type": "i64", "default": "0" }]
+            }]
+        }),
+    );
+    assert_eq!(p5["ok"], false, "{p5}");
+    assert!(
+        p5["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["code"] == "LST8007"),
+        "{p5}"
+    );
+
+    // 6. inline-function still guards rest parameters with LST8007.
+    let rest_fn = root.join("rest_fn.lust");
+    fs::write(
+        &rest_fn,
+        "(defn sum ((& xs (vec i64))) i64 0)\n(defn main () unit\n  (println (sum 1 2)))\n",
+    )
+    .unwrap();
+    let p6 = patch_file(
+        &rest_fn,
+        json!({
+            "schemaVersion": 1,
+            "operations": [{
+                "op": "inline-function",
+                "id": "function/sum",
+                "removeDef": true
+            }]
+        }),
+    );
+    assert_eq!(p6["ok"], false, "{p6}");
+    assert!(
+        p6["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["code"] == "LST8007"),
+        "{p6}"
     );
 }

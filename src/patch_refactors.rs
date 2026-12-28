@@ -632,44 +632,63 @@ pub(super) fn resolve_change_signature(
         .collect();
 
     if !append_params.is_empty() {
-        let param_text = append_params
-            .iter()
-            .map(|(n, t, _)| format!("({} {})", n, t))
-            .collect::<Vec<_>>()
-            .join(" ");
-        let insert_pos = if let Some(last) = existing_params.last() {
-            last.span.end
-        } else if let Some(def_slice) = src_text.get(def.span.start..def.span.end) {
-            let parsed = parse_source(&SourceFile::new(def_file.clone(), def_slice.to_owned()));
-            let located = if !has_errors(&parsed.diagnostics)
-                && parsed.expressions.len() == 1
-                && let Some(def_items) = parsed.expressions[0].as_list()
-                && let Some(header) = parse_defn_header(def_items)
-            {
-                def_items
-                    .get(header.params_idx)
-                    .filter(|e| e.as_list().is_some())
-                    .map(|e| def.span.start + e.span.start + 1)
-            } else {
-                None
-            };
-            let Some(pos) = located else {
-                diagnostics.push(op_error(
-                    index,
-                    "LST8007",
-                    format!("could not locate parameter list for '{}'", id),
-                ));
-                return;
-            };
-            pos
-        } else {
-            diagnostics.push(op_error(
+        let Some(def_slice) = src_text.get(def.span.start..def.span.end) else {
+            diagnostics.push(invalid_span_diagnostic(
                 index,
-                "LST8007",
-                format!("could not locate parameter list for '{}'", id),
+                def.span.start,
+                def.span.end,
+                src_text.len(),
             ));
             return;
         };
+        let parsed = parse_source(&SourceFile::new(def_file.clone(), def_slice.to_owned()));
+        let (param_list_expr, param_specs, min_arity, has_defaults) =
+            if !has_errors(&parsed.diagnostics)
+                && parsed.expressions.len() == 1
+                && let Some(def_items) = parsed.expressions[0].as_list()
+                && let Some(header) = parse_defn_header(def_items)
+                && let Some(plist_expr) = def_items.get(header.params_idx)
+                && let Some(plist) = plist_expr.as_list()
+            {
+                match parse_param_specs(plist, def_slice) {
+                    Ok((specs, min_a)) => {
+                        let any_def = specs.iter().any(|p| p.default.is_some());
+                        (plist_expr, specs, min_a, any_def)
+                    }
+                    Err(msg) => {
+                        diagnostics.push(op_error(
+                            index,
+                            "LST8007",
+                            format!("{} on '{}'", msg, def.id),
+                        ));
+                        return;
+                    }
+                }
+            } else {
+                diagnostics.push(op_error(
+                index,
+                "LST8007",
+                format!(
+                    "change-signature appendParams does not support multi-arity or non-defn '{}'",
+                    def.id
+                ),
+            ));
+                return;
+            };
+        // Keep trailing-default validity when appending to a function that
+        // already has optional/default parameters.
+        let param_text = append_params
+            .iter()
+            .map(|(n, t, d)| {
+                if has_defaults {
+                    format!("({} {} {})", n, t, d)
+                } else {
+                    format!("({} {})", n, t)
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+        let insert_pos = def.span.start + param_list_expr.span.end.saturating_sub(1);
         let prefix = if existing_params.is_empty() { "" } else { " " };
         edits.push(ResolvedEdit {
             operation: index,
@@ -697,16 +716,44 @@ pub(super) fn resolve_change_signature(
             let Some(rs) = content_of(&ref_file) else {
                 continue;
             };
-            let Some(close_pos) = find_enclosing_close_paren(rs, r.span.end) else {
-                continue;
+            let Some((_, close_pos, _, call_items)) =
+                parse_call_site(rs, &ref_file, r.span, &def.id, index, diagnostics)
+            else {
+                return;
             };
+            let args = &call_items[1..];
+            if args.len() < min_arity || args.len() > param_specs.len() {
+                diagnostics.push(op_error(
+                    index,
+                    "LST8007",
+                    format!(
+                        "call site arity {} does not match '{}' parameter range {}..={}",
+                        args.len(),
+                        def.id,
+                        min_arity,
+                        param_specs.len()
+                    ),
+                ));
+                return;
+            }
+            // Normalize omitted trailing default arguments before appending
+            // the new defaults so positional arguments stay aligned.
+            let mut insertion = String::new();
+            for spec in &param_specs[args.len()..] {
+                if let Some(default_expr) = &spec.default {
+                    insertion.push(' ');
+                    insertion.push_str(default_expr);
+                }
+            }
+            insertion.push(' ');
+            insertion.push_str(&arg_text);
             edits.push(ResolvedEdit {
                 operation: index,
                 file: ref_file,
                 edit: TextEdit {
                     start: close_pos,
                     end: close_pos,
-                    replacement: format!(" {}", arg_text),
+                    replacement: insertion,
                 },
             });
         }
@@ -840,22 +887,17 @@ pub(super) fn resolve_change_signature(
         ));
         return;
     };
-    let has_rest = param_exprs.iter().any(|pe| {
-        pe.as_list()
-            .and_then(|list| list.first())
-            .is_some_and(|e| e.is_symbol("&"))
-    });
-    if has_rest {
-        diagnostics.push(op_error(
-            index,
-            "LST8007",
-            format!(
-                "change-signature remove/reorder does not support rest parameters on '{}'",
-                def.id
-            ),
-        ));
-        return;
-    }
+    let (param_specs, min_arity) = match parse_param_specs(param_exprs, def_slice) {
+        Ok(parsed) => parsed,
+        Err(msg) => {
+            diagnostics.push(op_error(
+                index,
+                "LST8007",
+                format!("change-signature {} on '{}'", msg, def.id),
+            ));
+            return;
+        }
+    };
     if param_exprs.len() != existing_params.len() {
         diagnostics.push(op_error(
             index,
@@ -914,14 +956,15 @@ pub(super) fn resolve_change_signature(
             return;
         };
         let args = &call_items[1..];
-        if args.len() != existing_params.len() {
+        if args.len() < min_arity || args.len() > existing_params.len() {
             diagnostics.push(op_error(
                 index,
                 "LST8007",
                 format!(
-                    "call site arity {} does not match '{}' parameter count {}",
+                    "call site arity {} does not match '{}' parameter range {}..={}",
                     args.len(),
                     def.id,
+                    min_arity,
                     existing_params.len()
                 ),
             ));
@@ -936,7 +979,7 @@ pub(super) fn resolve_change_signature(
             ));
             return;
         };
-        let mut arg_slices = Vec::with_capacity(args.len());
+        let mut arg_slices: Vec<&str> = Vec::with_capacity(existing_params.len());
         for a in args {
             let Some(slice) = call_slice.get(a.span.start..a.span.end) else {
                 diagnostics.push(op_error(
@@ -947,6 +990,11 @@ pub(super) fn resolve_change_signature(
                 return;
             };
             arg_slices.push(slice);
+        }
+        for spec in &param_specs[args.len()..] {
+            if let Some(default_expr) = &spec.default {
+                arg_slices.push(default_expr.as_str());
+            }
         }
         let replacement = if order_indices.is_empty() {
             format!("({})", callee_slice)
@@ -1038,11 +1086,15 @@ pub(super) fn resolve_inline_function(
         ));
         return;
     };
-    let Some(def_slice) = def_src.get(def.span.start..def.span.end) else {
+    // Multi-arity definitions report clause 0's span in `inspect`; recover the
+    // enclosing top-level `(defn ...)` span so both parsing and `removeDef`
+    // target the full definition.
+    let def_span = resolve_defn_form_span(def_src, &def_file, def.span);
+    let Some(def_slice) = def_src.get(def_span.start..def_span.end) else {
         diagnostics.push(invalid_span_diagnostic(
             index,
-            def.span.start,
-            def.span.end,
+            def_span.start,
+            def_span.end,
             def_src.len(),
         ));
         return;
@@ -1073,11 +1125,121 @@ pub(super) fn resolve_inline_function(
         return;
     }
     let Some(header) = parse_defn_header(items) else {
-        diagnostics.push(op_error(
-            index,
-            "LST8007",
-            format!("inline-function does not support multi-arity '{}'", def.id),
-        ));
+        let Some(clauses) = parse_multi_arity_clauses(items, def_slice) else {
+            diagnostics.push(op_error(
+                index,
+                "LST8007",
+                format!(
+                    "inline-function does not support ambiguous or unsupported multi-arity '{}'",
+                    def.id
+                ),
+            ));
+            return;
+        };
+        let mut call_refs = Vec::new();
+        for r in &inspection.references {
+            if r.target.as_deref() != Some(def.id.as_str()) {
+                continue;
+            }
+            if r.owner == def.id {
+                diagnostics.push(op_error(
+                    index,
+                    "LST8007",
+                    format!(
+                        "inline-function cannot inline recursive function '{}'",
+                        def.id
+                    ),
+                ));
+                return;
+            }
+            if r.kind != "call" {
+                if remove_def {
+                    diagnostics.push(op_error(
+                        index,
+                        "LST8007",
+                        format!(
+                            "cannot remove '{}' while non-call {} reference exists in {}",
+                            def.id, r.kind, r.owner
+                        ),
+                    ));
+                    return;
+                }
+                continue;
+            }
+            call_refs.push(r);
+        }
+        for r in call_refs {
+            let ref_file = if r.file.is_empty() {
+                primary.to_owned()
+            } else {
+                r.file.clone()
+            };
+            let Some(rs) = content_of(&ref_file) else {
+                diagnostics.push(op_error(
+                    index,
+                    "LST8004",
+                    format!("source unavailable for '{}'", ref_file),
+                ));
+                return;
+            };
+            let Some((open_pos, close_pos, call_slice, call_items)) =
+                parse_call_site(rs, &ref_file, r.span, &def.id, index, diagnostics)
+            else {
+                return;
+            };
+            let args = &call_items[1..];
+            let Some((params, body_slices)) = clauses.iter().find(|(p, _)| p.len() == args.len())
+            else {
+                diagnostics.push(op_error(
+                    index,
+                    "LST8007",
+                    format!(
+                        "call site arity {} does not match any clause of multi-arity '{}'",
+                        args.len(),
+                        def.id
+                    ),
+                ));
+                return;
+            };
+            let body_joined = body_slices.join("\n  ");
+            let replacement = if params.is_empty() {
+                if body_slices.len() == 1 {
+                    body_slices[0].to_owned()
+                } else {
+                    format!("(do\n  {})", body_joined)
+                }
+            } else {
+                let mut bindings = Vec::with_capacity(params.len());
+                for (spec, arg) in params.iter().zip(args.iter()) {
+                    let Some(arg_slice) = call_slice.get(arg.span.start..arg.span.end) else {
+                        diagnostics.push(op_error(
+                            index,
+                            "LST8004",
+                            format!("call argument span out of bounds for '{}'", def.id),
+                        ));
+                        return;
+                    };
+                    bindings.push(format!("({} {} {})", spec.name, spec.ty, arg_slice));
+                }
+                format!("(let ({})\n  {})", bindings.join(" "), body_joined)
+            };
+            edits.push(ResolvedEdit {
+                operation: index,
+                file: ref_file,
+                edit: TextEdit {
+                    start: open_pos,
+                    end: close_pos + 1,
+                    replacement,
+                },
+            });
+        }
+        if remove_def {
+            edits.push(ResolvedEdit {
+                operation: index,
+                file: def_file,
+                edit: deletion_edit_for_form(def_src, def_span.start, def_span.end),
+            });
+        }
         return;
     };
     let existing_params: Vec<_> = inspection
@@ -1099,47 +1261,32 @@ pub(super) fn resolve_inline_function(
         ));
         return;
     };
-    if param_list.len() != existing_params.len() {
+    let (param_specs, min_arity) = match parse_param_specs(param_list, def_slice) {
+        Ok(parsed) => parsed,
+        Err(msg) => {
+            diagnostics.push(op_error(
+                index,
+                "LST8007",
+                format!("inline-function {} on '{}'", msg, def.id),
+            ));
+            return;
+        }
+    };
+    if param_specs.len() != existing_params.len()
+        || param_specs
+            .iter()
+            .zip(existing_params.iter())
+            .any(|(spec, p_def)| spec.name != p_def.name)
+    {
         diagnostics.push(op_error(
             index,
             "LST8007",
             format!(
-                "inline-function does not yet support generic, lifetime, default, or rest parameters on '{}'",
+                "inline-function parameter metadata mismatch on '{}'",
                 def.id
             ),
         ));
         return;
-    }
-    let mut param_specs: Vec<(String, String)> = Vec::with_capacity(param_list.len());
-    for (p_expr, p_def) in param_list.iter().zip(existing_params.iter()) {
-        let Some(pair) = p_expr.as_list() else {
-            diagnostics.push(op_error(
-                index,
-                "LST8007",
-                format!("unsupported parameter shape in '{}'", def.id),
-            ));
-            return;
-        };
-        if pair.len() != 2 || pair[0].as_symbol() != Some(p_def.name.as_str()) {
-            diagnostics.push(op_error(
-                index,
-                "LST8007",
-                format!(
-                    "inline-function does not support default, rest, or generic parameters on '{}'",
-                    def.id
-                ),
-            ));
-            return;
-        }
-        let Some(ty_slice) = def_slice.get(pair[1].span.start..pair[1].span.end) else {
-            diagnostics.push(op_error(
-                index,
-                "LST8004",
-                format!("parameter type span out of bounds in '{}'", def.id),
-            ));
-            return;
-        };
-        param_specs.push((p_def.name.clone(), ty_slice.to_owned()));
     }
     let mut body_start = params_idx + 2;
     if items
@@ -1222,14 +1369,15 @@ pub(super) fn resolve_inline_function(
             return;
         };
         let args = &call_items[1..];
-        if args.len() != param_specs.len() {
+        if args.len() < min_arity || args.len() > param_specs.len() {
             diagnostics.push(op_error(
                 index,
                 "LST8007",
                 format!(
-                    "call site arity {} does not match '{}' parameter count {}",
+                    "call site arity {} does not match '{}' parameter range {}..={}",
                     args.len(),
                     def.id,
+                    min_arity,
                     param_specs.len()
                 ),
             ));
@@ -1248,7 +1396,8 @@ pub(super) fn resolve_inline_function(
             if !type_params.is_empty() {
                 let tp_set: std::collections::HashSet<&str> =
                     type_params.iter().map(String::as_str).collect();
-                for ((_, pty), arg) in param_specs.iter().zip(args.iter()) {
+                for (spec, arg) in param_specs.iter().zip(args.iter()) {
+                    let pty = spec.ty.as_str();
                     let abs_start = open_pos + arg.span.start;
                     let abs_end = open_pos + arg.span.end;
                     let inferred = if let Some(prog) = input.checked_program
@@ -1325,26 +1474,41 @@ pub(super) fn resolve_inline_function(
                 }
             }
             let mut bindings = Vec::with_capacity(param_specs.len());
-            for ((pname, pty), arg) in param_specs.iter().zip(args.iter()) {
-                let Some(arg_slice) = call_slice.get(arg.span.start..arg.span.end) else {
+            for (idx, spec) in param_specs.iter().enumerate() {
+                let value_slice = if let Some(arg) = args.get(idx) {
+                    let Some(arg_slice) = call_slice.get(arg.span.start..arg.span.end) else {
+                        diagnostics.push(op_error(
+                            index,
+                            "LST8004",
+                            format!("call argument span out of bounds for '{}'", def.id),
+                        ));
+                        return;
+                    };
+                    arg_slice
+                } else if let Some(default_expr) = spec.default.as_deref() {
+                    default_expr
+                } else {
                     diagnostics.push(op_error(
                         index,
-                        "LST8004",
-                        format!("call argument span out of bounds for '{}'", def.id),
+                        "LST8007",
+                        format!(
+                            "missing required argument '{}' at call site of '{}'",
+                            spec.name, def.id
+                        ),
                     ));
                     return;
                 };
                 let eff_ty = if inferred_tps.is_empty() {
-                    pty.clone()
+                    spec.ty.clone()
                 } else {
-                    substitute_type_text(pty, &inferred_tps)
+                    substitute_type_text(&spec.ty, &inferred_tps)
                 };
                 let eff_ty = if lifetime_params.is_empty() {
                     eff_ty
                 } else {
                     strip_callee_lifetimes(&eff_ty, &lifetime_params)
                 };
-                bindings.push(format!("({} {} {})", pname, eff_ty, arg_slice));
+                bindings.push(format!("({} {} {})", spec.name, eff_ty, value_slice));
             }
             format!("(let ({})\n  {})", bindings.join(" "), body_joined)
         };
@@ -1367,6 +1531,142 @@ pub(super) fn resolve_inline_function(
     }
 }
 
+fn resolve_defn_form_span(def_src: &str, def_file: &str, reported: Span) -> Span {
+    if let Some(slice) = def_src.get(reported.start..reported.end) {
+        let parsed = parse_source(&SourceFile::new(def_file.to_owned(), slice.to_owned()));
+        if !has_errors(&parsed.diagnostics)
+            && parsed.expressions.len() == 1
+            && parsed.expressions[0]
+                .as_list()
+                .and_then(|l| l.first())
+                .and_then(crate::ast::Expr::as_symbol)
+                == Some("defn")
+        {
+            return reported;
+        }
+    }
+    let full = parse_source(&SourceFile::new(def_file.to_owned(), def_src.to_owned()));
+    full.expressions
+        .into_iter()
+        .find(|expr| {
+            expr.span.start <= reported.start
+                && reported.end <= expr.span.end
+                && expr
+                    .as_list()
+                    .and_then(|l| l.first())
+                    .and_then(crate::ast::Expr::as_symbol)
+                    == Some("defn")
+        })
+        .map_or(reported, |expr| expr.span)
+}
+
+struct ParamSpec {
+    name: String,
+    ty: String,
+    default: Option<String>,
+}
+
+fn is_multi_arity_clause(expr: &crate::ast::Expr) -> bool {
+    expr.as_list().is_some_and(|clause| {
+        clause.len() >= 3
+            && clause[0].as_list().is_some_and(|params| {
+                params.is_empty()
+                    || params
+                        .iter()
+                        .all(|p| p.as_list().is_some_and(|pp| pp.len() == 2))
+            })
+    })
+}
+
+fn parse_param_specs(
+    param_list: &[crate::ast::Expr],
+    def_slice: &str,
+) -> Result<(Vec<ParamSpec>, usize), String> {
+    let mut specs = Vec::with_capacity(param_list.len());
+    let mut min_arity = 0usize;
+    let mut saw_default = false;
+    for pe in param_list {
+        let Some(items) = pe.as_list() else {
+            return Err("encountered unsupported parameter shape".to_owned());
+        };
+        if items.first().is_some_and(|e| e.is_symbol("&")) {
+            return Err("does not support rest parameters".to_owned());
+        }
+        if items.len() != 2 && items.len() != 3 {
+            return Err("encountered unsupported parameter shape".to_owned());
+        }
+        let Some(name) = items[0].as_symbol() else {
+            return Err("encountered non-symbol parameter name".to_owned());
+        };
+        let Some(ty) = def_slice.get(items[1].span.start..items[1].span.end) else {
+            return Err("encountered out-of-bounds parameter type span".to_owned());
+        };
+        let default = if items.len() == 3 {
+            saw_default = true;
+            let Some(def_expr) = def_slice.get(items[2].span.start..items[2].span.end) else {
+                return Err("encountered out-of-bounds default parameter span".to_owned());
+            };
+            Some(def_expr.to_owned())
+        } else {
+            if saw_default {
+                return Err("encountered required parameter after default parameter".to_owned());
+            }
+            min_arity += 1;
+            None
+        };
+        specs.push(ParamSpec {
+            name: name.to_owned(),
+            ty: ty.to_owned(),
+            default,
+        });
+    }
+    Ok((specs, min_arity))
+}
+
+fn parse_multi_arity_clauses<'a>(
+    items: &'a [crate::ast::Expr],
+    def_slice: &'a str,
+) -> Option<Vec<(Vec<ParamSpec>, Vec<&'a str>)>> {
+    if items.first().and_then(crate::ast::Expr::as_symbol) != Some("defn") {
+        return None;
+    }
+    let pub_off = usize::from(items.get(1).is_some_and(|e| e.is_symbol("pub")));
+    if items.len() < 3 + pub_off || !is_multi_arity_clause(&items[2 + pub_off]) {
+        return None;
+    }
+    let mut seen_arities = std::collections::HashSet::new();
+    let mut clauses = Vec::new();
+    for clause_expr in &items[2 + pub_off..] {
+        if !is_multi_arity_clause(clause_expr) {
+            return None;
+        }
+        let clause = clause_expr.as_list()?;
+        let plist = clause[0].as_list()?;
+        let (specs, min_arity) = parse_param_specs(plist, def_slice).ok()?;
+        if min_arity != specs.len() || !seen_arities.insert(specs.len()) {
+            return None;
+        }
+        let mut body_start = 2;
+        if clause
+            .get(body_start)
+            .and_then(crate::ast::Expr::head_symbol)
+            == Some("effects")
+        {
+            body_start += 1;
+        }
+        let body_exprs = &clause[body_start..];
+        if body_exprs.is_empty() {
+            return None;
+        }
+        let mut body_slices = Vec::with_capacity(body_exprs.len());
+        for b in body_exprs {
+            body_slices.push(def_slice.get(b.span.start..b.span.end)?);
+        }
+        clauses.push((specs, body_slices));
+    }
+    Some(clauses)
+}
+
 struct DefnHeader {
     params_idx: usize,
     type_params: Vec<String>,
@@ -1381,6 +1681,9 @@ fn parse_defn_header(items: &[crate::ast::Expr]) -> Option<DefnHeader> {
     let name_idx = 1 + pub_off;
     items.get(name_idx).and_then(crate::ast::Expr::as_symbol)?;
     if items.len() < name_idx + 4 {
+        return None;
+    }
+    if is_multi_arity_clause(&items[name_idx + 1]) {
         return None;
     }
     if items.len() >= name_idx + 5
