@@ -143,7 +143,7 @@ fn result_type(ok: Type, err: Type) -> Type {
 
 /// Bare in the root module (so single-file programs are unchanged),
 /// module-qualified elsewhere.
-fn canonical_key(root: &str, module: &str, name: &str) -> String {
+pub(crate) fn canonical_key(root: &str, module: &str, name: &str) -> String {
     if module == root {
         name.to_owned()
     } else {

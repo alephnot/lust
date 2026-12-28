@@ -881,6 +881,7 @@ fn guide_forms_strings() -> Value {
             "(enumerate v) -> (vec (Pair usize T)): consume a vector into index/element pairs, Rust ordering",
             "prelude (Pair A B) struct with first/second fields",
             "(run-program program (vec string args) [stdin]) -> (Result ProcessOutput string): spawn capturing stdout/stderr/status with optional piped stdin — nonzero exit is a successful run (read .status), Err is spawn failure; prelude struct ProcessOutput has status/stdout/stderr i64+string fields",
+            "(run-program-inherit program (vec string args)) -> (Result i64 string): spawn with stdin/stdout/stderr inherited from the current process for interactive terminal programs; Ok is the exit status, Err is spawn failure; direct execution without a shell",
             "(int-parses? s)",
             "(chars s)",
             "(digit? c)",

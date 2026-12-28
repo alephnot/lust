@@ -86,7 +86,9 @@ impl GenBuilder {
             mono_time_ns_helper_used: emitter.mono_time_ns_helper_used,
             stream_helpers_used: emitter.stream_helpers_used,
             run_program_helper_used: emitter.run_program_helper_used,
+            run_program_inherit_helper_used: emitter.run_program_inherit_helper_used,
             block_on_helper_used: emitter.block_on_helper_used,
+            apply_helper_used: emitter.apply_helper_used,
             web_host_used: emitter.web_host_used,
             export_pub: emitter.export_pub,
             browser_abi: emitter.browser_abi,
@@ -115,7 +117,9 @@ impl GenBuilder {
         emitter.mono_time_ns_helper_used = sub.mono_time_ns_helper_used;
         emitter.stream_helpers_used = sub.stream_helpers_used;
         emitter.run_program_helper_used = sub.run_program_helper_used;
+        emitter.run_program_inherit_helper_used = sub.run_program_inherit_helper_used;
         emitter.block_on_helper_used = sub.block_on_helper_used;
+        emitter.apply_helper_used = sub.apply_helper_used;
         emitter.web_host_used = sub.web_host_used;
         emitter.letrec_bindings = sub.letrec_bindings;
         emitter.shadow_counter = sub.shadow_counter;

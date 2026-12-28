@@ -548,6 +548,9 @@ fn v4_p2_effects_inference_and_enforcement() {
   (effects fs)
   (read-file p))
 
+(defn run-in-terminal ((p str)) (Result i64 string)
+  (run-program-inherit p (vector string)))
+
 (defn main () unit
   (assert (= (add-pure 20 22) 42))
   (greet "ok"))
@@ -581,6 +584,12 @@ fn v4_p2_effects_inference_and_enforcement() {
     assert_eq!(effects_of("function/add-pure"), vec!["pure"]);
     assert_eq!(effects_of("function/call-greet"), vec!["io"]);
     assert_eq!(effects_of("function/load-it"), vec!["fs"]);
+    let inherit_effects = effects_of("function/run-in-terminal");
+    assert!(
+        inherit_effects.iter().any(|effect| effect == "io")
+            && inherit_effects.iter().any(|effect| effect == "fs"),
+        "run-program-inherit should infer process effects: {inherit_effects:?}"
+    );
 
     // Transitive violation: pure function calling an io helper reports LST3044.
     let bad = dir.join("bad_effects.lust");
@@ -2108,7 +2117,7 @@ fn v6_p1_mcp_query_tools_and_fmt_dir_stdin() {
         Path::new(env!("CARGO_MANIFEST_DIR")),
     ));
     assert_eq!(fmt_dir["ok"], true, "{fmt_dir}");
-    assert_eq!(fmt_dir["checked"], 14, "{fmt_dir}");
+    assert_eq!(fmt_dir["checked"], 15, "{fmt_dir}");
 
     let mut fmt_child = Command::new(env!("CARGO_BIN_EXE_lust"))
         .args(["fmt", "--stdin"])

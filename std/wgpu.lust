@@ -59,8 +59,13 @@
 (defextern raw-init-canvas (async "lust_wgpu_host::init_canvas")
   ((canvas-id str) (width u32) (height u32)) u32)
 
+(defextern raw-init-canvas-webgl (async "lust_wgpu_host::init_canvas_webgl")
+  ((canvas-id str) (width u32) (height u32)) u32)
+
 (defextern raw-resize-device "lust_wgpu_host::resize_device"
   ((device u32) (width u32) (height u32)) bool)
+
+(defextern raw-surface-is-srgb "lust_wgpu_host::surface_is_srgb" ((device u32)) bool)
 
 (defextern raw-create-shader "lust_wgpu_host::create_shader" ((device u32) (source str))
   u32)
@@ -394,8 +399,20 @@
   (let ((id u32 (await (raw-init-canvas canvas-id width height))))
     (make Device (id (handle-or-panic id "init-canvas")))))
 
+;; Pin the browser GL backend so rendering goes through WebGL2 even when
+;; WebGPU is available. Falls back is the caller's job: pair with
+;; `init-canvas` when a machine might lack WebGL2.
+(defasync pub init-canvas-webgl ((canvas-id str) (width u32) (height u32)) Device
+  (let ((id u32 (await (raw-init-canvas-webgl canvas-id width height))))
+    (make Device (id (handle-or-panic id "init-canvas-webgl")))))
+
 (defn pub resize ((device Device) (width u32) (height u32)) bool
   (raw-resize-device (field device id) width height))
+
+;; True when the device's surface/target format is sRGB; lets games avoid
+;; double- or missing gamma encoding across backends.
+(defn pub surface-is-srgb ((device Device)) bool
+  (raw-surface-is-srgb (field device id)))
 
 (defn pub create-shader ((device Device) (source str)) Shader
   (let ((id u32 (raw-create-shader (field device id) source)))

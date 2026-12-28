@@ -581,6 +581,10 @@ fn v3_browser_gating_emit_and_web_rejections() {
         ("write-line!", "(write-line! 0 \"x\")"),
         ("flush!", "(flush! 0)"),
         ("run-program", "(run-program \"x\" (vector string))"),
+        (
+            "run-program-inherit",
+            "(run-program-inherit \"x\" (vector string))",
+        ),
         ("sleep-ms", "(sleep-ms 1)"),
         ("thread-spawn", "(thread-spawn (fn move () pass))"),
         ("thread-join", "(thread-join 0)"),

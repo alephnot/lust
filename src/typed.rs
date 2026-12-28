@@ -700,6 +700,14 @@ pub enum BuiltinOp {
     /// successful run), and Err is a spawn failure — program missing,
     /// permissions — mirroring std::process::Command::output exactly.
     RunProgram,
+    /// `(run-program-inherit program args)` — spawn a process whose stdin,
+    /// stdout, and stderr stay attached to this process's terminal streams,
+    /// mirroring std::process::Command::status. The result is
+    /// `(Result i64 string)`: Ok is the exit status (or -1 when terminated
+    /// by a signal), Err is spawn failure. This is the terminal/TUI counterpart
+    /// to run-program's capture-oriented API; both execute directly without a
+    /// shell.
+    RunProgramInherit,
     /// `(read-file path)` — `(Result string string)`; Ok is the file
     /// contents, Err carries path and OS error text.
     ReadFile,

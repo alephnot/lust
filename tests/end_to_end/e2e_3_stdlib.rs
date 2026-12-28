@@ -1433,6 +1433,36 @@ fn threads_arc_and_mutex_coordinate_fan_out_workers() {
 }
 
 #[test]
+fn with_lock_callback_may_mutate_captured_state() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("with_lock_fnmut.lust");
+    write(
+        &source,
+        r#"(defn main () unit
+  ;; The callback captures `out` mutably, making it FnMut rather than Fn:
+  ;; the guard-call emission must still compile.
+  (let ((cell (arc-mut i64) (arc-mut 0))
+        (mut out (vec i64) (vector i64)))
+    (with-lock cell (fn ((m (mutref i64)))
+      (set! (deref m) (+ (deref m) 1))
+      (push! out (deref m))))
+    (with-lock cell (fn ((m (mutref i64)))
+      (push! out (deref m))))
+    (println (with-lock cell (fn ((m (mutref i64))) (deref m))))
+    (println (len out))))
+"#,
+    );
+    let output = run_lust(&["run", source.to_str().unwrap(), "--json"], temp.path());
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = json_stdout(&output)["stdout"].as_str().unwrap().to_string();
+    assert_eq!(stdout, "1\n2\n");
+}
+
+#[test]
 fn threads_diagnostics_cover_send_derives_and_handle_ownership() {
     let temp = tempfile::tempdir().unwrap();
 

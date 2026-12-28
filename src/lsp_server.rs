@@ -1256,6 +1256,7 @@ const LUST_KEYWORDS: &[&str] = &[
     "write-file",
     "read-dir",
     "run-program",
+    "run-program-inherit",
     "mono-time-ms",
     "mono-time-ns",
     "unix-time-ms",

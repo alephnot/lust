@@ -252,6 +252,7 @@ pub(super) fn emit_layout_attrs(
 pub(super) fn emit_struct(
     emitter: &mut Emitter,
     struct_def: &crate::typed::CheckedStruct,
+    root_module: &str,
     fn_types: &std::collections::HashSet<String>,
     pe_blocked: &std::collections::HashSet<String>,
     eq_blocked: &std::collections::HashSet<String>,
@@ -278,12 +279,13 @@ pub(super) fn emit_struct(
     ) {
         emitter.writeln("#[allow(dead_code)]");
     }
+    let derive_key = crate::check::canonical_key(root_module, &struct_def.module, &struct_def.name);
     emit_layout_attrs(
         emitter,
-        &struct_def.name,
+        &derive_key,
         struct_def.repr,
         &struct_def.extra_derives,
-        fn_types.contains(&struct_def.name),
+        fn_types.contains(&derive_key),
         pe_blocked,
         eq_blocked,
         hash_blocked,
@@ -313,6 +315,7 @@ pub(super) fn emit_struct(
 pub(super) fn emit_enum(
     emitter: &mut Emitter,
     enum_def: &crate::typed::CheckedEnum,
+    root_module: &str,
     fn_types: &std::collections::HashSet<String>,
     pe_blocked: &std::collections::HashSet<String>,
     eq_blocked: &std::collections::HashSet<String>,
@@ -326,12 +329,13 @@ pub(super) fn emit_enum(
     ) {
         emitter.writeln("#[allow(dead_code)]");
     }
+    let derive_key = crate::check::canonical_key(root_module, &enum_def.module, &enum_def.name);
     emit_layout_attrs(
         emitter,
-        &enum_def.name,
+        &derive_key,
         enum_def.repr,
         &enum_def.extra_derives,
-        fn_types.contains(&enum_def.name),
+        fn_types.contains(&derive_key),
         pe_blocked,
         eq_blocked,
         hash_blocked,

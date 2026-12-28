@@ -1088,6 +1088,13 @@ pub fn __lust_slice(s: &str, lo: usize, hi: Option<usize>) -> &str {
     &s[start..end]
 }
 
+pub fn __lust_apply1<A, R, F>(f: F, a: A) -> R
+where
+    F: FnOnce(A) -> R,
+{
+    f(a)
+}
+
 pub fn __lust_index_of(haystack: &str, needle: &str) -> Maybe<usize> {
     match haystack.find(needle) {
         Some(byte) => Maybe::Some(haystack[..byte].chars().count()),

@@ -512,6 +512,150 @@ fn run_program_captures_status_and_streams() {
 }
 
 #[test]
+fn run_program_inherit_leaves_output_on_stdout_and_returns_status() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("runinherit.lust");
+    write(
+        &source,
+        r#"(defn main () unit
+  (match (run-program-inherit (string "echo") (vector string (string "hello inherited")))
+    ((Ok status) (println status))
+    ((Err e) (println e)))
+  (match (run-program-inherit (string "false") (vector string))
+    ((Ok status) (println status))
+    ((Err e) (println e)))
+  (match (run-program-inherit (string "definitely-not-a-real-program-xyz") (vector string))
+    ((Ok status) (println status))
+    ((Err e) (println (contains e "definitely-not-a-real-program-xyz")))))
+"#,
+    );
+    let output = run_lust(&["run", source.to_str().unwrap(), "--json"], temp.path());
+    let json = json_stdout(&output);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        json["stdout"],
+        "hello inherited
+0
+1
+true
+"
+    );
+
+    let bad = temp.path().join("runinherit_bad_arity.lust");
+    write(
+        &bad,
+        r#"(defn main () unit
+  (run-program-inherit "echo" (vector string) "stdin"))
+"#,
+    );
+    let bad_output = run_lust(
+        &["check", bad.to_str().unwrap(), "--frontend-only", "--json"],
+        temp.path(),
+    );
+    let bad_json = json_stdout(&bad_output);
+    assert!(
+        bad_json["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|diagnostic| diagnostic["code"] == "LST3003"
+                && diagnostic["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("run-program-inherit")),
+        "{bad_json}"
+    );
+}
+
+#[test]
+fn run_program_inherit_inherits_stdin() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("runinherit_stdin.lust");
+    write(
+        &source,
+        r#"(defn main () unit
+  (match (run-program-inherit (string "cat") (vector string))
+    ((Ok status) (println (fmt "status={}" status)))
+    ((Err e) (println e))))
+"#,
+    );
+    let build = run_lust(&["build", source.to_str().unwrap(), "--json"], temp.path());
+    let build_json = json_stdout(&build);
+    assert!(
+        build.status.success(),
+        "{}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+    let binary = {
+        let path = std::path::PathBuf::from(build_json["binary"].as_str().unwrap());
+        if path.is_absolute() {
+            path
+        } else {
+            temp.path().join(path)
+        }
+    };
+
+    use std::io::Write;
+    use std::process::Stdio;
+    let mut child = Command::new(binary)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(b"stdin-through-child\n")
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "stdin-through-child\nstatus=0\n"
+    );
+}
+
+#[test]
+fn run_program_inherit_inside_generator_still_emits_helper() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("runinherit_gen.lust");
+    write(
+        &source,
+        r#"(defgen inherited-statuses () i64
+  (run-program-inherit (string "echo") (vector string (string "generator child")))
+  (yield 0))
+
+(defn main () unit
+  (for ((status i64) (inherited-statuses))
+    (println status)))
+"#,
+    );
+    let output = run_lust(&["run", source.to_str().unwrap(), "--json"], temp.path());
+    let json = json_stdout(&output);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        json["stdout"],
+        "generator child
+0
+"
+    );
+}
+
+#[test]
 fn run_program_reports_spawn_failures_as_errors() {
     let temp = tempfile::tempdir().unwrap();
     let source = temp.path().join("runbad.lust");

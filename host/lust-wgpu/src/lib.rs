@@ -247,6 +247,26 @@ fn instance_backends() -> wgpu::Backends {
     }
 }
 
+/// WebGL2-only instance for the browser GL backend: omitting
+/// `Backends::BROWSER_WEBGPU` keeps `Instance::new` on the wgpu-core path so
+/// the GLES backend claims the canvas's `webgl2` context even on browsers
+/// where `navigator.gpu` exists.
+#[cfg(target_arch = "wasm32")]
+async fn create_instance_webgl() -> wgpu::Instance {
+    let descriptor = wgpu::InstanceDescriptor {
+        backends: wgpu::Backends::GL,
+        backend_options: wgpu::BackendOptions {
+            gl: wgpu::GlBackendOptions {
+                fence_behavior: wgpu::GlFenceBehavior::AutoFinish,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    wgpu::Instance::new(&descriptor)
+}
+
 async fn create_instance() -> wgpu::Instance {
     let descriptor = wgpu::InstanceDescriptor {
         backends: instance_backends(),
@@ -292,13 +312,29 @@ fn clamp_surface_dims_for_limit(width: u32, height: u32, max_dim: u32) -> (u32, 
     (width.clamp(1, limit), height.clamp(1, limit))
 }
 
-fn choose_surface_format(formats: &[wgpu::TextureFormat]) -> wgpu::TextureFormat {
-    formats
-        .iter()
-        .copied()
-        .find(wgpu::TextureFormat::is_srgb)
-        .or_else(|| formats.first().copied())
-        .unwrap_or(wgpu::TextureFormat::Rgba8UnormSrgb)
+fn choose_surface_format(
+    formats: &[wgpu::TextureFormat],
+    backend: wgpu::Backend,
+) -> wgpu::TextureFormat {
+    // sRGB surfaces perform the linear->sRGB encode on present and match the
+    // headless oracle target's format. The WebGL2 backend instead presents
+    // sRGB surfaces through a custom blit program that can fail silently,
+    // while non-sRGB surfaces use a plain framebuffer blit.
+    if backend == wgpu::Backend::Gl {
+        formats
+            .iter()
+            .copied()
+            .find(|format| !format.is_srgb())
+            .or_else(|| formats.first().copied())
+            .unwrap_or(wgpu::TextureFormat::Rgba8Unorm)
+    } else {
+        formats
+            .iter()
+            .copied()
+            .find(wgpu::TextureFormat::is_srgb)
+            .or_else(|| formats.first().copied())
+            .unwrap_or(wgpu::TextureFormat::Rgba8UnormSrgb)
+    }
 }
 
 async fn request_device(
@@ -327,6 +363,7 @@ async fn request_device(
         .await
         .map_err(|error| format!("request_device failed: {error}"))?;
     device.on_uncaptured_error(Box::new(|err| {
+        eprintln!("[lust-wgpu uncaptured] {err}");
         set_error(format!("uncaptured GPU error: {err}"));
     }));
     device.set_device_lost_callback(|reason, message| {
@@ -484,7 +521,7 @@ async fn configure_and_insert_surface(
         }
     };
     let capabilities = surface.get_capabilities(&adapter);
-    let format = choose_surface_format(&capabilities.formats);
+    let format = choose_surface_format(&capabilities.formats, adapter.get_info().backend);
     let (width, height) =
         clamp_surface_dims_for_limit(width, height, device.limits().max_texture_dimension_2d);
     let config = wgpu::SurfaceConfiguration {
@@ -544,9 +581,21 @@ pub async fn init_surface(
 /// Initialize a device and configured surface for the named canvas. Width or
 /// height zero means "use CSS size multiplied by devicePixelRatio".
 pub async fn init_canvas(canvas_id: &str, width: u32, height: u32) -> u32 {
+    init_canvas_impl(canvas_id, width, height, false).await
+}
+
+/// Like [`init_canvas`], but pins the browser GL backend so the canvas is
+/// claimed through WebGL2 even when WebGPU is available. Useful for games
+/// that target the WebGL2 feature set specifically; on native targets this
+/// reports the same error as [`init_canvas`].
+pub async fn init_canvas_webgl(canvas_id: &str, width: u32, height: u32) -> u32 {
+    init_canvas_impl(canvas_id, width, height, true).await
+}
+
+async fn init_canvas_impl(canvas_id: &str, width: u32, height: u32, webgl_only: bool) -> u32 {
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let _ = (canvas_id, width, height);
+        let _ = (canvas_id, width, height, webgl_only);
         set_error("init_canvas is only available on wasm32 browser targets; use init_headless");
         0
     }
@@ -562,7 +611,11 @@ pub async fn init_canvas(canvas_id: &str, width: u32, height: u32) -> u32 {
         let (width, height) = canvas_size(&canvas, width, height);
         canvas.set_width(width);
         canvas.set_height(height);
-        let instance = create_instance().await;
+        let instance = if webgl_only {
+            create_instance_webgl().await
+        } else {
+            create_instance().await
+        };
         let surface = match instance.create_surface(wgpu::SurfaceTarget::Canvas(canvas)) {
             Ok(surface) => surface,
             Err(error) => {
@@ -2263,14 +2316,27 @@ mod tests {
         assert_eq!(clamp_surface_dims_for_limit(0, 8192, 4096), (1, 4096));
         assert_eq!(clamp_surface_dims_for_limit(640, 480, 2048), (640, 480));
         assert_eq!(
-            choose_surface_format(&[
-                wgpu::TextureFormat::Bgra8Unorm,
-                wgpu::TextureFormat::Rgba8UnormSrgb,
-            ]),
+            choose_surface_format(
+                &[
+                    wgpu::TextureFormat::Bgra8Unorm,
+                    wgpu::TextureFormat::Rgba8UnormSrgb,
+                ],
+                wgpu::Backend::Vulkan,
+            ),
             wgpu::TextureFormat::Rgba8UnormSrgb
         );
         assert_eq!(
-            choose_surface_format(&[wgpu::TextureFormat::Rgba8Unorm]),
+            choose_surface_format(
+                &[
+                    wgpu::TextureFormat::Bgra8Unorm,
+                    wgpu::TextureFormat::Rgba8UnormSrgb,
+                ],
+                wgpu::Backend::Gl,
+            ),
+            wgpu::TextureFormat::Bgra8Unorm
+        );
+        assert_eq!(
+            choose_surface_format(&[wgpu::TextureFormat::Rgba8Unorm], wgpu::Backend::Vulkan),
             wgpu::TextureFormat::Rgba8Unorm
         );
         assert!(!surface_is_srgb(999_999));

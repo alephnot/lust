@@ -880,7 +880,9 @@ fn emit_rust_internal(
         mono_time_ns_helper_used: false,
         stream_helpers_used: false,
         run_program_helper_used: false,
+        run_program_inherit_helper_used: false,
         block_on_helper_used: false,
+        apply_helper_used: false,
         web_host_used: false,
         export_pub,
         browser_abi: program.browser_abi,
@@ -971,7 +973,12 @@ fn emit_rust_internal(
     loop {
         let mut changed = false;
         for struct_def in &program.structs {
-            if fn_types.contains(&struct_def.name) {
+            let key = crate::check::canonical_key(
+                &program.root_module,
+                &struct_def.module,
+                &struct_def.name,
+            );
+            if fn_types.contains(&key) {
                 continue;
             }
             if struct_def
@@ -979,12 +986,14 @@ fn emit_rust_internal(
                 .iter()
                 .any(|field| type_reaches_fn(&field.ty, &fn_types))
             {
-                fn_types.insert(struct_def.name.clone());
+                fn_types.insert(key);
                 changed = true;
             }
         }
         for enum_def in &program.enums {
-            if fn_types.contains(&enum_def.name) {
+            let key =
+                crate::check::canonical_key(&program.root_module, &enum_def.module, &enum_def.name);
+            if fn_types.contains(&key) {
                 continue;
             }
             if enum_def
@@ -993,7 +1002,7 @@ fn emit_rust_internal(
                 .flat_map(|variant| variant.fields.iter())
                 .any(|field| type_reaches_fn(&field.ty, &fn_types))
             {
-                fn_types.insert(enum_def.name.clone());
+                fn_types.insert(key);
                 changed = true;
             }
         }
@@ -1043,7 +1052,12 @@ fn emit_rust_internal(
                 .iter()
                 .map(|field| field.ty.clone())
                 .collect();
-            scan(&struct_def.name.clone(), &field_types);
+            let key = crate::check::canonical_key(
+                &program.root_module,
+                &struct_def.module,
+                &struct_def.name,
+            );
+            scan(&key, &field_types);
         }
         for enum_def in &program.enums {
             let field_types: Vec<crate::types::Type> = enum_def
@@ -1051,7 +1065,9 @@ fn emit_rust_internal(
                 .iter()
                 .flat_map(|variant| variant.fields.iter().map(|field| field.ty.clone()))
                 .collect();
-            scan(&enum_def.name.clone(), &field_types);
+            let key =
+                crate::check::canonical_key(&program.root_module, &enum_def.module, &enum_def.name);
+            scan(&key, &field_types);
         }
         if !changed {
             break;
@@ -1102,6 +1118,7 @@ fn emit_rust_internal(
             emit_struct(
                 &mut emitter,
                 struct_def,
+                &program.root_module,
                 &fn_types,
                 &pe_blocked,
                 &eq_blocked,
@@ -1125,6 +1142,7 @@ fn emit_rust_internal(
             emit_enum(
                 &mut emitter,
                 enum_def,
+                &program.root_module,
                 &fn_types,
                 &pe_blocked,
                 &eq_blocked,
@@ -1316,6 +1334,16 @@ fn emit_rust_internal(
             "#[allow(dead_code)]\nfn __lust_slice(s: &str, lo: usize, hi: Option<usize>) -> &str {\n    let mut lo_byte = None;\n    let mut hi_byte = None;\n    let mut char_len = 0usize;\n    for (byte, _) in s.char_indices() {\n        if char_len == lo {\n            lo_byte = Some(byte);\n        }\n        if hi == Some(char_len) {\n            hi_byte = Some(byte);\n        }\n        char_len += 1;\n    }\n    let hi = hi.unwrap_or(char_len);\n    if lo > hi || hi > char_len {\n        panic!(\"slice: invalid range {}..{} for string of {} characters\", lo, hi, char_len);\n    }\n    let start = lo_byte.unwrap_or(s.len());\n    let end = hi_byte.unwrap_or(s.len());\n    &s[start..end]\n}\n",
         );
     }
+    if emitter.apply_helper_used {
+        // with-lock/with-mut/with-ref hand the guard borrow to a callback
+        // exactly once. The FnOnce bound keeps Fn, FnMut, and FnOnce
+        // callbacks callable alike: a plain `let f = cb; f(arg)` binding
+        // cannot name the mutability an FnMut capture needs, and `mut`
+        // would warn unused_mut on plain Fn closures.
+        emitter.writeln(
+            "#[allow(dead_code)]\nfn __lust_apply1<A, R, F>(f: F, a: A) -> R\nwhere F: FnOnce(A) -> R {\n    f(a)\n}\n",
+        );
+    }
     if emitter.wind_guard_helper_used {
         emitter.writeln(
             "#[allow(dead_code)]\nstruct __LustWindGuard<F: FnOnce()>(Option<F>);\n#[allow(dead_code)]\nimpl<F: FnOnce()> Drop for __LustWindGuard<F> {\n    fn drop(&mut self) {\n        if let Some(after) = self.0.take() {\n            after();\n        }\n    }\n}\n",
@@ -1401,6 +1429,18 @@ fn emit_rust_internal(
         // BrokenPipe (child exited early), and avoids shell interpretation.
         emitter.writeln(
             "#[allow(dead_code)]\nfn __lust_run_program(program: &str, args: &[String], stdin_text: Option<&str>) -> crate::Result<crate::ProcessOutput, String> {\n    use std::io::Write;\n    use std::process::{Command, Stdio};\n    let mut cmd = Command::new(program);\n    cmd.args(args);\n    let out = if let Some(input) = stdin_text {\n        cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());\n        let mut child = match cmd.spawn() {\n            Ok(c) => c,\n            Err(e) => return crate::Result::Err(format!(\"run-program {}: {}\", program, e)),\n        };\n        let writer = if input.is_empty() {\n            drop(child.stdin.take());\n            None\n        } else {\n            let owned_input = input.as_bytes().to_vec();\n            child.stdin.take().map(|mut pipe| {\n                std::thread::spawn(move || pipe.write_all(&owned_input))\n            })\n        };\n        let output = child.wait_with_output();\n        if let Some(handle) = writer {\n            match handle.join() {\n                Ok(Err(e)) if e.kind() != std::io::ErrorKind::BrokenPipe => {\n                    return crate::Result::Err(format!(\"run-program {} stdin: {}\", program, e));\n                }\n                Err(_) => {\n                    return crate::Result::Err(format!(\"run-program {} stdin: writer thread panicked\", program));\n                }\n                _ => {}\n            }\n        }\n        output\n    } else {\n        cmd.output()\n    };\n    match out {\n        Ok(o) => crate::Result::Ok(crate::ProcessOutput {\n            status: o.status.code().unwrap_or(-1) as i64,\n            stdout: String::from_utf8_lossy(&o.stdout).to_string(),\n            stderr: String::from_utf8_lossy(&o.stderr).to_string(),\n        }),\n        Err(e) => crate::Result::Err(format!(\"run-program {}: {}\", program, e)),\n    }\n}\n",
+        );
+    }
+    if emitter.run_program_inherit_helper_used {
+        emitter.writeln(
+            "#[allow(dead_code)]
+fn __lust_run_program_inherit(program: &str, args: &[String]) -> crate::Result<i64, String> {
+    match std::process::Command::new(program).args(args).status() {
+        Ok(status) => crate::Result::Ok(status.code().unwrap_or(-1) as i64),
+        Err(e) => crate::Result::Err(format!(\"run-program-inherit {}: {}\", program, e)),
+    }
+}
+",
         );
     }
     if emitter.block_on_helper_used {
@@ -1529,7 +1569,9 @@ struct Emitter {
     mono_time_ns_helper_used: bool,
     stream_helpers_used: bool,
     run_program_helper_used: bool,
+    run_program_inherit_helper_used: bool,
     block_on_helper_used: bool,
+    apply_helper_used: bool,
     web_host_used: bool,
     export_pub: bool,
     browser_abi: BrowserAbi,

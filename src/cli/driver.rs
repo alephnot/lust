@@ -66,6 +66,7 @@ fn rewrite_module_for_rlib(
         "Condition",
         "Restart",
         "__lust_slice",
+        "__lust_apply1",
         "__lust_index_of",
         "__lust_read_line",
         "__lust_read_rest",

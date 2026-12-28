@@ -1,0 +1,9 @@
+[package]
+name = "lust-http-host"
+version = "0.1.0"
+edition = "2024"
+description = "Blocking TCP server and HTTP client host runtime for Lust"
+license-file = "LICENSE"
+
+[dependencies]
+ureq = "3"

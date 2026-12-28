@@ -919,6 +919,7 @@ impl Checker {
             "read-bytes" => (ReadBytes, 1),
             "read-dir" => (ReadDir, 1),
             "run-program" => (RunProgram, 2),
+            "run-program-inherit" => (RunProgramInherit, 2),
             "zip" => (Zip, 2),
             "enumerate" => (Enumerate, 1),
             "write-file" => (WriteFile, 2),
@@ -982,7 +983,9 @@ impl Checker {
             Exit | Digit | Alphabetic | Whitespace | SleepMs => &[],
             // slice's trailing operands are integer indices, not text
             crate::typed::BuiltinOp::Slice => &[0],
-            crate::typed::BuiltinOp::RunProgram => &[0],
+            crate::typed::BuiltinOp::RunProgram | crate::typed::BuiltinOp::RunProgramInherit => {
+                &[0]
+            }
             crate::typed::BuiltinOp::Zip
             | crate::typed::BuiltinOp::Enumerate
             | crate::typed::BuiltinOp::IndexOf => &[],
@@ -1051,7 +1054,10 @@ impl Checker {
         }
         // run-program's argument vector: owned strings, since the process
         // boundary is an execution handoff rather than a borrow
-        if matches!(op, crate::typed::BuiltinOp::RunProgram) {
+        if matches!(
+            op,
+            crate::typed::BuiltinOp::RunProgram | crate::typed::BuiltinOp::RunProgramInherit
+        ) {
             if args.len() == 3 && !stringish(&checked[2].ty) {
                 self.diagnostics.push(
                     Diagnostic::error(
@@ -1072,7 +1078,7 @@ impl Checker {
                 self.diagnostics.push(
                     Diagnostic::error(
                         "LST3004",
-                        "run-program expects a (vec string) of arguments",
+                        format!("{} expects a (vec string) of arguments", form),
                         Some(args[1].span),
                     )
                     .actual(args_ty.to_string()),
@@ -1215,6 +1221,7 @@ impl Checker {
             crate::typed::BuiltinOp::RunProgram => {
                 result_type(Type::Struct("ProcessOutput".to_owned()), Type::String)
             }
+            crate::typed::BuiltinOp::RunProgramInherit => result_type(Type::I64, Type::String),
             OpenReader => result_type(Type::Reader, Type::String),
             OpenWriter | OpenAppender => result_type(Type::Writer, Type::String),
             StdinReader => Type::Reader,

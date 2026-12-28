@@ -259,6 +259,14 @@ impl Emitter {
                 }
                 self.write(")");
             }
+            RunProgramInherit => {
+                self.run_program_inherit_helper_used = true;
+                self.write("crate::__lust_run_program_inherit(");
+                self.emit_string_operand(&args[0]);
+                self.write(", &(");
+                self.emit_expr(&args[1]);
+                self.write("))");
+            }
             ReadDir => {
                 self.write("{ let __lust_path = ");
                 self.emit_string_operand(&args[0]);
@@ -1661,15 +1669,19 @@ impl Emitter {
                 if *mutable {
                     self.write("{ let mut __lust_guard = (");
                     self.emit_expr(cell);
-                    self.write(").borrow_mut(); let __lust_f = ");
+                    self.write(").borrow_mut(); ");
+                    self.apply_helper_used = true;
+                    self.write("crate::__lust_apply1(");
                     self.emit_expr(callback);
-                    self.write("; (__lust_f)(&mut *__lust_guard) }");
+                    self.write(", &mut *__lust_guard) }");
                 } else {
                     self.write("{ let __lust_guard = (");
                     self.emit_expr(cell);
-                    self.write(").borrow(); let __lust_f = ");
+                    self.write(").borrow(); ");
+                    self.apply_helper_used = true;
+                    self.write("crate::__lust_apply1(");
                     self.emit_expr(callback);
-                    self.write("; (__lust_f)(&*__lust_guard) }");
+                    self.write(", &*__lust_guard) }");
                 }
             }
             TypedExprKind::ArcNew(inner) => {
@@ -1697,9 +1709,11 @@ impl Emitter {
                 // than reading potentially inconsistent state silently.
                 self.write("{ let mut __lust_guard = (");
                 self.emit_expr(cell);
-                self.write(").lock().expect(\"with-lock: mutex poisoned\"); let __lust_f = ");
+                self.write(").lock().expect(\"with-lock: mutex poisoned\"); ");
+                self.apply_helper_used = true;
+                self.write("crate::__lust_apply1(");
                 self.emit_expr(callback);
-                self.write("; (__lust_f)(&mut *__lust_guard) }");
+                self.write(", &mut *__lust_guard) }");
             }
             TypedExprKind::ThreadSpawn(closure) => {
                 // The return type is annotated explicitly because rustc

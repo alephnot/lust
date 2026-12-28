@@ -1,0 +1,357 @@
+;; Minimal HTTP/1.1 server and client built on the lust-http-host crate.
+;; Projects using this module need `[crates] lust-http-host` in lust.toml.
+;;
+;; Server model: one request per connection, `Connection: close` responses.
+;; `read-request` accumulates until headers + Content-Length body arrive;
+;; WebSocket upgrades keep the connection by simply not calling read-request
+;; again — use `conn-read-raw`/`conn-write-raw` for frames afterwards.
+(defextern raw-server-bind "lust_http_host::server_bind" ((addr str)) i64)
+
+(defextern raw-server-accept "lust_http_host::server_accept" ((handle i64)) i64)
+
+(defextern raw-server-close "lust_http_host::server_close" ((handle i64)) unit)
+
+(defextern raw-conn-read "lust_http_host::conn_read" ((conn i64) (max u32)) (vec u8))
+
+(defextern raw-conn-write "lust_http_host::conn_write" ((conn i64) (data (vec u8))) i64)
+
+(defextern raw-conn-write-text "lust_http_host::conn_write_text" ((conn i64) (text str))
+  i64)
+
+(defextern raw-conn-peer "lust_http_host::conn_peer" ((conn i64)) string)
+
+(defextern raw-conn-close "lust_http_host::conn_close" ((conn i64)) unit)
+
+(defextern raw-last-error "lust_http_host::last_error" () string)
+
+(defextern raw-client-request "lust_http_host::client_request"
+  ((method str) (url str) (headers str) (body (vec u8))) i64)
+
+(defextern raw-resp-status "lust_http_host::resp_status" ((handle i64)) i64)
+
+(defextern raw-resp-header "lust_http_host::resp_header" ((handle i64) (name str))
+  string)
+
+(defextern raw-resp-header-all "lust_http_host::resp_header_all"
+  ((handle i64) (name str)) string)
+
+(defextern raw-resp-body-text "lust_http_host::resp_body_text" ((handle i64)) string)
+
+(defextern raw-resp-body-bytes "lust_http_host::resp_body_bytes" ((handle i64)) (vec u8))
+
+(defextern raw-resp-close "lust_http_host::resp_close" ((handle i64)) unit)
+
+(defstruct pub Header
+  (name string)
+  (value string))
+
+(defstruct pub Request
+  (conn i64)
+  (method string)
+  (target string)
+  (headers (vec Header))
+  (body (vec u8)))
+
+(defstruct pub HttpResponse
+  (handle i64))
+
+;; ---------------------------------------------------------------------------
+;; Server primitives
+;; ---------------------------------------------------------------------------
+(defn pub listen ((addr str)) (Result i64 string)
+  (let ((handle i64 (raw-server-bind addr)))
+    (if (< handle 0)
+      (Err (raw-last-error))
+      (Ok handle))))
+
+(defn pub close-listener ((handle i64)) unit
+  (raw-server-close handle))
+
+;; Blocking accept; returns a connection handle or -1 (see last-error).
+(defn pub accept ((listener i64)) i64
+  (raw-server-accept listener))
+
+(defn pub peer-addr ((conn i64)) string
+  (raw-conn-peer conn))
+
+(defn pub close-conn ((conn i64)) unit
+  (raw-conn-close conn))
+
+;; Raw chunk read for protocols layered on a connection (WebSocket frames).
+;; Empty vector means EOF or error; `last-error` distinguishes.
+(defn pub conn-read-raw ((conn i64) (max u32)) (vec u8)
+  (raw-conn-read conn max))
+
+(defn pub conn-write-raw ((conn i64) (data (vec u8))) i64
+  (raw-conn-write conn data))
+
+(defn pub conn-write-text-raw ((conn i64) (text str)) i64
+  (raw-conn-write-text conn text))
+
+(defn pub last-error () string
+  (raw-last-error))
+
+;; ---------------------------------------------------------------------------
+;; Request parsing
+;; ---------------------------------------------------------------------------
+;; Byte-subsequence search; returns the byte offset of the first occurrence.
+(defn find-subseq ((hay (ref (vec u8))) (needle (ref (vec u8)))) (Maybe usize)
+  (let ((hn usize (len (deref hay))) (nn usize (len (deref needle))))
+    (cond ((= nn 0) (Some 0)) ((> nn hn) (None))
+      (true
+        (let ((mut i usize 0) (mut result (Maybe usize) (None)) (mut searching bool true))
+          (while (and searching (<= (+ i nn) hn))
+            (let ((mut j usize 0) (mut matching bool true))
+              (while (and matching (< j nn))
+                (if (= (at (deref hay) (+ i j)) (at (deref needle) j))
+                  (set! j (+ j 1))
+                  (set! matching false)))
+              (if matching
+                (do
+                  (set! result (Some i))
+                  (set! searching false))
+                (set! i (+ i 1)))))
+          result)))))
+
+(defn header-block-text ((buf (ref (vec u8))) (header-len usize)) string
+  (match (from-utf8 (bytes-slice (deref buf) 0 header-len))
+    ((Ok text) text)
+    ((Err e) e)))
+
+(defn parse-content-length ((header-text string)) usize
+  (let ((mut result usize 0))
+    (for ((line string) (lines (ref header-text)))
+      (let ((lower string (lowercase line)))
+        (when (starts-with (ref lower) "content-length:")
+          (let ((value string (trim (slice (ref lower) 15))))
+            (match (parse-int (ref value))
+              ((Ok n) (when (> n 0) (set! result (as n usize))))
+              ((Err _) pass))))))
+    result))
+
+(defn parse-headers ((header-text string)) (vec Header)
+  (let ((mut out (vec Header) (vector Header)))
+    (for ((line string) (lines (ref header-text)))
+      (match (index-of (ref line) ":")
+        ((Some colon)
+          (let
+            ((name string (trim (slice (ref line) 0 colon)))
+              (value string (trim (slice (ref line) (+ colon 1)))))
+            (when (> (len name) 0) (push! out (make Header (name (lowercase name)) (value value))))))
+        ((None) pass)))
+    out))
+
+;; Read one HTTP request off `conn`. Returns Err on EOF, oversized headers,
+;; or a malformed request line. Requests are capped at 8 MiB total.
+(defn pub read-request ((conn i64)) (Result Request string)
+  (let
+    ((mut buf (vec u8) (vector u8)) (mut found bool false) (mut header-len usize 0)
+      (mut term-len usize 0) (mut content-length usize 0)
+      (mut content-length-parsed bool false) (mut done bool false)
+      (mut failed string ""))
+    (while (not done)
+      (let ((chunk (vec u8) (raw-conn-read conn 16384)))
+        (if (= (len chunk) 0)
+          (let ((err string (raw-last-error)))
+            (if (> (len err) 0)
+              (do
+                (set! failed err)
+                (set! done true))
+              (do
+                (set! failed "connection closed")
+                (set! done true))))
+          (do
+            (vec-extend! buf chunk)
+            (when (not found)
+              (let ((crlf (vec u8) (str-as-bytes "\r\n\r\n")))
+                (match (find-subseq (ref buf) (ref crlf))
+                  ((Some i)
+                    (do
+                      (set! found true)
+                      (set! header-len i)
+                      (set! term-len 4)))
+                  ((None)
+                    (let ((lf (vec u8) (str-as-bytes "\n\n")))
+                      (match (find-subseq (ref buf) (ref lf))
+                        ((Some i)
+                          (do
+                            (set! found true)
+                            (set! header-len i)
+                            (set! term-len 2)))
+                        ((None) pass)))))))
+            (when (and found (not content-length-parsed))
+              (let ((head string (header-block-text (ref buf) header-len)))
+                (set! content-length (parse-content-length head))
+                (set! content-length-parsed true)))
+            (when (and found (<= (+ header-len term-len content-length) (len buf))) (set! done true))))))
+    (if (> (len failed) 0)
+      (Err failed)
+      (if (> (len buf) 8388608)
+        (Err (string "request too large"))
+        (let ((head string (header-block-text (ref buf) header-len)))
+          (let ((mut lines-iter (vec string) (vector string)))
+            (for ((line string) (lines (ref head)))
+              (push! lines-iter line))
+            (if (= (len lines-iter) 0)
+              (Err (string "empty request"))
+              (let ((parts (vec string) (split-whitespace (at-ref lines-iter 0))))
+                (if (< (len parts) 2)
+                  (Err (string "malformed request line"))
+                  (let ((method string (clone (at-ref parts 0))) (target string (clone (at-ref parts 1))))
+                    (let ((headers (vec Header) (parse-headers head)))
+                      (let ((body-start usize (+ header-len term-len)))
+                        (let
+                          ((body (vec u8)
+                              (if (> content-length 0)
+                                (bytes-slice (ref buf) body-start (+ body-start content-length))
+                                (vector u8))))
+                          (Ok
+                            (make Request (conn conn) (method method) (target target) (headers headers) (body body))))))))))))))))
+
+(defn pub header-get ((req (ref Request)) (name str)) string
+  (let ((want string (lowercase name)) (mut result string ""))
+    (for ((h (ref Header)) (ref (field (deref req) headers)))
+      (when (and (= (len result) 0) (= (field (deref h) name) want))
+        (set! result (clone (field (deref h) value)))))
+    result))
+
+;; ---------------------------------------------------------------------------
+;; Responses
+;; ---------------------------------------------------------------------------
+(defn status-text ((status i64)) str
+  (match status
+    (200 "OK")
+    (201 "Created")
+    (204 "No Content")
+    (301 "Moved Permanently")
+    (302 "Found")
+    (304 "Not Modified")
+    (400 "Bad Request")
+    (401 "Unauthorized")
+    (403 "Forbidden")
+    (404 "Not Found")
+    (405 "Method Not Allowed")
+    (409 "Conflict")
+    (413 "Payload Too Large")
+    (429 "Too Many Requests")
+    (500 "Internal Server Error")
+    (502 "Bad Gateway")
+    (503 "Service Unavailable")
+    (_ "Status")))
+
+;; Full response control: extra headers, optional body suppression for HEAD.
+(defn pub respond-ex
+  ((conn i64) (status i64) (content-type str) (extra (ref (vec Header))) (body (vec u8))
+    (with-body bool)) unit
+  (let
+    ((head string
+        (fmt "HTTP/1.1 {} {}\r\ncontent-type: {}\r\ncontent-length: {}\r\nconnection: close\r\n"
+          status (status-text status) content-type (len body))))
+    (let ((mut out (vec u8) (str-as-bytes (ref head))))
+      (for ((h (ref Header)) extra)
+        (let ((line string (fmt "{}: {}\r\n" (field (deref h) name) (field (deref h) value))))
+          (vec-extend! out (str-as-bytes (ref line)))))
+      (vec-extend! out (str-as-bytes "\r\n"))
+      (when with-body (vec-extend! out body))
+      (let ((_w i64 (raw-conn-write conn out)))
+        pass))))
+
+(defn pub respond ((conn i64) (status i64) (content-type str) (body (vec u8))) unit
+  (respond-ex conn status content-type (ref (vector Header)) body true))
+
+(defn pub respond-text ((conn i64) (status i64) (content-type str) (text string)) unit
+  (respond conn status content-type (str-as-bytes (ref text))))
+
+(defn pub respond-json ((conn i64) (status i64) (json string)) unit
+  (respond-text conn status "application/json; charset=utf-8" json))
+
+(defn pub respond-empty ((conn i64) (status i64)) unit
+  (respond conn status "text/plain" (vector u8)))
+
+(defn pub respond-redirect ((conn i64) (location str)) unit
+  (let
+    ((extra (vec Header)
+        (vector Header (make Header (name "location") (value (string location))))))
+    (respond-ex conn 302 "text/plain; charset=utf-8" (ref extra)
+      (str-as-bytes "Redirecting\n") true)))
+
+(defn pub respond-head ((conn i64) (status i64) (content-type str) (body-len usize))
+  unit
+  (let
+    ((head string
+        (fmt
+          "HTTP/1.1 {} {}\r\ncontent-type: {}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n"
+          status (status-text status) content-type body-len)))
+    (let ((_w i64 (raw-conn-write-text conn (ref head))))
+      pass)))
+
+;; ---------------------------------------------------------------------------
+;; Client
+;; ---------------------------------------------------------------------------
+(defn headers-to-text ((headers (ref (vec Header)))) string
+  (let ((mut out string ""))
+    (for ((h (ref Header)) headers)
+      (set! out (fmt "{}{}: {}\n" out (field (deref h) name) (field (deref h) value))))
+    out))
+
+(defn pub request
+  ((method str) (url string) (headers (ref (vec Header))) (body (vec u8)))
+  (Result HttpResponse string)
+  (let ((htext string (headers-to-text headers)))
+    (let ((handle i64 (raw-client-request method (ref url) (ref htext) body)))
+      (if (< handle 0)
+        (Err (raw-last-error))
+        (Ok (make HttpResponse (handle handle)))))))
+
+(defn pub get ((url string)) (Result HttpResponse string)
+  (request "GET" url (ref (vector Header)) (vector u8)))
+
+(defn pub resp-status ((resp (ref HttpResponse))) i64
+  (raw-resp-status (field (deref resp) handle)))
+
+(defn pub resp-header ((resp (ref HttpResponse)) (name str)) string
+  (raw-resp-header (field (deref resp) handle) name))
+
+(defn pub resp-header-all ((resp (ref HttpResponse)) (name str)) string
+  (raw-resp-header-all (field (deref resp) handle) name))
+
+(defn pub resp-body-text ((resp (ref HttpResponse))) string
+  (raw-resp-body-text (field (deref resp) handle)))
+
+(defn pub resp-body-bytes ((resp (ref HttpResponse))) (vec u8)
+  (raw-resp-body-bytes (field (deref resp) handle)))
+
+(defn pub resp-close ((resp (ref HttpResponse))) unit
+  (raw-resp-close (field (deref resp) handle)))
+
+;; GET a text body; returns (status, body). Closes the response handle.
+(defn pub get-text ((url string)) (Result (tuple i64 string) string)
+  (match (get url)
+    ((Ok resp)
+      (let ((status i64 (resp-status (ref resp))) (body string (resp-body-text (ref resp))))
+        (resp-close (ref resp))
+        (Ok (tuple status body))))
+    ((Err e) (Err e))))
+
+;; POST a JSON string; returns (status, body). Closes the response handle.
+(defn pub post-json ((url string) (json string)) (Result (tuple i64 string) string)
+  (let
+    ((headers (vec Header)
+        (vector Header (make Header (name "content-type") (value "application/json")))))
+    (match (request "POST" url (ref headers) (str-as-bytes (ref json)))
+      ((Ok resp)
+        (let ((status i64 (resp-status (ref resp))) (body string (resp-body-text (ref resp))))
+          (resp-close (ref resp))
+          (Ok (tuple status body))))
+      ((Err e) (Err e)))))
+
+;; GET binary body (images, media segments); returns (status, bytes, content-type).
+(defn pub get-bytes ((url string)) (Result (tuple i64 (vec u8) string) string)
+  (match (get url)
+    ((Ok resp)
+      (let
+        ((status i64 (resp-status (ref resp)))
+          (ctype string (resp-header (ref resp) "content-type"))
+          (body (vec u8) (resp-body-bytes (ref resp)))) (resp-close (ref resp))
+        (Ok (tuple status body ctype))))
+    ((Err e) (Err e))))

@@ -500,6 +500,7 @@ impl Checker {
                     | "write-line!"
                     | "flush!"
                     | "run-program"
+                    | "run-program-inherit"
                     | "sleep-ms"
                     | "thread-spawn"
                     | "thread-scope"
@@ -519,7 +520,12 @@ impl Checker {
                 "env-var" | "args" => {
                     "browser configuration must be explicit: pass values through generated code, fetch a config asset, or use (cfg native ...)"
                 }
-                "run-program" | "exit" | "sleep-ms" | "thread-spawn" | "thread-join" => {
+                "run-program"
+                | "run-program-inherit"
+                | "exit"
+                | "sleep-ms"
+                | "thread-spawn"
+                | "thread-join" => {
                     "browser code is event-driven; use async/await, spawn-local, or (cfg native ...) for process/thread control"
                 }
                 _ => "use (cfg native ...) or browser adapters for host I/O",
@@ -631,15 +637,55 @@ impl Checker {
             "println" => self.check_print(expression, args, env, true, false),
             "eprint" => self.check_print(expression, args, env, false, true),
             "eprintln" => self.check_print(expression, args, env, true, true),
-            "lines" | "split" | "split-whitespace" | "join" | "trim" | "replace" | "contains"
-            | "slice" | "char-len" | "index-of" | "starts-with" | "ends-with" | "uppercase"
-            | "lowercase" | "read-file" | "read-bytes" | "read-dir" | "run-program" | "zip"
-            | "enumerate" | "write-file" | "file-exists?" | "args" | "exit" | "parse-int"
-            | "int-parses?" | "chars" | "digit?" | "alphabetic?" | "whitespace?" | "env-var"
-            | "unix-time-ms" | "mono-time-ms" | "mono-time-ns" | "sleep-ms" | "path-join"
-            | "path-parent" | "path-file-name" | "path-stem" | "path-extension" | "is-dir?"
-            | "is-file?" | "create-dir-all" | "remove-file" | "open-reader" | "open-writer"
-            | "open-appender" | "stdin-reader" => self.check_builtin(expression, head, args, env),
+            "lines"
+            | "split"
+            | "split-whitespace"
+            | "join"
+            | "trim"
+            | "replace"
+            | "contains"
+            | "slice"
+            | "char-len"
+            | "index-of"
+            | "starts-with"
+            | "ends-with"
+            | "uppercase"
+            | "lowercase"
+            | "read-file"
+            | "read-bytes"
+            | "read-dir"
+            | "run-program"
+            | "run-program-inherit"
+            | "zip"
+            | "enumerate"
+            | "write-file"
+            | "file-exists?"
+            | "args"
+            | "exit"
+            | "parse-int"
+            | "int-parses?"
+            | "chars"
+            | "digit?"
+            | "alphabetic?"
+            | "whitespace?"
+            | "env-var"
+            | "unix-time-ms"
+            | "mono-time-ms"
+            | "mono-time-ns"
+            | "sleep-ms"
+            | "path-join"
+            | "path-parent"
+            | "path-file-name"
+            | "path-stem"
+            | "path-extension"
+            | "is-dir?"
+            | "is-file?"
+            | "create-dir-all"
+            | "remove-file"
+            | "open-reader"
+            | "open-writer"
+            | "open-appender"
+            | "stdin-reader" => self.check_builtin(expression, head, args, env),
             "read-line!" | "read-rest!" | "write-string!" | "write-line!" | "flush!" => {
                 self.check_stream_op(expression, head, args, env)
             }

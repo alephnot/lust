@@ -559,6 +559,8 @@ Consumption is the point, not a limitation: elements *move* into the pairs, neve
 
 A nonzero exit is a *successful run* — the caller reads `.status` to decide what exit codes mean — while `Err` means the spawn itself failed (program missing, permissions) and names the program, like `read-file` errors name the path. Streams are lossy-decoded UTF-8 because they are arbitrary bytes. The argument vector passes borrowed; the process boundary copies into the child either way. An optional 3rd string operand pipes into the child's stdin via `Stdio::piped()` before waiting for output.
 
+`(run-program-inherit program args)` is the terminal/TUI counterpart. It mirrors `std::process::Command::status`: stdin, stdout, and stderr remain inherited from the current process, so interactive full-screen programs can control the terminal directly. The result is `(Result i64 string)` — Ok carries the exit status (or `-1` when terminated by a signal), and Err again means spawn failure. Both process forms execute the program directly with an argument vector; neither ever routes command text through a shell.
+
 `examples/harness.lust` dogfoods it meta-circularly: a test harness written in Lust that runs the Lust compiler on Lust programs and compares their output against `.expected` files, exiting nonzero on failure. It exists because the harness-shaped program is what agents write constantly — spawn, capture, compare, report — and because every primitive it needed (run-program itself, str parameters, try propagation, exact-match comparison) already composes without new machinery.
 
 ### Text slicing
@@ -1225,7 +1227,7 @@ Profiler hooks are machine-first: `performance-mark` and `performance-measure` c
 
 ## Hardened execution, paths, and reproducibility
 
-- `run-program` executes directly without a shell and writes optional `stdin` on a dedicated thread so large stdin/stdout payloads (>64 KB) cannot deadlock; `BrokenPipe` when a child exits early is handled cleanly rather than surfacing as an error.
+- `run-program` executes directly without a shell and writes optional `stdin` on a dedicated thread so large stdin/stdout payloads (>64 KB) cannot deadlock; `BrokenPipe` when a child exits early is handled cleanly rather than surfacing as an error. `run-program-inherit` shares the direct-execution/no-shell boundary while leaving all three standard streams attached for interactive terminal programs.
 - Manifest path hardening rejects unsafe `[package].name` values (empty, leading `.`, path separators, `..`) and absolute or parent-traversing `[package].entry` paths (`LST6020`).
 - Code emission orders structs, enums, functions, traits, and impls deterministically (independent of `HashMap` iteration order), guaranteeing byte-identical generated Rust across runs.
 - Build, generated-source, web-bundle, and check caches write atomically via `create_new` sibling temp files and replacing renames (`src/fsutil.rs`), sort module/extern inputs in the cache key, verify the SHA-256 digest of cached output binaries before skipping `rustc`, and honor `LUST_CACHE_DIR` when set.

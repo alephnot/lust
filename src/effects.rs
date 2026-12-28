@@ -149,7 +149,9 @@ fn collect_direct_effects(expr: &TypedExpr, effects: &mut u8, callees: &mut Hash
                 | BuiltinOp::OpenReader
                 | BuiltinOp::OpenWriter
                 | BuiltinOp::OpenAppender => *effects |= EFFECT_FS,
-                BuiltinOp::RunProgram => *effects |= EFFECT_IO | EFFECT_FS,
+                BuiltinOp::RunProgram | BuiltinOp::RunProgramInherit => {
+                    *effects |= EFFECT_IO | EFFECT_FS
+                }
                 BuiltinOp::Args | BuiltinOp::Exit | BuiltinOp::EnvVar | BuiltinOp::StdinReader => {
                     *effects |= EFFECT_IO
                 }
