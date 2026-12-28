@@ -13,12 +13,14 @@ if [[ ! -x "$tool" || "scripts/bench.lust" -nt "$tool" || "std/json.lust" -nt "$
 fi
 
 if [[ "${1:-}" == "--incremental" ]]; then
+  write_results="${2:-}"
   echo "50-module IncrementalDb + --separate benchmark (release):"
-  python3 - "$lust_bin" <<'PY'
-import json, os, shutil, subprocess, time
+  python3 - "$lust_bin" "$write_results" <<'PY'
+import json, os, shutil, subprocess, sys, time
 from pathlib import Path
 
-bin_path = str(Path(sys.argv[1]).resolve()) if (sys := __import__("sys")) else ""
+bin_path = str(Path(sys.argv[1]).resolve())
+write_mode = sys.argv[2] == "--write"
 root = Path("target/lust/inc-bench").resolve()
 cache_dir = root / "cache"
 if root.exists():
@@ -54,18 +56,41 @@ def run_build(label):
     st = subprocess.run([bin_path, "cache", "stats", "--dir", str(cache_dir), "--json"], env=env, capture_output=True, text=True, check=True)
     sj = json.loads(st.stdout)["incrementalDb"]
     print(f"  {label:20s} {dt:7.1f} ms  separate={j.get('separate')}  hits={sj['rlibHits']}  misses={sj['rlibMisses']}  rate={sj['hitRate']}")
+    return round(dt, 1), sj["rlibHits"], sj["rlibMisses"], round(sj["hitRate"], 3)
 
 try:
-    run_build("cold (50 modules)")
-    run_build("warm (no edit)")
+    cold_ms, _, _, _ = run_build("cold (50 modules)")
+    warm_ms, warm_hits, warm_misses, warm_rate = run_build("warm (no edit)")
     (root / "src" / "m17.lust").write_text("(defn pub fn_17 ((x i64)) i64 (+ x 117))\n")
-    run_build("leaf edit (m17)")
+    leaf_ms, leaf_hits, leaf_misses, leaf_rate = run_build("leaf edit (m17)")
     (root / "src" / "tr.lust").write_text(
         "(deftrait pub Score (score ((self-val (ref Self))) i64))\n"
         "(defstruct pub Item (v i64))\n"
         "(impl Score for Item (score ((self-val (ref Item))) i64 (+ (field (deref self-val) v) 1)))\n"
     )
-    run_build("trait impl edit")
+    trait_ms, trait_hits, trait_misses, trait_rate = run_build("trait impl edit")
+    if write_mode:
+        res_path = Path("bench/results.json")
+        data = json.loads(res_path.read_text())
+        data["incremental"] = {
+            "modules": 50,
+            "coldMs": cold_ms,
+            "warmMs": warm_ms,
+            "warmSpeedup": round(cold_ms / warm_ms, 2) if warm_ms > 0 else 0.0,
+            "warmHits": warm_hits,
+            "warmMisses": warm_misses,
+            "warmHitRate": warm_rate,
+            "leafEditMs": leaf_ms,
+            "leafHits": leaf_hits,
+            "leafMisses": leaf_misses,
+            "leafHitRate": leaf_rate,
+            "traitImplEditMs": trait_ms,
+            "traitHits": trait_hits,
+            "traitMisses": trait_misses,
+            "traitHitRate": trait_rate,
+        }
+        res_path.write_text(json.dumps(data, indent=2) + "\n")
+        print("  updated bench/results.json incremental section")
 finally:
     shutil.rmtree(root, ignore_errors=True)
 PY

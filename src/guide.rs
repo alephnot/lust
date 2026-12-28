@@ -1256,7 +1256,7 @@ fn guide_examples() -> Value {
         ),
         (
             "typedError",
-            "(defenum AppError\n  (NotFound string)\n  (Failed string))\n\n(defn err-msg ((e (ref AppError))) string\n  (match e\n    ((NotFound msg) (clone (deref msg)))\n    ((Failed msg) (clone (deref msg)))))\n;; stdlib follows this pattern: IoError, JsonError, CsvError, FsError, ConcurrencyError, ArgError, PathError",
+            "(defenum AppError\n  (NotFound string)\n  (Failed string))\n\n(defn err-msg ((e (ref AppError))) string\n  (match e\n    ((NotFound msg) (clone (deref msg)))\n    ((Failed msg) (clone (deref msg)))))\n;; stdlib follows this pattern: IoError, JsonError, CsvError, FsError, ConcurrencyError, ArgError, PathError, HttpError",
         ),
         (
             "ifLetWhenLet",

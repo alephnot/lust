@@ -26,6 +26,10 @@ jobs:
         run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends libvulkan1 mesa-vulkan-drivers
       - uses: Swatinem/rust-cache@v2
       - run: ./verify
+      - name: Verify optional serve-tls feature
+        run: |
+          cargo clippy --features serve-tls --all-targets -- -D warnings
+          cargo test --bin lust --features serve-tls serve_tls_loopback_roundtrip
 
   cross-platform:
     # GitHub arm64 macos-latest runners can queue under capacity spikes; if this
@@ -60,6 +64,7 @@ jobs:
         with:
           key: msrv-1.89
       - run: cargo check --all-targets
+      - run: cargo check --all-targets --features serve-tls
 
   benchmark:
     needs: verify
@@ -69,6 +74,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: ./bench/run --check
+      - name: Run 50-module incremental benchmark
+        run: ./bench/run --incremental --write
       - name: Publish benchmark summary
         if: always() && hashFiles('bench/results.json') != ''
         shell: bash
@@ -78,7 +85,17 @@ jobs:
             (.runtimeParity[] | "| \(.kernel) | \(.lustMs) | \(.rustMs) | \(.ratio)x |"),
             "",
             "### Check Latency\n| Functions | lust check (ms) | rustc baseline (ms) | Overhead (ms) |\n| --- | ---: | ---: | ---: |",
-            (.compileLatency[] | "| \(.functions) | \(.lustCheckMs) | \(.rustcBaselineMs) | \(.pipelineOverheadMs) |")
+            (.compileLatency[] | "| \(.functions) | \(.lustCheckMs) | \(.rustcBaselineMs) | \(.pipelineOverheadMs) |"),
+            (if .incremental then
+              "",
+              "### Incremental Build (50 modules)",
+              "| Metric | Time (ms) | Hit Rate |",
+              "| --- | ---: | ---: |",
+              "| cold | \(.incremental.coldMs) | 0% |",
+              "| warm | \(.incremental.warmMs) | \((.incremental.warmHitRate * 1000 | round / 10))% |",
+              "| leaf edit | \(.incremental.leafEditMs) | \((.incremental.leafHitRate * 1000 | round / 10))% |",
+              "| trait impl edit | \(.incremental.traitImplEditMs) | \((.incremental.traitHitRate * 1000 | round / 10))% |"
+            else empty end)
           ' bench/results.json >> "$GITHUB_STEP_SUMMARY"
       - name: Compare benchmark deltas against PR base
         if: github.event_name == 'pull_request' && hashFiles('bench/results.json') != ''
@@ -98,6 +115,8 @@ jobs:
               if $d >= 0 then "+\($d)" else "\($d)" end;
             def flag_reg(a; b):
               if a > 0 and ((b - a) / a) > 0.10 then " WARN (>10%)" else "" end;
+            def flag_drop(a; b):
+              if a > 0 and ((a - b) / a) > 0.10 then " WARN (>10%)" else "" end;
             ($base[0].runtimeParity | map({key: .kernel, value: .}) | from_entries) as $br |
             ($base[0].compileLatency | map({key: (.functions | tostring), value: .}) | from_entries) as $bl |
             "",
@@ -107,7 +126,13 @@ jobs:
             ($cur[0].runtimeParity[] | select($br[.kernel] != null) |
               "| `\(.kernel)` ratio | \($br[.kernel].ratio)x | \(.ratio)x | \(fmt_delta($br[.kernel].ratio; .ratio))x\(flag_reg($br[.kernel].ratio; .ratio)) |"),
             ($cur[0].compileLatency[] | select($bl[.functions | tostring] != null) |
-              "| check `\(.functions)` fn | \($bl[.functions | tostring].lustCheckMs) ms | \(.lustCheckMs) ms | \(fmt_delta($bl[.functions | tostring].lustCheckMs; .lustCheckMs)) ms\(flag_reg($bl[.functions | tostring].lustCheckMs; .lustCheckMs)) |")
+              "| check `\(.functions)` fn | \($bl[.functions | tostring].lustCheckMs) ms | \(.lustCheckMs) ms | \(fmt_delta($bl[.functions | tostring].lustCheckMs; .lustCheckMs)) ms\(flag_reg($bl[.functions | tostring].lustCheckMs; .lustCheckMs)) |"),
+            (if $base[0].incremental != null and $cur[0].incremental != null then
+              "| incremental `warmMs` | \($base[0].incremental.warmMs) ms | \($cur[0].incremental.warmMs) ms | \(fmt_delta($base[0].incremental.warmMs; $cur[0].incremental.warmMs)) ms\(flag_reg($base[0].incremental.warmMs; $cur[0].incremental.warmMs)) |",
+              "| incremental `leafEditMs` | \($base[0].incremental.leafEditMs) ms | \($cur[0].incremental.leafEditMs) ms | \(fmt_delta($base[0].incremental.leafEditMs; $cur[0].incremental.leafEditMs)) ms\(flag_reg($base[0].incremental.leafEditMs; $cur[0].incremental.leafEditMs)) |",
+              "| incremental `traitImplEditMs` | \($base[0].incremental.traitImplEditMs) ms | \($cur[0].incremental.traitImplEditMs) ms | \(fmt_delta($base[0].incremental.traitImplEditMs; $cur[0].incremental.traitImplEditMs)) ms\(flag_reg($base[0].incremental.traitImplEditMs; $cur[0].incremental.traitImplEditMs)) |",
+              "| incremental `leafHitRate` | \($base[0].incremental.leafHitRate) | \($cur[0].incremental.leafHitRate) | \(fmt_delta($base[0].incremental.leafHitRate; $cur[0].incremental.leafHitRate))\(flag_drop($base[0].incremental.leafHitRate; $cur[0].incremental.leafHitRate)) |"
+            else empty end)
           ' > /tmp/bench_delta.md
           cat /tmp/bench_delta.md >> "$GITHUB_STEP_SUMMARY"
           if grep -q 'WARN (>10%)' /tmp/bench_delta.md; then

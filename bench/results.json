@@ -57,5 +57,22 @@
       "rustcBaselineMs": 64.9,
       "pipelineOverheadMs": -35.0
     }
-  ]
+  ],
+  "incremental": {
+    "modules": 50,
+    "coldMs": 1325.9,
+    "warmMs": 96.2,
+    "warmSpeedup": 13.78,
+    "warmHits": 49,
+    "warmMisses": 0,
+    "warmHitRate": 1.0,
+    "leafEditMs": 133.7,
+    "leafHits": 48,
+    "leafMisses": 1,
+    "leafHitRate": 0.98,
+    "traitImplEditMs": 121.5,
+    "traitHits": 48,
+    "traitMisses": 1,
+    "traitHitRate": 0.98
+  }
 }

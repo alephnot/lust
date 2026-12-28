@@ -102,6 +102,8 @@ echo "testing examples/webgpu_3d (pure std/game + std/wgpu + std/json deftests)"
 "$lust_bin" test examples/webgpu_3d
 echo "testing examples/repo_index"
 "$lust_bin" test examples/repo_index --filter repo-index
+echo "testing examples/http_demo (pure std/http helpers + HttpError)"
+"$lust_bin" test examples/http_demo
 echo "testing scripts/doc_check.lust"
 "$lust_bin" test scripts/doc_check.lust --filter doc-check
 echo "testing scripts/build_docs_site.lust"

@@ -756,4 +756,137 @@ mod tests {
         assert!(h_304.contains("Vary: Accept-Encoding"), "{h_304}");
         assert!(body_304.is_empty());
     }
+
+    #[test]
+    fn serve_command_rejects_half_tls_pair() {
+        let dir = tempfile::tempdir().unwrap();
+        let cert = dir.path().join("cert.pem");
+        fs::write(&cert, "dummy").unwrap();
+        assert_eq!(
+            serve_command(dir.path(), 0, Some(&cert), None),
+            ExitCode::FAILURE
+        );
+    }
+
+    #[cfg(feature = "serve-tls")]
+    #[test]
+    fn serve_tls_loopback_roundtrip() {
+        use rustls::client::danger::{
+            HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier,
+        };
+        use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+        use rustls::{DigitallySignedStruct, SignatureScheme};
+        use std::process::Command;
+        use std::sync::Arc;
+
+        #[derive(Debug)]
+        struct AcceptAnyCert;
+
+        impl ServerCertVerifier for AcceptAnyCert {
+            fn verify_server_cert(
+                &self,
+                _end_entity: &CertificateDer<'_>,
+                _intermediates: &[CertificateDer<'_>],
+                _server_name: &ServerName<'_>,
+                _ocsp_response: &[u8],
+                _now: UnixTime,
+            ) -> Result<ServerCertVerified, rustls::Error> {
+                Ok(ServerCertVerified::assertion())
+            }
+            fn verify_tls12_signature(
+                &self,
+                _message: &[u8],
+                _cert: &CertificateDer<'_>,
+                _dss: &DigitallySignedStruct,
+            ) -> Result<HandshakeSignatureValid, rustls::Error> {
+                Ok(HandshakeSignatureValid::assertion())
+            }
+            fn verify_tls13_signature(
+                &self,
+                _message: &[u8],
+                _cert: &CertificateDer<'_>,
+                _dss: &DigitallySignedStruct,
+            ) -> Result<HandshakeSignatureValid, rustls::Error> {
+                Ok(HandshakeSignatureValid::assertion())
+            }
+            fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+                vec![
+                    SignatureScheme::RSA_PSS_SHA256,
+                    SignatureScheme::RSA_PKCS1_SHA256,
+                    SignatureScheme::ECDSA_NISTP256_SHA256,
+                    SignatureScheme::ED25519,
+                ]
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        fs::write(root.join("hello.txt"), b"hello tls").unwrap();
+        let cert = root.join("cert.pem");
+        let key = root.join("key.pem");
+        let status = match Command::new("openssl")
+            .args([
+                "req",
+                "-x509",
+                "-newkey",
+                "rsa:2048",
+                "-nodes",
+                "-keyout",
+                key.to_str().unwrap(),
+                "-out",
+                cert.to_str().unwrap(),
+                "-days",
+                "1",
+                "-subj",
+                "/CN=127.0.0.1",
+                "-addext",
+                "subjectAltName=IP:127.0.0.1",
+            ])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+        {
+            Ok(s) => s,
+            Err(_) => {
+                eprintln!("note: openssl not found; skipping serve_tls_loopback_roundtrip");
+                return;
+            }
+        };
+        assert!(status.success(), "openssl cert generation failed");
+
+        let server_cfg = Arc::new(load_tls_config(&cert, &key).expect("load_tls_config"));
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv_root = root.clone();
+        let srv = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let conn = rustls::ServerConnection::new(server_cfg).unwrap();
+            let mut tls_stream = rustls::StreamOwned::new(conn, stream);
+            handle_rw(&mut tls_stream, srv_root);
+        });
+
+        #[allow(deprecated)]
+        let provider = rustls::crypto::ring::default_provider();
+        let client_cfg = Arc::new(
+            rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .dangerous()
+                .with_custom_certificate_verifier(Arc::new(AcceptAnyCert))
+                .with_no_client_auth(),
+        );
+        let server_name = ServerName::try_from("127.0.0.1").unwrap();
+        let conn = rustls::ClientConnection::new(client_cfg, server_name).unwrap();
+        let tcp = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let mut tls_client = rustls::StreamOwned::new(conn, tcp);
+        tls_client
+            .write_all(b"GET /hello.txt HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        let mut response = Vec::new();
+        let _ = tls_client.read_to_end(&mut response);
+        let text = String::from_utf8_lossy(&response);
+        assert!(text.starts_with("HTTP/1.1 200 OK"), "{text}");
+        assert!(text.ends_with("hello tls"), "{text}");
+        srv.join().unwrap();
+    }
 }

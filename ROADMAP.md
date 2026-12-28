@@ -599,10 +599,10 @@ Scaffolded from live post-`v15.0` measurements:
 
 ### P0 — Wasm32 HTTP Parity, Serve-TLS Verification & Modularization
 
-- [ ] Gate native-only externs in `std/http.lust` under `(cfg native ...)` so `lust check std/http.lust --target wasm32-unknown-unknown` passes cleanly (matching `std/concurrency.lust`), and add a typed `HttpError` enum plus inline `deftest`s for request/header helpers.
-- [ ] Add a live HTTPS loopback integration test for `lust serve --tls-cert`/`--tls-key` (`serve-tls` feature) and include `cargo test --features serve-tls` + MSRV `--features serve-tls` checks in `.github/workflows/ci.yml`.
+- [x] Gate native-only externs in `std/http.lust` under `(cfg native ...)` so `lust check std/http.lust --target wasm32-unknown-unknown` passes cleanly (matching `std/concurrency.lust`), and add a typed `HttpError` enum plus inline `deftest`s (and `examples/http_demo` test coverage in `./verify`) for request/header helpers.
+- [x] Add a live HTTPS loopback integration test for `lust serve --tls-cert`/`--tls-key` (`serve-tls` feature) and include `cargo test --features serve-tls` + MSRV `--features serve-tls` checks in `.github/workflows/ci.yml`.
 - [ ] Split `src/cli/mod.rs` (`2,247` LOC) into focused `src/cli/` submodules (`registry.rs`, `cache.rs`, `project.rs`) and `src/lsp_server.rs` (`2,406` LOC) into pure `#[path]` submodules (`lsp_actions.rs`, `lsp_nav.rs`; zero `include!`), bringing all `src/` files under `2,000` LOC.
-- [ ] Add an additive `incremental` section to `bench/results.json` from `./bench/run --incremental` and warn on `> 10%` warm/leaf-edit latency or hit-rate regressions in `.github/workflows/ci.yml`.
+- [x] Add an additive `incremental` section to `bench/results.json` from `./bench/run --incremental --write` and warn on `> 10%` warm/leaf-edit latency or hit-rate regressions in `.github/workflows/ci.yml`.
 
 ### P1 — Full Shared Daemon, Browser ABI Runtime Smoke & Expanded Fuzzing
 

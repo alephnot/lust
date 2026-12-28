@@ -29,3 +29,28 @@
           (match (thread-join srv)
             ((Ok _) pass)
             ((Err e) (do (eprintln (fmt "server panic: {}" e)) (exit 1)))))))))
+
+(deftest http-demo-std-helpers
+  (let
+    ((hdrs (vec http/Header)
+        (http/parse-headers (string "Content-Length: 42\r\nX-App: demo"))))
+    (assert (= (len hdrs) 2))
+    (assert (= (http/parse-content-length (string "Content-Length: 42")) 42))
+    (assert (= (http/headers-to-text (ref hdrs)) "content-length: 42\nx-app: demo\n"))
+    (let
+      ((req http/Request
+          (make http/Request (conn 0) (method (string "GET")) (target (string "/health"))
+            (headers hdrs) (body (vector u8)))))
+      (assert (= (http/header-get (ref req) "x-app") "demo"))
+      (assert (= (http/header-get (ref req) "missing") ""))))
+  (assert (= (http/status-text 200) "OK"))
+  (assert
+    (match (http/parse-request-line-typed "GET /health HTTP/1.1")
+      ((Ok p) (and (= (field p first) "GET") (= (field p second) "/health")))
+      ((Err _) false)))
+  (assert
+    (match (http/parse-request-line-typed "BAD")
+      ((Err (MalformedRequest _)) true)
+      (_ false)))
+  (let ((err http/HttpError (make http/HttpError (BindFailed (string "busy")))))
+    (assert (= (http/http-error-message (ref err)) "busy"))))
