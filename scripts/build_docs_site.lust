@@ -1,0 +1,217 @@
+;; Pure-Lust static API documentation and cookbook site generator.
+;; Runs `lust doc --json` per module and `lust guide --section examples --json`,
+;; writes self-contained HTML under --out (default target/lust/docs-site), and
+;; checks that every emitted internal link resolves on disk.
+(mod io)
+
+(mod fs)
+
+(mod json)
+
+(mod args)
+
+(mod time)
+
+(defn html-escape ((input str)) string
+  (let
+    ((s1 string (replace input "&" "&amp;")) (s2 string (replace (ref s1) "<" "&lt;"))
+      (s3 string (replace (ref s2) ">" "&gt;"))) (replace (ref s3) "\"" "&quot;")))
+
+(defn module-slug ((path str)) string
+  (let ((base string (match (path-file-name path) ((Some n) n) ((None) (string path)))))
+    (let ((stem string (match (path-stem (ref base)) ((Some st) st) ((None) base))))
+      (replace (ref stem) "/" "_"))))
+
+(defn page-head ((title str)) string
+  (let
+    ((css str
+        "body{font-family:system-ui,sans-serif;max-width:960px;margin:2rem auto;padding:0 1rem;line-height:1.5;background:#0f172a;color:#e2e8f0}a{color:#7dd3fc}code,pre{background:#1e293b;border-radius:6px}code{padding:0.1rem 0.35rem}pre{padding:0.85rem;overflow-x:auto}.card{border:1px solid #334155;border-radius:8px;padding:0.75rem 1rem;margin:0.75rem 0;background:#111827}.meta{color:#94a3b8;font-size:0.9rem}.nav{margin-bottom:1.5rem}"))
+    (fmt
+      "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>{}</title><style>{}</style></head><body><nav class=\"nav\"><a href=\"index.html\">Modules</a> &middot; <a href=\"cookbook.html\">Cookbook</a></nav>\n"
+      (html-escape title) css)))
+
+(defn json-str-or ((obj (ref json/Json)) (key str) (fallback str)) string
+  (match (json/get-str obj key)
+    ((Some v) (clone (deref v)))
+    ((None) (string fallback))))
+
+(defn format-effects ((entry (ref json/Json))) string
+  (match (json/get-arr entry "effects")
+    ((None) (string ""))
+    ((Some items)
+      (let ((mut parts (vec string) (vector string)))
+        (for ((eff (ref json/Json)) (ref (deref items)))
+          (match (json/as-str eff)
+            ((Some s) (push! parts (clone (deref s))))
+            ((None) pass)))
+        (if (= (len parts) 0)
+          (string "")
+          (join (ref parts) ", "))))))
+
+(defn render-module-page ((slug str) (src-path str) (doc-json str))
+  (Result string string)
+  (let ((parsed json/Json (try (json/parse doc-json))))
+    (let ((title string (fmt "std/{}" slug)))
+      (let ((mut html string (page-head (ref title))))
+        (set! html (fmt "{}<h1><code>{}</code></h1>\n" html (html-escape src-path)))
+        (match (json/get-arr (ref parsed) "entries")
+          ((None) (set! html (fmt "{}<p class=\"meta\">No documented items.</p>\n" html)))
+          ((Some entries)
+            (for ((entry (ref json/Json)) (ref (deref entries)))
+              (let
+                ((kind string (json-str-or entry "kind" "item"))
+                  (name string (json-str-or entry "name" ""))
+                  (sig string (json-str-or entry "signature" ""))
+                  (doc string (json-str-or entry "doc" ""))
+                  (effs string (format-effects entry)))
+                (set! html
+                  (fmt "{}<section class=\"card\"><h2><code>{}</code> <span class=\"meta\">{}</span></h2>"
+                    html (html-escape (ref name)) (html-escape (ref kind))))
+                (when (> (len (ref sig)) 0)
+                  (set! html (fmt "{}<pre><code>{}</code></pre>" html (html-escape (ref sig)))))
+                (when (> (len (ref effs)) 0)
+                  (set! html
+                    (fmt "{}<p class=\"meta\">effects: <code>{}</code></p>" html (html-escape (ref effs)))))
+                (when (> (len (ref doc)) 0) (set! html (fmt "{}<p>{}</p>" html (html-escape (ref doc)))))
+                (set! html (fmt "{}</section>\n" html))))))
+        (set! html (fmt "{}</body></html>\n" html))
+        (Ok html)))))
+
+(defn render-cookbook-page ((guide-json str)) (Result string string)
+  (let ((parsed json/Json (try (json/parse guide-json))))
+    (let ((mut html string (page-head "Lust Cookbook")))
+      (set! html (fmt "{}<h1>Cookbook</h1>\n" html))
+      (match (json/get (ref parsed) "data")
+        ((None) (set! html (fmt "{}<p class=\"meta\">No examples found.</p>\n" html)))
+        ((Some data)
+          (match (json/as-obj data)
+            ((None) (set! html (fmt "{}<p class=\"meta\">No examples found.</p>\n" html)))
+            ((Some pairs)
+              (for ((pair (ref (Pair string json/Json))) (ref (deref pairs)))
+                (let ((title (ref string) (ref (field (deref pair) first))))
+                  (match (json/as-str (ref (field (deref pair) second)))
+                    ((Some snippet)
+                      (set! html
+                        (fmt "{}<section class=\"card\"><h2>{}</h2><pre><code>{}</code></pre></section>\n" html
+                          (html-escape (ref (deref title)))
+                          (html-escape (ref (deref snippet))))))
+                    ((None) pass))))))))
+      (set! html (fmt "{}</body></html>\n" html))
+      (Ok html))))
+
+(defn opt-flag ((argv (ref (vec string))) (flag str) (default str)) string
+  (match (args/flag-value-typed argv flag)
+    ((Ok v) v)
+    ((Err _) (string default))))
+
+(defstruct SiteSummary
+  (out-dir string)
+  (modules usize)
+  (links usize)
+  (elapsed-ms f64))
+
+(defn build-site ((src-dir str) (out-dir str) (lust-bin str))
+  (Result SiteSummary string)
+  (let ((sw time/Stopwatch (time/stopwatch-start)))
+    (let
+      ((files (vec string)
+          (try
+            (map-error (fs/find-by-ext-typed src-dir "lust")
+              (fn ((e fs/FsError)) (fs/fs-error-message (ref e)))))))
+      (try (create-dir-all out-dir))
+      (let
+        ((mut links (vec string) (vector string))
+          (mut index-html string (page-head "Lust Standard Library Docs"))
+          (mut pages usize 0))
+        (set! index-html (fmt "{}<h1>Lust Standard Library</h1>\n<ul>\n" index-html))
+        (for ((file (ref string)) (ref files))
+          (let ((slug string (module-slug (ref (deref file)))))
+            (let
+              ((cmd-args (vec string)
+                  (vector string (string "doc") (clone (deref file)) (string "--json"))))
+              (let ((run-out ProcessOutput (try (run-program lust-bin (ref cmd-args)))))
+                (when (= (field run-out status) 0)
+                  (match (render-module-page (ref slug) (ref (deref file)) (ref (field run-out stdout)))
+                    ((Ok html)
+                      (let ((page-name string (fmt "{}.html" slug)))
+                        (let ((dest string (path-join out-dir (ref page-name))))
+                          (try (write-file (ref dest) (ref html)))
+                          (push! links page-name)
+                          (set! index-html
+                            (fmt "{}<li><a href=\"{}\"><code>{}</code></a></li>\n" index-html
+                              (html-escape (ref (at-ref links (- (len links) 1))))
+                              (html-escape (ref (deref file)))))
+                          (set! pages (+ pages 1)))))
+                    ((Err e) (eprintln (fmt "warning: skipped {}: {}" (deref file) e)))))))))
+        (set! index-html
+          (fmt "{}</ul>\n<p><a href=\"cookbook.html\">Cookbook Examples</a></p>\n</body></html>\n"
+            index-html))
+        (let
+          ((guide-args (vec string)
+              (vector string (string "guide") (string "--section") (string "examples")
+                (string "--json"))))
+          (let ((guide-out ProcessOutput (try (run-program lust-bin (ref guide-args)))))
+            (when (!= (field guide-out status) 0)
+              (return (Err (fmt "lust guide failed: {}" (field guide-out stderr)))))
+            (let ((cookbook-html string (try (render-cookbook-page (ref (field guide-out stdout))))))
+              (let
+                ((idx-path string (path-join out-dir "index.html"))
+                  (cb-path string (path-join out-dir "cookbook.html")))
+                (try (write-file (ref idx-path) (ref index-html)))
+                (try (write-file (ref cb-path) (ref cookbook-html)))
+                (push! links (string "index.html"))
+                (push! links (string "cookbook.html"))
+                (for ((link (ref string)) (ref links))
+                  (let ((target string (path-join out-dir (ref (deref link)))))
+                    (when (not (file-exists? (ref target)))
+                      (return (Err (fmt "broken generated link '{}'" target))))))
+                (let ((ms f64 (time/duration-to-ms (time/stopwatch-elapsed (ref sw)))))
+                  (Ok
+                    (make SiteSummary (out-dir (string out-dir)) (modules pages) (links (len links))
+                      (elapsed-ms ms))))))))))))
+
+(defn main () unit
+  (let ((argv (vec string) (args)))
+    (let
+      ((src-dir string (opt-flag (ref argv) "--src" "std"))
+        (out-dir string (opt-flag (ref argv) "--out" "target/lust/docs-site"))
+        (lust-bin string (opt-flag (ref argv) "--lust" "target/debug/lust"))
+        (json-mode bool (args/has-flag? (ref argv) "--json")))
+      (match (build-site (ref src-dir) (ref out-dir) (ref lust-bin))
+        ((Ok s)
+          (if json-mode
+            (let
+              ((entries (vec (Pair string json/Json))
+                  (vector (Pair string json/Json)
+                    (make (Pair string json/Json) (first (string "outDir"))
+                      (second (json/j-str (ref (field s out-dir)))))
+                    (make (Pair string json/Json) (first (string "modules"))
+                      (second (json/j-num (as (field s modules) f64))))
+                    (make (Pair string json/Json) (first (string "linksVerified"))
+                      (second (json/j-num (as (field s links) f64))))
+                    (make (Pair string json/Json) (first (string "elapsedMs"))
+                      (second (json/j-num (field s elapsed-ms)))))))
+              (let ((obj json/Json (json/j-obj entries)))
+                (println (json/stringify (ref obj)))))
+            (println
+              (fmt "docs site built: {} ({} modules, {} links verified, {}ms)" (field s out-dir)
+                (field s modules) (field s links) (field s elapsed-ms)))))
+        ((Err msg) (do (eprintln (fmt "error: {}" msg)) (exit 1)))))))
+
+(deftest docs-site-escape-and-slug
+  (assert
+    (= (html-escape "<a href=\"x\">a&b</a>") "&lt;a href=&quot;x&quot;&gt;a&amp;b&lt;/a&gt;"))
+  (assert (= (module-slug "std/math.lust") "math"))
+  (assert (= (module-slug "path.lust") "path"))
+  (let
+    ((sample str
+        "{\"entries\":[{\"kind\":\"function\",\"name\":\"f<T>\",\"signature\":\"(x i64) i64\",\"effects\":[\"pure\"],\"doc\":\"a & b\"}]}"))
+    (match (render-module-page "demo" "std/demo.lust" sample)
+      ((Ok html) (assert (contains (ref html) "f&lt;T&gt;"))
+        (assert (contains (ref html) "a &amp; b"))
+        (assert (contains (ref html) "effects: <code>pure</code>")))
+      ((Err _) (assert false))))
+  (let ((guide str "{\"data\":{\"hello\":\"(println \\\"hi\\\")\"}}"))
+    (match (render-cookbook-page guide)
+      ((Ok html) (assert (contains (ref html) "&quot;hi&quot;")))
+      ((Err _) (assert false)))))

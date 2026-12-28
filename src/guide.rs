@@ -113,7 +113,7 @@ fn guide_commands() -> Value {
         ),
         (
             "doc",
-            "generate deterministic Markdown API documentation from signatures, inferred effects, and doc-comments",
+            "generate deterministic Markdown API documentation from signatures, inferred effects, and doc-comments (scripts/build_docs_site.lust renders a linked static HTML + cookbook site from `lust doc --json` and `lust guide --section examples --json`)",
         ),
         (
             "watch",

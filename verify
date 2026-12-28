@@ -82,6 +82,8 @@ echo "testing examples/webgpu_3d (pure std/game + std/wgpu + std/json deftests)"
 "$lust_bin" test examples/webgpu_3d
 echo "testing scripts/doc_check.lust"
 "$lust_bin" test scripts/doc_check.lust --filter doc-check
+echo "testing scripts/build_docs_site.lust"
+"$lust_bin" test scripts/build_docs_site.lust --filter docs-site
 echo "testing deterministic --bench regression check"
 "$lust_bin" test std/collections.lust --bench --bench-iters 2 --seed 202511 --json >"$verify_json"
 "$verify_json_bin" "$verify_json"

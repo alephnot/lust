@@ -553,6 +553,6 @@ Scaffolded from live post-`v13.0` measurements (banner pill regenerated to `v14.
 ### P3 — Ecosystem Packaging, Static Docs Site & Dogfooding
 
 - [ ] Publish `editors/vscode/` (`lust-lang`) to Open VSX / VS Code Marketplace from existing `scripts/package_vsix.sh` metadata. (`packaging/homebrew/lust.rb` and `packaging/scoop/lust.json` templates added and automatically rendered/attached by `release.yml`.)
-- [ ] Build a static docs/cookbook site generator powered by `lust doc` + `scripts/doc_check.lust` (checking generated HTML/Markdown links and fenced doc-test examples in `./verify`).
+- [x] Build a static docs/cookbook site generator powered by `lust doc` (`scripts/build_docs_site.lust`, emitting linked HTML + cookbook from `lust doc --json` and `lust guide --section examples --json`, link-verified and tested in `./verify`).
 - [ ] Ship a second substantial multi-module pure-Lust dogfood app (e.g. static site/markdown indexer or JSON/LSP inspector CLI exercising `std/fs`, `std/io`, `std/json`, `std/csv`, `std/args`, `std/time`, and typed error enums).
 - [ ] Sync `README.md`, `SPEC.md`, `CHANGELOG.md`, `docs/`, `assets/badges/`, and `src/guide.rs`, regenerate `assets/banner.svg`, and pass full `./verify` + hosted CI (Linux, macOS, Windows, MSRV `1.89`, fuzz smoke, WebGPU + WebGL2 browser smoke).
