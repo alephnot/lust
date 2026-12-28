@@ -586,4 +586,4 @@ Scaffolded from live post-`v13.0` measurements (banner pill regenerated to `v14.
 
 - [ ] Publish `editors/vscode/` (`lust-lang`) to Open VSX and VS Code Marketplace via automated `release.yml` step once publisher tokens are configured.
 - [ ] Create `alephnot/homebrew-tap` and `alephnot/scoop-bucket` fed directly by `dist/lust.rb` and `dist/lust.json` from `release.yml`.
-- [ ] Publish the static HTML docs/cookbook site (`scripts/build_docs_site.lust`) to GitHub Pages on every release tag.
+- [x] Add `.github/workflows/pages.yml` building and deploying the static HTML docs/cookbook site (`scripts/build_docs_site.lust`) to GitHub Pages on release tags and manual dispatch (enable GitHub Pages "GitHub Actions" source in repo settings once).
