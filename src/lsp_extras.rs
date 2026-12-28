@@ -29,17 +29,79 @@ pub(super) fn handle_pull_diagnostic(state: &LspState, params: &Value) -> Value 
         return json!({ "kind": "full", "items": [] });
     };
     let prev = params.get("previousResultId").and_then(Value::as_str);
-    let result = compile_with_state(state, &path, true);
     let root_key = path.display().to_string();
     let mut items = Vec::new();
     let mut related = Vec::new();
-    for diag in &result.diagnostics {
-        let diag_file = diag.file.clone().unwrap_or_else(|| root_key.clone());
-        let text = text_for(state, &result, &diag_file);
-        if diag_file == root_key {
-            items.push(diagnostic_to_lsp(diag, text));
-        } else {
-            related.push((diag_file, diagnostic_to_lsp(diag, text)));
+    let mut daemon_cache: Option<String> = None;
+    let disk_text = std::fs::read_to_string(&path).ok();
+    let matches_disk = match (&disk_text, state.docs.get(&path)) {
+        (Some(_), None) => true,
+        (Some(on_disk), Some(in_mem)) => on_disk == in_mem,
+        _ => false,
+    };
+    if matches_disk
+        && let Some(env) = lust::daemon::try_query_env(&json!({ "op": "check", "path": root_key }))
+        && let Some(diags) = env.get("diagnostics").and_then(Value::as_array)
+    {
+        daemon_cache = env
+            .get("daemonCache")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let fallback_text = disk_text.as_deref().unwrap_or("");
+        for d in diags {
+            let diag_file = d
+                .get("file")
+                .and_then(Value::as_str)
+                .unwrap_or(&root_key)
+                .to_owned();
+            let owned_text;
+            let text = if diag_file == root_key {
+                fallback_text
+            } else {
+                owned_text = std::fs::read_to_string(&diag_file).unwrap_or_default();
+                &owned_text
+            };
+            let severity = match d.get("severity").and_then(Value::as_str) {
+                Some("warning") => 2,
+                Some("note") => 3,
+                _ => 1,
+            };
+            let code = d.get("code").and_then(Value::as_str).unwrap_or("LST0001");
+            let message = d.get("message").and_then(Value::as_str).unwrap_or("");
+            let range = match (
+                d.get("startByte").and_then(Value::as_u64),
+                d.get("endByte").and_then(Value::as_u64),
+            ) {
+                (Some(s), Some(e)) => span_to_range(text, Span::new(s as usize, e as usize)),
+                _ => json!({
+                    "start": { "line": 0, "character": 0 },
+                    "end": { "line": 0, "character": 0 },
+                }),
+            };
+            let lsp_diag = json!({
+                "range": range,
+                "severity": severity,
+                "code": code,
+                "codeDescription": { "href": format!("lust://diagnostics/{code}") },
+                "source": "lust",
+                "message": message,
+            });
+            if diag_file == root_key {
+                items.push(lsp_diag);
+            } else {
+                related.push((diag_file, lsp_diag));
+            }
+        }
+    } else {
+        let result = compile_with_state(state, &path, true);
+        for diag in &result.diagnostics {
+            let diag_file = diag.file.clone().unwrap_or_else(|| root_key.clone());
+            let text = text_for(state, &result, &diag_file);
+            if diag_file == root_key {
+                items.push(diagnostic_to_lsp(diag, text));
+            } else {
+                related.push((diag_file, diagnostic_to_lsp(diag, text)));
+            }
         }
     }
     let result_id = compute_result_id(state.revision, &items);
@@ -57,6 +119,9 @@ pub(super) fn handle_pull_diagnostic(state: &LspState, params: &Value) -> Value 
         "sessionId": state.session_id,
         "items": items,
     });
+    if let Some(dc) = daemon_cache {
+        report["daemonCache"] = json!(dc);
+    }
     if let Some(etag) = etag {
         report["etag"] = json!(etag);
     }

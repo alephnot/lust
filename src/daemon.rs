@@ -246,12 +246,20 @@ pub fn handle_request(state: &mut DaemonState, req: &Value) -> Value {
                 .diagnostics
                 .iter()
                 .map(|d| {
-                    json!({
+                    let mut entry = json!({
                         "code": d.code,
                         "severity": format!("{:?}", d.severity).to_ascii_lowercase(),
                         "message": d.message,
                         "help": d.help,
-                    })
+                    });
+                    if let Some(ref f) = d.file {
+                        entry["file"] = json!(f);
+                    }
+                    if let Some(s) = d.span {
+                        entry["startByte"] = json!(s.start);
+                        entry["endByte"] = json!(s.end);
+                    }
+                    entry
                 })
                 .collect();
             json!({
@@ -264,18 +272,24 @@ pub fn handle_request(state: &mut DaemonState, req: &Value) -> Value {
                 "diagnostics": diags,
             })
         }
-        "inspect" => {
+        "inspect" | "symbol" | "references" => {
             let Some(path_str) = req.get("path").and_then(Value::as_str) else {
                 return json!({ "ok": false, "error": "missing path" });
             };
-            let summary = req.get("summary").and_then(Value::as_bool).unwrap_or(false);
+            let summary =
+                op == "inspect" && req.get("summary").and_then(Value::as_bool).unwrap_or(false);
+            let query = req
+                .get("query")
+                .or_else(|| req.get("symbol"))
+                .and_then(Value::as_str)
+                .map(str::to_owned);
             let path = Path::new(path_str);
             let (result, insp_opt, hit) = state.inspect_cached(path);
             let ok = !result.has_errors();
             let mut value = json!({
                 "schemaVersion": SCHEMA_VERSION,
                 "tool": { "name": "lust", "version": env!("CARGO_PKG_VERSION") },
-                "command": "inspect",
+                "command": op,
                 "input": path.display().to_string(),
                 "ok": ok,
                 "daemonCache": if hit { "hit" } else { "miss" },
@@ -284,6 +298,8 @@ pub fn handle_request(state: &mut DaemonState, req: &Value) -> Value {
             if let Some(insp) = insp_opt {
                 let filter = InspectFilter {
                     summary,
+                    no_refs: op == "symbol",
+                    symbol: if op == "inspect" { None } else { query },
                     ..InspectFilter::default()
                 };
                 let slice =
@@ -295,6 +311,56 @@ pub fn handle_request(state: &mut DaemonState, req: &Value) -> Value {
                 }
             }
             value
+        }
+        "doc" => {
+            let Some(path_str) = req.get("path").and_then(Value::as_str) else {
+                return json!({ "ok": false, "error": "missing path" });
+            };
+            let path = Path::new(path_str);
+            let (result, insp_opt, hit) = state.inspect_cached(path);
+            let ok = !result.has_errors();
+            let entries: Vec<Value> = insp_opt
+                .map(|insp| {
+                    insp.definitions
+                        .iter()
+                        .filter(|d| {
+                            d.owner.is_none()
+                                && matches!(
+                                    d.kind,
+                                    "function"
+                                        | "struct"
+                                        | "enum"
+                                        | "trait"
+                                        | "const"
+                                        | "type-alias"
+                                        | "macro"
+                                )
+                        })
+                        .map(|d| {
+                            let effects: Vec<&str> =
+                                insp.effects.get(&d.id).cloned().unwrap_or_default();
+                            json!({
+                                "id": d.id,
+                                "kind": d.kind,
+                                "name": d.name,
+                                "signature": d.signature,
+                                "file": d.file,
+                                "effects": effects,
+                            })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            json!({
+                "schemaVersion": SCHEMA_VERSION,
+                "tool": { "name": "lust", "version": env!("CARGO_PKG_VERSION") },
+                "command": "doc",
+                "input": path.display().to_string(),
+                "ok": ok,
+                "daemonCache": if hit { "hit" } else { "miss" },
+                "diagnostics": [],
+                "entries": entries,
+            })
         }
         other => json!({ "ok": false, "error": format!("unknown daemon op '{other}'") }),
     }
@@ -591,5 +657,56 @@ mod tests {
         let shut = query_addr(&addr, &json!({ "op": "shutdown" })).unwrap();
         assert_eq!(shut["shutdown"], true);
         thread.join().unwrap();
+    }
+
+    #[test]
+    fn daemon_serves_symbol_references_doc_and_check_spans_from_warm_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("lib.lust");
+        std::fs::write(
+            &file,
+            "(defn helper ((x i64)) i64 (+ x 1))\n(defn main () unit (println (helper 41)))\n",
+        )
+        .unwrap();
+        let p = file.to_str().unwrap();
+        let mut state = DaemonState::new();
+
+        let chk = handle_request(&mut state, &json!({ "op": "check", "path": p }));
+        assert_eq!(chk["daemonCache"], "miss", "{chk}");
+        assert_eq!(chk["ok"], true, "{chk}");
+
+        let sym = handle_request(
+            &mut state,
+            &json!({ "op": "symbol", "path": p, "query": "helper" }),
+        );
+        // First inspection populates the cached Inspection graph on top of the
+        // cached CompileResult; subsequent symbol/references/doc calls hit it.
+        assert_eq!(sym["ok"], true, "{sym}");
+        assert!(sym.get("references").is_none(), "{sym}");
+        assert!(
+            sym["definitions"]
+                .as_array()
+                .is_some_and(|a| a.iter().any(|d| d["name"] == "helper")),
+            "{sym}"
+        );
+
+        let refs = handle_request(
+            &mut state,
+            &json!({ "op": "references", "path": p, "query": "helper" }),
+        );
+        assert_eq!(refs["daemonCache"], "hit", "{refs}");
+        assert!(
+            refs["references"].as_array().is_some_and(|a| !a.is_empty()),
+            "{refs}"
+        );
+
+        let doc = handle_request(&mut state, &json!({ "op": "doc", "path": p }));
+        assert_eq!(doc["daemonCache"], "hit", "{doc}");
+        assert!(
+            doc["entries"]
+                .as_array()
+                .is_some_and(|a| a.iter().any(|e| e["name"] == "helper")),
+            "{doc}"
+        );
     }
 }

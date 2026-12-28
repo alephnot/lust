@@ -22,7 +22,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [lexer, parser, formatter, schema_max_bytes]
+        target: [lexer, parser, formatter, schema_max_bytes, expand, check, patch]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:

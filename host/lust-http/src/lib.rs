@@ -494,4 +494,61 @@ mod tests {
         resp_close(resp);
         handle.join().expect("server thread");
     }
+
+    #[test]
+    fn raw_websocket_upgrade_and_frame_echo_roundtrip() {
+        let probe = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+        let addr = probe.local_addr().expect("local addr");
+        drop(probe);
+
+        let srv = server_bind(&addr.to_string());
+        assert!(srv > 0, "server_bind failed: {}", last_error());
+        let handle = std::thread::spawn(move || {
+            let conn = server_accept(srv);
+            assert!(conn > 0, "server_accept failed: {}", last_error());
+            let req = conn_read(conn, 4096);
+            let req_text = String::from_utf8_lossy(&req);
+            assert!(req_text.contains("Upgrade: websocket"), "{req_text}");
+            let upgrade = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n";
+            assert!(conn_write_text(conn, upgrade) > 0);
+            // Read masked client RFC 6455 text frame, unmask, and echo back unmasked.
+            let frame = conn_read(conn, 64);
+            assert_eq!(frame[0], 0x81);
+            assert_eq!(frame[1] & 0x80, 0x80);
+            let len = (frame[1] & 0x7f) as usize;
+            let mask = &frame[2..6];
+            let payload: Vec<u8> = frame[6..6 + len]
+                .iter()
+                .enumerate()
+                .map(|(i, b)| b ^ mask[i % 4])
+                .collect();
+            let mut reply = vec![0x81, payload.len() as u8];
+            reply.extend_from_slice(&payload);
+            assert!(conn_write(conn, reply) > 0);
+            conn_close(conn);
+            server_close(srv);
+        });
+
+        let mut client = TcpStream::connect(addr).expect("connect");
+        client
+            .write_all(
+                b"GET /ws HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+            )
+            .expect("send upgrade");
+        let mut buf = [0u8; 256];
+        let n = client.read(&mut buf).expect("read upgrade");
+        assert!(String::from_utf8_lossy(&buf[..n]).starts_with("HTTP/1.1 101 Switching Protocols"));
+
+        let mask = [0x37u8, 0xfa, 0x21, 0x3d];
+        let msg = b"hello";
+        let mut frame = vec![0x81, 0x80 | (msg.len() as u8)];
+        frame.extend_from_slice(&mask);
+        for (i, b) in msg.iter().enumerate() {
+            frame.push(b ^ mask[i % 4]);
+        }
+        client.write_all(&frame).expect("send frame");
+        let n2 = client.read(&mut buf).expect("read echo");
+        assert_eq!(&buf[..n2], &[0x81, 5, b'h', b'e', b'l', b'l', b'o']);
+        handle.join().expect("server thread");
+    }
 }
