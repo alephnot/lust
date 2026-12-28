@@ -2,8 +2,62 @@
 
 `lust` follows [Semantic Versioning 2.0.0](https://semver.org/) for `Cargo.toml`
 (currently `1.0.0`, keeping the `v1.0.0` JSON/MCP/CLI contract frozen).
-Roadmap milestone series (`v2.0`–`v14.0`) track backwards-compatible additive
+Roadmap milestone series (`v2.0`–`v15.0`) track backwards-compatible additive
 capabilities.
+
+## `v15.0` (release prep) — Release Resilience, Ergonomic Macros, Shared Daemon Wiring & Ecosystem Distribution
+
+- **Release resilience, fuzzing, ergonomic macros & temp-dir safety (P0)**:
+  - Decoupled `.github/workflows/release.yml` `publish` from `macos-latest`
+    queue cancellations (`continue-on-error: ${{ matrix.os == 'macos-latest' }}`,
+    skipping `dist/lust.rb` with a warning when macOS tarballs are absent while
+    always publishing Linux x64/arm64, Windows zip, `.vsix`, and
+    `dist/lust.json`).
+  - Indexed and passed `.github/workflows/fuzz.yml` across all 4 libFuzzer
+    targets (`lexer`, `parser`, `formatter`, `schema_max_bytes`; run
+    `52376695396`).
+  - Added hygienic `if-let` / `when-let` prelude macros (`src/expand.rs`) and
+    owned `string` / `(ref string)` scrutinee support in `case`
+    (`src/check_forms.rs`).
+  - Made `./verify` fall back `TMPDIR` to `target/tmp-verify` when `/tmp` has
+    `< 3 GiB` free (cleaned up on exit).
+- **Shared daemon wiring, lazy LSP, incremental scale & trace remapping (P1)**:
+  - Wired CLI `lust check`/`inspect` and LSP `lust.explainDiagnostic` into
+    `LUST_DAEMON_ADDR` with automatic `$XDG_RUNTIME_DIR/lust.sock` discovery,
+    concurrent client threads, and a `(mtime_ns, size)` fast path before
+    SHA-256 re-hashing (`src/daemon.rs`).
+  - Made `textDocument/codeAction` emit lightweight stub actions and construct
+    `WorkspaceEdit`s + `patchOps` lazily inside `codeAction/resolve`.
+  - Added synthetic 50-module incremental benchmark (`./bench/run --incremental`:
+    cold `1376.8 ms` `0/49`, warm `121.0 ms` `49/49` `11.4x`, leaf edit
+    `141.6 ms` `48/49`, trait-impl edit `146.4 ms` `48/49`).
+  - Added `lust run --map-trace` emitting `<stem>.lustmap.json` and remapping
+    Rust panic/stack frames on stderr to `.lust:LINE:COL`.
+- **Generic multi-arity, typed-error rewrites, flat JS structs & optional TLS (P2)**:
+  - Supported generic multi-arity `defn` (`(defn f (T) (((x T)) ...) (((x T) (y T)) ...))`)
+    in `src/check_sigs.rs`.
+  - Extended `convert-to-typed-error` (`src/patch_typed_error.rs`) to rewrite
+    bare caller `(Err <binding>)` match arms into `(Err (<Variant> <binding>))`
+    across the project atomically.
+  - Added flat `#[repr(C)]` scalar/`bool` struct marshaling on `js`
+    `defextern`/`defexport` (emitting `#[wasm_bindgen]` on JS-boundary structs,
+    rejecting non-`repr(C)`/non-scalar structs with `LST2050`, verified live
+    against `wasm-bindgen 0.2.105`).
+  - Added `examples/http_demo/` (checked in `./verify`) and optional
+    `--tls-cert`/`--tls-key` flags in `lust serve` behind Cargo feature
+    `serve-tls` (`rustls` + `rustls-pki-types`, default off).
+- **Docs site, cookbook & ecosystem release prep (P3)**:
+  - Added and deployed `.github/workflows/pages.yml` publishing the static
+    HTML docs & cookbook site (`scripts/build_docs_site.lust`) to
+    `https://alephnot.github.io/lust/`.
+  - Expanded `guide.examples` from `12` to `17` compile-checked cookbook
+    recipes (`ifLetWhenLet`, `caseString`, `genericMultiArity`, `tryWithMapErr`,
+    `jsZeroCopyView`).
+  - Prepared Open VSX / VS Code Marketplace metadata in
+    `editors/vscode/package.json` and isolated secret-gated `publish-ecosystem`
+    steps in `.github/workflows/release.yml` (`OVSX_PAT`, `VSCE_PAT`,
+    `PACKAGING_TAP_TOKEN`). Pending: external publisher tokens and creating
+    `alephnot/homebrew-tap` + `alephnot/scoop-bucket`.
 
 ## `v14.0` — Wasm32 Hygiene, Continuous Fuzzing, Web/GPU Tooling, Warm Daemon & IncrementalDb
 
@@ -82,7 +136,7 @@ capabilities.
     human/JSON/CSV (`std/fs`, `std/io`, `std/json`, `std/csv`, `std/args`,
     `std/path`, `std/time`, typed errors; `verify`-tested).
 
-## `v13.0` (in progress) — WebGL2 Tablet Safety, Web Build/Serve, Fuzzing & Typed Errors
+## `v13.0` — WebGL2 Tablet Safety, Web Build/Serve, Fuzzing & Typed Errors
 
 - **WebGL2 safety & CI (P0)**: `downlevel_webgl2_defaults()` on `Backend::Gl`,
   `max_texture_dimension_2d` clamp, `GlFenceBehavior::AutoFinish` on wasm,

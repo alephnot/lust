@@ -1,11 +1,11 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="246" height="20" role="img" aria-label="tests: 137 unit · 320 integration · 4 wgpu">
-  <title>tests: 137 unit · 320 integration · 4 wgpu</title>
+<svg xmlns="http://www.w3.org/2000/svg" width="246" height="20" role="img" aria-label="tests: 147 lib · 324 e2e · 7 host · 33 std">
+  <title>tests: 147 lib · 324 e2e · 7 host · 33 std</title>
   <g shape-rendering="crispEdges">
     <rect width="43" height="20" fill="#555"/>
     <rect x="43" width="203" height="20" fill="#16a34a"/>
   </g>
   <g fill="#fff" text-anchor="middle" font-family="Verdana,Geneva,DejaVu Sans,sans-serif" text-rendering="geometricPrecision" font-size="110">
     <text x="215" y="140" transform="scale(.1)" fill="#fff" textLength="330">tests</text>
-    <text x="1445.0" y="140" transform="scale(.1)" fill="#fff" textLength="1930">137 unit · 320 integration · 4 wgpu</text>
+    <text x="1445.0" y="140" transform="scale(.1)" fill="#fff" textLength="1930">147 lib · 324 e2e · 7 host · 33 std</text>
   </g>
 </svg>

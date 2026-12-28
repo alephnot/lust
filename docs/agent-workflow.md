@@ -44,9 +44,9 @@ and non-open disk mtime invalidation), supporting incremental ranged `didChange`
 `implementation`, `references`, `documentHighlight`, `linkedEditingRange`,
 `documentLink`, `documentSymbol`, `workspace/symbol`, `foldingRange`,
 `selectionRange`, `prepareCallHierarchy` + `callHierarchy/incomingCalls` +
-`outgoingCalls`, `completion`, `signatureHelp`, `codeAction` (surfacing
+`outgoingCalls`, `completion`, `signatureHelp`, `codeAction` (lightweight stubs with lazy `codeAction/resolve` constructing `WorkspaceEdit`s + `patchOps`, surfacing
 `LST3502` and actionable `ownershipHints` incl. `redundant-lifetime` and
-`dead-defn` `WorkspaceEdit`s), `codeLens` (inferred effects + caller counts),
+`dead-defn`), `codeLens` (inferred effects + caller counts),
 `inlayHint` (inferred `effects` and ownership hints), `semanticTokens/full` +
 `range`, `workspace/executeCommand` (`lust.applyHint`, `lust.applyAllHints`,
 `lust.explainDiagnostic`, `lust.previewPatch`), `formatting`,
@@ -73,13 +73,19 @@ and graph-aware `rename`.
    `rename` (by `id` or `persistentId`, incl. macros, `deftype`, `const`,
    `trait`, `impl-method`, and shorthand pattern expansion), `convert-to-ref`,
    `extract-function` (auto-infers omitted `params`/`returnType` and promotes
-   mutated outer captures to `(mutref T)` + `(deref ...)`), `apply-hint`,
-   `change-signature`, or `inline-function`; chain `patchedSha256` as the next
-   `baseSha256`.
-5. **Fix & verify**: run `lust fix [--hint ID [--function F] | --all-hints]`,
+   mutated outer captures to `(mutref T)` + `(deref ...)`), `extract-constant`,
+   `convert-to-typed-error` (rewrites bare caller `(Err <binding>)` arms across
+   the project atomically), `apply-hint`,
+   `change-signature` (supports optional `"arity": N`), or `inline-function`;
+   chain `patchedSha256` as the next `baseSha256`.
+5. **Fix & verify**: run `lust daemon` (optional warm cache discovered via
+   `LUST_DAEMON_ADDR` or `$XDG_RUNTIME_DIR/lust.sock` by CLI `check`/`inspect`,
+   MCP `check`/`inspect`/`explain`, and LSP `lust.explainDiagnostic`),
+   `lust fix [--hint ID [--function F] | --all-hints]`,
    `lust fmt [DIR|--stdin]`, `lust check [WORKSPACE --member NAME]
-   [--errors-only]`, `lust build --separate`, `lust test --parallel --json`, or
-   `lust watch --test`. Repeat checks hit per-project `IncrementalDb` records
+   [--errors-only]`, `lust build --separate`, `lust run --map-trace`,
+   `lust test --parallel --json`, or `lust watch --test`. Repeat checks hit
+   per-project `IncrementalDb` records
    and the content-addressed `.rlib`/check cache automatically (shared
    `lust_prelude` + demand-emitted `lust_runtime` + acyclic sibling DAGs via
    structured `codegen::EmitOptions`). Zero-dependency editor integrations live

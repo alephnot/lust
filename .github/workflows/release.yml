@@ -195,3 +195,108 @@ jobs:
           else
             gh release create "$TAG" --verify-tag --generate-notes dist/*
           fi
+      - uses: actions/upload-artifact@v7
+        with:
+          name: dist-manifests
+          path: |
+            dist/lust.json
+            dist/lust.rb
+          if-no-files-found: ignore
+
+  # Runs with zero GITHUB_TOKEN permissions; each external target is gated on
+  # its own secret so releases succeed before tokens/taps are configured.
+  publish-ecosystem:
+    needs: [publish]
+    runs-on: ubuntu-latest
+    permissions: {}
+    timeout-minutes: 10
+    steps:
+      - name: Check configured ecosystem secrets
+        id: secrets
+        env:
+          OVSX_PAT: ${{ secrets.OVSX_PAT }}
+          VSCE_PAT: ${{ secrets.VSCE_PAT }}
+          PACKAGING_TAP_TOKEN: ${{ secrets.PACKAGING_TAP_TOKEN }}
+        run: |
+          set -euo pipefail
+          echo "ovsx=$([[ -n "$OVSX_PAT" ]] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+          echo "vsce=$([[ -n "$VSCE_PAT" ]] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+          echo "taps=$([[ -n "$PACKAGING_TAP_TOKEN" ]] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+      - uses: actions/download-artifact@v8
+        if: steps.secrets.outputs.ovsx == 'true' || steps.secrets.outputs.vsce == 'true'
+        with:
+          name: dist-vscode
+          path: dist
+      - uses: actions/download-artifact@v8
+        if: steps.secrets.outputs.taps == 'true'
+        with:
+          name: dist-manifests
+          path: dist
+      - name: Publish VS Code extension (Open VSX)
+        env:
+          OVSX_PAT: ${{ secrets.OVSX_PAT }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$OVSX_PAT" ]]; then
+            echo "note: OVSX_PAT not configured; skipping Open VSX publish"
+            exit 0
+          fi
+          vsix="$(ls dist/lust-lang-*.vsix | head -n 1)"
+          npx --yes ovsx@1.5.0 publish "$vsix" -p "$OVSX_PAT"
+      - name: Publish VS Code extension (VS Code Marketplace)
+        env:
+          VSCE_PAT: ${{ secrets.VSCE_PAT }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$VSCE_PAT" ]]; then
+            echo "note: VSCE_PAT not configured; skipping VS Code Marketplace publish"
+            exit 0
+          fi
+          vsix="$(ls dist/lust-lang-*.vsix | head -n 1)"
+          npx --yes @vscode/vsce@4.1.1 publish --packagePath "$vsix" -p "$VSCE_PAT"
+      - uses: actions/checkout@v7
+        if: steps.secrets.outputs.taps == 'true'
+        with:
+          repository: alephnot/homebrew-tap
+          token: ${{ secrets.PACKAGING_TAP_TOKEN }}
+          path: tap-homebrew
+      - uses: actions/checkout@v7
+        if: steps.secrets.outputs.taps == 'true'
+        with:
+          repository: alephnot/scoop-bucket
+          token: ${{ secrets.PACKAGING_TAP_TOKEN }}
+          path: tap-scoop
+      - name: Update Homebrew tap and Scoop bucket
+        env:
+          PACKAGING_TAP_TOKEN: ${{ secrets.PACKAGING_TAP_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$PACKAGING_TAP_TOKEN" ]]; then
+            echo "note: PACKAGING_TAP_TOKEN not configured; skipping Homebrew/Scoop tap updates"
+            exit 0
+          fi
+          push_if_changed() {
+            local repo_dir="$1"
+            local src="$2"
+            local dst_rel="$3"
+            if [[ ! -f "$src" ]]; then
+              echo "warning: ${src} not present; skipping ${repo_dir}/${dst_rel}" >&2
+              return 0
+            fi
+            mkdir -p "${repo_dir}/$(dirname "$dst_rel")"
+            cp "$src" "${repo_dir}/${dst_rel}"
+            (
+              cd "$repo_dir"
+              if git diff --quiet -- "$dst_rel" && [[ -z "$(git ls-files --others --exclude-standard -- "$dst_rel")" ]]; then
+                echo "no change in ${repo_dir}/${dst_rel}"
+                exit 0
+              fi
+              git add "$dst_rel"
+              git -c user.name="alephnot" -c user.email="987181+alephnot@users.noreply.github.com" \
+                commit -m "lust ${TAG}"
+              git push
+            )
+          }
+          push_if_changed tap-homebrew dist/lust.rb Formula/lust.rb
+          push_if_changed tap-scoop dist/lust.json bucket/lust.json

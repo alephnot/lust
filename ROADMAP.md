@@ -584,6 +584,43 @@ Scaffolded from live post-`v13.0` measurements (banner pill regenerated to `v14.
 
 ### P3 — Real Ecosystem Distribution & Adoption
 
-- [ ] Publish `editors/vscode/` (`lust-lang`) to Open VSX and VS Code Marketplace via automated `release.yml` step once publisher tokens are configured.
-- [ ] Create `alephnot/homebrew-tap` and `alephnot/scoop-bucket` fed directly by `dist/lust.rb` and `dist/lust.json` from `release.yml`.
-- [x] Add `.github/workflows/pages.yml` building and deploying the static HTML docs/cookbook site (`scripts/build_docs_site.lust`) to GitHub Pages on release tags and manual dispatch (enable GitHub Pages "GitHub Actions" source in repo settings once).
+- [ ] Publish `editors/vscode/` (`lust-lang`) to Open VSX and VS Code Marketplace via the secret-gated `publish-ecosystem` job in `.github/workflows/release.yml` (`ovsx@1.5.0`, `@vscode/vsce@4.1.1`; `repository`/`homepage`/`bugs`/`keywords` prepped in `editors/vscode/package.json`) once `OVSX_PAT` / `VSCE_PAT` are configured.
+- [ ] Create `alephnot/homebrew-tap` and `alephnot/scoop-bucket` and configure `PACKAGING_TAP_TOKEN` so `release.yml`'s `publish-ecosystem` job pushes `Formula/lust.rb` and `bucket/lust.json` automatically on release tags.
+- [x] Add `.github/workflows/pages.yml` building and deploying the static HTML docs/cookbook site (`scripts/build_docs_site.lust`) to GitHub Pages on release tags and manual dispatch (live at `https://alephnot.github.io/lust/`).
+
+## `v16.0` — Full Daemon LSP, Cross-Target HTTP, Macro/Trait Depth & Ecosystem Launch
+
+Scaffolded from live post-`v15.0` measurements:
+
+- **Measured `v15.0` progress (`13/15` items shipped)**: `4/4` P0 (`release.yml` macOS resilience, `fuzz.yml` `4/4` green on run `52376695396`, hygienic `if-let`/`when-let`, owned `string`/`(ref string)` `case`, `./verify` `TMPDIR` fallback), `4/4` P1 (CLI/LSP daemon discovery + `(mtime_ns, size)` fast path + concurrent clients, lazy `codeAction/resolve`, 50-module incremental bench, `lust run --map-trace`), `4/4` P2 (generic multi-arity `defn`, `convert-to-typed-error` caller arm rewrites, flat `#[repr(C)]` JS struct marshaling verified live against `wasm-bindgen 0.2.105`, `examples/http_demo/` + optional `serve-tls` feature), and `1/3` P3 (`.github/workflows/pages.yml` deployed live at `https://alephnot.github.io/lust/`; `17` compile-checked cookbook recipes; Open VSX/Marketplace and tap/bucket publishing prepped in `release.yml` `publish-ecosystem`).
+- **Architecture baseline (`72,214` LOC in `src/*.rs`)**: **0** files exceed `2,500` LOC (largest: `src/lsp_server.rs` `2,406`, `src/cli/mod.rs` `2,247`, `src/patch_refactors.rs` `2,198`, `src/ownership.rs` `2,196`, `src/check_sigs.rs` `2,132`, `src/check_builtins.rs` `2,131`).
+- **Test baseline**: `147` lib + `11` bin + `324` e2e + `7` fuzz + `5` schema + `6` `lust-wgpu` + `1` `lust-http` + `33` inline `std/*.lust` `deftest`s across `15` `std/*.lust` modules (`7` multi-file example packages, `21` standalone `.lust` examples, `132` locked `LSTxxxx` codes).
+- **Known `v15.0` technical debt**: `std/http.lust` leaves `lust_http_host::*` externs unguarded outside `(cfg native ...)` so `lust check std/http.lust --target wasm32-unknown-unknown` fails, and carries `0` inline `deftest`s; `serve-tls` has no live HTTPS loopback integration test and is not compiled in `.github/workflows/ci.yml`; `lust lsp` only queries `lust daemon` for `lust.explainDiagnostic` (not `didOpen`/`didChange`/pull diagnostics); flat `#[repr(C)]` JS structs and zero-copy typed-array views lack live headless-Chromium runtime round-trip checks; `bench/results.json` does not yet track `./bench/run --incremental`.
+
+### P0 — Wasm32 HTTP Parity, Serve-TLS Verification & Modularization
+
+- [ ] Gate native-only externs in `std/http.lust` under `(cfg native ...)` so `lust check std/http.lust --target wasm32-unknown-unknown` passes cleanly (matching `std/concurrency.lust`), and add a typed `HttpError` enum plus inline `deftest`s for request/header helpers.
+- [ ] Add a live HTTPS loopback integration test for `lust serve --tls-cert`/`--tls-key` (`serve-tls` feature) and include `cargo test --features serve-tls` + MSRV `--features serve-tls` checks in `.github/workflows/ci.yml`.
+- [ ] Split `src/cli/mod.rs` (`2,247` LOC) into focused `src/cli/` submodules (`registry.rs`, `cache.rs`, `project.rs`) and `src/lsp_server.rs` (`2,406` LOC) into pure `#[path]` submodules (`lsp_actions.rs`, `lsp_nav.rs`; zero `include!`), bringing all `src/` files under `2,000` LOC.
+- [ ] Add an additive `incremental` section to `bench/results.json` from `./bench/run --incremental` and warn on `> 10%` warm/leaf-edit latency or hit-rate regressions in `.github/workflows/ci.yml`.
+
+### P1 — Full Shared Daemon, Browser ABI Runtime Smoke & Expanded Fuzzing
+
+- [ ] Route `lust lsp` `didOpen`/`didChange`/pull diagnostics through `lust daemon` (`LUST_DAEMON_ADDR` / `$XDG_RUNTIME_DIR/lust.sock`) alongside `lust.explainDiagnostic`, and add daemon `doc`/`symbol`/`references` endpoints so editors and MCP agents share one warm graph.
+- [ ] Extend `scripts/browser_smoke_test.sh` with a live headless-Chromium JS<->WASM round-trip verifying flat `#[repr(C)]` struct marshaling and zero-copy `(ref (vec T))`/`(mutref (vec T))` typed-array views (`wasm-bindgen 0.2.105`).
+- [ ] Add `fuzz/` libFuzzer targets for `expand` (hygienic macros/provenance), `check` (typechecker panic freedom), and `patch` (multi-file UTF-8 byte-coordinate safety) alongside `lexer`/`parser`/`formatter`/`schema_max_bytes` in `.github/workflows/fuzz.yml`.
+- [ ] Add raw WebSocket upgrade/frame echo smoke coverage for `std/http.lust` (`conn-read-raw`/`conn-write-raw`) and a live loopback health probe for `examples/http_demo/` in `./verify`.
+
+### P2 — Language & Refactor Depth
+
+- [ ] Support cross-module hygienic macros (`defmacro` / `defsyntax` import/export rules) with multi-slot macro provenance frames in `expansionStack` instead of single-slot retargeting.
+- [ ] Allow trait `impl`s targeting concrete generic struct instantiations (lifting `LST2037` where coherence is unambiguous) and evaluate opt-in lifetime parameters on named struct/enum fields (`LST2017`).
+- [ ] Extend `convert-to-typed-error` and `extract-function` to handle generic multi-arity `defn` bodies and nested `(try ...)`/`(match ...)` chains in one atomic transaction.
+- [ ] Add a drift check in `./verify` validating `schemas/*.schema.json`, `guide.examples` (`17` checked snippets), and documented counts (`std/`, `examples/`, test suites) so docs and badges stay accurate automatically.
+
+### P3 — Ecosystem Launch, Long-Form Docs & Release Hygiene
+
+- [ ] Complete live Open VSX & VS Code Marketplace publishing (add `OVSX_PAT`/`VSCE_PAT` secrets and an optional extension icon in `editors/vscode/`, then verify `release.yml` `publish-ecosystem` end-to-end).
+- [ ] Create `alephnot/homebrew-tap` and `alephnot/scoop-bucket`, add `PACKAGING_TAP_TOKEN`, and verify `brew install alephnot/tap/lust` and `scoop install lust` against a tagged release (`v15.0`).
+- [ ] Add a long-form `docs/cookbook.md` (multi-step HTTP server, WebGPU 3D shader setup, agent patch loop), render `docs/*.md` pages, and emit a client-side search index in `scripts/build_docs_site.lust` while keeping `guide.examples` compact (`<= 20` entries).
+- [ ] Tag and publish `v15.0` (and prep `v16.0` release notes) with synced `README.md`, `SPEC.md`, `CHANGELOG.md`, `assets/badges/`, and `assets/banner.svg`.
