@@ -312,6 +312,12 @@ pub(super) fn handle_execute_command(state: &mut LspState, params: &Value) -> (V
                 false,
             );
         };
+        if let Some(env) = lust::daemon::try_query_env(&json!({ "op": "explain", "code": code }))
+            && env["ok"] == true
+            && let Some(info) = env.get("explanation")
+        {
+            return (json!({ "ok": true, "explanation": info }), false);
+        }
         return match explain_code(code) {
             Some(info) => (json!({ "ok": true, "explanation": info }), false),
             None => (

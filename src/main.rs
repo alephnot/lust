@@ -102,6 +102,9 @@ struct RunArgs {
     file: PathBuf,
     #[arg(long)]
     release: bool,
+    /// Automatically remap Rust panic/stack frames on stderr to .lust:LINE:COL
+    #[arg(long)]
+    map_trace: bool,
     #[arg(long)]
     json: bool,
     /// Arguments passed to the program, given after --
@@ -524,9 +527,13 @@ fn main() -> ExitCode {
         Commands::MapTrace { map, trace, json } => {
             cli::map_trace_command(&map, trace.as_deref(), json)
         }
-        Commands::Run(args) => {
-            cli::run_command(&args.file, args.release, args.json, &args.program_args)
-        }
+        Commands::Run(args) => cli::run_command(
+            &args.file,
+            args.release,
+            args.map_trace,
+            args.json,
+            &args.program_args,
+        ),
         Commands::Fmt(args) => {
             if args.stdin || args.file.as_deref() == Some(std::path::Path::new("-")) {
                 cli::fmt_stdin_command(args.range.as_deref(), args.json)

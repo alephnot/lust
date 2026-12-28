@@ -3118,3 +3118,31 @@ fn v15_p0_if_let_when_let_and_case_string() {
         "15\n-1\n99\nstructured\ntabular\nplain\nyes\n"
     );
 }
+
+#[test]
+fn v15_p1_run_map_trace_remaps_panic_frame() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let file = root.join("boom.lust");
+    fs::write(
+        &file,
+        "(defn boom () unit\n  (panic \"kaboom\"))\n(defn main () unit\n  (boom))\n",
+    )
+    .unwrap();
+    let out = json_stdout(&run_lust(
+        &["run", file.to_str().unwrap(), "--map-trace", "--json"],
+        root,
+    ));
+    assert_eq!(out["exitCode"], 101, "{out}");
+    assert!(out["sourceMap"].as_str().is_some(), "{out}");
+    let frames = out["mappedFrames"].as_array().expect("mappedFrames array");
+    assert_eq!(frames.len(), 1, "{out}");
+    assert_eq!(frames[0]["lustLine"], 2, "{out}");
+    assert_eq!(frames[0]["lustColumn"], 3, "{out}");
+    assert!(
+        out["stderr"]
+            .as_str()
+            .is_some_and(|s| s.contains("boom.lust:2:3")),
+        "{out}"
+    );
+}

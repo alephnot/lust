@@ -657,6 +657,27 @@ fn v12_p2_lsp_pull_diagnostics_cancel_range_format_and_agent_actions() {
         .expect("LST3502 codeAction with data");
     assert_eq!(qf["data"]["cost"], "zero", "{qf}");
     assert_eq!(qf["data"]["explainUri"], "lust://diagnostics/LST3502");
+    assert!(
+        qf.get("edit").is_none(),
+        "textDocument/codeAction should omit edit lazily: {qf}"
+    );
+    send(
+        &mut stdin,
+        &json!({ "jsonrpc": "2.0", "id": 60, "method": "codeAction/resolve", "params": qf }),
+    );
+    let (_, resolved) = recv_id(&mut reader, 60);
+    assert!(
+        resolved["result"]["edit"]["changes"][&uri]
+            .as_array()
+            .is_some_and(|arr| !arr.is_empty()),
+        "codeAction/resolve must populate edit: {resolved}"
+    );
+    assert!(
+        resolved["result"]["data"]["patchOps"]
+            .as_array()
+            .is_some_and(|arr| !arr.is_empty()),
+        "codeAction/resolve must populate patchOps: {resolved}"
+    );
 
     send(
         &mut stdin,

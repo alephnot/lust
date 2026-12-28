@@ -12,6 +12,66 @@ if [[ ! -x "$tool" || "scripts/bench.lust" -nt "$tool" || "std/json.lust" -nt "$
   "$lust_bin" build scripts/bench.lust --release -o "$tool" >/dev/null
 fi
 
+if [[ "${1:-}" == "--incremental" ]]; then
+  echo "50-module IncrementalDb + --separate benchmark (release):"
+  python3 - "$lust_bin" <<'PY'
+import json, os, shutil, subprocess, time
+from pathlib import Path
+
+bin_path = str(Path(sys.argv[1]).resolve()) if (sys := __import__("sys")) else ""
+root = Path("target/lust/inc-bench").resolve()
+cache_dir = root / "cache"
+if root.exists():
+    shutil.rmtree(root)
+(root / "src").mkdir(parents=True)
+cache_dir.mkdir(parents=True)
+
+env = {**os.environ, "LUST_CACHE_DIR": str(cache_dir)}
+(root / "lust.toml").write_text('[package]\nname = "inc50"\nentry = "src/main.lust"\n\n[build]\nedition = "2024"\n')
+for i in range(48):
+    (root / "src" / f"m{i}.lust").write_text(f"(defn pub fn_{i} ((x i64)) i64 (+ x {i}))\n")
+# Trait + impl module exercising impl_digest invalidation.
+(root / "src" / "tr.lust").write_text(
+    "(deftrait pub Score (score ((self-val (ref Self))) i64))\n"
+    "(defstruct pub Item (v i64))\n"
+    "(impl Score for Item (score ((self-val (ref Item))) i64 (field (deref self-val) v)))\n"
+)
+# Root imports all 49 sibling modules.
+mods = "\n".join([f"(mod m{i})" for i in range(48)] + ["(mod tr)"])
+calls = " ".join(f"(m{i}/fn_{i} 1)" for i in range(48))
+(root / "src" / "main.lust").write_text(
+    f"{mods}\n(defn main () unit\n"
+    f"  (let ((item tr/Item (make tr/Item (v 7))))\n"
+    f"    (println (+ (tr/score (ref item)) (+ {calls})))))\n"
+)
+
+def run_build(label):
+    t0 = time.perf_counter()
+    r = subprocess.run([bin_path, "build", str(root), "--separate", "--json"], env=env, capture_output=True, text=True)
+    dt = (time.perf_counter() - t0) * 1000
+    assert r.returncode == 0, f"{label} failed: {r.stdout} {r.stderr}"
+    j = json.loads(r.stdout)
+    st = subprocess.run([bin_path, "cache", "stats", "--dir", str(cache_dir), "--json"], env=env, capture_output=True, text=True, check=True)
+    sj = json.loads(st.stdout)["incrementalDb"]
+    print(f"  {label:20s} {dt:7.1f} ms  separate={j.get('separate')}  hits={sj['rlibHits']}  misses={sj['rlibMisses']}  rate={sj['hitRate']}")
+
+try:
+    run_build("cold (50 modules)")
+    run_build("warm (no edit)")
+    (root / "src" / "m17.lust").write_text("(defn pub fn_17 ((x i64)) i64 (+ x 117))\n")
+    run_build("leaf edit (m17)")
+    (root / "src" / "tr.lust").write_text(
+        "(deftrait pub Score (score ((self-val (ref Self))) i64))\n"
+        "(defstruct pub Item (v i64))\n"
+        "(impl Score for Item (score ((self-val (ref Item))) i64 (+ (field (deref self-val) v) 1)))\n"
+    )
+    run_build("trait impl edit")
+finally:
+    shutil.rmtree(root, ignore_errors=True)
+PY
+  exit 0
+fi
+
 if [[ "${1:-}" == "--ide" ]]; then
   echo "IDE/context telemetry (release):"
   for label_cmd in \

@@ -346,7 +346,7 @@ pub fn serve() -> ExitCode {
             }
             "textDocument/codeAction" => {
                 if let Some(id) = id {
-                    let result = handle_code_action(&state, &params);
+                    let result = handle_code_action_inner(&state, &params, false);
                     let _ = write_response(&mut writer, id, result);
                 }
             }
@@ -1544,25 +1544,34 @@ fn handle_code_action_resolve(state: &LspState, params: &Value) -> Value {
     let Some(uri) = data.get("uri").and_then(Value::as_str) else {
         return action;
     };
-    let Some(fix_id) = data.get("fixId").and_then(Value::as_str) else {
+    let key = data
+        .get("fixId")
+        .or_else(|| data.get("hintId"))
+        .and_then(Value::as_str);
+    let Some(want_id) = key else {
         return action;
     };
     let lookup_params = json!({
         "textDocument": { "uri": uri },
         "range": data.get("range").cloned().unwrap_or_else(|| json!({})),
     });
-    if let Some(actions) = handle_code_action(state, &lookup_params).as_array()
-        && let Some(matched) = actions
-            .iter()
-            .find(|a| a.pointer("/data/fixId").and_then(Value::as_str) == Some(fix_id))
-        && let Some(edit) = matched.get("edit")
+    if let Some(actions) = handle_code_action_inner(state, &lookup_params, true).as_array()
+        && let Some(matched) = actions.iter().find(|a| {
+            a.pointer("/data/fixId").and_then(Value::as_str) == Some(want_id)
+                || a.pointer("/data/hintId").and_then(Value::as_str) == Some(want_id)
+        })
     {
-        action["edit"] = edit.clone();
+        if let Some(edit) = matched.get("edit") {
+            action["edit"] = edit.clone();
+        }
+        if let Some(patch_ops) = matched.pointer("/data/patchOps") {
+            action["data"]["patchOps"] = patch_ops.clone();
+        }
     }
     action
 }
 
-fn handle_code_action(state: &LspState, params: &Value) -> Value {
+fn handle_code_action_inner(state: &LspState, params: &Value, include_edits: bool) -> Value {
     let Some(uri) = params.pointer("/textDocument/uri").and_then(Value::as_str) else {
         return json!([]);
     };
@@ -1572,6 +1581,7 @@ fn handle_code_action(state: &LspState, params: &Value) -> Value {
     let Some(text) = doc_text(state, &path) else {
         return json!([]);
     };
+    let req_range = params.get("range").cloned().unwrap_or_else(|| json!({}));
     let req_start = params
         .pointer("/range/start/line")
         .and_then(Value::as_u64)
@@ -1608,16 +1618,6 @@ fn handle_code_action(state: &LspState, params: &Value) -> Value {
             continue;
         }
         for fix in &diag.fixes {
-            let edits: Vec<Value> = fix
-                .edits
-                .iter()
-                .map(|e| {
-                    json!({
-                        "range": line_index.range_json(Span::new(e.start, e.end)),
-                        "newText": e.replacement,
-                    })
-                })
-                .collect();
             let diag_range = diag
                 .span
                 .map(|s| line_index.range_json(s))
@@ -1632,18 +1632,7 @@ fn handle_code_action(state: &LspState, params: &Value) -> Value {
                 lust::diagnostic::FixSafety::BehaviorPreserving => "behavior-preserving",
                 lust::diagnostic::FixSafety::ManualReview => "manual-review",
             };
-            let patch_ops: Vec<Value> = fix
-                .edits
-                .iter()
-                .map(|e| {
-                    json!({
-                        "op": "replace",
-                        "span": { "startByte": e.start, "endByte": e.end },
-                        "text": e.replacement,
-                    })
-                })
-                .collect();
-            actions.push(json!({
+            let mut action = json!({
                 "title": format!("{} ({})", fix.summary, diag.code),
                 "kind": "quickfix",
                 "diagnostics": [{
@@ -1653,16 +1642,42 @@ fn handle_code_action(state: &LspState, params: &Value) -> Value {
                     "source": "lust",
                     "message": diag.message,
                 }],
-                "edit": { "changes": { uri: edits } },
                 "data": {
+                    "uri": uri,
+                    "range": req_range,
                     "code": diag.code,
                     "fixId": fix.id,
                     "safety": safety,
                     "cost": lsp_extras::fix_cost_str(fix),
                     "explainUri": format!("lust://diagnostics/{}", diag.code),
-                    "patchOps": patch_ops,
                 },
-            }));
+            });
+            if include_edits {
+                let edits: Vec<Value> = fix
+                    .edits
+                    .iter()
+                    .map(|e| {
+                        json!({
+                            "range": line_index.range_json(Span::new(e.start, e.end)),
+                            "newText": e.replacement,
+                        })
+                    })
+                    .collect();
+                let patch_ops: Vec<Value> = fix
+                    .edits
+                    .iter()
+                    .map(|e| {
+                        json!({
+                            "op": "replace",
+                            "span": { "startByte": e.start, "endByte": e.end },
+                            "text": e.replacement,
+                        })
+                    })
+                    .collect();
+                action["edit"] = json!({ "changes": { uri: edits } });
+                action["data"]["patchOps"] = Value::Array(patch_ops);
+            }
+            actions.push(action);
         }
     }
     if let Some(inspection) = inspection.as_ref() {
@@ -1673,22 +1688,13 @@ fn handle_code_action(state: &LspState, params: &Value) -> Value {
             if hint.span.end < req_start || hint.span.start > req_end {
                 continue;
             }
-            let raw_edits = if hint.kind == "redundant-lifetime" {
-                inspection
-                    .definitions
-                    .iter()
-                    .find(|d| d.id == hint.function_id)
-                    .map(|def| {
-                        lust::ownership::redundant_lifetime_edits(&text, def.span, &hint.target)
-                    })
-                    .unwrap_or_default()
-            } else {
-                hint.edits.clone()
-            };
+            let has_edits = hint.kind == "redundant-lifetime" || !hint.edits.is_empty();
             let mut action = json!({
                 "title": format!("hint ({}): {}", hint.kind, hint.suggestion),
-                "kind": if raw_edits.is_empty() { "refactor" } else { "refactor.rewrite" },
+                "kind": if has_edits { "refactor.rewrite" } else { "refactor" },
                 "data": {
+                    "uri": uri,
+                    "range": req_range,
                     "hintId": hint.fix_id,
                     "hintKind": hint.kind,
                     "functionId": hint.function_id,
@@ -1700,17 +1706,31 @@ fn handle_code_action(state: &LspState, params: &Value) -> Value {
                     })),
                 },
             });
-            if !raw_edits.is_empty() {
-                let edits: Vec<Value> = raw_edits
-                    .iter()
-                    .map(|e| {
-                        json!({
-                            "range": line_index.range_json(Span::new(e.start, e.end)),
-                            "newText": e.replacement,
+            if include_edits && has_edits {
+                let raw_edits = if hint.kind == "redundant-lifetime" {
+                    inspection
+                        .definitions
+                        .iter()
+                        .find(|d| d.id == hint.function_id)
+                        .map(|def| {
+                            lust::ownership::redundant_lifetime_edits(&text, def.span, &hint.target)
                         })
-                    })
-                    .collect();
-                action["edit"] = json!({ "changes": { uri: edits } });
+                        .unwrap_or_default()
+                } else {
+                    hint.edits.clone()
+                };
+                if !raw_edits.is_empty() {
+                    let edits: Vec<Value> = raw_edits
+                        .iter()
+                        .map(|e| {
+                            json!({
+                                "range": line_index.range_json(Span::new(e.start, e.end)),
+                                "newText": e.replacement,
+                            })
+                        })
+                        .collect();
+                    action["edit"] = json!({ "changes": { uri: edits } });
+                }
             }
             actions.push(action);
         }

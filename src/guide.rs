@@ -46,7 +46,10 @@ fn guide_commands() -> Value {
             "build",
             "build a native binary, wasm artifact, linkable Rust .rlib, Cargo crate graph, [workspace] member(s) (--member), --separate .rlib-linked root binary, or self-contained --web browser bundle (--prod omits .lustmap.json and precompresses .wasm + companion text assets to .br/.gz; --verify-budgets enforces [web].max_wasm_bytes / max_wasm_br_bytes; --locked enforces lust.lock)",
         ),
-        ("run", "build and execute a native program"),
+        (
+            "run",
+            "build and execute a native program (--map-trace automatically remaps Rust panic/stack frames on stderr to .lust:LINE:COL)",
+        ),
         (
             "serve",
             "serve a directory or web bundle with application/wasm, application/manifest+json (.webmanifest), COOP/COEP headers, Accept-Encoding (.br/.gz with Vary and ;q=0/*), encoding-specific ETag / 304 Not Modified, path hardening, and recursive live-reload SSE",
@@ -85,7 +88,7 @@ fn guide_commands() -> Value {
         ),
         (
             "daemon",
-            "run the shared local warm workspace daemon (loopback TCP --port N or Unix socket --unix PATH) caching CompileResult + Inspection by SHA-256 file-tree fingerprint; MCP check/inspect/explain use LUST_DAEMON_ADDR automatically with transparent in-process fallback",
+            "run the shared local warm workspace daemon (concurrent loopback TCP --port N or owner-only Unix socket --unix PATH; auto-discovered via LUST_DAEMON_ADDR or $XDG_RUNTIME_DIR/lust.sock) with (size, mtime_ns) fast path before SHA-256 fingerprint checks; wired into CLI check/inspect, MCP check/inspect/explain, and LSP lust.explainDiagnostic with transparent in-process fallback",
         ),
         (
             "lsp",

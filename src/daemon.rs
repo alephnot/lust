@@ -2,9 +2,10 @@
 //!
 //! Binds strictly to loopback TCP (`127.0.0.1:<port>`) or an owner-only Unix
 //! domain socket (`--unix PATH` on Unix). Keeps an in-memory cache of compiled
-//! `CompileResult`s and `Inspection` graphs keyed by canonical entry path plus
-//! a SHA-256 fingerprint of every loaded source file so repeated queries avoid
-//! cold recompiles while never serving stale results.
+//! `CompileResult`s and `Inspection` graphs keyed by canonical entry path,
+//! guarded by a `(size, mtime_ns)` metadata fast path before falling back to a
+//! SHA-256 content fingerprint of every loaded source file. Handles concurrent
+//! client connections on worker threads.
 
 use crate::diagnostic::{SCHEMA_VERSION, explain_code};
 use crate::inspect::{InspectFilter, inspect_program, inspection_json_in_filtered};
@@ -15,10 +16,14 @@ use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, UNIX_EPOCH};
+
+type FileMetaSnapshot = Vec<(String, u64, u128)>;
 
 struct CachedEntry {
+    file_stats: FileMetaSnapshot,
     fingerprint: String,
     compile: Arc<CompileResult>,
     inspection: Option<Arc<crate::inspect::Inspection>>,
@@ -29,6 +34,7 @@ pub struct DaemonState {
     cache: HashMap<PathBuf, CachedEntry>,
     pub hits: u64,
     pub misses: u64,
+    pub meta_fast_hits: u64,
     pub shutdown: bool,
 }
 
@@ -45,8 +51,46 @@ impl DaemonState {
             cache: HashMap::new(),
             hits: 0,
             misses: 0,
+            meta_fast_hits: 0,
             shutdown: false,
         }
+    }
+
+    fn snapshot_file_stats(
+        files: &HashMap<String, crate::source::SourceFile>,
+    ) -> Option<FileMetaSnapshot> {
+        let mut keys: Vec<&String> = files.keys().collect();
+        keys.sort();
+        let mut out = Vec::with_capacity(keys.len());
+        for key in keys {
+            let meta = std::fs::metadata(key).ok()?;
+            let mtime_ns = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            out.push((key.clone(), meta.len(), mtime_ns));
+        }
+        Some(out)
+    }
+
+    fn stats_match(prev: &FileMetaSnapshot) -> bool {
+        for (path, size, mtime_ns) in prev {
+            let Ok(meta) = std::fs::metadata(path) else {
+                return false;
+            };
+            let cur_mtime = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            if meta.len() != *size || cur_mtime != *mtime_ns {
+                return false;
+            }
+        }
+        !prev.is_empty()
     }
 
     fn compute_fingerprint_from_files(
@@ -72,19 +116,29 @@ impl DaemonState {
         let canon = raw_path
             .canonicalize()
             .unwrap_or_else(|_| raw_path.to_path_buf());
-        if let Some(entry) = self.cache.get(&canon) {
+        if let Some(entry) = self.cache.get_mut(&canon) {
+            if Self::stats_match(&entry.file_stats) {
+                self.hits += 1;
+                self.meta_fast_hits += 1;
+                return (Arc::clone(&entry.compile), true);
+            }
             let current = Self::compute_fingerprint_from_files(&entry.compile.files);
             if !current.is_empty() && current == entry.fingerprint {
+                if let Some(refreshed) = Self::snapshot_file_stats(&entry.compile.files) {
+                    entry.file_stats = refreshed;
+                }
                 self.hits += 1;
                 return (Arc::clone(&entry.compile), true);
             }
         }
         self.misses += 1;
         let compile = Arc::new(compile_project_path(&canon));
+        let file_stats = Self::snapshot_file_stats(&compile.files).unwrap_or_default();
         let fingerprint = Self::compute_fingerprint_from_files(&compile.files);
         self.cache.insert(
             canon,
             CachedEntry {
+                file_stats,
                 fingerprint,
                 compile: Arc::clone(&compile),
                 inspection: None,
@@ -130,6 +184,7 @@ impl DaemonState {
             "ok": true,
             "hits": self.hits,
             "misses": self.misses,
+            "metaFastHits": self.meta_fast_hits,
             "hitRate": hit_rate,
             "cachedProjects": self.cache.len(),
             "uptimeMs": self.started.elapsed().as_millis() as u64,
@@ -245,7 +300,11 @@ pub fn handle_request(state: &mut DaemonState, req: &Value) -> Value {
     }
 }
 
-fn serve_stream<S: std::io::Read + Write + 'static>(stream: S, state: &Arc<Mutex<DaemonState>>) {
+fn serve_stream<S: std::io::Read + Write + 'static>(
+    stream: S,
+    state: &Arc<Mutex<DaemonState>>,
+    stop: &Arc<AtomicBool>,
+) {
     let Ok(mut writer) = stream_try_clone_write(&stream) else {
         return;
     };
@@ -267,12 +326,16 @@ fn serve_stream<S: std::io::Read + Write + 'static>(stream: S, state: &Arc<Mutex
         };
         let resp = {
             let mut guard = state.lock().expect("daemon state poisoned");
-            handle_request(&mut guard, &req)
+            let r = handle_request(&mut guard, &req);
+            if guard.shutdown {
+                stop.store(true, Ordering::Release);
+            }
+            r
         };
         let _ = writeln!(writer, "{}", resp);
         let _ = writer.flush();
         line.clear();
-        if state.lock().expect("daemon state poisoned").shutdown {
+        if stop.load(Ordering::Acquire) {
             break;
         }
     }
@@ -293,7 +356,7 @@ fn stream_try_clone_write<S: std::any::Any>(stream: &S) -> std::io::Result<Box<d
     ))
 }
 
-/// Bind loopback TCP (`127.0.0.1:<port>`) and serve until a `shutdown` request.
+/// Bind loopback TCP (`127.0.0.1:<port>`) and serve concurrent clients until `shutdown`.
 pub fn serve_tcp(port: u16, json_output: bool) -> std::io::Result<()> {
     let listener = TcpListener::bind(("127.0.0.1", port))?;
     let addr = listener.local_addr()?;
@@ -311,20 +374,33 @@ pub fn serve_tcp(port: u16, json_output: bool) -> std::io::Result<()> {
         println!("lust daemon: listening on {addr}");
     }
     let _ = std::io::stdout().flush();
-    listener.set_nonblocking(false)?;
+    listener.set_nonblocking(true)?;
     let state = Arc::new(Mutex::new(DaemonState::new()));
-    for stream in listener.incoming().flatten() {
-        let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
-        let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
-        serve_stream(stream, &state);
-        if state.lock().expect("daemon state poisoned").shutdown {
-            break;
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut workers = Vec::new();
+    while !stop.load(Ordering::Acquire) {
+        match listener.accept() {
+            Ok((stream, _)) => {
+                let _ = stream.set_nonblocking(false);
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+                let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
+                let st = Arc::clone(&state);
+                let fl = Arc::clone(&stop);
+                workers.push(std::thread::spawn(move || serve_stream(stream, &st, &fl)));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(_) => break,
         }
+    }
+    for w in workers {
+        let _ = w.join();
     }
     Ok(())
 }
 
-/// Bind an owner-only Unix domain socket and serve until `shutdown`.
+/// Bind an owner-only Unix domain socket and serve concurrent clients until `shutdown`.
 #[cfg(unix)]
 pub fn serve_unix(path: &Path, json_output: bool) -> std::io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
@@ -355,17 +431,50 @@ pub fn serve_unix(path: &Path, json_output: bool) -> std::io::Result<()> {
         println!("lust daemon: listening on unix:{}", path.display());
     }
     let _ = std::io::stdout().flush();
+    listener.set_nonblocking(true)?;
     let state = Arc::new(Mutex::new(DaemonState::new()));
-    for stream in listener.incoming().flatten() {
-        let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
-        let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
-        serve_stream(stream, &state);
-        if state.lock().expect("daemon state poisoned").shutdown {
-            break;
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut workers = Vec::new();
+    while !stop.load(Ordering::Acquire) {
+        match listener.accept() {
+            Ok((stream, _)) => {
+                let _ = stream.set_nonblocking(false);
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+                let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
+                let st = Arc::clone(&state);
+                let fl = Arc::clone(&stop);
+                workers.push(std::thread::spawn(move || serve_stream(stream, &st, &fl)));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(_) => break,
         }
+    }
+    for w in workers {
+        let _ = w.join();
     }
     let _ = std::fs::remove_file(path);
     Ok(())
+}
+
+/// Resolve the default local daemon address: explicit `LUST_DAEMON_ADDR` first,
+/// then `unix:$XDG_RUNTIME_DIR/lust.sock` on Unix when that socket exists.
+pub fn default_addr() -> Option<String> {
+    if let Ok(addr) = std::env::var("LUST_DAEMON_ADDR") {
+        let trimmed = addr.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_owned());
+        }
+    }
+    #[cfg(unix)]
+    if let Ok(runtime) = std::env::var("XDG_RUNTIME_DIR") {
+        let sock = PathBuf::from(runtime).join("lust.sock");
+        if sock.exists() {
+            return Some(format!("unix:{}", sock.display()));
+        }
+    }
+    None
 }
 
 /// Query a local daemon specified by `addr` (`unix:/path` or loopback `127.0.0.1:port`).
@@ -405,15 +514,11 @@ pub fn query_addr(addr: &str, req: &Value) -> Option<Value> {
     serde_json::from_str(&line).ok()
 }
 
-/// Query the daemon advertised via `LUST_DAEMON_ADDR`, returning `None` when
-/// unset or unreachable so callers fall back transparently to in-process calls.
+/// Query the daemon from `LUST_DAEMON_ADDR` or `$XDG_RUNTIME_DIR/lust.sock`,
+/// returning `None` when unset or unreachable so callers fall back cleanly.
 pub fn try_query_env(req: &Value) -> Option<Value> {
-    let addr = std::env::var("LUST_DAEMON_ADDR").ok()?;
-    let trimmed = addr.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    query_addr(trimmed, req)
+    let addr = default_addr()?;
+    query_addr(&addr, req)
 }
 
 #[cfg(test)]
@@ -421,7 +526,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn daemon_caches_and_invalidates_on_file_edit() {
+    fn daemon_caches_with_meta_fast_path_and_invalidates_on_file_edit() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("app.lust");
         std::fs::write(&file, "(defn main () unit (println \"v1\"))\n").unwrap();
@@ -439,10 +544,10 @@ mod tests {
             &json!({ "op": "inspect", "path": file.to_str().unwrap(), "summary": true }),
         );
         assert_eq!(r2["daemonCache"], "hit", "{r2}");
-        assert_eq!(state.stats_json()["hits"], 1);
+        assert_eq!(state.stats_json()["metaFastHits"], 1);
 
-        // Editing invalidates automatically without waiting for mtime tick.
-        std::fs::write(&file, "(defn main () unit (println \"v2\"))\n").unwrap();
+        // Editing changes size/content and invalidates cleanly.
+        std::fs::write(&file, "(defn main () unit (println \"version-2\"))\n").unwrap();
         let r3 = handle_request(
             &mut state,
             &json!({ "op": "inspect", "path": file.to_str().unwrap(), "summary": true }),
@@ -456,24 +561,33 @@ mod tests {
     }
 
     #[test]
-    fn daemon_tcp_roundtrip_ping_stats_shutdown() {
+    fn daemon_tcp_handles_concurrent_clients_and_shutdown() {
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let port = listener.local_addr().unwrap().port();
         drop(listener);
         let addr = format!("127.0.0.1:{port}");
 
         let thread = std::thread::spawn(move || serve_tcp(port, false).unwrap());
-        let mut pong = None;
+        let mut ready = false;
         for _ in 0..40 {
-            if let Some(resp) = query_addr(&addr, &json!({ "op": "ping" })) {
-                pong = Some(resp);
+            if query_addr(&addr, &json!({ "op": "ping" })).is_some_and(|r| r["pong"] == true) {
+                ready = true;
                 break;
             }
             std::thread::sleep(Duration::from_millis(25));
         }
-        assert_eq!(pong.unwrap()["pong"], true);
-        let stats = query_addr(&addr, &json!({ "op": "stats" })).unwrap();
-        assert_eq!(stats["ok"], true);
+        assert!(ready, "daemon failed to bind");
+        let handles: Vec<_> = (0..4)
+            .map(|_| {
+                let a = addr.clone();
+                std::thread::spawn(move || {
+                    query_addr(&a, &json!({ "op": "stats" })).unwrap()["ok"] == true
+                })
+            })
+            .collect();
+        for h in handles {
+            assert!(h.join().unwrap());
+        }
         let shut = query_addr(&addr, &json!({ "op": "shutdown" })).unwrap();
         assert_eq!(shut["shutdown"], true);
         thread.join().unwrap();

@@ -840,6 +840,28 @@ pub fn check_command(
         Ok(spec) => target.map(|_| spec),
         Err(diag) => return target_error("check", file, diag, json_output),
     };
+    if json_output
+        && !frontend_only
+        && target.is_none()
+        && member_filter.is_none()
+        && let Some(mut env) = lust::daemon::try_query_env(&json!({
+            "op": "check",
+            "path": file.display().to_string(),
+        }))
+        && env.get("schemaVersion").is_some()
+    {
+        if errors_only && let Some(diags) = env.get_mut("diagnostics").and_then(Value::as_array_mut)
+        {
+            diags.retain(|d| d["severity"] == "error");
+        }
+        budget.apply(&mut env);
+        let ok = env.get("ok").and_then(Value::as_bool).unwrap_or(false);
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&env).expect("check json serializes")
+        );
+        return exit_for(ok);
+    }
     if let Some(members) = resolve_workspace_members(file, member_filter) {
         let mut all_ok = true;
         let mut results = Vec::new();
@@ -1542,10 +1564,11 @@ pub fn map_trace_command(
 pub fn run_command(
     file: &Path,
     release: bool,
+    map_trace: bool,
     json_output: bool,
     program_args: &[String],
 ) -> ExitCode {
-    let (result, binary, generated) = build_internal(file, None, release);
+    let (mut result, binary, generated) = build_internal(file, None, release);
     let mut extra = Map::new();
     extra.insert("binary".to_owned(), json!(binary.display().to_string()));
     extra.insert(
@@ -1555,6 +1578,34 @@ pub fn run_command(
     if result.has_errors() {
         return finish("run", file, &result, json_output, extra);
     }
+    let source_map_val = if map_trace && let Some(rust) = &result.rust {
+        let mod_sources: std::collections::HashMap<String, String> = result
+            .files
+            .iter()
+            .map(|(k, sf)| (k.clone(), sf.text.clone()))
+            .collect();
+        let root_name = generated
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("main.rs");
+        let map_val = rust.source_map_json(
+            root_name,
+            &Path::new(&result.source.path).display().to_string(),
+            &mod_sources,
+        );
+        let map_path = generated.with_extension("lustmap.json");
+        if let Ok(encoded) = serde_json::to_string_pretty(&map_val)
+            && fs::write(&map_path, encoded).is_ok()
+        {
+            extra.insert(
+                "sourceMap".to_owned(),
+                json!(map_path.display().to_string()),
+            );
+        }
+        Some(map_val)
+    } else {
+        None
+    };
     if json_output {
         // stdin inherits exactly like the non-json path: a compiled program
         // in a pipeline reads what the pipeline feeds regardless of output
@@ -1565,23 +1616,46 @@ pub fn run_command(
             .output()
         {
             Ok(output) => {
+                let raw_stderr = String::from_utf8_lossy(&output.stderr).to_string();
+                let final_stderr = if let Some(ref map_val) = source_map_val {
+                    let (remapped, frames) = lust::codegen::remap_trace_text(map_val, &raw_stderr);
+                    extra.insert("mappedFrames".to_owned(), json!(frames));
+                    remapped
+                } else {
+                    raw_stderr
+                };
                 extra.insert("exitCode".to_owned(), json!(output.status.code()));
                 extra.insert(
                     "stdout".to_owned(),
                     json!(String::from_utf8_lossy(&output.stdout).to_string()),
                 );
-                extra.insert(
-                    "stderr".to_owned(),
-                    json!(String::from_utf8_lossy(&output.stderr).to_string()),
-                );
+                extra.insert("stderr".to_owned(), json!(final_stderr));
                 finish("run", file, &result, true, extra)
             }
             Err(error) => {
-                let mut result = result;
                 result
                     .diagnostics
                     .push(io_diagnostic(&binary, "execute built binary", &error));
                 finish("run", file, &result, true, extra)
+            }
+        }
+    } else if let Some(ref map_val) = source_map_val {
+        match Command::new(&binary)
+            .args(program_args)
+            .stdin(std::process::Stdio::inherit())
+            .stdout(std::process::Stdio::inherit())
+            .stderr(std::process::Stdio::piped())
+            .output()
+        {
+            Ok(output) => {
+                let raw_stderr = String::from_utf8_lossy(&output.stderr);
+                let (remapped, _) = lust::codegen::remap_trace_text(map_val, &raw_stderr);
+                eprint!("{remapped}");
+                ExitCode::from(output.status.code().unwrap_or(1) as u8)
+            }
+            Err(error) => {
+                eprintln!("failed to execute {}: {}", binary.display(), error);
+                ExitCode::FAILURE
             }
         }
     } else {
@@ -1831,6 +1905,34 @@ pub fn inspect_command(
     budget: lust::schema::JsonBudget,
     json_output: bool,
 ) -> ExitCode {
+    let daemon_compatible = filter.is_empty()
+        || (filter.summary
+            && !filter.no_refs
+            && filter.kind.is_none()
+            && filter.file.is_none()
+            && filter.symbol.is_none()
+            && filter.callers.is_none()
+            && filter.callees.is_none()
+            && !filter.effects_only
+            && !filter.hints_only
+            && filter.max_items.is_none());
+    if json_output
+        && daemon_compatible
+        && let Some(mut env) = lust::daemon::try_query_env(&json!({
+            "op": "inspect",
+            "path": file.display().to_string(),
+            "summary": filter.summary,
+        }))
+        && env.get("schemaVersion").is_some()
+    {
+        budget.apply(&mut env);
+        let ok = env.get("ok").and_then(Value::as_bool).unwrap_or(false);
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&env).expect("inspect json serializes")
+        );
+        return exit_for(ok);
+    }
     let result = compile_file(file);
     let mut extra = Map::new();
     if !result.has_errors()

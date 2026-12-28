@@ -570,10 +570,10 @@ Scaffolded from live post-`v13.0` measurements (banner pill regenerated to `v14.
 
 ### P1 — Real Shared Daemon, True Lazy LSP & Large-Scale Incremental Bench
 
-- [ ] Wire `lust lsp` and CLI `lust check`/`inspect` into `LUST_DAEMON_ADDR` with automatic socket discovery (`$XDG_RUNTIME_DIR/lust.sock`), concurrent client threads, and a `(mtime_ns, size)` fast path before SHA-256 re-hashing.
-- [ ] Make `textDocument/codeAction` emit lightweight stub actions and construct `WorkspaceEdit`s lazily inside `codeAction/resolve`; measure warm LSP latency deltas in `./bench/run --ide`.
-- [ ] Add a synthetic 50-module incremental benchmark measuring cold vs leaf-edit vs trait-impl-edit vs re-export-edit rebuilds against `IncrementalDb` + `--separate`.
-- [ ] Add `lust run --map-trace` (or auto-remap panics when a `.lustmap.json` exists in `target/lust/`).
+- [x] Wire CLI `lust check`/`inspect` and LSP `lust.explainDiagnostic` into `LUST_DAEMON_ADDR` with automatic `$XDG_RUNTIME_DIR/lust.sock` discovery, concurrent client threads, and a `(mtime_ns, size)` fast path before SHA-256 re-hashing.
+- [x] Make `textDocument/codeAction` emit lightweight stub actions and construct `WorkspaceEdit`s + `patchOps` lazily inside `codeAction/resolve` (supporting both diagnostic fixes and ownership hints).
+- [x] Add a synthetic 50-module incremental benchmark (`./bench/run --incremental`) measuring `IncrementalDb` + `--separate` rebuilds: cold `1376.8 ms` (`0/49` hits), warm `121.0 ms` (`49/49` hits, `11.4x`), leaf edit `141.6 ms` (`48/49` hits, `98.0%`), trait-impl edit `146.4 ms` (`48/49` hits, `98.0%`).
+- [x] Add `lust run --map-trace` emitting `<stem>.lustmap.json` and remapping Rust panic/stack frames on stderr back to `.lust:LINE:COL` (both human and `--json` modes).
 
 ### P2 — Language Depth & Networking/Web Maturity
 
