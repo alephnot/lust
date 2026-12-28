@@ -864,26 +864,57 @@ impl Checker {
                 ));
             }
             for param in &signature.params {
-                if !ffi_scalar_type(&param.ty) {
+                // js imports share the defexport js ABI surface (wasm-bindgen
+                // marshals bool/char/str/string/scalar vecs both directions);
+                // c imports stay scalar plus bool (C `_Bool`).
+                let ok = if kind == ExternKind::Js {
+                    js_export_type_ok(&param.ty, true)
+                } else {
+                    ffi_scalar_type(&param.ty) || matches!(param.ty.strip_lifetimes(), Type::Bool)
+                };
+                if !ok {
+                    let requirement = if kind == ExternKind::Js {
+                        "must be a numeric scalar, bool, char, unit, str, string, or scalar (vec T)"
+                    } else {
+                        "must be i32, u32, f32, f64, bool, or unit"
+                    };
                     self.diagnostics.push(Diagnostic::error(
                         "LST2050",
                         format!(
-                            "js/c extern parameter '{}' must be i32, u32, f32, f64, or unit, found {}",
-                            param.name, param.ty
+                            "js/c extern parameter '{}' {}, found {}",
+                            param.name, requirement, param.ty
                         ),
                         Some(param.type_span),
                     ));
                 }
             }
-            if !ffi_scalar_type(&signature.return_type) {
-                self.diagnostics.push(Diagnostic::error(
+            let ret_ok = if kind == ExternKind::Js {
+                js_export_type_ok(&signature.return_type, false)
+            } else {
+                ffi_scalar_type(&signature.return_type)
+                    || matches!(signature.return_type.strip_lifetimes(), Type::Bool)
+            };
+            if !ret_ok {
+                let requirement = if kind == ExternKind::Js {
+                    "must be a numeric scalar, bool, char, unit, string, or scalar (vec T)"
+                } else {
+                    "must be i32, u32, f32, f64, bool, or unit"
+                };
+                let mut diag = Diagnostic::error(
                     "LST2050",
                     format!(
-                        "js/c extern return type must be i32, u32, f32, f64, or unit, found {}",
-                        signature.return_type
+                        "js/c extern return type {}, found {}",
+                        requirement, signature.return_type
                     ),
                     Some(items[return_index].span),
-                ));
+                );
+                if kind == ExternKind::Js
+                    && matches!(signature.return_type.strip_lifetimes(), Type::Str)
+                {
+                    diag = diag
+                        .help("borrowed str cannot cross the js ABI; return owned string instead");
+                }
+                self.diagnostics.push(diag);
             }
             if kind == ExternKind::Js && self.browser_abi != BrowserAbi::Bindgen {
                 self.diagnostics.push(

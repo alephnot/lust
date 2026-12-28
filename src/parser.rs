@@ -1,7 +1,7 @@
 use crate::ast::{Expr, ExprKind};
 use crate::diagnostic::{Diagnostic, FixSafety, TextEdit, fix};
 use crate::lexer::{Comment, Token, TokenKind};
-use crate::source::Span;
+use crate::source::{SourceFile, Span};
 
 pub struct Parsed {
     pub expressions: Vec<Expr>,
@@ -11,11 +11,20 @@ pub struct Parsed {
 }
 
 pub fn parse_tokens(tokens: &[Token], source_len: usize) -> (Vec<Expr>, Vec<Diagnostic>) {
+    parse_tokens_inner(tokens, source_len, None)
+}
+
+fn parse_tokens_inner(
+    tokens: &[Token],
+    source_len: usize,
+    source: Option<&SourceFile>,
+) -> (Vec<Expr>, Vec<Diagnostic>) {
     let mut parser = Parser {
         tokens,
         index: 0,
         diagnostics: Vec::new(),
         source_len,
+        source,
     };
     let mut expressions = Vec::new();
     while !parser.at_end() {
@@ -47,14 +56,17 @@ pub fn parse_tokens(tokens: &[Token], source_len: usize) -> (Vec<Expr>, Vec<Diag
     (expressions, parser.diagnostics)
 }
 
-struct Parser<'a> {
+struct Parser<'a, 'b> {
     tokens: &'a [Token],
     index: usize,
     diagnostics: Vec<Diagnostic>,
     source_len: usize,
+    /// Present when parsing a real `SourceFile`, enabling line/column
+    /// cross-references in `LST1001` nesting hints.
+    source: Option<&'b SourceFile>,
 }
 
-impl Parser<'_> {
+impl Parser<'_, '_> {
     fn at_end(&self) -> bool {
         self.index >= self.tokens.len()
     }
@@ -69,6 +81,17 @@ impl Parser<'_> {
 
     fn peek_span(&self) -> Option<Span> {
         self.peek().map(|token| token.span)
+    }
+
+    /// The last-opened `LST1001` emitted inside the list opening at
+    /// `open_start` — the innermost unclosed form, which is where a missing
+    /// delimiter actually belongs when EOF truncates a nested file.
+    fn innermost_unclosed_descendant(&self, open_start: usize) -> Option<&Diagnostic> {
+        self.diagnostics
+            .iter()
+            .filter(|d| d.code == "LST1001")
+            .filter(|d| d.span.is_some_and(|s| s.start > open_start))
+            .max_by_key(|d| d.span.map(|s| s.start).unwrap_or(0))
     }
 
     fn synchronize(&mut self) {
@@ -121,6 +144,28 @@ impl Parser<'_> {
                 }
                 if !closed {
                     let span = Span::new(self.source_len, self.source_len);
+                    // A missing `)` leaves every enclosing list unclosed, so
+                    // the outermost diagnostic would otherwise point at e.g.
+                    // the `defn` opener while the real drift sits in the
+                    // innermost form. Cross-reference it by line/column.
+                    let inner_hint = self
+                        .innermost_unclosed_descendant(token.span.start)
+                        .and_then(|inner| {
+                            let source = self.source?;
+                            let inner_span = inner.span?;
+                            let (line, column) = source.line_col(inner_span.start);
+                            let expected = inner.expected.clone().unwrap_or_else(|| ")".to_owned());
+                            Some((line, column, expected))
+                        });
+                    let help = match inner_hint {
+                        Some((line, column, expected)) => format!(
+                            "innermost unclosed list opens at line {line} column {column}; the missing {expected} is probably inside it — close the list; Lust accepts [] as input but canonical output uses ()"
+                        ),
+                        None => {
+                            "close the list; Lust accepts [] as input but canonical output uses ()"
+                                .to_owned()
+                        }
+                    };
                     self.diagnostics.push(
                         Diagnostic::error(
                             "LST1001",
@@ -129,9 +174,7 @@ impl Parser<'_> {
                         )
                         .expected(expected_close.to_string())
                         .actual("end of file".to_owned())
-                        .help(
-                            "close the list; Lust accepts [] as input but canonical output uses ()",
-                        )
+                        .help(help)
                         .fix(fix(
                             "close-list-at-eof",
                             "Insert the missing closing delimiter at end of file",
@@ -212,7 +255,8 @@ fn is_float(value: &str) -> bool {
 
 pub fn parse_source(source: &crate::source::SourceFile) -> Parsed {
     let (tokens, lex_diagnostics, comments) = crate::lexer::lex(&source.text);
-    let (expressions, parse_diagnostics) = parse_tokens(&tokens, source.text.len());
+    let (expressions, parse_diagnostics) =
+        parse_tokens_inner(&tokens, source.text.len(), Some(source));
     let mut diagnostics = lex_diagnostics;
     diagnostics.extend(parse_diagnostics);
     let saw_comment = !comments.is_empty();
@@ -273,6 +317,44 @@ mod tests {
                 .filter(|diagnostic| diagnostic.code == "LST1001")
                 .count(),
             2
+        );
+    }
+
+    #[test]
+    fn outermost_unclosed_list_help_points_at_innermost() {
+        let source = SourceFile::new(
+            "test.lust",
+            "(defn f () unit\n  (let ((x 1))\n    (+ x 1)\n",
+        );
+        let parsed = parse_source(&source);
+        // Diagnostic spans start at each unclosed opener, so the outermost
+        // list has the smallest start offset and the innermost the largest.
+        let outermost = parsed
+            .diagnostics
+            .iter()
+            .filter(|d| d.code == "LST1001")
+            .min_by_key(|d| d.span.map(|s| s.start).unwrap_or(usize::MAX))
+            .expect("expected an LST1001 diagnostic");
+        // The `let` opens on line 2; the defn diagnostic should name it so
+        // the missing `)` is searched for there rather than at the defn.
+        let help = outermost.help.as_deref().unwrap_or("");
+        assert!(
+            help.contains("innermost unclosed list opens at line 2 column 3"),
+            "{help}"
+        );
+        // The inner diagnostic keeps the generic close-at-eof guidance.
+        let innermost = parsed
+            .diagnostics
+            .iter()
+            .filter(|d| d.code == "LST1001")
+            .max_by_key(|d| d.span.map(|s| s.start).unwrap_or(0))
+            .expect("expected an inner LST1001 diagnostic");
+        assert!(
+            innermost
+                .help
+                .as_deref()
+                .unwrap_or("")
+                .starts_with("close the list")
         );
     }
 }

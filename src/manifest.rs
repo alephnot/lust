@@ -345,7 +345,6 @@ pub fn load_manifest(path: &Path) -> (Option<Manifest>, Vec<Diagnostic>) {
     let mut diagnostics = Vec::new();
     let mut seen_keys: HashSet<(String, String)> = HashSet::new();
     let mut section = String::new();
-    let mut offset = 0usize;
 
     let push_error = |diagnostics: &mut Vec<Diagnostic>, message: String, span: Span| {
         let mut diag = Diagnostic::error("LST6020", message, Some(span));
@@ -353,13 +352,8 @@ pub fn load_manifest(path: &Path) -> (Option<Manifest>, Vec<Diagnostic>) {
         diagnostics.push(diag);
     };
 
-    for raw_line in text.split_inclusive('\n') {
-        let line_len = raw_line.len();
-        let line = raw_line.trim_end_matches(['\r', '\n']);
-        let line_span = Span::new(offset, offset + line.len());
-        offset += line_len;
-
-        let stripped = strip_comment(line).trim();
+    for (line, line_span) in logical_manifest_lines(&text) {
+        let stripped = strip_comment(&line).trim();
         if stripped.is_empty() {
             continue;
         }
@@ -778,6 +772,80 @@ struct LustDepTable {
     version: Option<String>,
     rev: Option<String>,
     tag: Option<String>,
+}
+
+/// Net `[`/`{` depth of `text` outside strings. Manifest values are already
+/// comment-stripped, so `#` only survives inside quoted strings where it is
+/// inert. A positive result means the value continues onto following lines.
+fn toml_value_depth(text: &str) -> i32 {
+    let mut depth = 0i32;
+    let mut in_string = false;
+    let mut escaped = false;
+    for ch in text.chars() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_string = true,
+            '[' | '{' => depth += 1,
+            ']' | '}' => depth -= 1,
+            _ => {}
+        }
+    }
+    depth
+}
+
+/// Join physical lines into logical manifest entries so multiline TOML
+/// arrays (and inline tables) parse as one `key = value`. Comments are
+/// stripped per physical line before joining — a `#` inside an array must
+/// not truncate the value the way a single-line `strip_comment` would.
+/// Returns `(comment-stripped text, byte span covering all joined lines)`;
+/// single-line entries keep their exact previous span.
+fn logical_manifest_lines(text: &str) -> Vec<(String, Span)> {
+    let mut out = Vec::new();
+    let mut offset = 0usize;
+    let mut iter = text.split_inclusive('\n');
+    while let Some(raw) = iter.next() {
+        let start = offset;
+        offset += raw.len();
+        let line = raw.trim_end_matches(['\r', '\n']);
+        let stripped = strip_comment(line).trim();
+        if stripped.is_empty() {
+            continue;
+        }
+        // Only `key = <unclosed [ or {>` opens a continuation; section
+        // headers, malformed lines, and balanced values stay single-line so
+        // their existing diagnostics still fire at the same span.
+        let value_start = stripped.find('=').map(|idx| idx + 1);
+        let opens_value = value_start.is_some_and(|idx| {
+            !stripped.starts_with('[') && toml_value_depth(&stripped[idx..]) > 0
+        });
+        if !opens_value {
+            out.push((stripped.to_owned(), Span::new(start, start + line.len())));
+            continue;
+        }
+        let mut joined = stripped.to_owned();
+        let mut end = start + line.len();
+        while toml_value_depth(&joined[joined.find('=').map(|i| i + 1).unwrap_or(0)..]) > 0 {
+            let Some(next) = iter.next() else {
+                break;
+            };
+            let next_line = next.trim_end_matches(['\r', '\n']);
+            end = offset + next_line.len();
+            offset += next.len();
+            joined.push('\n');
+            joined.push_str(strip_comment(next_line).trim_end());
+        }
+        out.push((joined, Span::new(start, end)));
+    }
+    out
 }
 
 /// Parse a `[web]` string-array path list. Bundle paths are deliberately

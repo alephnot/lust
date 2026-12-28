@@ -864,6 +864,45 @@ fn convert_diagnostic(
             diagnostic = diagnostic.help(child_messages);
         }
     }
+    // E0499's most common Lust shape is several `(mutref ...)` borrows
+    // feeding one call expression (e.g. two RNG draws as arguments); name the
+    // pattern so the sequencing fix is obvious. rustc marks only the second
+    // borrow primary and the first as a secondary label, so count every
+    // remapped span — primary or not — whose surface text opens a `(mutref`
+    // form. Enclosing-expression labels start with the call name instead, so
+    // they cannot inflate the count.
+    if rustc.code.as_ref().is_some_and(|code| code.code == "E0499") {
+        let mut mutref_sites = std::collections::HashSet::new();
+        for span in rustc
+            .spans
+            .iter()
+            .chain(rustc.children.iter().flat_map(|child| child.spans.iter()))
+        {
+            let Some(segment) =
+                rust.map_segment_in(&span.file_name, generated_path, span.byte_start)
+            else {
+                continue;
+            };
+            let source_text = rust.source_text_for_file(&span.file_name, generated_path);
+            if source_text
+                .get(segment.source_span.start..segment.source_span.end)
+                .is_some_and(|slice| slice.trim_start().starts_with("(mutref"))
+            {
+                mutref_sites.insert((
+                    segment.file.clone(),
+                    segment.source_span.start,
+                    segment.source_span.end,
+                ));
+            }
+        }
+        if mutref_sites.len() >= 2 {
+            let targeted = "multiple `(mutref ...)` borrows feed this one expression, so rustc sees overlapping `&mut` loans of the same value; bind each borrow to a `let` first so it ends before the next begins";
+            diagnostic.help = Some(match diagnostic.help.take() {
+                Some(existing) => format!("{existing}; {targeted}"),
+                None => targeted.to_owned(),
+            });
+        }
+    }
     // Translate common rustc ownership/borrow/trait codes into Lust-vocabulary
     // guidance via the single shared table in `diagnostic::explain_code`.
     if let Some(code) = rustc.code.as_ref()

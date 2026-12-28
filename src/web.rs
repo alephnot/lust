@@ -18,10 +18,14 @@ pub struct WebBundleReport {
     pub bundle_dir: PathBuf,
     pub index_html: PathBuf,
     pub loader_js: PathBuf,
-    pub source_map: PathBuf,
+    /// `None` for `--prod` bundles, which omit the panic source map.
+    pub source_map: Option<PathBuf>,
     pub wasm_file: PathBuf,
     pub wasm_bindgen_used: bool,
     pub wasm_opt_used: bool,
+    /// Content codings precompressed next to `wasm_file` (e.g. `"br"`,
+    /// `"gzip"`), empty outside `--prod` or when no compressor is installed.
+    pub wasm_encodings: Vec<&'static str>,
     /// Bundle destinations of `[web].scripts`, in manifest order.
     pub scripts: Vec<PathBuf>,
     /// Bundle destinations of `[web].assets`, in manifest order.
@@ -146,6 +150,10 @@ fn validate_bundle_destinations(
         format!("{stem}.wasm"),
         format!("{stem}_bg.wasm"),
         format!("{stem}.js"),
+        format!("{stem}.wasm.br"),
+        format!("{stem}.wasm.gz"),
+        format!("{stem}_bg.wasm.br"),
+        format!("{stem}_bg.wasm.gz"),
     ];
     let mut seen = std::collections::HashMap::new();
     for (kind, entries) in [("script", web_scripts), ("asset", web_assets)] {
@@ -211,15 +219,28 @@ fn copy_web_entries(
 }
 
 /// Substitute the per-bundle constants and splice in the ABI boot snippet.
-fn render_loader_js(stem: &str, wasm_url: &str, glue_url: &str, abi: BrowserAbi) -> String {
+/// `prod` bundles ship no `.lustmap.json`, so the loader gets an empty map
+/// URL and skips the fetch entirely instead of eating a 404.
+fn render_loader_js(
+    stem: &str,
+    wasm_url: &str,
+    glue_url: &str,
+    abi: BrowserAbi,
+    prod: bool,
+) -> String {
     let boot = match abi {
         BrowserAbi::Bindgen => BOOT_BINDGEN,
         _ => BOOT_RAW,
     };
+    let map_url = if prod {
+        String::new()
+    } else {
+        format!("./{stem}.lustmap.json")
+    };
     LOADER_TEMPLATE
         .replace("__LUST_WASM_URL__", wasm_url)
         .replace("__LUST_GLUE_URL__", glue_url)
-        .replace("__LUST_MAP_URL__", &format!("./{stem}.lustmap.json"))
+        .replace("__LUST_MAP_URL__", &map_url)
         .replace("__LUST_STEM__", stem)
         .replace("/*__LUST_BOOT__*/", boot)
 }
@@ -251,6 +272,50 @@ fn run_wasm_opt(wasm_file: &Path) -> bool {
     false
 }
 
+/// `path` with `suffix` appended to the whole file name (`a.wasm` ->
+/// `a.wasm.br`), preserving the original extension for MIME lookup.
+fn suffixed_sibling(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(suffix);
+    PathBuf::from(name)
+}
+
+/// Compress `input` to `input{suffix}` with an external CLI when installed,
+/// mirroring the optional `wasm-opt` pattern: a missing or failing tool
+/// simply skips that encoding rather than failing the bundle. `args` must
+/// make the tool write the compressed bytes to stdout.
+fn precompress_with(tool: &str, args: &[&str], input: &Path, suffix: &str) -> bool {
+    if !tool_exists(tool) {
+        return false;
+    }
+    let Ok(output) = std::process::Command::new(tool)
+        .args(args)
+        .arg(input)
+        .output()
+    else {
+        return false;
+    };
+    if !output.status.success() || output.stdout.is_empty() {
+        return false;
+    }
+    let dest = suffixed_sibling(input, suffix);
+    crate::fsutil::write_file_atomic(&dest, &output.stdout).is_ok()
+}
+
+/// `--prod` precompression: brotli then gzip siblings of the shipped wasm.
+/// Static hosts with `gzip_static`/`brotli_static` (and `lust serve`'s
+/// Accept-Encoding negotiation) pick these up without runtime CPU cost.
+fn precompress_wasm(wasm_file: &Path) -> Vec<&'static str> {
+    let mut encodings = Vec::new();
+    if precompress_with("brotli", &["-q", "11", "-c"], wasm_file, ".br") {
+        encodings.push("br");
+    }
+    if precompress_with("gzip", &["-9", "-n", "-c"], wasm_file, ".gz") {
+        encodings.push("gzip");
+    }
+    encodings
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn emit_web_bundle(
     bundle_dir: &Path,
@@ -262,6 +327,7 @@ pub fn emit_web_bundle(
     module_sources: &std::collections::HashMap<String, String>,
     web_scripts: &[(PathBuf, PathBuf)],
     web_assets: &[(PathBuf, PathBuf)],
+    prod: bool,
 ) -> Result<WebBundleReport, Diagnostic> {
     // Reject a missing or malformed artifact before writing anything: the
     // browser would only fail later with an opaque instantiation error.
@@ -359,14 +425,27 @@ pub fn emit_web_bundle(
     };
 
     let wasm_opt_used = run_wasm_opt(&wasm_file);
+    let wasm_encodings = if prod {
+        precompress_wasm(&wasm_file)
+    } else {
+        Vec::new()
+    };
 
-    let source_map = bundle_dir.join(format!("{stem}.lustmap.json"));
-    let map_val = rust.source_map_json(root_rs_name, root_lust_file, module_sources);
-    // Browser bundles are machine artifacts: compact JSON meaningfully reduces
-    // startup download cost for large games without changing the schema.
-    let map_json = serde_json::to_string(&map_val).expect("source map serializes");
-    crate::fsutil::write_file_atomic(&source_map, map_json.as_bytes())
-        .map_err(|e| io_error("failed to write web source map", &e))?;
+    // `--prod` drops the panic source map entirely: on a real game it is
+    // megabytes — larger than the wasm itself — and only ever fetched for
+    // panic remapping. The loader skips the fetch when the URL is empty.
+    let source_map = if prod {
+        None
+    } else {
+        let path = bundle_dir.join(format!("{stem}.lustmap.json"));
+        let map_val = rust.source_map_json(root_rs_name, root_lust_file, module_sources);
+        // Browser bundles are machine artifacts: compact JSON meaningfully reduces
+        // startup download cost for large games without changing the schema.
+        let map_json = serde_json::to_string(&map_val).expect("source map serializes");
+        crate::fsutil::write_file_atomic(&path, map_json.as_bytes())
+            .map_err(|e| io_error("failed to write web source map", &e))?;
+        Some(path)
+    };
 
     let copied_scripts = copy_web_entries(web_scripts, bundle_dir, "script")?;
     let copied_assets = copy_web_entries(web_assets, bundle_dir, "asset")?;
@@ -385,7 +464,7 @@ pub fn emit_web_bundle(
     let loader_js = bundle_dir.join("loader.js");
     crate::fsutil::write_file_atomic(
         &loader_js,
-        render_loader_js(stem, &wasm_url, &glue_url, abi).as_bytes(),
+        render_loader_js(stem, &wasm_url, &glue_url, abi, prod).as_bytes(),
     )
     .map_err(|e| io_error("failed to write loader.js", &e))?;
 
@@ -397,6 +476,7 @@ pub fn emit_web_bundle(
         wasm_file,
         wasm_bindgen_used,
         wasm_opt_used,
+        wasm_encodings,
         scripts: copied_scripts,
         assets: copied_assets,
     })

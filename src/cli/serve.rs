@@ -21,6 +21,7 @@ fn content_type_for(path: &Path) -> &'static str {
         "js" | "mjs" => "application/javascript; charset=utf-8",
         "wasm" => "application/wasm",
         "json" => "application/json; charset=utf-8",
+        "webmanifest" => "application/manifest+json",
         "css" => "text/css; charset=utf-8",
         "svg" => "image/svg+xml",
         "png" => "image/png",
@@ -32,6 +33,7 @@ fn content_type_for(path: &Path) -> &'static str {
         "mp4" => "video/mp4",
         "woff" => "font/woff",
         "woff2" => "font/woff2",
+        "gz" | "gzip" => "application/gzip",
         "wgsl" | "txt" => "text/plain; charset=utf-8",
         _ => "application/octet-stream",
     }
@@ -148,20 +150,22 @@ fn read_request_line(reader: &mut BufReader<TcpStream>) -> Option<String> {
     String::from_utf8(line).ok()
 }
 
-fn drain_request_headers(reader: &mut BufReader<TcpStream>) -> bool {
-    // Drain request headers (capped at 64 KiB) before closing the socket so
-    // browsers do not observe sporadic TCP RSTs on unread header bytes.
-    let mut consumed = 0usize;
+/// Drain request headers (capped at 64 KiB) and return them so callers can
+/// honor `Accept-Encoding`; returns `None` on EOF/overflow like before.
+fn drain_request_headers(reader: &mut BufReader<TcpStream>) -> Option<Vec<u8>> {
+    // Draining before close keeps browsers from observing sporadic TCP RSTs
+    // on unread header bytes.
+    let mut buf = Vec::with_capacity(1024);
     let mut line_len = 0usize;
     let mut byte = [0u8; 1];
-    while consumed < 65_536 {
+    while buf.len() < 65_536 {
         match reader.read(&mut byte) {
-            Ok(0) | Err(_) => return false,
+            Ok(0) | Err(_) => return None,
             Ok(_) => {
-                consumed += 1;
+                buf.push(byte[0]);
                 if byte[0] == b'\n' {
                     if line_len == 0 {
-                        return true;
+                        return Some(buf);
                     }
                     line_len = 0;
                 } else if byte[0] != b'\r' {
@@ -170,7 +174,72 @@ fn drain_request_headers(reader: &mut BufReader<TcpStream>) -> bool {
             }
         }
     }
-    false
+    None
+}
+
+/// Content codings the client accepts, parsed loosely from the raw header
+/// block: `br` and `gzip`/`x-gzip` tokens, honoring `;q=0` exclusions.
+fn accepted_encodings(headers: &[u8]) -> Vec<String> {
+    let text = String::from_utf8_lossy(headers);
+    let mut encodings = Vec::new();
+    for line in text.lines() {
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
+        if !name.trim().eq_ignore_ascii_case("accept-encoding") {
+            continue;
+        }
+        for part in value.split(',') {
+            let mut pieces = part.split(';');
+            let coding = pieces.next().unwrap_or("").trim().to_ascii_lowercase();
+            let rejected = pieces.any(|param| {
+                let mut kv = param.splitn(2, '=');
+                let name = kv.next().unwrap_or("").trim();
+                let q = kv.next().unwrap_or("").trim();
+                name.eq_ignore_ascii_case("q") && q.parse::<f32>().is_ok_and(|weight| weight <= 0.0)
+            });
+            if !coding.is_empty() && !rejected {
+                encodings.push(coding);
+            }
+        }
+    }
+    encodings
+}
+
+/// `path` with a precompression suffix appended to the whole file name
+/// (`a.wasm` -> `a.wasm.br`).
+fn suffixed_sibling(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(suffix);
+    PathBuf::from(name)
+}
+
+/// Pick a `{file}.br`/`{file}.gz` sibling when the client accepts the coding
+/// (brotli preferred) and the sibling stays inside the served root — the
+/// same canonicalize-prefix guard `resolve_safe_path` applies to requests,
+/// so a symlinked `.br` cannot escape the bundle directory.
+fn precompressed_variant(
+    file_path: &Path,
+    canon_root: &Path,
+    encodings: &[String],
+) -> (PathBuf, Option<&'static str>) {
+    for (coding, suffix) in [("br", ".br"), ("gzip", ".gz")] {
+        let accepted = encodings
+            .iter()
+            .any(|accepted| accepted == coding || (coding == "gzip" && accepted == "x-gzip"));
+        if !accepted {
+            continue;
+        }
+        let candidate = suffixed_sibling(file_path, suffix);
+        let inside = candidate
+            .canonicalize()
+            .ok()
+            .is_some_and(|resolved| resolved.is_file() && resolved.starts_with(canon_root));
+        if inside {
+            return (candidate, Some(coding));
+        }
+    }
+    (file_path.to_path_buf(), None)
 }
 
 fn handle_client(mut stream: TcpStream, root: PathBuf) {
@@ -190,9 +259,9 @@ fn handle_client(mut stream: TcpStream, root: PathBuf) {
     let method = parts.next().unwrap_or("");
     let raw_path = parts.next().unwrap_or("/");
     let clean_path = raw_path.split('?').next().unwrap_or(raw_path);
-    if !drain_request_headers(&mut reader) {
+    let Some(headers) = drain_request_headers(&mut reader) else {
         return;
-    }
+    };
     if method != "GET" && method != "HEAD" {
         send_response(
             &mut stream,
@@ -230,7 +299,13 @@ fn handle_client(mut stream: TcpStream, root: PathBuf) {
         send_response(&mut stream, "404 Not Found", "text/plain", b"not found");
         return;
     };
-    match fs::read(&file_path) {
+    // Honor Accept-Encoding with `{file}.br`/`{file}.gz` siblings (emitted by
+    // `lust build --web --prod` or any precompressor); Content-Type still
+    // describes the decoded entity.
+    let canon_root = root.canonicalize().unwrap_or_else(|_| root.clone());
+    let (serve_path, content_encoding) =
+        precompressed_variant(&file_path, &canon_root, &accepted_encodings(&headers));
+    match fs::read(&serve_path) {
         Ok(bytes) => {
             let body = if method == "HEAD" {
                 &[][..]
@@ -244,10 +319,15 @@ fn handle_client(mut stream: TcpStream, root: PathBuf) {
             } else {
                 ""
             };
+            let encoding_headers = match content_encoding {
+                Some(coding) => format!("Content-Encoding: {coding}\r\nVary: Accept-Encoding\r\n"),
+                None => String::new(),
+            };
             let header = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: {}\r\nX-Content-Type-Options: nosniff\r\nContent-Length: {}\r\n{}Cross-Origin-Opener-Policy: same-origin\r\nCross-Origin-Embedder-Policy: require-corp\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+                "HTTP/1.1 200 OK\r\nContent-Type: {}\r\nX-Content-Type-Options: nosniff\r\nContent-Length: {}\r\n{}{}Cross-Origin-Opener-Policy: same-origin\r\nCross-Origin-Embedder-Policy: require-corp\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
                 content_type_for(&file_path),
                 bytes.len(),
+                encoding_headers,
                 serve_hint
             );
             let _ = stream.write_all(header.as_bytes());
@@ -304,6 +384,117 @@ mod tests {
     fn content_type_is_case_insensitive() {
         assert_eq!(content_type_for(Path::new("SPRITE.PNG")), "image/png");
         assert_eq!(content_type_for(Path::new("APP.WASM")), "application/wasm");
+        assert_eq!(
+            content_type_for(Path::new("site.webmanifest")),
+            "application/manifest+json"
+        );
+        assert_eq!(content_type_for(Path::new("a.tar.gz")), "application/gzip");
+    }
+
+    #[test]
+    fn accepted_encodings_honor_q_zero_and_case() {
+        let headers = b"GET /x HTTP/1.1\r\nHost: h\r\nAccept-Encoding: BR, gzip;q=0.5, deflate;q=0, x-GZIP\r\n\r\n";
+        let encodings = accepted_encodings(headers);
+        assert_eq!(encodings, vec!["br", "gzip", "x-gzip"]);
+        assert!(accepted_encodings(b"GET / HTTP/1.1\r\n\r\n").is_empty());
+    }
+
+    #[test]
+    fn precompressed_variant_prefers_br_then_gzip() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let wasm = root.join("app.wasm");
+        fs::write(&wasm, b"wasm").unwrap();
+        fs::write(suffixed_sibling(&wasm, ".br"), b"br").unwrap();
+        fs::write(suffixed_sibling(&wasm, ".gz"), b"gz").unwrap();
+
+        let (path, coding) = precompressed_variant(&wasm, &root, &["gzip".to_owned()]);
+        assert_eq!(path, suffixed_sibling(&wasm, ".gz"));
+        assert_eq!(coding, Some("gzip"));
+
+        let (path, coding) =
+            precompressed_variant(&wasm, &root, &["gzip".to_owned(), "br".to_owned()]);
+        assert_eq!(path, suffixed_sibling(&wasm, ".br"));
+        assert_eq!(coding, Some("br"));
+
+        // x-gzip is an accepted alias for the .gz sibling.
+        let (path, coding) = precompressed_variant(&wasm, &root, &["x-gzip".to_owned()]);
+        assert_eq!(path, suffixed_sibling(&wasm, ".gz"));
+        assert_eq!(coding, Some("gzip"));
+
+        // No acceptable coding (or none advertised) serves identity.
+        let (path, coding) = precompressed_variant(&wasm, &root, &["deflate".to_owned()]);
+        assert_eq!(path, wasm);
+        assert_eq!(coding, None);
+        let (path, coding) = precompressed_variant(&wasm, &root, &[]);
+        assert_eq!(path, wasm);
+        assert_eq!(coding, None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn precompressed_variant_rejects_sibling_escape() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        fs::create_dir_all(&root).unwrap();
+        let canon_root = root.canonicalize().unwrap();
+        let wasm = root.join("app.wasm");
+        fs::write(&wasm, b"wasm").unwrap();
+        // A .br symlink pointing outside the root must not be served.
+        let outside = dir.path().join("outside.br");
+        fs::write(&outside, b"evil").unwrap();
+        std::os::unix::fs::symlink(&outside, suffixed_sibling(&wasm, ".br")).unwrap();
+        let (path, coding) = precompressed_variant(&wasm, &canon_root, &["br".to_owned()]);
+        assert_eq!(path, wasm);
+        assert_eq!(coding, None);
+    }
+
+    #[test]
+    fn serve_sends_precompressed_bytes_with_content_encoding() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        fs::write(root.join("app.wasm"), b"identity-bytes").unwrap();
+        fs::write(root.join("app.wasm.br"), b"br-bytes").unwrap();
+        fs::write(root.join("app.wasm.gz"), b"gzip-bytes").unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().take(3).flatten() {
+                handle_client(stream, root.clone());
+            }
+        });
+        let probe = |accept: &str| -> (String, Vec<u8>) {
+            let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            write!(
+                stream,
+                "GET /app.wasm HTTP/1.1\r\nHost: 127.0.0.1\r\nAccept-Encoding: {accept}\r\n\r\n"
+            )
+            .unwrap();
+            let mut response = Vec::new();
+            stream.read_to_end(&mut response).unwrap();
+            let split = response.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+            (
+                String::from_utf8_lossy(&response[..split]).into_owned(),
+                response[split + 4..].to_vec(),
+            )
+        };
+        let (headers, body) = probe("br, gzip");
+        assert!(headers.contains("Content-Encoding: br"), "{headers}");
+        assert!(headers.contains("Vary: Accept-Encoding"), "{headers}");
+        assert!(
+            headers.contains("Content-Type: application/wasm"),
+            "{headers}"
+        );
+        assert!(headers.contains("Content-Length: 8"), "{headers}");
+        assert_eq!(body, b"br-bytes");
+
+        let (headers, body) = probe("gzip");
+        assert!(headers.contains("Content-Encoding: gzip"), "{headers}");
+        assert_eq!(body, b"gzip-bytes");
+
+        let (headers, body) = probe("identity");
+        assert!(!headers.contains("Content-Encoding"), "{headers}");
+        assert_eq!(body, b"identity-bytes");
     }
 
     #[test]

@@ -1724,6 +1724,7 @@ fn v3_target_cfg_assets_layout_math_reexports_new_and_web_pipeline() {
         &std::collections::HashMap::new(),
         &[],
         &[],
+        false,
     );
     assert_eq!(missing.expect_err("missing wasm must fail").code, "LST6029");
     assert!(!web_dir.exists() || fs::read_dir(&web_dir).unwrap().next().is_none());
@@ -1741,6 +1742,7 @@ fn v3_target_cfg_assets_layout_math_reexports_new_and_web_pipeline() {
         &std::collections::HashMap::new(),
         &[],
         &[],
+        false,
     );
     assert_eq!(bad.expect_err("bad magic must fail").code, "LST6029");
 
@@ -1759,11 +1761,12 @@ fn v3_target_cfg_assets_layout_math_reexports_new_and_web_pipeline() {
         &std::collections::HashMap::new(),
         &[],
         &[],
+        false,
     )
     .unwrap();
     assert!(report.index_html.is_file());
     assert!(report.loader_js.is_file());
-    assert!(report.source_map.is_file());
+    assert!(report.source_map.as_ref().is_some_and(|p| p.is_file()));
     assert_eq!(report.wasm_file, web_dir.join("demo_gpu.wasm"));
     assert!(!report.wasm_bindgen_used);
     let loader = std::fs::read_to_string(&report.loader_js).unwrap();
@@ -1860,6 +1863,7 @@ fn v3_web_scripts_assets_copy_into_bundle_and_manifest_validation() {
         &std::collections::HashMap::new(),
         &scripts,
         &assets,
+        false,
     )
     .unwrap();
     assert_eq!(report.scripts.len(), 2);
@@ -1891,6 +1895,7 @@ fn v3_web_scripts_assets_copy_into_bundle_and_manifest_validation() {
             std::path::PathBuf::from("missing.js"),
         )],
         &[],
+        false,
     );
     assert_eq!(
         missing.expect_err("missing script must fail").code,
@@ -1915,6 +1920,7 @@ fn v3_web_scripts_assets_copy_into_bundle_and_manifest_validation() {
             dir.join("assets/tone.wav"),
             std::path::PathBuf::from("assets/same.js"),
         )],
+        false,
     );
     assert_eq!(
         collision
@@ -1935,12 +1941,158 @@ fn v3_web_scripts_assets_copy_into_bundle_and_manifest_validation() {
             dir.join("assets/tone.wav"),
             std::path::PathBuf::from("loader.js"),
         )],
+        false,
     );
     assert_eq!(
         reserved
             .expect_err("generated-file collision must fail")
             .code,
         "LST6029"
+    );
+}
+
+#[test]
+fn v3_web_prod_bundle_omits_source_map_and_precompresses() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let dummy_src = lust::source::SourceFile::new("main.lust", "(defn main () unit pass)");
+    let parsed = lust::parser::parse_source(&dummy_src);
+    let checked = lust::check::check_program(&parsed.expressions);
+    let emitted = lust::codegen::emit_rust(&checked.program, &dummy_src.text);
+    let good_wasm = dir.join("good.wasm");
+    // A slightly larger payload so compressors have something to chew on.
+    let mut wasm = vec![0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
+    wasm.extend(std::iter::repeat_n(0xAB, 4096));
+    fs::write(&good_wasm, &wasm).unwrap();
+
+    let web_dir = dir.join("prod-bundle");
+    let report = lust::web::emit_web_bundle(
+        &web_dir,
+        "prod_game",
+        &good_wasm,
+        &emitted,
+        "main.rs",
+        "main.lust",
+        &std::collections::HashMap::new(),
+        &[],
+        &[],
+        true,
+    )
+    .unwrap();
+
+    // Prod drops the multi-megabyte panic map and neuters the loader fetch.
+    assert!(report.source_map.is_none());
+    assert!(!web_dir.join("prod_game.lustmap.json").exists());
+    let loader = fs::read_to_string(&report.loader_js).unwrap();
+    assert!(loader.contains("const LUST_MAP_URL = \"\";"), "{loader}");
+
+    // Precompressed siblings exist exactly for the encodings reported, and
+    // each is smaller than the wasm it replaces.
+    for encoding in &report.wasm_encodings {
+        assert!(*encoding == "br" || *encoding == "gzip");
+        let sibling = match *encoding {
+            "br" => web_dir.join("prod_game.wasm.br"),
+            _ => web_dir.join("prod_game.wasm.gz"),
+        };
+        assert!(sibling.is_file(), "missing {sibling:?}");
+        assert!(fs::metadata(&sibling).unwrap().len() < wasm.len() as u64);
+    }
+}
+
+#[test]
+fn v3_web_manifest_multiline_toml_arrays_parse() {
+    let temp = tempfile::tempdir().unwrap();
+    let manifest_path = temp.path().join("lust.toml");
+    write(
+        &manifest_path,
+        "[package]\nname = \"multiline\"\n\n[web]\nscripts = [\n  \"src/host.js\", # trailing comment inside the array\n  \"assets/nested.mjs\",\n]\nassets = [\n  \"assets/tone.wav\",\n  \"assets/level.bin\",\n]\n",
+    );
+    let (manifest, diagnostics) = lust::manifest::load_manifest(&manifest_path);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    let manifest = manifest.unwrap();
+    assert_eq!(manifest.web.scripts.len(), 2);
+    assert_eq!(manifest.web.assets.len(), 2);
+    assert_eq!(
+        manifest.web.scripts[0],
+        std::path::PathBuf::from("src/host.js")
+    );
+    assert_eq!(
+        manifest.web.assets[1],
+        std::path::PathBuf::from("assets/level.bin")
+    );
+}
+
+#[test]
+fn v3_web_js_extern_abi_accepts_bool_string_str_and_scalar_vec() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let pkg = dir.join("pkg");
+    fs::create_dir_all(&pkg).unwrap();
+    write(
+        &pkg.join("lust.toml"),
+        "[package]\nname = \"jsabi\"\nentry = \"main.lust\"\n\n[crates]\nwasm-bindgen = \"=0.2.105\"\n",
+    );
+    let main = pkg.join("main.lust");
+    write(
+        &main,
+        "(defextern js-flag (js \"jsFlag\") ((on bool)) bool)\n(defextern js-name (js \"jsName\") ((s string)) string)\n(defextern js-echo (js \"jsEcho\") ((s str)) string)\n(defextern js-bytes (js \"jsBytes\") ((v (vec u8))) (vec u8))\n(defn main () unit pass)\n",
+    );
+    let j = json_stdout(&run_lust(
+        &[
+            "emit",
+            pkg.to_str().unwrap(),
+            "--target",
+            "wasm32-unknown-unknown",
+            "--json",
+        ],
+        dir,
+    ));
+    assert!(
+        j["ok"] == true || j["diagnostics"].as_array().unwrap().is_empty(),
+        "{j}"
+    );
+    let rust = j["rust"].as_str().unwrap();
+    assert!(
+        rust.contains("fn __lust_js_js_flag(on: bool) -> bool"),
+        "{rust}"
+    );
+    assert!(
+        rust.contains("fn __lust_js_js_name(s: String) -> String"),
+        "{rust}"
+    );
+    assert!(
+        rust.contains("fn __lust_js_js_echo(s: &str) -> String"),
+        "{rust}"
+    );
+    assert!(
+        rust.contains("fn __lust_js_js_bytes(v: Vec<u8>) -> Vec<u8>"),
+        "{rust}"
+    );
+
+    // A borrowed `str` return still cannot cross the js ABI, but the
+    // diagnostic now names the owned-string fix.
+    write(
+        &main,
+        "(defextern bad (js \"bad\") ((x i32)) str)\n(defn main () unit pass)\n",
+    );
+    let j = json_stdout(&run_lust(
+        &[
+            "check",
+            pkg.to_str().unwrap(),
+            "--target",
+            "wasm32-unknown-unknown",
+            "--frontend-only",
+            "--json",
+        ],
+        dir,
+    ));
+    let diagnostics = j["diagnostics"].as_array().unwrap();
+    assert!(
+        diagnostics.iter().any(|d| d["code"] == "LST2050"
+            && d["help"]
+                .as_str()
+                .is_some_and(|h| h.contains("borrowed str cannot cross"))),
+        "{j}"
     );
 }
 

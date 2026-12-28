@@ -43,6 +43,11 @@ function emitLog(text, isStderr, newline) {
 
 function loadSourceMap() {
   if (sourceMap !== null) return Promise.resolve(sourceMap);
+  // `--prod` bundles ship no .lustmap.json; skip the fetch entirely.
+  if (!LUST_MAP_URL) {
+    sourceMap = false;
+    return Promise.resolve(false);
+  }
   if (!sourceMapPromise) {
     sourceMapPromise = (async () => {
       try {

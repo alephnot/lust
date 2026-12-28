@@ -1194,6 +1194,7 @@ pub fn build_command(
     release: bool,
     library: bool,
     web: bool,
+    prod: bool,
     locked: bool,
     separate: bool,
     json_output: bool,
@@ -1354,6 +1355,7 @@ pub fn build_command(
             &mod_sources,
             &web_scripts,
             &web_assets,
+            prod,
         ) {
             Ok(report) => {
                 extra.insert(
@@ -1362,10 +1364,12 @@ pub fn build_command(
                         "dir": report.bundle_dir.display().to_string(),
                         "indexHtml": report.index_html.display().to_string(),
                         "loaderJs": report.loader_js.display().to_string(),
-                        "sourceMap": report.source_map.display().to_string(),
+                        "sourceMap": report.source_map.as_ref().map(|p| p.display().to_string()),
                         "wasm": report.wasm_file.display().to_string(),
                         "wasmBindgen": report.wasm_bindgen_used,
                         "wasmOpt": report.wasm_opt_used,
+                        "wasmEncodings": report.wasm_encodings,
+                        "prod": prod,
                         "scripts": report.scripts.iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
                         "assets": report.assets.iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
                     }),

@@ -496,11 +496,12 @@ Planned from live post-`v12.0` measurements and real-world WebGPU game field not
 
 ### P1 — Web Build/Serve Ergonomics, JS ABI, Game Loop & Diagnostics
 
-- [ ] Add `--prod` (omit `.lustmap.json`, optional `.gz`/`.br` precompression) to `lust build --web` in `src/web.rs` and confirm `src/web/loader.js` only fetches `.lustmap.json` lazily on panic.
-- [ ] Serve `.webmanifest` as `application/manifest+json` in `src/cli/serve.rs`, consider an optional LAN HTTPS flag for phone/tablet Service Worker/WebGPU testing, and support multiline TOML arrays for `[web].scripts` and `[web].assets` in `src/manifest.rs`.
-- [ ] Allow `bool` and `str`/`string` in `js` `defextern`/`defexport` ABI (`src/check_sigs.rs`, replacing `LST2050` rejection on `wasm-bindgen` targets).
+- [x] Add `--prod` to `lust build --web` in `src/web.rs`: omits `.lustmap.json`, emits `LUST_MAP_URL = ""` so `src/web/loader.js` skips the fetch entirely, and precompresses the wasm to `.br`/`.gz` siblings when `brotli`/`gzip` compressors are available (`WebBundleReport.wasm_encodings`).
+- [x] Serve `.webmanifest` as `application/manifest+json` and honor `Accept-Encoding` with `{file}.br`/`{file}.gz` siblings (`Content-Encoding` + `Vary`, `q=0` respected, canonicalize-prefix symlink guard) in `src/cli/serve.rs`; accept multiline TOML arrays for `[web].scripts`/`[web].assets` in `src/manifest.rs`. Optional LAN HTTPS flag considered and deferred (use a tunnel or local CA for secure-context phone testing).
+- [x] Allow `bool`, `char`, `str` (param-only), `string`, and scalar `(vec T)` in `js` `defextern` imports (`src/check_sigs.rs`, same ABI set as `defexport js`; `str` returns get a targeted `LST2050` help; `bool` also allowed on `c` imports). Verified end-to-end: emitted `extern "C"` signatures compile under `wasm-bindgen 0.2.105`.
 - [ ] Add partial `write-buffer-slice` (`count`/offset) and native headless RGBA8-to-PNG dump helpers to `host/lust-wgpu` and `std/wgpu.lust`.
-- [ ] Add `fract`/`fract-f32` and `clamp01`/`clamp01-f32` to `std/math.lust`, surface existing `cond`/`let*`/`lerp` prominently in `src/guide.rs`, add indentation-drift hints on `LST1001` (`src/parser.rs`), and tailor `E0499` help (`src/diagnostic.rs`) for multiple `(mutref ...)` calls in one argument list.
+- [x] Add `fract`/`fract-f32` and `clamp01`/`clamp01-f32` to `std/math.lust`; add indentation-drift help on `LST1001` (`src/parser.rs` cross-references the innermost unclosed list by line/column) and multi-`(mutref ...)`-arg help on rustc `E0499` remaps (`src/backend.rs`).
+- [ ] Surface existing `cond`/`let*`/`lerp` prominently in `src/guide.rs`.
 
 ### P2 — Sub-2.5k Compiler Hygiene, Typed Stdlib Errors & Agent Daemon
 
