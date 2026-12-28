@@ -518,3 +518,41 @@ Planned from live post-`v12.0` measurements and real-world WebGPU game field not
 - [ ] Build a static docs/cookbook site generator powered by `lust doc` + `scripts/doc_check.lust` (checking generated HTML/Markdown links in `./verify`).
 - [ ] Ship a second substantial multi-module dogfood application in pure Lust (e.g. a static site/markdown indexer or LSP/JSON inspector CLI exercising `std/csv`, `std/fs`, `std/io`, `std/json`, `std/args`, and `std/time`).
 - [ ] Sync `README.md`, `SPEC.md`, `CHANGELOG.md`, `docs/`, `assets/badges/`, and `src/guide.rs`, regenerate `assets/banner.svg` to `v13.0`, and pass full `./verify` + hosted CI.
+
+## `v14.0` — Multi-Arity/Wasm32 Hygiene, Continuous Fuzzing, WebGPU Production Tooling & Shared Daemon
+
+Scaffolded from live post-`v13.0` measurements (no `[x]` items yet — `assets/banner.svg` remains `v13.0-dev` until `v13.0` closes):
+
+- **Measured `v13.0` progress (`11/20` items shipped)**: WebGL2 downlevel limits + `max_texture_dimension_2d` clamp + `GlFenceBehavior::AutoFinish` + sRGB parity helper; diagnosable `browser_smoke_test.sh` + `--disable-unsafe-webgpu` WebGL2 pass; `aarch64` artifact check + PR `> 10%` bench warnings; `lust build --web --prod` (omit `.lustmap.json`, precompress `.wasm` to `.br`/`.gz`, stale-artifact cleanup); `lust serve` `.webmanifest` + `Accept-Encoding` negotiation (`*`, `;q=0`, `Vary: Accept-Encoding`, symlink guard); multiline TOML `[web]` arrays (basic + literal strings); widened `js` extern ABI (`bool`/`char`/`str`/string/scalar `vec`) + `c` `bool`; `std/math.lust` `fract`/`clamp01` (+`f32`); `LST1001` innermost-unclosed hint + `E0499` multi-`mutref` hint; `fuzz/` libFuzzer targets (caught and fixed 2 lexer UTF-8 continuation-byte panics); `inspect webgpu_game --max-bytes` `71 ms -> 42 ms` (CLI + MCP parity); typed `FsError`/`ConcurrencyError`/`ArgError` (`32` inline `deftest`s across `14` tracked `std/*.lust` modules); default-param & unambiguous multi-arity `inline-function` / `change-signature` + `resolve_defn_form_span`.
+- **Architecture baseline (`69,056` LOC in `src/*.rs`)**: two files remain above `2,500` LOC (`src/check_builtins.rs` `2,648`, `src/check_exprs.rs` `2,562`; next largest `src/inspect.rs` `2,434`, `src/lsp_server.rs` `2,351`, `src/ownership.rs` `2,196`, `src/patch_refactors.rs` `2,193`, `src/check_sigs.rs` `2,091`).
+- **Known `v13.0` technical debt**: `src/check_sigs.rs:657` still stores `clause_expr.span` on multi-arity `FunctionSig`s (so `inspect` reports clause 0's span); `std/concurrency.lust` leaves `thread-join`/`sleep-ms`/`thread-finished?` unguarded outside `(cfg native ...)` so `--target wasm32-unknown-unknown` fails with `LST6028`; `fuzz/` targets run manually without scheduled CI; `bench/results.json` dates to `v12.0` (`57ee5f2`: ratios `1.004x–1.119x`, `lust check` `31.5 / 51.2 / 141.1 ms`); `README.md`/`SPEC.md`/`src/guide.rs` still need syncing for shipped `v13.0` features.
+- **Unfinished `v13.0` carry-overs**: `write-buffer-slice` + native headless PNG dump, `cond`/`let*`/`lerp` discoverability in `src/guide.rs`, sub-`2.5k` splits of `check_builtins.rs`/`check_exprs.rs`, `IncrementalDb`/`--separate` edge cases + `bench/results.json` refresh, MCP<->LSP daemon, Open VSX/Homebrew/Scoop packaging, static `lust doc` site, and second pure-Lust dogfood app.
+
+### P0 — Compiler Hygiene, Multi-Arity Spans, Wasm32 Stdlib Parity & Continuous Fuzzing
+
+- [ ] Store the enclosing `defn` span separately from `clause_span` on multi-arity `FunctionSig`s (`src/check_sigs.rs:657` -> `src/inspect.rs`) so `inspect`, `contentHash`, `hover`, `documentSymbol`, `delete-definition`, and `replace-definition` cover the full multi-arity form (and simplify `resolve_defn_form_span` in `src/patch_refactors.rs`).
+- [ ] Gate native-only threading functions in `std/concurrency.lust` (`thread-join`, `sleep-ms`, `thread-finished?`, and callers/tests) under `(cfg native ...)` so `lust check std/concurrency.lust --target wasm32-unknown-unknown` passes cleanly.
+- [ ] Add a scheduled/manual `.github/workflows/fuzz.yml` running bounded `cargo-fuzz` passes (e.g. 60 s per target on `lexer`, `parser`, `formatter`, `schema_max_bytes`) and uploading reproducer artifacts on failure.
+- [ ] Split `src/check_builtins.rs` (`2,648` LOC) and `src/check_exprs.rs` (`2,562` LOC) below `2,500` LOC (and trim `src/inspect.rs` `2,434` LOC below `2,300` LOC) via pure `#[path]` submodules (zero `include!`).
+- [ ] Keep `verify` license-sync and `std/` checks in lockstep with any new host/stdlib crates (e.g. `host/lust-http/LICENSE` once shipped).
+
+### P1 — Game-Dev & Web Production Tooling
+
+- [ ] Ship partial `write-buffer-slice` (`count`/offset) and native headless RGBA8-to-PNG dump helpers (`host/lust-wgpu` + `std/wgpu.lust`) to enable fast `< 1 s` deterministic visual regression checks in `lust test`.
+- [ ] Extend `lust build --web --prod` to precompress companion text assets (`loader.js`, `index.html`, `{stem}.js`) alongside `.wasm`, add optional `[web]` raw/brotli size-budget enforcement (`--verify-budgets`), and add `ETag`/`304 Not Modified` + optional TLS flags (`--tls-cert`/`--tls-key`) to `lust serve` for local mobile PWA/WebGPU testing.
+- [ ] Add typed-array zero-copy views (`Uint8Array`/`Float32Array` slices) or flat struct marshaling for `js` `defextern`/`defexport` boundaries to remove per-frame buffer copy glue in WebGPU games.
+- [ ] Expand diagnostics: add Lust-vocabulary help on `rustc` `E0502` (mutable + immutable borrow conflict) alongside `E0499`, extend `LST1001` hints to flag mismatched `[`/`{` vs `(`, and surface `cond`/`let*`/`lerp` + runnable cookbook snippets prominently in `src/guide.rs`.
+
+### P2 — Incremental Build Scale, Shared Agent Daemon & Richer Refactors
+
+- [ ] Prototype and benchmark a shared local MCP<->LSP warm workspace daemon (Unix socket / loopback) so CLI/MCP tool calls and editor LSP requests share one in-memory `CompileResult`/`Inspection` cache without cold recompiles, plus lazy `codeAction/resolve` and streaming `notifications/progress` for parallel `lust test`.
+- [ ] Expand `lust build --separate` / `IncrementalDb` caching across re-exports, cyclic modules, and trait-impl invalidation; add `lust cache stats --json` hit-rate reporting; refresh `bench/results.json` and track compile-latency p50/p95 deltas in CI.
+- [ ] Extend `change-signature` to target an unambiguous multi-arity clause via optional `"arity": N`, extend `inline-function` to generic multi-arity functions when type args infer cleanly, and add `extract-constant` / `convert-to-typed-error` patch ops.
+- [ ] Complete typed error coverage across remaining stdlib modules (e.g. `std/path.lust` validation errors, `std/json.lust`/`std/csv.lust` parity review) and add `std/http.lust` integration tests once `host/lust-http/` lands.
+
+### P3 — Ecosystem Packaging, Static Docs Site & Dogfooding
+
+- [ ] Publish `editors/vscode/` (`lust-lang`) to Open VSX / VS Code Marketplace from existing `scripts/package_vsix.sh` metadata, and add Homebrew formula (`packaging/homebrew/lust.rb`) and Scoop manifest (`packaging/scoop/lust.json`) templates updated automatically by `release.yml`.
+- [ ] Build a static docs/cookbook site generator powered by `lust doc` + `scripts/doc_check.lust` (checking generated HTML/Markdown links and fenced doc-test examples in `./verify`).
+- [ ] Ship a second substantial multi-module pure-Lust dogfood app (e.g. static site/markdown indexer or JSON/LSP inspector CLI exercising `std/fs`, `std/io`, `std/json`, `std/csv`, `std/args`, `std/time`, and typed error enums).
+- [ ] Sync `README.md`, `SPEC.md`, `CHANGELOG.md`, `docs/`, `assets/badges/`, and `src/guide.rs`, regenerate `assets/banner.svg`, and pass full `./verify` + hosted CI (Linux, macOS, Windows, MSRV `1.89`, fuzz smoke, WebGPU + WebGL2 browser smoke).
