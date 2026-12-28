@@ -530,12 +530,15 @@ pub fn test_command(target: &Path, opts: TestOptions<'_>) -> ExitCode {
         diagnostics.push(diag);
     }
 
+    let emit_progress = std::env::var_os("LUST_TEST_PROGRESS").is_some_and(|v| v == "1");
+    let total_files = files.len();
     let outcomes: Vec<FileTestOutcome> = if opts.jobs > 1 && files.len() > 1 {
         let worker_count = opts.jobs.min(files.len());
         let slots: Vec<std::sync::Mutex<Option<FileTestOutcome>>> = (0..files.len())
             .map(|_| std::sync::Mutex::new(None))
             .collect();
         let next_idx = std::sync::atomic::AtomicUsize::new(0);
+        let done_count = std::sync::atomic::AtomicUsize::new(0);
         let target_ref = parsed_target.as_ref();
         std::thread::scope(|scope| {
             for _ in 0..worker_count {
@@ -547,6 +550,14 @@ pub fn test_command(target: &Path, opts: TestOptions<'_>) -> ExitCode {
                         }
                         let outcome = run_single_file(&files[idx], target_ref, opts);
                         *slots[idx].lock().expect("slot poisoned") = Some(outcome);
+                        if emit_progress {
+                            let done =
+                                done_count.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                            eprintln!(
+                                "__LUST_PROGRESS__:{done}:{total_files}:{}",
+                                files[idx].display()
+                            );
+                        }
                     }
                 });
             }
@@ -558,7 +569,18 @@ pub fn test_command(target: &Path, opts: TestOptions<'_>) -> ExitCode {
     } else {
         files
             .iter()
-            .map(|file| run_single_file(file, parsed_target.as_ref(), opts))
+            .enumerate()
+            .map(|(idx, file)| {
+                let outcome = run_single_file(file, parsed_target.as_ref(), opts);
+                if emit_progress {
+                    eprintln!(
+                        "__LUST_PROGRESS__:{}:{total_files}:{}",
+                        idx + 1,
+                        file.display()
+                    );
+                }
+                outcome
+            })
             .collect()
     };
 

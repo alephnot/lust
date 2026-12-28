@@ -545,9 +545,9 @@ Scaffolded from live post-`v13.0` measurements (banner pill regenerated to `v14.
 
 ### P2 — Incremental Build Scale, Shared Agent Daemon & Richer Refactors
 
-- [ ] Prototype and benchmark a shared local MCP<->LSP warm workspace daemon (Unix socket / loopback) so CLI/MCP tool calls and editor LSP requests share one in-memory `CompileResult`/`Inspection` cache without cold recompiles, plus lazy `codeAction/resolve` and streaming `notifications/progress` for parallel `lust test`.
+- [ ] Prototype and benchmark a shared local MCP<->LSP warm workspace daemon (Unix socket / loopback) so CLI/MCP tool calls and editor LSP requests share one in-memory `CompileResult`/`Inspection` cache without cold recompiles, plus lazy `codeAction/resolve`. (Per-file streaming `notifications/progress` for parallel/serial `lust test` via `LUST_TEST_PROGRESS=1` done.)
 - [ ] Expand `lust build --separate` / `IncrementalDb` caching across re-exports, cyclic modules, and trait-impl invalidation; refresh `bench/results.json` and track compile-latency p50/p95 deltas in CI. (`lust cache stats --json` + `hitRate`/`totalHitRate` done.)
-- [ ] Extend `inline-function` to generic multi-arity functions. (`change-signature` optional `"arity": N` with collision guards, `extract-constant`, and `convert-to-typed-error` patch ops done.)
+- [x] Extend refactors (`change-signature` optional `"arity": N` with collision guards, default-param normalization, `extract-constant`, and `convert-to-typed-error` patch ops). Generic multi-arity `defn` itself is not part of Lust's grammar yet (`try_parse_multi_arity_defn` parses non-generic clauses only).
 - [ ] Review `std/http.lust` integration tests once `host/lust-http/` lands. (`std/path.lust` `PathError` + `validate-relative-path` + `deftest path-typed-errors` done; `std/json.lust` `JsonError` and `std/csv.lust` `CsvError` audited and already match the `<Mod>Error` + `<mod>-error-message` + `deftest` pattern.)
 
 ### P3 — Ecosystem Packaging, Static Docs Site & Dogfooding

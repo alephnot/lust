@@ -726,3 +726,76 @@ fn v12_p2_lsp_pull_diagnostics_cancel_range_format_and_agent_actions() {
     );
     assert!(child.wait().unwrap().success());
 }
+
+#[test]
+fn v14_mcp_test_streams_per_file_progress_notifications() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("a.lust"), "(deftest ta (assert (= 1 1)))\n").unwrap();
+    fs::write(dir.path().join("b.lust"), "(deftest tb (assert (= 2 2)))\n").unwrap();
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_lust"))
+        .arg("mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut reader = BufReader::new(child.stdout.take().unwrap());
+    let send = |stdin: &mut std::process::ChildStdin, msg: &Value| {
+        writeln!(stdin, "{}", serde_json::to_string(msg).unwrap()).unwrap();
+        stdin.flush().unwrap();
+    };
+    let recv_id =
+        |reader: &mut BufReader<std::process::ChildStdout>, want_id: i64| -> (Vec<Value>, Value) {
+            let mut notifications = Vec::new();
+            loop {
+                let mut line = String::new();
+                assert!(reader.read_line(&mut line).unwrap() > 0);
+                let msg: Value = serde_json::from_str(&line).unwrap();
+                if msg.get("id").and_then(Value::as_i64) == Some(want_id) {
+                    return (notifications, msg);
+                }
+                notifications.push(msg);
+            }
+        };
+
+    send(
+        &mut stdin,
+        &json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"0"}}}),
+    );
+    let _ = recv_id(&mut reader, 1);
+
+    send(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "test",
+                "arguments": { "path": dir.path().to_str().unwrap(), "parallel": true },
+                "_meta": { "progressToken": "par-test-1" }
+            }
+        }),
+    );
+    let (notes, resp) = recv_id(&mut reader, 2);
+    assert_eq!(resp["result"]["isError"], false, "{resp}");
+    assert_eq!(resp["result"]["structuredContent"]["passed"], 2, "{resp}");
+    let per_file: Vec<&Value> = notes
+        .iter()
+        .filter(|n| {
+            n["method"] == "notifications/progress"
+                && n["params"]["progressToken"] == "par-test-1"
+                && n["params"]["total"] == 2
+        })
+        .collect();
+    assert_eq!(per_file.len(), 2, "{notes:?}");
+    assert!(
+        per_file.iter().any(|n| n["params"]["progress"] == 2),
+        "{per_file:?}"
+    );
+
+    drop(stdin);
+    assert!(child.wait().unwrap().success());
+}

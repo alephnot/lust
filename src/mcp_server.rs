@@ -618,7 +618,13 @@ fn call_tool(
             &format!("starting {name}"),
         ));
     }
-    let (mut envelope, ok) = dispatch_single_tool(name, arguments)?;
+    let (mut envelope, ok) = if name == "test"
+        && let Some(tok) = progress_token
+    {
+        test_tool_with_progress(arguments, tok, outgoing)?
+    } else {
+        dispatch_single_tool(name, arguments)?
+    };
     if let Some(obj) = envelope.as_object_mut() {
         obj.entry("sessionId".to_owned())
             .or_insert_with(|| json!(state.session_id));
@@ -1547,7 +1553,110 @@ fn run_self_json(args: &[String], stdin_text: Option<&str>) -> ToolResult {
     Ok((parsed, ok))
 }
 
+fn parse_progress_line(line: &str, token: &Value) -> Option<Value> {
+    let rest = line.strip_prefix("__LUST_PROGRESS__:")?;
+    let mut parts = rest.splitn(3, ':');
+    let (done_s, total_s, file) = (parts.next()?, parts.next()?, parts.next()?);
+    let done = done_s.parse::<u64>().ok()?;
+    let total = total_s.parse::<u64>().ok()?;
+    Some(mcp_protocol::progress_notification(
+        token,
+        done,
+        total.max(1),
+        &format!("tested {file}"),
+    ))
+}
+
+fn run_self_json_streaming_progress(
+    args: &[String],
+    token: &Value,
+    outgoing: &mut Vec<Value>,
+) -> ToolResult {
+    use std::io::Read;
+    let exe = std::env::current_exe().map_err(|error| {
+        (
+            -32603,
+            format!("failed to locate lust executable: {}", error),
+        )
+    })?;
+    let mut child = Command::new(exe)
+        .args(args)
+        .env("LUST_TEST_PROGRESS", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|error| {
+            (
+                -32603,
+                format!("failed to execute lust subprocess: {error}"),
+            )
+        })?;
+    let mut stdout_pipe = child.stdout.take();
+    let stdout_thread = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(ref mut pipe) = stdout_pipe {
+            let _ = pipe.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let mut other_stderr = String::new();
+    if let Some(stderr_pipe) = child.stderr.take() {
+        for line in std::io::BufReader::new(stderr_pipe)
+            .lines()
+            .map_while(Result::ok)
+        {
+            if let Some(note) = parse_progress_line(&line, token) {
+                outgoing.push(note);
+                continue;
+            }
+            if !other_stderr.is_empty() {
+                other_stderr.push('\n');
+            }
+            other_stderr.push_str(&line);
+        }
+    }
+    let status = child.wait().map_err(|error| {
+        (
+            -32603,
+            format!("failed to wait for lust subprocess: {error}"),
+        )
+    })?;
+    let stdout_bytes = stdout_thread
+        .join()
+        .map_err(|_| (-32603, "stdout reader thread panicked".to_owned()))?;
+    let parsed: Value = serde_json::from_slice(&stdout_bytes).map_err(|error| {
+        (
+            -32603,
+            format!(
+                "invalid JSON from lust subprocess: {} (stderr: {})",
+                error,
+                other_stderr.trim()
+            ),
+        )
+    })?;
+    let ok = parsed
+        .get("ok")
+        .and_then(Value::as_bool)
+        .unwrap_or(status.success());
+    Ok((parsed, ok))
+}
+
 fn test_tool(arguments: &Map<String, Value>) -> ToolResult {
+    let args = build_test_args(arguments)?;
+    run_self_json(&args, None)
+}
+
+fn test_tool_with_progress(
+    arguments: &Map<String, Value>,
+    token: &Value,
+    outgoing: &mut Vec<Value>,
+) -> ToolResult {
+    let args = build_test_args(arguments)?;
+    run_self_json_streaming_progress(&args, token, outgoing)
+}
+
+fn build_test_args(arguments: &Map<String, Value>) -> Result<Vec<String>, (i64, String)> {
     let path = required_path(arguments)?;
     let mut args = vec!["test".to_owned(), path.display().to_string()];
     if let Some(filter) = optional_str(arguments, "filter", "test")? {
@@ -1595,7 +1704,7 @@ fn test_tool(arguments: &Map<String, Value>) -> ToolResult {
         args.push(iters.to_string());
     }
     args.push("--json".to_owned());
-    run_self_json(&args, None)
+    Ok(args)
 }
 
 fn new_tool(arguments: &Map<String, Value>) -> ToolResult {
@@ -1784,5 +1893,17 @@ mod tests {
         assert_eq!(fmt_res.0["written"], true);
         let written = std::fs::read_to_string(&entry).unwrap();
         assert_eq!(written, fmt_res.0["formatted"].as_str().unwrap());
+    }
+
+    #[test]
+    fn parse_progress_line_builds_mcp_notification() {
+        let tok = json!("tok-1");
+        let note = parse_progress_line("__LUST_PROGRESS__:2:3:tests/b.lust", &tok).unwrap();
+        assert_eq!(note["method"], "notifications/progress");
+        assert_eq!(note["params"]["progressToken"], "tok-1");
+        assert_eq!(note["params"]["progress"], 2);
+        assert_eq!(note["params"]["total"], 3);
+        assert_eq!(note["params"]["message"], "tested tests/b.lust");
+        assert!(parse_progress_line("plain stderr line", &tok).is_none());
     }
 }

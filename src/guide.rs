@@ -57,7 +57,7 @@ fn guide_commands() -> Value {
         ),
         (
             "test",
-            "run deftest suites, property tests, and fenced doc-tests (--member for [workspace], --parallel/--jobs N, --snapshot/--update-snapshots, --bench) for native or wasm targets",
+            "run deftest suites, property tests, and fenced doc-tests (--member for [workspace], --parallel/--jobs N, --snapshot/--update-snapshots, --bench; LUST_TEST_PROGRESS=1 streams per-file progress on stderr for MCP notifications/progress) for native or wasm targets",
         ),
         (
             "repl",
