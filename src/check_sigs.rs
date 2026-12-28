@@ -503,7 +503,16 @@ impl Checker {
         let items = expression.as_list()?;
         let public = items.get(1).and_then(Expr::as_symbol) == Some("pub");
         let base = usize::from(public);
-        if items.len() < 3 + base || !Self::is_multi_arity_clause(&items[2 + base]) {
+        let has_type_params = items.len() >= 4 + base
+            && items
+                .get(2 + base)
+                .and_then(Expr::as_list)
+                .is_some_and(|parameters| {
+                    !parameters.is_empty() && parameters.iter().all(is_type_param_entry)
+                })
+            && Self::is_multi_arity_clause(&items[3 + base]);
+        let clause_start = if has_type_params { 3 + base } else { 2 + base };
+        if items.len() <= clause_start || !Self::is_multi_arity_clause(&items[clause_start]) {
             return None;
         }
         let Some(base_name) = items[1 + base].as_symbol().map(str::to_owned) else {
@@ -524,9 +533,15 @@ impl Checker {
                 Some(items[1 + base].span),
             ));
         }
+        let (lifetimes, type_params) = if has_type_params {
+            self.parse_function_type_params(&items[2 + base])
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        let type_param_names: Vec<String> = type_params.iter().map(|p| p.name.clone()).collect();
         let name_span = items[1 + base].span;
         let mut clauses = Vec::new();
-        for clause_expr in &items[2 + base..] {
+        for clause_expr in &items[clause_start..] {
             let Some(clause_items) = clause_expr.as_list() else {
                 self.diagnostics.push(
                     Diagnostic::error(
@@ -607,9 +622,10 @@ impl Checker {
                 let ref_start = self.type_references.len();
                 match parse_type_with_refs(&parts[1], &mut self.type_references) {
                     Ok(ty) => {
-                        self.canonicalize_refs(ref_start, &[]);
+                        self.canonicalize_refs(ref_start, &type_param_names);
                         let root = self.root_module.clone();
                         let module = self.current_module.clone();
+                        let ty = qualify_type_params(&ty, &type_param_names);
                         params.push(CheckedParam {
                             name: param_name,
                             var_id: 0,
@@ -627,9 +643,10 @@ impl Checker {
             let return_type =
                 match parse_type_with_refs(&clause_items[1], &mut self.type_references) {
                     Ok(ty) => {
-                        self.canonicalize_refs(ref_start, &[]);
+                        self.canonicalize_refs(ref_start, &type_param_names);
                         let root = self.root_module.clone();
                         let module = self.current_module.clone();
+                        let ty = qualify_type_params(&ty, &type_param_names);
                         canonicalize_type(&ty, &root, &module)
                     }
                     Err(diagnostic) => {
@@ -643,8 +660,8 @@ impl Checker {
                 name_span,
                 module: self.current_module.clone(),
                 public,
-                lifetimes: Vec::new(),
-                type_params: Vec::new(),
+                lifetimes: lifetimes.clone(),
+                type_params: type_params.clone(),
                 params,
                 rest_elem_type: None,
                 return_type,

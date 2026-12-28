@@ -1,0 +1,31 @@
+;; End-to-end loopback HTTP server + client demo using std/http.lust + host/lust-http.
+(mod http)
+
+(defn main () unit
+  (let ((addr str "127.0.0.1:18432"))
+    (match (http/listen addr)
+      ((Err e) (do (eprintln (fmt "listen failed: {}" e)) (exit 1)))
+      ((Ok listener)
+        (let
+          ((srv (thread unit)
+              (thread-spawn
+                (fn move ()
+                  (let ((conn i64 (http/accept listener)))
+                    (if (> conn 0)
+                      (do
+                        (match (http/read-request conn)
+                          ((Ok _req) (http/respond-json conn 200 (string "{\"ok\":true,\"app\":\"http_demo\"}")))
+                          ((Err _) (http/respond-empty conn 400)))
+                        (http/close-conn conn))
+                      pass)
+                    (http/close-listener listener))))))
+          (match (http/get-text (string "http://127.0.0.1:18432/health"))
+            ((Ok pair)
+              (let ((status i64 (tuple-get pair 0)) (body string (tuple-get pair 1)))
+                (println (fmt "status={} body={}" status body))
+                (assert (= status 200))
+                (assert (contains (ref body) "\"ok\":true"))))
+            ((Err e) (do (eprintln (fmt "client failed: {}" e)) (exit 1))))
+          (match (thread-join srv)
+            ((Ok _) pass)
+            ((Err e) (do (eprintln (fmt "server panic: {}" e)) (exit 1)))))))))

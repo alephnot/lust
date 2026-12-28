@@ -2970,7 +2970,7 @@ fn v14_p2_convert_to_typed_error_patch_op() {
     ((Ok _) (println \"ok\"))\n\
     ((Err m) (println m))))\n";
     fs::write(&vfile, vsrc).unwrap();
-    let v_arm = vsrc.find("(Err m)").unwrap();
+    // Single convert-to-typed-error op rewrites both `load` and caller's `(Err m)` arm.
     let p1 = patch_file(
         &vfile,
         json!({
@@ -2981,11 +2981,6 @@ fn v14_p2_convert_to_typed_error_patch_op() {
                     "id": "function/load",
                     "errorType": "AppError",
                     "variant": "Failed"
-                },
-                {
-                    "op": "replace",
-                    "span": { "startByte": v_arm, "endByte": v_arm + "(Err m)".len() },
-                    "text": "(Err (Failed m))"
                 }
             ]
         }),
@@ -3145,4 +3140,29 @@ fn v15_p1_run_map_trace_remaps_panic_frame() {
             .is_some_and(|s| s.contains("boom.lust:2:3")),
         "{out}"
     );
+}
+
+#[test]
+fn v15_p2_generic_multi_arity_defn() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let file = root.join("gen_ma.lust");
+    fs::write(
+        &file,
+        "(defn pick (T)\n\
+  (((x T)) T x)\n\
+  (((x T) (y T)) T y))\n\
+(defn main () unit\n\
+  (println (pick 42))\n\
+  (println (pick 1 99))\n\
+  (println (pick \"a\" \"b\")))\n",
+    )
+    .unwrap();
+    let run = run_lust(&["run", file.to_str().unwrap()], root);
+    assert!(
+        run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&run.stdout), "42\n99\nb\n");
 }

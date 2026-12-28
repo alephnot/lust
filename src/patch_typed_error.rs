@@ -193,6 +193,121 @@ pub(in crate::patch) fn resolve_convert_to_typed_error(
             edits,
         );
     }
+    if let Some(variant_name) = variant {
+        rewrite_caller_match_arms(index, &def.id, variant_name, inspection, input, edits);
+    }
+}
+
+/// Rewrite bare `(Err <binding>)` arms in `(match (<fn> ...) ...)` call sites
+/// across the project when converting with `"variant"`.
+fn rewrite_caller_match_arms(
+    op_index: usize,
+    target_id: &str,
+    variant_name: &str,
+    inspection: &crate::inspect::Inspection,
+    input: &ResolveInput<'_>,
+    edits: &mut Vec<ResolvedEdit>,
+) {
+    let mut parsed_cache: std::collections::HashMap<String, Vec<crate::ast::Expr>> =
+        std::collections::HashMap::new();
+    let mut seen_patterns: std::collections::HashSet<(String, usize, usize)> =
+        std::collections::HashSet::new();
+
+    for r in &inspection.references {
+        if r.target.as_deref() != Some(target_id) || r.kind != "call" {
+            continue;
+        }
+        let ref_file = if r.file.is_empty() {
+            input.path
+        } else {
+            r.file.as_str()
+        };
+        let src = if ref_file == input.path {
+            Some(input.text)
+        } else {
+            input.foreign_files.get(ref_file).map(|sf| sf.text.as_str())
+        };
+        let Some(src) = src else {
+            continue;
+        };
+        let exprs = parsed_cache.entry(ref_file.to_owned()).or_insert_with(|| {
+            parse_source(&SourceFile::new(ref_file.to_owned(), src.to_owned())).expressions
+        });
+        for expr in exprs.iter() {
+            collect_matching_err_arms(
+                expr,
+                r.span,
+                ref_file,
+                src,
+                variant_name,
+                op_index,
+                &mut seen_patterns,
+                edits,
+            );
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_matching_err_arms(
+    node: &crate::ast::Expr,
+    call_span: Span,
+    file: &str,
+    src: &str,
+    variant_name: &str,
+    op_index: usize,
+    seen: &mut std::collections::HashSet<(String, usize, usize)>,
+    edits: &mut Vec<ResolvedEdit>,
+) {
+    let Some(items) = node.as_list() else {
+        return;
+    };
+    if items.len() >= 3
+        && items[0].is_symbol("match")
+        && items[1].span.start <= call_span.start
+        && call_span.end <= items[1].span.end
+    {
+        for arm in &items[2..] {
+            if let Some(arm_items) = arm.as_list()
+                && !arm_items.is_empty()
+                && let Some(pat_items) = arm_items[0].as_list()
+                && pat_items.len() == 2
+                && pat_items[0].is_symbol("Err")
+                && let Some(bind_name) = pat_items[1].as_symbol()
+                && bind_name != "_"
+                && let Some(bind_slice) = src.get(pat_items[1].span.start..pat_items[1].span.end)
+                && seen.insert((
+                    file.to_owned(),
+                    pat_items[1].span.start,
+                    pat_items[1].span.end,
+                ))
+            {
+                edits.push(ResolvedEdit {
+                    operation: op_index,
+                    file: file.to_owned(),
+                    edit: TextEdit {
+                        start: pat_items[1].span.start,
+                        end: pat_items[1].span.end,
+                        replacement: format!("({variant_name} {bind_slice})"),
+                    },
+                });
+            }
+        }
+    }
+    for child in items {
+        if child.span.start <= call_span.start && call_span.end <= child.span.end {
+            collect_matching_err_arms(
+                child,
+                call_span,
+                file,
+                src,
+                variant_name,
+                op_index,
+                seen,
+                edits,
+            );
+        }
+    }
 }
 
 /// Match `(Result <T> string)` and return the relative span of `string`.
