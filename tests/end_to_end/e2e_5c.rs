@@ -2746,3 +2746,187 @@ fn v13_p2_default_param_and_multi_arity_refactors() {
         "{p6}"
     );
 }
+
+#[test]
+fn v14_p2_change_signature_arity_extract_constant_and_cache_stats() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+
+    let patch_file = |file: &std::path::Path, ops: Value| -> Value {
+        let ops_path = root.join(format!(
+            "ops_{}.json",
+            file.file_stem().unwrap().to_string_lossy()
+        ));
+        fs::write(&ops_path, ops.to_string()).unwrap();
+        json_stdout(&run_lust(
+            &[
+                "patch",
+                file.to_str().unwrap(),
+                "--ops",
+                ops_path.to_str().unwrap(),
+                "--require-clean",
+                "--json",
+            ],
+            root,
+        ))
+    };
+
+    // 1. Multi-arity change-signature reorderParams targets only arity 2.
+    let ma = root.join("ma_reorder.lust");
+    fs::write(
+        &ma,
+        "(defn fmt-num\n  (((x i64)) i64 (+ x 1))\n  (((a i64) (b i64)) i64 (- a b)))\n(defn main () unit\n  (println (fmt-num 5))\n  (println (fmt-num 10 3)))\n",
+    )
+    .unwrap();
+    let p1 = patch_file(
+        &ma,
+        json!({
+            "schemaVersion": 1,
+            "operations": [{
+                "op": "change-signature",
+                "id": "function/fmt-num",
+                "arity": 2,
+                "reorderParams": ["b", "a"]
+            }]
+        }),
+    );
+    assert_eq!(p1["ok"], true, "{p1}");
+    let r1 = run_lust(&["run", ma.to_str().unwrap()], root);
+    assert!(
+        r1.status.success(),
+        "{}",
+        String::from_utf8_lossy(&r1.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&r1.stdout), "6\n7\n");
+
+    // 2. Arity collision on appendParams rejected with LST8007.
+    let collide = patch_file(
+        &ma,
+        json!({
+            "schemaVersion": 1,
+            "operations": [{
+                "op": "change-signature",
+                "id": "function/fmt-num",
+                "arity": 1,
+                "appendParams": [{ "name": "extra", "type": "i64", "default": "0" }]
+            }]
+        }),
+    );
+    assert_eq!(collide["ok"], false, "{collide}");
+    assert!(
+        collide["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["code"] == "LST8007"),
+        "{collide}"
+    );
+
+    // 3. Non-colliding appendParams on arity 1 -> arity 3 leaves arity 2 untouched.
+    let p3 = patch_file(
+        &ma,
+        json!({
+            "schemaVersion": 1,
+            "operations": [{
+                "op": "change-signature",
+                "id": "function/fmt-num",
+                "arity": 1,
+                "appendParams": [
+                    { "name": "y", "type": "i64", "default": "2" },
+                    { "name": "z", "type": "i64", "default": "3" }
+                ]
+            }]
+        }),
+    );
+    assert_eq!(p3["ok"], true, "{p3}");
+    let r3 = run_lust(&["run", ma.to_str().unwrap()], root);
+    assert!(
+        r3.status.success(),
+        "{}",
+        String::from_utf8_lossy(&r3.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&r3.stdout), "6\n7\n");
+
+    // 4. extract-constant infers type and supports explicit type override.
+    let ec = root.join("ec.lust");
+    let ec_src = "(defn main () unit\n  (println (+ 42 1))\n  (println 3.5))\n";
+    fs::write(&ec, ec_src).unwrap();
+    let s42 = ec_src.find("42").unwrap();
+    let p4 = patch_file(
+        &ec,
+        json!({
+            "schemaVersion": 1,
+            "operations": [{
+                "op": "extract-constant",
+                "span": { "startByte": s42, "endByte": s42 + 2 },
+                "name": "answer"
+            }]
+        }),
+    );
+    assert_eq!(p4["ok"], true, "{p4}");
+    let ec_after = fs::read_to_string(&ec).unwrap();
+    assert!(ec_after.contains("(defconst answer i64 42)"), "{ec_after}");
+    let s35 = ec_after.find("3.5").unwrap();
+    let p5 = patch_file(
+        &ec,
+        json!({
+            "schemaVersion": 1,
+            "operations": [{
+                "op": "extract-constant",
+                "span": { "startByte": s35, "endByte": s35 + 3 },
+                "name": "scale",
+                "type": "f64"
+            }]
+        }),
+    );
+    assert_eq!(p5["ok"], true, "{p5}");
+    let r5 = run_lust(&["run", ec.to_str().unwrap()], root);
+    assert!(
+        r5.status.success(),
+        "{}",
+        String::from_utf8_lossy(&r5.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&r5.stdout), "43\n3.5\n");
+
+    // 5. extract-constant rejects invalid identifier name with LST8009.
+    let bad = patch_file(
+        &ec,
+        json!({
+            "schemaVersion": 1,
+            "operations": [{
+                "op": "extract-constant",
+                "span": { "startByte": 0, "endByte": 1 },
+                "name": "123bad"
+            }]
+        }),
+    );
+    assert_eq!(bad["ok"], false, "{bad}");
+    assert!(
+        bad["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["code"] == "LST8009"),
+        "{bad}"
+    );
+
+    // 6. `lust cache stats --json` reports action and hit-rate fields.
+    let cache_dir = root.join("empty-cache");
+    let stats = json_stdout(&run_lust(
+        &[
+            "cache",
+            "stats",
+            "--dir",
+            cache_dir.to_str().unwrap(),
+            "--json",
+        ],
+        root,
+    ));
+    assert_eq!(stats["ok"], true, "{stats}");
+    assert_eq!(stats["action"], "stats");
+    assert!(stats["incrementalDb"].get("hitRate").is_some(), "{stats}");
+    assert!(
+        stats["incrementalDb"].get("totalHitRate").is_some(),
+        "{stats}"
+    );
+}

@@ -477,15 +477,19 @@ pub fn cache_command(
 ) -> ExitCode {
     let cache_dir = lust::backend::resolve_cache_dir(dir);
     let mut payload = match action {
-        "status" => {
+        "status" | "stats" => {
             let stats = lust::backend::cache_stats(&cache_dir);
             let db = lust::db::IncrementalDb::load(&cache_dir);
             let db_defs: usize = db.modules.values().map(|m| m.defs.len()).sum();
+            let ratio = |hits: usize, misses: usize| -> Option<f64> {
+                let total = hits + misses;
+                (total > 0).then_some(hits as f64 / total as f64)
+            };
             json!({
                 "schemaVersion": lust::diagnostic::SCHEMA_VERSION,
                 "tool": { "name": "lust", "version": env!("CARGO_PKG_VERSION") },
                 "command": "cache",
-                "action": "status",
+                "action": action,
                 "ok": true,
                 "diagnostics": [],
                 "cacheDir": stats.cache_dir.display().to_string(),
@@ -501,8 +505,10 @@ pub fn cache_command(
                     "definitions": db_defs,
                     "rlibHits": db.rlib_hits,
                     "rlibMisses": db.rlib_misses,
+                    "hitRate": ratio(db.rlib_hits, db.rlib_misses),
                     "totalRlibHits": db.total_rlib_hits,
                     "totalRlibMisses": db.total_rlib_misses,
+                    "totalHitRate": ratio(db.total_rlib_hits, db.total_rlib_misses),
                 },
             })
         }
@@ -666,7 +672,7 @@ pub fn cache_command(
         }
         other => {
             let msg = format!(
-                "unknown cache action '{}'; expected status, prune, clear, export, or import",
+                "unknown cache action '{}'; expected status, stats, prune, clear, export, or import",
                 other
             );
             if json_output {
@@ -700,6 +706,27 @@ pub fn cache_command(
                 obj["totalBytes"],
                 obj["maxEntries"]
             ),
+            "stats" => {
+                let db = &obj["incrementalDb"];
+                let pct = |key: &str| {
+                    db[key]
+                        .as_f64()
+                        .map(|r| format!("{:.1}%", r * 100.0))
+                        .unwrap_or_else(|| "n/a".to_owned())
+                };
+                println!(
+                    "cache stats: {} ({} entries, {} bytes, last hit rate {} [{}/{}], total hit rate {} [{}/{}])",
+                    dir_str,
+                    obj["entryCount"],
+                    obj["totalBytes"],
+                    pct("hitRate"),
+                    db["rlibHits"],
+                    db["rlibMisses"],
+                    pct("totalHitRate"),
+                    db["totalRlibHits"],
+                    db["totalRlibMisses"],
+                );
+            }
             "prune" => println!(
                 "pruned {} entries from {} ({} remaining, {} bytes)",
                 obj["removed"], dir_str, obj["remaining"], obj["totalBytes"]

@@ -66,12 +66,19 @@ pub enum PatchOperation {
         params: Option<Vec<(String, String)>>,
         return_type: Option<String>,
     },
+    ExtractConstant {
+        start: usize,
+        end: usize,
+        name: String,
+        ty: Option<String>,
+    },
     ApplyHint {
         fix_id: String,
         function: Option<String>,
     },
     ChangeSignature {
         id: String,
+        arity: Option<usize>,
         append_params: Vec<(String, String, String)>,
         remove_params: Vec<String>,
         reorder_params: Vec<String>,
@@ -98,6 +105,7 @@ impl PatchOperation {
                     return_type: None,
                     ..
                 }
+                | PatchOperation::ExtractConstant { ty: None, .. }
         )
     }
 
@@ -110,6 +118,7 @@ impl PatchOperation {
                 | PatchOperation::Rename { .. }
                 | PatchOperation::ConvertToRef { .. }
                 | PatchOperation::ExtractFunction { .. }
+                | PatchOperation::ExtractConstant { .. }
                 | PatchOperation::ApplyHint { .. }
                 | PatchOperation::ChangeSignature { .. }
                 | PatchOperation::InlineFunction { .. }
@@ -572,6 +581,60 @@ fn parse_operation(index: usize, value: &Value) -> Result<PatchOperation, Vec<Di
                 Err(errors)
             }
         }
+        "extract-constant" => {
+            let span = object
+                .get("span")
+                .and_then(Value::as_object)
+                .and_then(|s| {
+                    Some((
+                        s.get("startByte")?.as_u64()? as usize,
+                        s.get("endByte")?.as_u64()? as usize,
+                    ))
+                });
+            if span.is_none() {
+                errors.push(op_error(
+                    index,
+                    "LST8001",
+                    "extract-constant requires a \"span\" object with startByte/endByte",
+                ));
+            }
+            let name = match object.get("name").and_then(Value::as_str) {
+                Some(n) if is_value_ident(n) => Some(n.to_owned()),
+                _ => {
+                    errors.push(op_error(
+                        index,
+                        "LST8009",
+                        "extract-constant requires a valid value identifier \"name\"",
+                    ));
+                    None
+                }
+            };
+            let ty = match object.get("type") {
+                None | Some(Value::Null) => None,
+                Some(v) => match v.as_str() {
+                    Some(t) if !t.trim().is_empty() => Some(t.to_owned()),
+                    _ => {
+                        errors.push(op_error(
+                            index,
+                            "LST8001",
+                            "extract-constant \"type\" must be a non-empty string",
+                        ));
+                        None
+                    }
+                },
+            };
+            if errors.is_empty() {
+                let (start, end) = span.expect("validated");
+                Ok(PatchOperation::ExtractConstant {
+                    start,
+                    end,
+                    name: name.expect("validated"),
+                    ty,
+                })
+            } else {
+                Err(errors)
+            }
+        }
         "apply-hint" => {
             let fix_id = match object.get("fixId").and_then(Value::as_str) {
                 Some(s) if !s.is_empty() => Some(s.to_owned()),
@@ -609,6 +672,20 @@ fn parse_operation(index: usize, value: &Value) -> Result<PatchOperation, Vec<Di
         }
         "change-signature" => {
             let fn_id = id(&mut errors);
+            let arity = match object.get("arity") {
+                None | Some(Value::Null) => None,
+                Some(v) => match v.as_u64() {
+                    Some(n) => Some(n as usize),
+                    None => {
+                        errors.push(op_error(
+                            index,
+                            "LST8001",
+                            "change-signature \"arity\" must be a non-negative integer",
+                        ));
+                        None
+                    }
+                },
+            };
             let mut append_params = Vec::new();
             let mut remove_params = Vec::new();
             let mut reorder_params = Vec::new();
@@ -686,6 +763,7 @@ fn parse_operation(index: usize, value: &Value) -> Result<PatchOperation, Vec<Di
             if errors.is_empty() {
                 Ok(PatchOperation::ChangeSignature {
                     id: fn_id.expect("validated"),
+                    arity,
                     append_params,
                     remove_params,
                     reorder_params,
@@ -1359,8 +1437,26 @@ fn resolve_operation(
                 });
             }
         }
+        PatchOperation::ExtractConstant {
+            start,
+            end,
+            name,
+            ty,
+        } => {
+            resolve_extract_constant(
+                index,
+                *start,
+                *end,
+                name,
+                ty.as_deref(),
+                input,
+                edits,
+                diagnostics,
+            );
+        }
         PatchOperation::ChangeSignature {
             id,
+            arity,
             append_params,
             remove_params,
             reorder_params,
@@ -1368,6 +1464,7 @@ fn resolve_operation(
             resolve_change_signature(
                 index,
                 id,
+                *arity,
                 append_params,
                 remove_params,
                 reorder_params,

@@ -270,7 +270,7 @@ struct RegistryArgs {
 
 #[derive(Args)]
 struct CacheArgs {
-    /// status | prune | clear | export | import (defaults to status)
+    /// status | stats | prune | clear | export | import (defaults to status)
     #[arg(default_value = "status")]
     action: String,
     /// Bundle file path for export or import

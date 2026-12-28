@@ -231,6 +231,86 @@ pub(super) fn resolve_extract_function(
     });
 }
 
+#[allow(clippy::too_many_arguments)]
+pub(super) fn resolve_extract_constant(
+    index: usize,
+    start: usize,
+    end: usize,
+    name: &str,
+    explicit_type: Option<&str>,
+    input: &ResolveInput<'_>,
+    edits: &mut Vec<ResolvedEdit>,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    let text = input.text;
+    let primary = input.path.to_owned();
+    if !valid_span(text, start, end) || start == end {
+        diagnostics.push(invalid_span_diagnostic(index, start, end, text.len()));
+        return;
+    }
+    let Some(enclosing) = input
+        .top_level
+        .iter()
+        .find(|d| d.span.start <= start && end <= d.span.end)
+    else {
+        diagnostics.push(op_error(
+            index,
+            "LST8004",
+            "extract-constant span must lie inside a single top-level definition",
+        ));
+        return;
+    };
+    let raw_slice = &text[start..end];
+    let lead_ws = raw_slice.len() - raw_slice.trim_start().len();
+    let trail_ws = raw_slice.len() - raw_slice.trim_end().len();
+    let expr_span = Span::new(start + lead_ws, end - trail_ws);
+    let expr_text = raw_slice.trim();
+    if expr_text.is_empty() {
+        diagnostics.push(invalid_span_diagnostic(index, start, end, text.len()));
+        return;
+    }
+    let const_type = if let Some(explicit) = explicit_type {
+        explicit.to_owned()
+    } else if let Some(prog) = input.checked_program
+        && let Some(ty) = find_expr_type_by_span(prog, &primary, expr_span)
+    {
+        ty.to_string()
+    } else if expr_text.parse::<i64>().is_ok() {
+        "i64".to_owned()
+    } else if expr_text.parse::<f64>().is_ok() {
+        "f64".to_owned()
+    } else if expr_text == "true" || expr_text == "false" {
+        "bool".to_owned()
+    } else if expr_text.starts_with('"') && expr_text.ends_with('"') {
+        "str".to_owned()
+    } else {
+        diagnostics.push(op_error(
+            index,
+            "LST8007",
+            "extract-constant could not infer a type for the selected expression; pass \"type\" explicitly",
+        ));
+        return;
+    };
+    edits.push(ResolvedEdit {
+        operation: index,
+        file: primary.clone(),
+        edit: TextEdit {
+            start: enclosing.span.start,
+            end: enclosing.span.start,
+            replacement: format!("(defconst {} {} {})\n\n", name, const_type, expr_text),
+        },
+    });
+    edits.push(ResolvedEdit {
+        operation: index,
+        file: primary,
+        edit: TextEdit {
+            start,
+            end,
+            replacement: name.to_owned(),
+        },
+    });
+}
+
 fn find_expr_type_by_span<'a>(
     program: &'a crate::typed::CheckedProgram,
     file: &str,
@@ -577,6 +657,7 @@ pub(super) fn parse_call_site(
 pub(super) fn resolve_change_signature(
     index: usize,
     id: &str,
+    arity: Option<usize>,
     append_params: &[(String, String, String)],
     remove_params: &[String],
     reorder_params: &[String],
@@ -625,11 +706,60 @@ pub(super) fn resolve_change_signature(
         ));
         return;
     };
+
+    // Route multi-arity definitions through explicit clause selection (`"arity": N`)
+    // before touching any parameter list or call site.
+    let def_span = resolve_defn_form_span(src_text, &def_file, def.span);
+    if let Some(def_slice) = src_text.get(def_span.start..def_span.end) {
+        let parsed = parse_source(&SourceFile::new(def_file.clone(), def_slice.to_owned()));
+        if !has_errors(&parsed.diagnostics)
+            && parsed.expressions.len() == 1
+            && let Some(def_items) = parsed.expressions[0].as_list()
+            && def_items.first().and_then(crate::ast::Expr::as_symbol) == Some("defn")
+        {
+            let pub_off = usize::from(def_items.get(1).is_some_and(|e| e.is_symbol("pub")));
+            if def_items.len() >= 3 + pub_off && is_multi_arity_clause(&def_items[2 + pub_off]) {
+                resolve_change_signature_multi_arity(
+                    index,
+                    def,
+                    &def_file,
+                    def_span,
+                    def_slice,
+                    &def_items[2 + pub_off..],
+                    arity,
+                    append_params,
+                    remove_params,
+                    reorder_params,
+                    inspection,
+                    input,
+                    edits,
+                    diagnostics,
+                );
+                return;
+            }
+        }
+    }
+
     let existing_params: Vec<_> = inspection
         .definitions
         .iter()
         .filter(|d| d.kind == "parameter" && d.owner.as_deref() == Some(def.id.as_str()))
         .collect();
+    if let Some(requested_arity) = arity
+        && requested_arity != existing_params.len()
+    {
+        diagnostics.push(op_error(
+            index,
+            "LST8007",
+            format!(
+                "change-signature \"arity\" {} does not match single-arity '{}' parameter count {}",
+                requested_arity,
+                def.id,
+                existing_params.len()
+            ),
+        ));
+        return;
+    }
 
     if !append_params.is_empty() {
         let Some(def_slice) = src_text.get(def.span.start..def.span.end) else {
@@ -1527,6 +1657,359 @@ pub(super) fn resolve_inline_function(
             operation: index,
             file: def_file,
             edit: deletion_edit_for_form(def_src, def.span.start, def.span.end),
+        });
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_change_signature_multi_arity(
+    index: usize,
+    def: &crate::inspect::DefinitionInfo,
+    def_file: &str,
+    def_span: Span,
+    def_slice: &str,
+    clause_exprs: &[crate::ast::Expr],
+    arity: Option<usize>,
+    append_params: &[(String, String, String)],
+    remove_params: &[String],
+    reorder_params: &[String],
+    inspection: &crate::inspect::Inspection,
+    input: &ResolveInput<'_>,
+    edits: &mut Vec<ResolvedEdit>,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    let primary = input.path;
+    let content_of = |file: &str| -> Option<&str> {
+        if file == primary {
+            Some(input.text)
+        } else {
+            input.foreign_files.get(file).map(|sf| sf.text.as_str())
+        }
+    };
+    let Some(target_arity) = arity else {
+        diagnostics.push(op_error(
+            index,
+            "LST8007",
+            format!(
+                "change-signature on multi-arity '{}' requires \"arity\": N to select one clause",
+                def.id
+            ),
+        ));
+        return;
+    };
+    let mut arities = Vec::with_capacity(clause_exprs.len());
+    let mut selected = None;
+    for ce in clause_exprs {
+        let Some(clause_items) = ce.as_list() else {
+            diagnostics.push(op_error(
+                index,
+                "LST8007",
+                format!("malformed multi-arity clause in '{}'", def.id),
+            ));
+            return;
+        };
+        let Some(plist_expr) = clause_items.first() else {
+            diagnostics.push(op_error(
+                index,
+                "LST8007",
+                format!("malformed multi-arity clause in '{}'", def.id),
+            ));
+            return;
+        };
+        let Some(plist) = plist_expr.as_list() else {
+            diagnostics.push(op_error(
+                index,
+                "LST8007",
+                format!("malformed multi-arity parameter list in '{}'", def.id),
+            ));
+            return;
+        };
+        let Ok((specs, min_a)) = parse_param_specs(plist, def_slice) else {
+            diagnostics.push(op_error(
+                index,
+                "LST8007",
+                format!("unsupported parameter shape in multi-arity '{}'", def.id),
+            ));
+            return;
+        };
+        if min_a != specs.len() {
+            diagnostics.push(op_error(
+                index,
+                "LST8007",
+                format!(
+                    "default parameters not supported in multi-arity '{}'",
+                    def.id
+                ),
+            ));
+            return;
+        }
+        arities.push(specs.len());
+        if specs.len() == target_arity {
+            if selected.is_some() {
+                diagnostics.push(op_error(
+                    index,
+                    "LST8007",
+                    format!(
+                        "ambiguous multi-arity '{}': multiple clauses have arity {}",
+                        def.id, target_arity
+                    ),
+                ));
+                return;
+            }
+            selected = Some((plist_expr, plist, specs));
+        }
+    }
+    let Some((plist_expr, plist, specs)) = selected else {
+        diagnostics.push(op_error(
+            index,
+            "LST8007",
+            format!(
+                "multi-arity '{}' has no clause with arity {}",
+                def.id, target_arity
+            ),
+        ));
+        return;
+    };
+
+    if !append_params.is_empty() {
+        let new_arity = target_arity + append_params.len();
+        if arities.contains(&new_arity) {
+            diagnostics.push(op_error(
+                index,
+                "LST8007",
+                format!(
+                    "change-signature on '{}': new arity {} collides with an existing clause",
+                    def.id, new_arity
+                ),
+            ));
+            return;
+        }
+        let param_text = append_params
+            .iter()
+            .map(|(n, t, _)| format!("({} {})", n, t))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let insert_pos = def_span.start + plist_expr.span.end.saturating_sub(1);
+        let prefix = if specs.is_empty() { "" } else { " " };
+        edits.push(ResolvedEdit {
+            operation: index,
+            file: def_file.to_owned(),
+            edit: TextEdit {
+                start: insert_pos,
+                end: insert_pos,
+                replacement: format!("{}{}", prefix, param_text),
+            },
+        });
+        let arg_text = append_params
+            .iter()
+            .map(|(_, _, d)| d.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+        for r in &inspection.references {
+            if r.target.as_deref() != Some(def.id.as_str()) || r.kind != "call" {
+                continue;
+            }
+            let ref_file = if r.file.is_empty() {
+                primary
+            } else {
+                r.file.as_str()
+            };
+            let Some(rs) = content_of(ref_file) else {
+                continue;
+            };
+            let Some((_, close_pos, _, call_items)) =
+                parse_call_site(rs, ref_file, r.span, &def.id, index, diagnostics)
+            else {
+                return;
+            };
+            if call_items.len() - 1 != target_arity {
+                continue;
+            }
+            edits.push(ResolvedEdit {
+                operation: index,
+                file: ref_file.to_owned(),
+                edit: TextEdit {
+                    start: close_pos,
+                    end: close_pos,
+                    replacement: format!(" {}", arg_text),
+                },
+            });
+        }
+        return;
+    }
+
+    let order_indices: Vec<usize> = if !remove_params.is_empty() {
+        let arity_prefix = format!("{}/arity/{}/param/", def.id, target_arity);
+        for rname in remove_params {
+            if !specs.iter().any(|s| &s.name == rname) {
+                diagnostics.push(op_error(
+                    index,
+                    "LST8006",
+                    format!(
+                        "parameter '{}' not found on arity {} of '{}'",
+                        rname, target_arity, def.id
+                    ),
+                ));
+                return;
+            }
+            let param_id = format!("{}{}", arity_prefix, rname);
+            if inspection
+                .references
+                .iter()
+                .any(|r| r.target.as_deref() == Some(param_id.as_str()))
+            {
+                diagnostics.push(op_error(
+                    index,
+                    "LST8007",
+                    format!(
+                        "cannot remove parameter '{}' because it is still referenced in arity {} of '{}'",
+                        rname, target_arity, def.id
+                    ),
+                ));
+                return;
+            }
+        }
+        let kept: Vec<usize> = specs
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| !remove_params.contains(&s.name))
+            .map(|(i, _)| i)
+            .collect();
+        if kept.len() != target_arity && arities.contains(&kept.len()) {
+            diagnostics.push(op_error(
+                index,
+                "LST8007",
+                format!(
+                    "change-signature on '{}': new arity {} collides with an existing clause",
+                    def.id,
+                    kept.len()
+                ),
+            ));
+            return;
+        }
+        kept
+    } else {
+        if reorder_params.len() != specs.len() {
+            diagnostics.push(op_error(
+                index,
+                "LST8007",
+                format!(
+                    "reorderParams must list all {} parameters of arity {} of '{}'",
+                    specs.len(),
+                    target_arity,
+                    def.id
+                ),
+            ));
+            return;
+        }
+        let mut seen = std::collections::HashSet::new();
+        let mut idxs = Vec::with_capacity(reorder_params.len());
+        for name in reorder_params {
+            if !seen.insert(name.as_str()) {
+                diagnostics.push(op_error(
+                    index,
+                    "LST8010",
+                    format!("duplicate parameter '{}' in reorderParams", name),
+                ));
+                return;
+            }
+            let Some(pos) = specs.iter().position(|s| &s.name == name) else {
+                diagnostics.push(op_error(
+                    index,
+                    "LST8006",
+                    format!(
+                        "parameter '{}' not found on arity {} of '{}'",
+                        name, target_arity, def.id
+                    ),
+                ));
+                return;
+            };
+            idxs.push(pos);
+        }
+        idxs
+    };
+
+    let mut param_slices = Vec::with_capacity(plist.len());
+    for pe in plist {
+        let Some(slice) = def_slice.get(pe.span.start..pe.span.end) else {
+            diagnostics.push(op_error(
+                index,
+                "LST8004",
+                format!("parameter span out of bounds in '{}'", def.id),
+            ));
+            return;
+        };
+        param_slices.push(slice);
+    }
+    let new_params = order_indices
+        .iter()
+        .map(|&i| param_slices[i])
+        .collect::<Vec<_>>()
+        .join(" ");
+    edits.push(ResolvedEdit {
+        operation: index,
+        file: def_file.to_owned(),
+        edit: TextEdit {
+            start: def_span.start + plist_expr.span.start,
+            end: def_span.start + plist_expr.span.end,
+            replacement: format!("({})", new_params),
+        },
+    });
+    for r in &inspection.references {
+        if r.target.as_deref() != Some(def.id.as_str()) || r.kind != "call" {
+            continue;
+        }
+        let ref_file = if r.file.is_empty() {
+            primary
+        } else {
+            r.file.as_str()
+        };
+        let Some(rs) = content_of(ref_file) else {
+            continue;
+        };
+        let Some((open_pos, close_pos, call_slice, call_items)) =
+            parse_call_site(rs, ref_file, r.span, &def.id, index, diagnostics)
+        else {
+            return;
+        };
+        let args = &call_items[1..];
+        if args.len() != target_arity {
+            continue;
+        }
+        let Some(callee_slice) = call_slice.get(call_items[0].span.start..call_items[0].span.end)
+        else {
+            continue;
+        };
+        let mut arg_slices = Vec::with_capacity(args.len());
+        for a in args {
+            let Some(slice) = call_slice.get(a.span.start..a.span.end) else {
+                diagnostics.push(op_error(
+                    index,
+                    "LST8004",
+                    format!("call argument span out of bounds for '{}'", def.id),
+                ));
+                return;
+            };
+            arg_slices.push(slice);
+        }
+        let replacement = if order_indices.is_empty() {
+            format!("({})", callee_slice)
+        } else {
+            let new_args = order_indices
+                .iter()
+                .map(|&i| arg_slices[i])
+                .collect::<Vec<_>>()
+                .join(" ");
+            format!("({} {})", callee_slice, new_args)
+        };
+        edits.push(ResolvedEdit {
+            operation: index,
+            file: ref_file.to_owned(),
+            edit: TextEdit {
+                start: open_pos,
+                end: close_pos + 1,
+                replacement,
+            },
         });
     }
 }

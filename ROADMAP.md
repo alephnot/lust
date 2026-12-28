@@ -546,8 +546,8 @@ Scaffolded from live post-`v13.0` measurements (banner pill regenerated to `v14.
 ### P2 — Incremental Build Scale, Shared Agent Daemon & Richer Refactors
 
 - [ ] Prototype and benchmark a shared local MCP<->LSP warm workspace daemon (Unix socket / loopback) so CLI/MCP tool calls and editor LSP requests share one in-memory `CompileResult`/`Inspection` cache without cold recompiles, plus lazy `codeAction/resolve` and streaming `notifications/progress` for parallel `lust test`.
-- [ ] Expand `lust build --separate` / `IncrementalDb` caching across re-exports, cyclic modules, and trait-impl invalidation; add `lust cache stats --json` hit-rate reporting; refresh `bench/results.json` and track compile-latency p50/p95 deltas in CI.
-- [ ] Extend `change-signature` to target an unambiguous multi-arity clause via optional `"arity": N`, extend `inline-function` to generic multi-arity functions when type args infer cleanly, and add `extract-constant` / `convert-to-typed-error` patch ops.
+- [ ] Expand `lust build --separate` / `IncrementalDb` caching across re-exports, cyclic modules, and trait-impl invalidation; refresh `bench/results.json` and track compile-latency p50/p95 deltas in CI. (`lust cache stats --json` + `hitRate`/`totalHitRate` done.)
+- [ ] Extend `inline-function` to generic multi-arity functions and add `convert-to-typed-error` patch op. (`change-signature` optional `"arity": N` with collision guards and `extract-constant` patch op done.)
 - [ ] Review `std/json.lust`/`std/csv.lust` typed error parity and add `std/http.lust` integration tests once `host/lust-http/` lands. (`std/path.lust` `PathError` + `validate-relative-path` + `deftest path-typed-errors` done.)
 
 ### P3 — Ecosystem Packaging, Static Docs Site & Dogfooding
