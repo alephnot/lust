@@ -439,6 +439,8 @@ struct FunctionSig {
     is_test: bool,
     gen_elem_type: Option<Type>,
     declared_effects: Option<u8>,
+    /// Full enclosing `(defn ...)` span (differs from clause `span` on multi-arity clauses).
+    defn_span: Span,
     span: Span,
 }
 
@@ -1688,6 +1690,8 @@ fn fn_value_is_boxed(expression: &TypedExpr, env: &Env) -> bool {
 mod check_analysis;
 #[path = "check_builtins.rs"]
 mod check_builtins;
+#[path = "check_builtins_ops.rs"]
+mod check_builtins_ops;
 #[path = "check_calls.rs"]
 mod check_calls;
 #[path = "check_captures.rs"]
@@ -1700,6 +1704,8 @@ mod check_control;
 mod check_decls;
 #[path = "check_exprs.rs"]
 mod check_exprs;
+#[path = "check_exprs_forms.rs"]
+mod check_exprs_forms;
 #[path = "check_forms.rs"]
 mod check_forms;
 #[path = "check_patterns.rs"]

@@ -368,6 +368,8 @@ pub struct CheckedFunction {
     pub gen_elem_type: Option<Type>,
     /// Optional declared effect bitmask from `(effects pure | io fs net thread gpu ...)`.
     pub declared_effects: Option<u8>,
+    /// Full enclosing `(defn ...)` span (differs from clause `span` on multi-arity clauses).
+    pub defn_span: Span,
     pub span: Span,
 }
 

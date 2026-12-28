@@ -530,11 +530,11 @@ Scaffolded from live post-`v13.0` measurements (banner pill regenerated to `v14.
 
 ### P0 — Compiler Hygiene, Multi-Arity Spans, Wasm32 Stdlib Parity & Continuous Fuzzing
 
-- [ ] Store the enclosing `defn` span separately from `clause_span` on multi-arity `FunctionSig`s (`src/check_sigs.rs:657` -> `src/inspect.rs`) so `inspect`, `contentHash`, `hover`, `documentSymbol`, `delete-definition`, and `replace-definition` cover the full multi-arity form (and simplify `resolve_defn_form_span` in `src/patch_refactors.rs`).
+- [x] Store the enclosing `defn` span separately from `clause_span` on multi-arity `FunctionSig`s (`defn_span` on `FunctionSig`/`CheckedFunction` -> `src/inspect.rs` and `src/db.rs`) so `inspect`, `contentHash`, `hover`, `documentSymbol`, `delete-definition`, and `replace-definition` cover the full multi-arity form.
 - [x] Gate native-only threading functions in `std/concurrency.lust` (`thread-join`, `sleep-ms`, `thread-finished?`, and callers/tests) under `(cfg native ...)` so `lust check std/concurrency.lust --target wasm32-unknown-unknown` passes cleanly.
 - [x] Add a scheduled/manual `.github/workflows/fuzz.yml` running bounded `cargo-fuzz` passes (e.g. 60 s per target on `lexer`, `parser`, `formatter`, `schema_max_bytes`) and uploading reproducer artifacts on failure.
-- [ ] Split `src/check_builtins.rs` (`2,648` LOC) and `src/check_exprs.rs` (`2,562` LOC) below `2,500` LOC via pure `#[path]` submodules (zero `include!`). (`src/inspect.rs` done: split `src/inspect_budget.rs`, `2,434` -> `2,028` LOC.)
-- [ ] Keep `verify` license-sync and `std/` checks in lockstep with any new host/stdlib crates (e.g. `host/lust-http/LICENSE` once shipped).
+- [x] Split `src/check_builtins.rs` (`2,648` -> `2,131` LOC via `src/check_builtins_ops.rs`) and `src/check_exprs.rs` (`2,562` -> `2,007` LOC via `src/check_exprs_forms.rs`) below `2,500` LOC via pure `#[path]` submodules (zero `include!`). (`src/inspect.rs` `2,434` -> `2,028` LOC via `src/inspect_budget.rs`, `src/patch_refactors.rs` `2,676` -> `2,198` LOC via `src/patch_multi_arity.rs`.)
+- [x] Keep `verify` license-sync and `std/` checks in lockstep with `host/lust-http/` (`host/lust-http/LICENSE` checked, native clippy enabled, `std/http.lust` format-checked).
 
 ### P1 — Game-Dev & Web Production Tooling
 

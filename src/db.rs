@@ -180,7 +180,14 @@ impl IncrementalDb {
                     f.name.as_str(),
                 )
             };
-            record(&f.module, "function", id, name, f.span.start, f.span.end);
+            record(
+                &f.module,
+                "function",
+                id,
+                name,
+                f.defn_span.start,
+                f.defn_span.end,
+            );
         }
         let mut modules = BTreeMap::new();
         for m in &program.modules {

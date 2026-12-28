@@ -307,7 +307,7 @@ pub fn inspect_program(program: &CheckedProgram) -> Inspection {
                 name: def_name,
                 owner: None,
                 signature: Some(signature),
-                span: function.span,
+                span: function.defn_span,
                 name_span: Some(function.name_span),
                 file: file_of(&function.module),
             });

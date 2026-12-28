@@ -76,6 +76,7 @@ impl Checker {
             is_test: true,
             gen_elem_type: None,
             declared_effects: None,
+            defn_span: expression.span,
             span: expression.span,
         })
     }
@@ -418,6 +419,7 @@ impl Checker {
                     is_test: false,
                     gen_elem_type: None,
                     declared_effects: None,
+                    defn_span: expression.span,
                     span: default_expr.span,
                 });
             }
@@ -475,6 +477,7 @@ impl Checker {
                 is_test: false,
                 gen_elem_type: None,
                 declared_effects,
+                defn_span: expression.span,
                 span: expression.span,
             },
             wrappers,
@@ -654,6 +657,7 @@ impl Checker {
                 is_test: false,
                 gen_elem_type: None,
                 declared_effects: None,
+                defn_span: expression.span,
                 span: clause_expr.span,
             });
         }
