@@ -309,6 +309,9 @@ fn js_export_type_ok(ty: &Type, is_param: bool) -> bool {
         Type::Unit | Type::Bool | Type::Char | Type::String | Type::Error => true,
         Type::Str => is_param,
         Type::Vec(inner) => is_numeric_export_scalar(&inner),
+        Type::Ref { inner, .. } if is_param => {
+            matches!(inner.strip_lifetimes(), Type::Vec(elem) if is_numeric_export_scalar(&elem))
+        }
         other => is_numeric_export_scalar(&other),
     }
 }

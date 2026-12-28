@@ -429,6 +429,19 @@ enum Commands {
     },
     /// Inspect, prune, clear, export, or import the compiler cache
     Cache(Box<CacheArgs>),
+    /// Run a shared local warm workspace daemon (loopback TCP or Unix socket)
+    Daemon {
+        /// Loopback TCP port (defaults to an ephemeral port with 0)
+        #[arg(long, default_value_t = 0)]
+        port: u16,
+        /// Optional Unix domain socket path instead of loopback TCP
+        #[cfg(unix)]
+        #[arg(long)]
+        unix: Option<PathBuf>,
+        /// Emit machine-readable startup JSON
+        #[arg(long)]
+        json: bool,
+    },
     /// Run a Language Server Protocol (LSP) server over stdio
     Lsp,
     /// Run a Model Context Protocol server over stdio
@@ -643,6 +656,28 @@ fn main() -> ExitCode {
             args.write_dir.as_deref(),
             args.json,
         ),
+        Commands::Daemon {
+            port,
+            #[cfg(unix)]
+            unix,
+            json,
+        } => {
+            #[cfg(unix)]
+            let res = if let Some(sock) = unix.as_deref() {
+                lust::daemon::serve_unix(sock, json)
+            } else {
+                lust::daemon::serve_tcp(port, json)
+            };
+            #[cfg(not(unix))]
+            let res = lust::daemon::serve_tcp(port, json);
+            match res {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(err) => {
+                    eprintln!("lust daemon: {err}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
         Commands::Lsp => lsp_server::serve(),
         Commands::Mcp => mcp_server::serve(),
         Commands::Completions { shell } => cli::completions_command(&shell),

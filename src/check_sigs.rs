@@ -878,7 +878,7 @@ impl Checker {
                 };
                 if !ok {
                     let requirement = if kind == ExternKind::Js {
-                        "must be a numeric scalar, bool, char, unit, str, string, or scalar (vec T)"
+                        "must be a numeric scalar, bool, char, unit, str, string, scalar (vec T), or scalar (ref|mutref (vec T))"
                     } else {
                         "must be i32, u32, f32, f64, bool, or unit"
                     };
@@ -1109,7 +1109,7 @@ impl Checker {
                                 Diagnostic::error(
                                     "LST2050",
                                     format!(
-                                        "defexport js parameter '{}' must be a numeric scalar, bool, char, unit, str, string, or scalar (vec T), found {}",
+                                        "defexport js parameter '{}' must be a numeric scalar, bool, char, unit, str, string, scalar (vec T), or scalar (ref|mutref (vec T)), found {}",
                                         name, ty
                                     ),
                                     Some(pspan),

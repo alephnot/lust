@@ -1,0 +1,481 @@
+//! Shared local warm workspace daemon for CLI, MCP, and LSP clients.
+//!
+//! Binds strictly to loopback TCP (`127.0.0.1:<port>`) or an owner-only Unix
+//! domain socket (`--unix PATH` on Unix). Keeps an in-memory cache of compiled
+//! `CompileResult`s and `Inspection` graphs keyed by canonical entry path plus
+//! a SHA-256 fingerprint of every loaded source file so repeated queries avoid
+//! cold recompiles while never serving stale results.
+
+use crate::diagnostic::{SCHEMA_VERSION, explain_code};
+use crate::inspect::{InspectFilter, inspect_program, inspection_json_in_filtered};
+use crate::patch::sha256_hex;
+use crate::pipeline::{CompileResult, compile_project_path};
+use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::io::{BufRead, BufReader, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+struct CachedEntry {
+    fingerprint: String,
+    compile: Arc<CompileResult>,
+    inspection: Option<Arc<crate::inspect::Inspection>>,
+}
+
+pub struct DaemonState {
+    started: Instant,
+    cache: HashMap<PathBuf, CachedEntry>,
+    pub hits: u64,
+    pub misses: u64,
+    pub shutdown: bool,
+}
+
+impl Default for DaemonState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl DaemonState {
+    pub fn new() -> Self {
+        Self {
+            started: Instant::now(),
+            cache: HashMap::new(),
+            hits: 0,
+            misses: 0,
+            shutdown: false,
+        }
+    }
+
+    fn compute_fingerprint_from_files(
+        files: &HashMap<String, crate::source::SourceFile>,
+    ) -> String {
+        let mut keys: Vec<&String> = files.keys().collect();
+        keys.sort();
+        let mut combined = String::new();
+        for key in keys {
+            let Ok(disk) = std::fs::read(key) else {
+                return String::new();
+            };
+            let digest = sha256_hex(&String::from_utf8_lossy(&disk));
+            combined.push_str(key);
+            combined.push(':');
+            combined.push_str(&digest);
+            combined.push('\n');
+        }
+        sha256_hex(&combined)
+    }
+
+    fn compile_cached(&mut self, raw_path: &Path) -> (Arc<CompileResult>, bool) {
+        let canon = raw_path
+            .canonicalize()
+            .unwrap_or_else(|_| raw_path.to_path_buf());
+        if let Some(entry) = self.cache.get(&canon) {
+            let current = Self::compute_fingerprint_from_files(&entry.compile.files);
+            if !current.is_empty() && current == entry.fingerprint {
+                self.hits += 1;
+                return (Arc::clone(&entry.compile), true);
+            }
+        }
+        self.misses += 1;
+        let compile = Arc::new(compile_project_path(&canon));
+        let fingerprint = Self::compute_fingerprint_from_files(&compile.files);
+        self.cache.insert(
+            canon,
+            CachedEntry {
+                fingerprint,
+                compile: Arc::clone(&compile),
+                inspection: None,
+            },
+        );
+        (compile, false)
+    }
+
+    fn inspect_cached(
+        &mut self,
+        raw_path: &Path,
+    ) -> (
+        Arc<CompileResult>,
+        Option<Arc<crate::inspect::Inspection>>,
+        bool,
+    ) {
+        let canon = raw_path
+            .canonicalize()
+            .unwrap_or_else(|_| raw_path.to_path_buf());
+        let (compile, hit) = self.compile_cached(&canon);
+        let Some(checked) = &compile.checked else {
+            return (compile, None, hit);
+        };
+        if let Some(entry) = self.cache.get_mut(&canon) {
+            if let Some(ref insp) = entry.inspection {
+                return (compile, Some(Arc::clone(insp)), hit);
+            }
+            let insp = Arc::new(inspect_program(&checked.program));
+            entry.inspection = Some(Arc::clone(&insp));
+            return (compile, Some(insp), false);
+        }
+        let insp = Arc::new(inspect_program(&checked.program));
+        (compile, Some(insp), false)
+    }
+
+    pub fn stats_json(&self) -> Value {
+        let total = self.hits + self.misses;
+        let hit_rate = (total > 0).then_some(self.hits as f64 / total as f64);
+        json!({
+            "schemaVersion": SCHEMA_VERSION,
+            "tool": { "name": "lust", "version": env!("CARGO_PKG_VERSION") },
+            "command": "daemon",
+            "ok": true,
+            "hits": self.hits,
+            "misses": self.misses,
+            "hitRate": hit_rate,
+            "cachedProjects": self.cache.len(),
+            "uptimeMs": self.started.elapsed().as_millis() as u64,
+            "diagnostics": [],
+        })
+    }
+}
+
+pub fn handle_request(state: &mut DaemonState, req: &Value) -> Value {
+    let op = req.get("op").and_then(Value::as_str).unwrap_or("");
+    match op {
+        "ping" => json!({
+            "ok": true,
+            "pong": true,
+            "version": env!("CARGO_PKG_VERSION"),
+        }),
+        "stats" => state.stats_json(),
+        "clear" => {
+            state.cache.clear();
+            json!({ "ok": true, "cleared": true })
+        }
+        "shutdown" => {
+            state.shutdown = true;
+            json!({ "ok": true, "shutdown": true })
+        }
+        "explain" => {
+            let code = req.get("code").and_then(Value::as_str).unwrap_or("");
+            if let Some(info) = explain_code(code) {
+                json!({
+                    "schemaVersion": SCHEMA_VERSION,
+                    "tool": { "name": "lust", "version": env!("CARGO_PKG_VERSION") },
+                    "command": "explain",
+                    "ok": true,
+                    "diagnostics": [],
+                    "explanation": info,
+                })
+            } else {
+                json!({
+                    "schemaVersion": SCHEMA_VERSION,
+                    "tool": { "name": "lust", "version": env!("CARGO_PKG_VERSION") },
+                    "command": "explain",
+                    "ok": false,
+                    "diagnostics": [{
+                        "severity": "error",
+                        "code": "LST0001",
+                        "message": format!("unknown diagnostic code '{code}'"),
+                    }],
+                })
+            }
+        }
+        "check" => {
+            let Some(path_str) = req.get("path").and_then(Value::as_str) else {
+                return json!({ "ok": false, "error": "missing path" });
+            };
+            let path = Path::new(path_str);
+            let (result, hit) = state.compile_cached(path);
+            let ok = !result.has_errors();
+            let diags: Vec<Value> = result
+                .diagnostics
+                .iter()
+                .map(|d| {
+                    json!({
+                        "code": d.code,
+                        "severity": format!("{:?}", d.severity).to_ascii_lowercase(),
+                        "message": d.message,
+                        "help": d.help,
+                    })
+                })
+                .collect();
+            json!({
+                "schemaVersion": SCHEMA_VERSION,
+                "tool": { "name": "lust", "version": env!("CARGO_PKG_VERSION") },
+                "command": "check",
+                "input": path.display().to_string(),
+                "ok": ok,
+                "daemonCache": if hit { "hit" } else { "miss" },
+                "diagnostics": diags,
+            })
+        }
+        "inspect" => {
+            let Some(path_str) = req.get("path").and_then(Value::as_str) else {
+                return json!({ "ok": false, "error": "missing path" });
+            };
+            let summary = req.get("summary").and_then(Value::as_bool).unwrap_or(false);
+            let path = Path::new(path_str);
+            let (result, insp_opt, hit) = state.inspect_cached(path);
+            let ok = !result.has_errors();
+            let mut value = json!({
+                "schemaVersion": SCHEMA_VERSION,
+                "tool": { "name": "lust", "version": env!("CARGO_PKG_VERSION") },
+                "command": "inspect",
+                "input": path.display().to_string(),
+                "ok": ok,
+                "daemonCache": if hit { "hit" } else { "miss" },
+                "diagnostics": [],
+            });
+            if let Some(insp) = insp_opt {
+                let filter = InspectFilter {
+                    summary,
+                    ..InspectFilter::default()
+                };
+                let slice =
+                    inspection_json_in_filtered(&result.files, &result.source, &insp, &filter);
+                if let (Some(dst), Some(src)) = (value.as_object_mut(), slice.as_object()) {
+                    for (k, v) in src {
+                        dst.insert(k.clone(), v.clone());
+                    }
+                }
+            }
+            value
+        }
+        other => json!({ "ok": false, "error": format!("unknown daemon op '{other}'") }),
+    }
+}
+
+fn serve_stream<S: std::io::Read + Write + 'static>(stream: S, state: &Arc<Mutex<DaemonState>>) {
+    let Ok(mut writer) = stream_try_clone_write(&stream) else {
+        return;
+    };
+    let mut reader = BufReader::new(stream);
+    let mut line = String::new();
+    while reader.read_line(&mut line).unwrap_or(0) > 0 {
+        let req: Value = match serde_json::from_str(line.trim()) {
+            Ok(v) => v,
+            Err(e) => {
+                let _ = writeln!(
+                    writer,
+                    "{}",
+                    json!({ "ok": false, "error": format!("invalid json: {e}") })
+                );
+                let _ = writer.flush();
+                line.clear();
+                continue;
+            }
+        };
+        let resp = {
+            let mut guard = state.lock().expect("daemon state poisoned");
+            handle_request(&mut guard, &req)
+        };
+        let _ = writeln!(writer, "{}", resp);
+        let _ = writer.flush();
+        line.clear();
+        if state.lock().expect("daemon state poisoned").shutdown {
+            break;
+        }
+    }
+}
+
+fn stream_try_clone_write<S: std::any::Any>(stream: &S) -> std::io::Result<Box<dyn Write>> {
+    let any: &dyn std::any::Any = stream;
+    if let Some(tcp) = any.downcast_ref::<TcpStream>() {
+        return Ok(Box::new(tcp.try_clone()?));
+    }
+    #[cfg(unix)]
+    if let Some(unix) = any.downcast_ref::<std::os::unix::net::UnixStream>() {
+        return Ok(Box::new(unix.try_clone()?));
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "unsupported stream type",
+    ))
+}
+
+/// Bind loopback TCP (`127.0.0.1:<port>`) and serve until a `shutdown` request.
+pub fn serve_tcp(port: u16, json_output: bool) -> std::io::Result<()> {
+    let listener = TcpListener::bind(("127.0.0.1", port))?;
+    let addr = listener.local_addr()?;
+    if json_output {
+        println!(
+            "{}",
+            json!({
+                "ok": true,
+                "command": "daemon",
+                "transport": "tcp",
+                "addr": addr.to_string(),
+            })
+        );
+    } else {
+        println!("lust daemon: listening on {addr}");
+    }
+    let _ = std::io::stdout().flush();
+    listener.set_nonblocking(false)?;
+    let state = Arc::new(Mutex::new(DaemonState::new()));
+    for stream in listener.incoming().flatten() {
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
+        serve_stream(stream, &state);
+        if state.lock().expect("daemon state poisoned").shutdown {
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// Bind an owner-only Unix domain socket and serve until `shutdown`.
+#[cfg(unix)]
+pub fn serve_unix(path: &Path, json_output: bool) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::net::UnixListener;
+    if path.exists() {
+        let meta = std::fs::symlink_metadata(path)?;
+        if meta.file_type().is_symlink() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "refusing to replace symlink socket path",
+            ));
+        }
+        std::fs::remove_file(path)?;
+    }
+    let listener = UnixListener::bind(path)?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    if json_output {
+        println!(
+            "{}",
+            json!({
+                "ok": true,
+                "command": "daemon",
+                "transport": "unix",
+                "addr": format!("unix:{}", path.display()),
+            })
+        );
+    } else {
+        println!("lust daemon: listening on unix:{}", path.display());
+    }
+    let _ = std::io::stdout().flush();
+    let state = Arc::new(Mutex::new(DaemonState::new()));
+    for stream in listener.incoming().flatten() {
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
+        serve_stream(stream, &state);
+        if state.lock().expect("daemon state poisoned").shutdown {
+            break;
+        }
+    }
+    let _ = std::fs::remove_file(path);
+    Ok(())
+}
+
+/// Query a local daemon specified by `addr` (`unix:/path` or loopback `127.0.0.1:port`).
+/// Refuses non-loopback TCP addresses for safety.
+pub fn query_addr(addr: &str, req: &Value) -> Option<Value> {
+    let payload = format!("{}\n", serde_json::to_string(req).ok()?);
+    #[cfg(unix)]
+    if let Some(sock_path) = addr.strip_prefix("unix:") {
+        let mut stream = std::os::unix::net::UnixStream::connect(sock_path).ok()?;
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .ok()?;
+        stream
+            .set_write_timeout(Some(Duration::from_secs(10)))
+            .ok()?;
+        stream.write_all(payload.as_bytes()).ok()?;
+        stream.flush().ok()?;
+        let mut line = String::new();
+        BufReader::new(stream).read_line(&mut line).ok()?;
+        return serde_json::from_str(&line).ok();
+    }
+    let parsed: SocketAddr = addr.parse().ok()?;
+    if !parsed.ip().is_loopback() {
+        return None;
+    }
+    let mut stream = TcpStream::connect_timeout(&parsed, Duration::from_secs(2)).ok()?;
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .ok()?;
+    stream
+        .set_write_timeout(Some(Duration::from_secs(10)))
+        .ok()?;
+    stream.write_all(payload.as_bytes()).ok()?;
+    stream.flush().ok()?;
+    let mut line = String::new();
+    BufReader::new(stream).read_line(&mut line).ok()?;
+    serde_json::from_str(&line).ok()
+}
+
+/// Query the daemon advertised via `LUST_DAEMON_ADDR`, returning `None` when
+/// unset or unreachable so callers fall back transparently to in-process calls.
+pub fn try_query_env(req: &Value) -> Option<Value> {
+    let addr = std::env::var("LUST_DAEMON_ADDR").ok()?;
+    let trimmed = addr.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    query_addr(trimmed, req)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn daemon_caches_and_invalidates_on_file_edit() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("app.lust");
+        std::fs::write(&file, "(defn main () unit (println \"v1\"))\n").unwrap();
+
+        let mut state = DaemonState::new();
+        let r1 = handle_request(
+            &mut state,
+            &json!({ "op": "inspect", "path": file.to_str().unwrap(), "summary": true }),
+        );
+        assert_eq!(r1["daemonCache"], "miss", "{r1}");
+        assert_eq!(r1["ok"], true, "{r1}");
+
+        let r2 = handle_request(
+            &mut state,
+            &json!({ "op": "inspect", "path": file.to_str().unwrap(), "summary": true }),
+        );
+        assert_eq!(r2["daemonCache"], "hit", "{r2}");
+        assert_eq!(state.stats_json()["hits"], 1);
+
+        // Editing invalidates automatically without waiting for mtime tick.
+        std::fs::write(&file, "(defn main () unit (println \"v2\"))\n").unwrap();
+        let r3 = handle_request(
+            &mut state,
+            &json!({ "op": "inspect", "path": file.to_str().unwrap(), "summary": true }),
+        );
+        assert_eq!(r3["daemonCache"], "miss", "{r3}");
+    }
+
+    #[test]
+    fn daemon_refuses_non_loopback_query_addr() {
+        assert!(query_addr("1.2.3.4:9999", &json!({ "op": "ping" })).is_none());
+    }
+
+    #[test]
+    fn daemon_tcp_roundtrip_ping_stats_shutdown() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let addr = format!("127.0.0.1:{port}");
+
+        let thread = std::thread::spawn(move || serve_tcp(port, false).unwrap());
+        let mut pong = None;
+        for _ in 0..40 {
+            if let Some(resp) = query_addr(&addr, &json!({ "op": "ping" })) {
+                pong = Some(resp);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert_eq!(pong.unwrap()["pong"], true);
+        let stats = query_addr(&addr, &json!({ "op": "stats" })).unwrap();
+        assert_eq!(stats["ok"], true);
+        let shut = query_addr(&addr, &json!({ "op": "shutdown" })).unwrap();
+        assert_eq!(shut["shutdown"], true);
+        thread.join().unwrap();
+    }
+}

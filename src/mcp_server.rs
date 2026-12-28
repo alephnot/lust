@@ -1019,6 +1019,22 @@ fn check_tool(arguments: &Map<String, Value>) -> ToolResult {
         return run_self_json(&args, None);
     }
     let target = optional_target(arguments, "check")?;
+    if !frontend_only
+        && target.is_none()
+        && let Some(mut env) = lust::daemon::try_query_env(&json!({
+            "op": "check",
+            "path": file.display().to_string(),
+        }))
+        && env.get("schemaVersion").is_some()
+    {
+        if errors_only && let Some(diags) = env.get_mut("diagnostics").and_then(Value::as_array_mut)
+        {
+            diags.retain(|d| d["severity"] == "error");
+        }
+        let ok = env.get("ok").and_then(Value::as_bool).unwrap_or(false);
+        apply_budget_args(&mut env, arguments, "check")?;
+        return Ok((env, ok));
+    }
     // Match CLI `lust check`: skip entrypoint validation so module and library
     // files typecheck cleanly without a main function.
     let mut result = compile_file_with_options(&file, target.as_ref(), false);
@@ -1051,6 +1067,21 @@ fn check_tool(arguments: &Map<String, Value>) -> ToolResult {
 
 fn inspect_tool(arguments: &Map<String, Value>) -> ToolResult {
     let file = required_path(arguments)?;
+    let only_summary_or_full = arguments
+        .keys()
+        .all(|k| matches!(k.as_str(), "path" | "summary" | "maxBytes" | "cursor"));
+    if only_summary_or_full
+        && let Some(mut env) = lust::daemon::try_query_env(&json!({
+            "op": "inspect",
+            "path": file.display().to_string(),
+            "summary": optional_bool(arguments, "summary", "inspect")?,
+        }))
+        && env.get("schemaVersion").is_some()
+    {
+        let ok = env.get("ok").and_then(Value::as_bool).unwrap_or(false);
+        apply_budget_args(&mut env, arguments, "inspect")?;
+        return Ok((env, ok));
+    }
     let result = compile_file_with_options(&file, None, false);
     let mut extra = Map::new();
     if !result.has_errors()
@@ -1186,6 +1217,12 @@ fn inspect_query_tool(
 
 fn explain_tool(arguments: &Map<String, Value>) -> ToolResult {
     let code = required_str(arguments, "code", "explain")?;
+    if let Some(env) = lust::daemon::try_query_env(&json!({ "op": "explain", "code": code }))
+        && env.get("schemaVersion").is_some()
+    {
+        let ok = env.get("ok").and_then(Value::as_bool).unwrap_or(false);
+        return Ok((env, ok));
+    }
     match lust::diagnostic::explain_code(code) {
         Some(info) => Ok((
             json!({

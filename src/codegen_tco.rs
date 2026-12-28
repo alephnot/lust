@@ -220,7 +220,11 @@ pub(super) fn emit_function(emitter: &mut Emitter, function: &CheckedFunction, f
                 }
                 emitter.write(&rust_value_ident(&param.name));
                 emitter.write(": ");
-                emitter.write(&param.ty.rust_name());
+                if let Some(slice_ty) = js_slice_param_type(&param.ty) {
+                    emitter.write(&slice_ty);
+                } else {
+                    emitter.write(&param.ty.rust_name());
+                }
             }
             emitter.write(")");
             if !matches!(function.return_type, Type::Unit) {
@@ -306,7 +310,17 @@ pub(super) fn emit_function(emitter: &mut Emitter, function: &CheckedFunction, f
         }
         emitter.write_spanned(&rust_value_ident(&param.name), param.name_span);
         emitter.write(": ");
-        let mut rendered = param.ty.rust_impl_fn_name_with_lifetime(input_mode.clone());
+        let is_js_boundary = function.export_kind == Some(ExportKind::Js)
+            || function
+                .extern_spec
+                .as_ref()
+                .is_some_and(|s| s.kind == ExternKind::Js);
+        let mut rendered = if is_js_boundary && let Some(slice_ty) = js_slice_param_type(&param.ty)
+        {
+            slice_ty
+        } else {
+            param.ty.rust_impl_fn_name_with_lifetime(input_mode.clone())
+        };
         if param.static_fn {
             rendered.push_str(" + 'static");
         }
@@ -385,6 +399,20 @@ pub(super) fn emit_function(emitter: &mut Emitter, function: &CheckedFunction, f
 /// Rust-side name of the `wasm_bindgen` import backing a `(js ...)` extern.
 pub(super) fn js_extern_import_ident(function: &CheckedFunction) -> String {
     format!("__lust_js_{}", rust_value_ident(&function.name))
+}
+
+/// Lower scalar `(ref (vec T))` / `(mutref (vec T))` parameters on `js`
+/// `defextern`/`defexport` boundaries to zero-copy `&[T]` / `&mut [T]`
+/// typed-array views (`Uint8Array`, `Float32Array`, etc.) for `wasm-bindgen`.
+fn js_slice_param_type(ty: &Type) -> Option<String> {
+    match ty.strip_lifetimes() {
+        Type::Ref { mutable, inner } => match inner.strip_lifetimes() {
+            Type::Vec(elem) if mutable => Some(format!("&mut [{}]", elem.rust_name())),
+            Type::Vec(elem) => Some(format!("&[{}]", elem.rust_name())),
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 /// Rust-side name of the `extern "C"` declaration backing a `(c ...)` extern.

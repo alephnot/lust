@@ -2146,6 +2146,96 @@ fn v3_web_js_extern_abi_accepts_bool_string_str_and_scalar_vec() {
     );
 }
 
+#[test]
+fn v14_js_zero_copy_typed_array_views() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let pkg = dir.join("pkg");
+    fs::create_dir_all(&pkg).unwrap();
+    write(
+        &pkg.join("lust.toml"),
+        "[package]\nname = \"jsviews\"\nentry = \"main.lust\"\n\n[crates]\nwasm-bindgen = \"=0.2.105\"\n",
+    );
+    let main = pkg.join("main.lust");
+    write(
+        &main,
+        "(defextern upload-bytes (js \"uploadBytes\") ((buf (ref (vec u8)))) unit)\n\
+(defextern fill-floats (js \"fillFloats\") ((buf (mutref (vec f32)))) unit)\n\
+(defexport js sum-floats ((buf (ref (vec f32)))) f32\n\
+  (let ((mut total f32 0.0))\n\
+    (for ((x (ref f32)) buf)\n\
+      (set! total (+ total (deref x))))\n\
+    total))\n\
+(defexport js zero-bytes ((buf (mutref (vec u8)))) unit\n\
+  (for ((b (mutref u8)) buf)\n\
+    (set! (deref b) 0)))\n\
+(defn main () unit\n\
+  (let ((bytes (vec u8) (vector u8 1 2 3))\n\
+        (mut floats (vec f32) (vector f32 1.0 2.0)))\n\
+    (upload-bytes (ref bytes))\n\
+    (fill-floats (mutref floats))))\n",
+    );
+    let j = json_stdout(&run_lust(
+        &[
+            "emit",
+            pkg.to_str().unwrap(),
+            "--target",
+            "wasm32-unknown-unknown",
+            "--json",
+        ],
+        dir,
+    ));
+    assert!(
+        j["ok"] == true || j["diagnostics"].as_array().unwrap().is_empty(),
+        "{j}"
+    );
+    let rust = j["rust"].as_str().unwrap();
+    assert!(
+        rust.contains("fn __lust_js_upload_bytes(buf: &[u8]);"),
+        "{rust}"
+    );
+    assert!(
+        rust.contains("fn __lust_js_fill_floats(buf: &mut [f32]);"),
+        "{rust}"
+    );
+    assert!(
+        rust.contains("pub fn sum_floats(buf: &[f32]) -> f32"),
+        "{rust}"
+    );
+    assert!(
+        rust.contains("pub fn zero_bytes(buf: &mut [u8]) -> ()"),
+        "{rust}"
+    );
+
+    // Reject non-scalar slice elements and borrowed slice returns.
+    for bad_src in [
+        "(defextern bad (js \"bad\") ((buf (ref (vec string)))) unit)\n(defn main () unit pass)\n",
+        "(defextern bad (js \"bad\") () (ref (vec u8)))\n(defn main () unit pass)\n",
+        "(defexport js bad ((buf (ref (vec string)))) unit pass)\n(defn main () unit pass)\n",
+    ] {
+        write(&main, bad_src);
+        let err = json_stdout(&run_lust(
+            &[
+                "check",
+                pkg.to_str().unwrap(),
+                "--target",
+                "wasm32-unknown-unknown",
+                "--frontend-only",
+                "--json",
+            ],
+            dir,
+        ));
+        assert!(
+            err["diagnostics"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|d| d["code"] == "LST2050"),
+            "{bad_src} -> {err}"
+        );
+    }
+}
+
 // ---------------------------------------------------------------------------
 // v3 package resolution: versioned [dependencies] sources, lust.lock, and
 // real Cargo builds for [crates].

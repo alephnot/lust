@@ -84,6 +84,10 @@ fn guide_commands() -> Value {
             "verify lust.lock integrity, yanked registry packages, and unpinned git HEAD deps",
         ),
         (
+            "daemon",
+            "run the shared local warm workspace daemon (loopback TCP --port N or Unix socket --unix PATH) caching CompileResult + Inspection by SHA-256 file-tree fingerprint; MCP check/inspect/explain use LUST_DAEMON_ADDR automatically with transparent in-process fallback",
+        ),
+        (
             "lsp",
             "run the cached stdio LSP server (incremental didChange, didChangeWatchedFiles, cached AST + LineIndex, completion, signatureHelp, codeAction + codeAction/resolve, codeLens, inlayHint, semanticTokens/full + range, workspace/symbol, hover, definition, typeDefinition, implementation, refs, documentHighlight, linkedEditingRange, documentLink, foldingRange, selectionRange, callHierarchy, rename, executeCommand, fmt)",
         ),
@@ -201,7 +205,7 @@ fn guide_grammar() -> Value {
         ),
         (
             "defextern",
-            "(defextern pub? name [target-spec] ((param Type) ...) ReturnType) — bind an external implementation. target-spec is a bare \"crate::path\", or (callback \"path\") marking function params 'static, (method \"name\") emitting (receiver).name(rest), (async \"path\") wrapping an async Rust future, (js \"name\") importing a JS global on the wasm-bindgen browser ABI (numeric scalars, bool, char, unit, str param-only, string, or scalar (vec T)), or (c \"name\") declaring a trusted C import restricted to i32/u32/f32/f64/bool/unit",
+            "(defextern pub? name [target-spec] ((param Type) ...) ReturnType) — bind an external implementation. target-spec is a bare \"crate::path\", or (callback \"path\") marking function params 'static, (method \"name\") emitting (receiver).name(rest), (async \"path\") wrapping an async Rust future, (js \"name\") importing a JS global on the wasm-bindgen browser ABI (numeric scalars, bool, char, unit, str param-only, string, scalar (vec T), or zero-copy scalar (ref|mutref (vec T)) views lowered to &[T]/&mut [T]), or (c \"name\") declaring a trusted C import restricted to i32/u32/f32/f64/bool/unit",
         ),
         (
             "defopaque",
@@ -1266,7 +1270,7 @@ fn guide_roadmap() -> Value {
             "v11.0 P0-P3: all shipped (generic std/collections helpers + prop-checks, std/csv + std/fs, inline game/wgpu deftests, bounded-generic/lifetime inline-function + AST-driven change-signature via parse_defn_header, type-directed bigint/rational/complex literals, check_captures.rs split, json j-arr/j-obj, interactive 7-cube instanced examples/webgpu_3d with orbit/audio-pan/clipboard JSON export, scripts/doc_check.lust pure-Lust link checker, deterministic --bench & for/Iterable/EmitOptions differential fuzzing, scripts/package_vsix.sh + .vsix release job, scripts/install.ps1 + 5 release targets, PR benchmark deltas + macOS queue resilience)",
             "v12.0 P0-P3: all shipped (Draft 2020-12 JSON Schemas via lust schema + schemas/*.schema.json, uniform --max-bytes/--cursor & MCP maxBytes/cursor slicing, additive Diagnostic relatedInformation/tags/why/fix.cost, 25-tool MCP with outputSchema/annotations/resources/prompts/logging/progress/cancelled/batch, LSP 3.17 pull diagnostics/cancel/rangeFormatting/refresh/codeAction.data/lust.explainDiagnostic/lust.previewPatch, lsp_extras.rs split, shared sessionId/etag bridge, IDE telemetry, cross-protocol parity & cancel fuzzing)",
             "v13.0 in progress (12/20 shipped): WebGL2 downlevel limits + max_texture_dimension_2d clamp + AutoFinish + sRGB helper, diagnosable browser_smoke_test.sh + WebGL2 pass, aarch64 artifact check + >10% bench warnings, lust build --web --prod, lust serve .webmanifest + Accept-Encoding, multiline TOML [web] arrays, widened js/c extern ABI, std/math fract/clamp01, LST1001/E0499 hints, fuzz/ libFuzzer targets (+ 2 lexer UTF-8 fixes), inspect --max-bytes 71ms->42ms, typed FsError/ConcurrencyError/ArgError, default-param & multi-arity patch refactors, guide discoverability",
-            "v14.0 in progress: wasm32 std/concurrency.lust parity, scheduled .github/workflows/fuzz.yml, multi-arity defn_span, inspect_budget/check_builtins_ops/check_exprs_forms/patch_multi_arity/patch_typed_error sub-2.4k splits, host/lust-http license+clippy+loopback test in verify, write-buffer-slice + readback-save-png, companion text precompression + ETag/304 + [web] --verify-budgets, E0502/LST1002 hints, PathError, change-signature \"arity\": N, extract-constant, convert-to-typed-error, codeAction/resolve, streaming MCP test progress, lust cache stats, bench/results.json refresh, Homebrew/Scoop templates & release.yml rendering, scripts/build_docs_site.lust, examples/repo_index/, guide/SPEC/CHANGELOG sync",
+            "v14.0 in progress: wasm32 std/concurrency.lust parity, scheduled .github/workflows/fuzz.yml, multi-arity defn_span, inspect_budget/check_builtins_ops/check_exprs_forms/patch_multi_arity/patch_typed_error sub-2.4k splits, host/lust-http license+clippy+loopback test in verify, write-buffer-slice + readback-save-png, zero-copy js typed-array views (&[T]/&mut [T]), shared local warm workspace daemon (lust daemon + LUST_DAEMON_ADDR), companion text precompression + ETag/304 + [web] --verify-budgets, E0502/LST1002 hints, PathError, change-signature \"arity\": N, extract-constant, convert-to-typed-error, codeAction/resolve, streaming MCP test progress, lust cache stats, bench/results.json refresh, Homebrew/Scoop templates & release.yml rendering, scripts/build_docs_site.lust, examples/repo_index/, guide/SPEC/CHANGELOG sync",
         ]
         .iter()
         .map(|s| Value::String((*s).to_owned()))
