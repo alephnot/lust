@@ -538,7 +538,7 @@ Scaffolded from live post-`v13.0` measurements (banner pill regenerated to `v14.
 
 ### P1 — Game-Dev & Web Production Tooling
 
-- [ ] Ship partial `write-buffer-slice` (`count`/offset) and native headless RGBA8-to-PNG dump helpers (`host/lust-wgpu` + `std/wgpu.lust`) to enable fast `< 1 s` deterministic visual regression checks in `lust test`.
+- [x] Ship partial `write-buffer-slice` (`start-elem`/`count` + `dst-offset`) and native headless RGBA8-to-PNG dump helpers (`encode_png_rgba8` / `readback-save-png` zero-dependency RFC 2083 PNG encoder) in `host/lust-wgpu` and `std/wgpu.lust`.
 - [ ] Add optional TLS flags (`--tls-cert`/`--tls-key`) to `lust serve`. (Companion text-asset precompression, encoding-specific `ETag`/`304 Not Modified`, and `[web].max_wasm_bytes`/`max_wasm_br_bytes` + `lust build --web --verify-budgets` done.)
 - [ ] Add typed-array zero-copy views (`Uint8Array`/`Float32Array` slices) or flat struct marshaling for `js` `defextern`/`defexport` boundaries to remove per-frame buffer copy glue in WebGPU games.
 - [x] Expand diagnostics and guide discoverability: targeted `E0502` read-before-mutate hint (`src/backend.rs`), `LST1002` opener line/column hint (`src/parser.rs`), and `cond`/`let*`/`lerp`/`fract`/`clamp01` + runnable cookbook snippets + v13/v14 updates in `src/guide.rs`.

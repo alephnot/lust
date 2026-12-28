@@ -850,6 +850,118 @@ pub fn write_buffer<T: bytemuck::Pod>(
     true
 }
 
+/// Upload a subslice `data[start_elem .. start_elem + count]` into an existing
+/// buffer at byte `dst_offset`, reusing `write_buffer`'s alignment and bounds
+/// validation.
+pub fn write_buffer_slice<T: bytemuck::Pod>(
+    device_id: u32,
+    buffer_id: u32,
+    dst_offset: u64,
+    data: &[T],
+    start_elem: u64,
+    count: u64,
+) -> bool {
+    let Some(end_elem) = start_elem.checked_add(count) else {
+        set_error(format!(
+            "write_buffer_slice range overflow: start {start_elem}, count {count}"
+        ));
+        return false;
+    };
+    if end_elem > data.len() as u64 {
+        set_error(format!(
+            "write_buffer_slice range {start_elem}..{end_elem} exceeds slice length {}",
+            data.len()
+        ));
+        return false;
+    }
+    let start = start_elem as usize;
+    let end = end_elem as usize;
+    write_buffer(device_id, buffer_id, dst_offset, &data[start..end])
+}
+
+fn crc32_ieee(bytes: &[u8]) -> u32 {
+    let mut crc = 0xffff_ffffu32;
+    for &b in bytes {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xedb8_8320u32 & mask);
+        }
+    }
+    !crc
+}
+
+fn adler32(bytes: &[u8]) -> u32 {
+    const MOD: u32 = 65_521;
+    let (mut a, mut b) = (1u32, 0u32);
+    for &byte in bytes {
+        a = (a + u32::from(byte)) % MOD;
+        b = (b + a) % MOD;
+    }
+    (b << 16) | a
+}
+
+fn push_png_chunk(out: &mut Vec<u8>, tag: &[u8; 4], data: &[u8]) {
+    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    let crc_start = out.len();
+    out.extend_from_slice(tag);
+    out.extend_from_slice(data);
+    let crc = crc32_ieee(&out[crc_start..]);
+    out.extend_from_slice(&crc.to_be_bytes());
+}
+
+/// Encode tightly packed RGBA8 pixels into a deterministic, uncompressed
+/// RFC 2083 PNG byte vector with zero external dependencies.
+pub fn encode_png_rgba8(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, String> {
+    if width == 0 || height == 0 {
+        return Err(format!(
+            "encode_png_rgba8 requires non-zero dimensions, got {width}x{height}"
+        ));
+    }
+    let expected = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|px| px.checked_mul(4))
+        .ok_or_else(|| "encode_png_rgba8 dimensions overflow".to_owned())?;
+    if rgba.len() != expected {
+        return Err(format!(
+            "encode_png_rgba8 expected {expected} RGBA bytes for {width}x{height}, got {}",
+            rgba.len()
+        ));
+    }
+    let row_bytes = width as usize * 4;
+    let mut raw = Vec::with_capacity((row_bytes + 1) * height as usize);
+    for row in 0..height as usize {
+        raw.push(0); // filter type 0 (None)
+        let start = row * row_bytes;
+        raw.extend_from_slice(&rgba[start..start + row_bytes]);
+    }
+    let mut zlib = Vec::with_capacity(raw.len() + 6 + (raw.len() / 65_535 + 1) * 5);
+    zlib.extend_from_slice(&[0x78, 0x01]);
+    let chunks = raw.chunks(65_535);
+    let total = chunks.len();
+    for (idx, chunk) in chunks.enumerate() {
+        let is_last = u8::from(idx + 1 == total);
+        let len = chunk.len() as u16;
+        zlib.push(is_last);
+        zlib.extend_from_slice(&len.to_le_bytes());
+        zlib.extend_from_slice(&(!len).to_le_bytes());
+        zlib.extend_from_slice(chunk);
+    }
+    zlib.extend_from_slice(&adler32(&raw).to_be_bytes());
+
+    let mut out = Vec::with_capacity(zlib.len() + 64);
+    out.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+    let mut ihdr = [0u8; 13];
+    ihdr[0..4].copy_from_slice(&width.to_be_bytes());
+    ihdr[4..8].copy_from_slice(&height.to_be_bytes());
+    ihdr[8] = 8; // bit depth
+    ihdr[9] = 6; // color type RGBA
+    push_png_chunk(&mut out, b"IHDR", &ihdr);
+    push_png_chunk(&mut out, b"IDAT", &zlib);
+    push_png_chunk(&mut out, b"IEND", &[]);
+    Ok(out)
+}
+
 /// Create an RGBA8 texture and upload tightly packed pixels.
 pub fn create_texture_rgba8(device_id: u32, width: u32, height: u32, data: &[u8]) -> u32 {
     let Some((device, queue, _)) = device_parts(device_id) else {
@@ -2340,5 +2452,24 @@ mod tests {
             wgpu::TextureFormat::Rgba8Unorm
         );
         assert!(!surface_is_srgb(999_999));
+    }
+
+    #[test]
+    fn write_buffer_slice_bounds_and_png_encoding() {
+        let data = [1u32, 2, 3, 4];
+        assert!(!write_buffer_slice(999_999, 1, 0, &data, 0, 2));
+        assert!(last_error().contains("invalid device"));
+
+        let rgba = [
+            255u8, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255,
+        ];
+        assert!(encode_png_rgba8(0, 2, &[]).is_err());
+        assert!(encode_png_rgba8(2, 2, &rgba[..4]).is_err());
+        let png = encode_png_rgba8(2, 2, &rgba).expect("png encodes");
+        assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
+        assert!(png.ends_with(b"\x00\x00\x00\x00IEND\xae\x42\x60\x82"));
+        assert_eq!(&png[12..16], b"IHDR");
+        assert_eq!(u32::from_be_bytes(png[16..20].try_into().unwrap()), 2);
+        assert_eq!(u32::from_be_bytes(png[20..24].try_into().unwrap()), 2);
     }
 }

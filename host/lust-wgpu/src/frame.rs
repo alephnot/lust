@@ -1157,3 +1157,76 @@ pub fn readback_checksum(device_id: u32) -> u64 {
     };
     readback_checksum_window(device_id, 0, 0, width, height)
 }
+
+/// Dump the full native headless target as a deterministic RGBA8 PNG file at
+/// `path`. Returns `false` with `last_error()` populated on failure or on wasm.
+pub fn readback_save_png(device_id: u32, path: &str) -> bool {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (device_id, path);
+        set_error("readback_save_png is only available for native headless devices");
+        false
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let Some((width, height)) = device_dimensions(device_id) else {
+            set_error(format!("invalid device handle {device_id}"));
+            return false;
+        };
+        let copy = match encode_readback_copy(device_id, 0, 0, width, height) {
+            Ok(copy) => copy,
+            Err(error) => {
+                set_error(error);
+                return false;
+            }
+        };
+        let (sender, receiver) = std::sync::mpsc::channel();
+        copy.buffer
+            .map_async(wgpu::MapMode::Read, .., move |result| {
+                let _ = sender.send(result);
+            });
+        loop {
+            if let Err(error) = copy.device.poll(wgpu::PollType::Wait) {
+                set_error(format!("device poll failed: {error}"));
+                return false;
+            }
+            match receiver.try_recv() {
+                Ok(Ok(())) => break,
+                Ok(Err(error)) => {
+                    set_error(format!("readback map failed: {error}"));
+                    return false;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => continue,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    set_error("readback map callback disconnected before completion");
+                    return false;
+                }
+            }
+        }
+        let rgba = {
+            let view = copy.buffer.get_mapped_range(..);
+            let row_bytes = copy.width as usize * 4;
+            let padded = copy.padded_bytes_per_row as usize;
+            let mut out = Vec::with_capacity(row_bytes * copy.height as usize);
+            for row in 0..copy.height as usize {
+                let start = row * padded;
+                out.extend_from_slice(&view[start..start + row_bytes]);
+            }
+            out
+        };
+        copy.buffer.unmap();
+        let png = match encode_png_rgba8(width, height, &rgba) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                set_error(error);
+                return false;
+            }
+        };
+        if let Err(error) = std::fs::write(path, png) {
+            set_error(format!("readback_save_png write '{path}': {error}"));
+            return false;
+        }
+        clear_error();
+        true
+    }
+}

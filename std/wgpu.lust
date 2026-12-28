@@ -80,6 +80,11 @@
 (defextern raw-write-buffer ((T (rust "bytemuck::Pod"))) "lust_wgpu_host::write_buffer"
   ((device u32) (buffer u32) (offset u64) (data (ref (vec T)))) bool)
 
+(defextern raw-write-buffer-slice ((T (rust "bytemuck::Pod")))
+  "lust_wgpu_host::write_buffer_slice"
+  ((device u32) (buffer u32) (dst-offset u64) (data (ref (vec T))) (start-elem u64)
+    (count u64)) bool)
+
 (defextern raw-create-texture-rgba8 "lust_wgpu_host::create_texture_rgba8"
   ((device u32) (width u32) (height u32) (data (ref (vec u8)))) u32)
 
@@ -261,6 +266,9 @@
 
 (defextern raw-readback-checksum "lust_wgpu_host::readback_checksum" ((device u32)) u64)
 
+(defextern raw-readback-save-png "lust_wgpu_host::readback_save_png"
+  ((device u32) (path str)) bool)
+
 (defextern raw-readback-checksum-async (async "lust_wgpu_host::readback_checksum_async")
   ((device u32)) u64)
 
@@ -437,6 +445,12 @@
   ;; host validates that contract up front instead of hiding a read-modify-write
   ;; copy that could clobber packed neighboring data.
   (raw-write-buffer (field device id) (field buffer id) offset data))
+
+(defn pub write-buffer-slice ((T (rust "bytemuck::Pod")))
+  ((device Device) (buffer Buffer) (dst-offset u64) (data (ref (vec T))) (start-elem u64)
+    (count u64)) bool
+  (raw-write-buffer-slice (field device id) (field buffer id) dst-offset data start-elem
+    count))
 
 (defn pub create-texture-rgba8
   ((device Device) (width u32) (height u32) (data (ref (vec u8)))) Texture
@@ -754,6 +768,10 @@
 (cfg native
   (defn pub readback-checksum ((device Device)) u64
     (raw-readback-checksum (field device id))))
+
+(cfg native
+  (defn pub readback-save-png ((device Device) (path str)) bool
+    (raw-readback-save-png (field device id) path)))
 
 (cfg native
   (defn pub readback-checksum-window
