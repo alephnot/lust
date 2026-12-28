@@ -3125,6 +3125,139 @@ fn v16_p2_convert_to_typed_error_generic_multi_arity_and_if_let() {
 }
 
 #[test]
+fn v16_p2_extract_generic_multi_arity_and_verified_features() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+
+    // 1. extract-function inside a generic multi-arity defn forwards used (T).
+    let ext = root.join("ext_gma.lust");
+    let ext_src = "(defn pick (T)\n\
+  (((x T)) T x)\n\
+  (((x T) (y T)) T\n\
+    (let ((keep T y)) keep)))\n\
+(defn main () unit\n\
+  (println (pick 1 2)))\n";
+    fs::write(&ext, ext_src).unwrap();
+    let target = "(let ((keep T y)) keep)";
+    let start_b = ext_src.find(target).unwrap();
+    let end_b = start_b + target.len();
+    let ops_path = root.join("ops_ext_gma.json");
+    fs::write(
+        &ops_path,
+        json!({
+            "schemaVersion": 1,
+            "operations": [{
+                "op": "extract-function",
+                "span": { "startByte": start_b, "endByte": end_b },
+                "name": "take-second"
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let patched = json_stdout(&run_lust(
+        &[
+            "patch",
+            ext.to_str().unwrap(),
+            "--ops",
+            ops_path.to_str().unwrap(),
+            "--require-clean",
+            "--json",
+        ],
+        root,
+    ));
+    assert_eq!(patched["ok"], true, "{patched}");
+    assert_eq!(patched["verificationOk"], true, "{patched}");
+    assert!(
+        patched["resolvedEdits"][0]["replacement"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("(defn take-second (T) ((y T)) T")),
+        "{patched}"
+    );
+    let r_ext = run_lust(&["run", ext.to_str().unwrap()], root);
+    assert!(
+        r_ext.status.success(),
+        "{}",
+        String::from_utf8_lossy(&r_ext.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&r_ext.stdout), "2\n");
+
+    // 2. Cross-module nested macros report a multi-frame expansionStack.
+    let xmod = root.join("xmod");
+    fs::create_dir_all(&xmod).unwrap();
+    fs::write(
+        xmod.join("m.lust"),
+        "(defmacro pub inner (x) (quasiquote (println (unquote x))))\n\
+(defmacro pub outer (x) (quasiquote (inner (unquote x))))\n",
+    )
+    .unwrap();
+    fs::write(
+        xmod.join("main.lust"),
+        "(mod m)\n(defn main () unit\n  (m/outer (+ 1 \"bad\")))\n",
+    )
+    .unwrap();
+    let xchk = json_stdout(&run_lust(
+        &["check", xmod.join("main.lust").to_str().unwrap(), "--json"],
+        &xmod,
+    ));
+    assert_eq!(xchk["ok"], false, "{xchk}");
+    let stack = xchk["diagnostics"][0]["expansionStack"]
+        .as_array()
+        .expect("expansionStack");
+    assert!(stack.len() >= 2, "{xchk}");
+    assert_eq!(stack[0]["macro"], "m/inner");
+    assert_eq!(stack[1]["macro"], "m/outer");
+
+    // 3. Concrete & generic trait impls targeting generic struct instantiations.
+    let gi = root.join("gen_impl.lust");
+    fs::write(
+        &gi,
+        "(defstruct (Box2 T) (v T))\n\
+(deftrait Label (label ((s (ref Self))) string))\n\
+(impl Label for (Box2 i64)\n\
+  (label ((s (ref (Box2 i64)))) string\n\
+    (fmt \"i64:{}\" (field (deref s) v))))\n\
+(defstruct (Wrap 'a) (val (ref 'a string)))\n\
+(defn main () unit\n\
+  (let ((b (Box2 i64) (make (Box2 i64) (v 7)))\n\
+        (s string \"hi\"))\n\
+    (let ((w (Wrap '_) (make (Wrap '_) (val (ref s)))))\n\
+      (println (fmt \"{} {}\" (label (ref b)) (deref (field w val)))))))\n",
+    )
+    .unwrap();
+    let r_gi = run_lust(&["run", gi.to_str().unwrap()], root);
+    assert!(
+        r_gi.status.success(),
+        "{}",
+        String::from_utf8_lossy(&r_gi.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&r_gi.stdout), "i64:7 hi\n");
+
+    // 4. Cross-module defsyntax + hygiene: template-introduced binders never
+    // capture caller variables, even across module boundaries.
+    let hmod = root.join("hmod");
+    fs::create_dir_all(&hmod).unwrap();
+    fs::write(
+        hmod.join("m.lust"),
+        "(defsyntax pub swap-add ()\n  ((swap-add a b) (+ b a)))\n\
+(defmacro pub capture-test (body)\n  (quasiquote (let ((tmp i64 1)) (unquote body))))\n",
+    )
+    .unwrap();
+    fs::write(
+        hmod.join("main.lust"),
+        "(mod m)\n(defn main () unit\n  (println (m/swap-add 1 2))\n  (let ((tmp i64 42))\n    (m/capture-test (println tmp))))\n",
+    )
+    .unwrap();
+    let r_h = run_lust(&["run", hmod.join("main.lust").to_str().unwrap()], &hmod);
+    assert!(
+        r_h.status.success(),
+        "{}",
+        String::from_utf8_lossy(&r_h.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&r_h.stdout), "3\n42\n");
+}
+
+#[test]
 fn v15_p0_if_let_when_let_and_case_string() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();

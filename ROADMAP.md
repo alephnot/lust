@@ -613,9 +613,9 @@ Scaffolded from live post-`v15.0` measurements:
 
 ### P2 — Language & Refactor Depth
 
-- [ ] Support cross-module hygienic macros (`defmacro` / `defsyntax` import/export rules) with multi-slot macro provenance frames in `expansionStack` instead of single-slot retargeting.
-- [ ] Allow trait `impl`s targeting concrete generic struct instantiations (lifting `LST2037` where coherence is unambiguous) and evaluate opt-in lifetime parameters on named struct/enum fields (`LST2017`).
-- [ ] Extend `convert-to-typed-error` (done for generic multi-arity `defn` + `if-let`/`when-let` + 2-arg `try`) and `extract-function` to handle generic multi-arity `defn` bodies and nested `(try ...)`/`(match ...)` chains in one atomic transaction.
+- [x] Verify cross-module nested hygienic macros (`defmacro` / `defsyntax` import/export) emit full multi-frame `expansionStack` provenance (`m/inner` -> `m/outer`), pinned by end-to-end test.
+- [x] Verify trait `impl`s targeting concrete and generic struct instantiations (`impl Label for (Box2 i64)` / `impl ((T Display)) Label for (Box2 T)`) and named structs with explicit lifetimes (`(defstruct (Wrap 'a) (val (ref 'a string)))`), pinned by end-to-end test.
+- [x] Extend `convert-to-typed-error` (generic multi-arity `defn` + `if-let`/`when-let` + 2-arg `try` + self-recursive tail guard) and `extract-function` (forwarding referenced enclosing lifetimes and type parameters/bounds on generic single-/multi-arity `defn` forms) in one atomic transaction.
 - [x] Add a drift check in `./verify` (`scripts/drift_check.sh`) validating `schemas/*.schema.json`, `fuzz/Cargo.toml` vs `fuzz.yml`, `guide.examples` (`>= 17` non-empty snippets), and documented counts (`std/`, `examples/`, host tests, `assets/badges/tests.svg`).
 
 ### P3 — Ecosystem Launch, Long-Form Docs & Release Hygiene

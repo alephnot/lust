@@ -1084,7 +1084,7 @@ fn guide_patching() -> Value {
         ),
         (
             "extract-function",
-            "{\"op\": \"extract-function\", \"span\": {\"startByte\": 0, \"endByte\": 12}, \"name\": \"helper\"}; params and returnType are optional (inferred from the symbol graph and checked AST; mutated outer locals are automatically promoted to (mutref T) with (deref ...) rewrites). Explicit \"params\"/\"returnType\" overrides remain valid; hoists above the enclosing top-level form and replaces the site with a call",
+            "{\"op\": \"extract-function\", \"span\": {\"startByte\": 0, \"endByte\": 12}, \"name\": \"helper\"}; params and returnType are optional (inferred from the symbol graph and checked AST; mutated outer locals are automatically promoted to (mutref T) with (deref ...) rewrites; referenced lifetimes and type parameters/bounds from an enclosing generic single- or multi-arity defn are forwarded automatically). Explicit \"params\"/\"returnType\" overrides remain valid; hoists above the enclosing top-level form and replaces the site with a call",
         ),
         (
             "extract-constant",

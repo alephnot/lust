@@ -213,9 +213,31 @@ pub(super) fn resolve_extract_function(
         })
         .collect::<Vec<_>>()
         .join(" ");
+    let (enclosing_lts, enclosing_tps) =
+        enclosing_defn_generics(&text[enclosing.span.start..enclosing.span.end]);
+    let used_text = format!("{param_list} {return_type} {body}");
+    let used_lts: Vec<String> = enclosing_lts
+        .into_iter()
+        .filter(|lt| contains_ident_token(&used_text, lt))
+        .collect();
+    let used_tps: Vec<String> = enclosing_tps
+        .into_iter()
+        .filter(|(tp, _)| contains_ident_token(&used_text, tp))
+        .map(|(_, raw)| raw)
+        .collect();
+    let lt_part = if used_lts.is_empty() {
+        String::new()
+    } else {
+        format!(" ({})", used_lts.join(" "))
+    };
+    let tp_part = if used_tps.is_empty() {
+        String::new()
+    } else {
+        format!(" ({})", used_tps.join(" "))
+    };
     let new_fn = format!(
-        "(defn {} ({}) {}\n  {})\n\n",
-        name, param_list, return_type, body
+        "(defn {}{}{} ({}) {}\n  {})\n\n",
+        name, lt_part, tp_part, param_list, return_type, body
     );
     let call_site = if call_args.is_empty() {
         format!("({})", name)
@@ -240,6 +262,93 @@ pub(super) fn resolve_extract_function(
             replacement: call_site,
         },
     });
+}
+
+fn contains_ident_token(haystack: &str, needle: &str) -> bool {
+    let is_ident_char = |c: char| c.is_alphanumeric() || c == '_' || c == '-' || c == '\'';
+    let mut from = 0;
+    while let Some(rel) = haystack[from..].find(needle) {
+        let start = from + rel;
+        let end = start + needle.len();
+        let left_ok = haystack[..start]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !is_ident_char(c));
+        let right_ok = haystack[end..]
+            .chars()
+            .next()
+            .is_none_or(|c| !is_ident_char(c));
+        if left_ok && right_ok {
+            return true;
+        }
+        from = end;
+    }
+    false
+}
+
+/// Extract optional `(lifetimes, type_params)` declared on an enclosing single-
+/// or multi-arity `defn` so `extract-function` preserves generic signatures.
+fn enclosing_defn_generics(defn_slice: &str) -> (Vec<String>, Vec<(String, String)>) {
+    let parsed = parse_source(&SourceFile::new(String::new(), defn_slice.to_owned()));
+    let Some(items) = parsed
+        .expressions
+        .first()
+        .and_then(crate::ast::Expr::as_list)
+    else {
+        return (Vec::new(), Vec::new());
+    };
+    if items.first().and_then(crate::ast::Expr::as_symbol) != Some("defn") {
+        return (Vec::new(), Vec::new());
+    }
+    let mut idx = 1;
+    if items.get(idx).is_some_and(|e| e.is_symbol("pub")) {
+        idx += 1;
+    }
+    if items
+        .get(idx)
+        .and_then(crate::ast::Expr::as_symbol)
+        .is_none()
+    {
+        return (Vec::new(), Vec::new());
+    }
+    idx += 1;
+    let mut lifetimes = Vec::new();
+    if let Some(lt_items) = items.get(idx).and_then(crate::ast::Expr::as_list)
+        && !lt_items.is_empty()
+        && lt_items
+            .iter()
+            .all(|e| e.as_symbol().is_some_and(|s| s.starts_with('\'')))
+    {
+        lifetimes = lt_items
+            .iter()
+            .filter_map(|e| e.as_symbol().map(str::to_owned))
+            .collect();
+        idx += 1;
+    }
+    let mut type_params = Vec::new();
+    if let Some(tp_items) = items.get(idx).and_then(crate::ast::Expr::as_list)
+        && !tp_items.is_empty()
+        && tp_items.iter().all(|e| {
+            e.as_symbol()
+                .is_some_and(|s| s.chars().next().is_some_and(|c| c.is_ascii_uppercase()))
+                || e.as_list().is_some_and(|bound| {
+                    bound.len() >= 2
+                        && bound[0].as_symbol().is_some_and(|s| {
+                            s.chars().next().is_some_and(|c| c.is_ascii_uppercase())
+                        })
+                })
+        })
+    {
+        for e in tp_items {
+            let name = e
+                .as_symbol()
+                .or_else(|| e.as_list().and_then(|b| b.first()?.as_symbol()));
+            if let (Some(n), Some(raw)) = (name, defn_slice.get(e.span.start..e.span.end)) {
+                type_params.push((n.to_owned(), raw.to_owned()));
+            }
+        }
+    }
+    (lifetimes, type_params)
 }
 
 #[allow(clippy::too_many_arguments)]
