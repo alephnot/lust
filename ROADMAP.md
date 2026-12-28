@@ -558,3 +558,32 @@ Scaffolded from live post-`v13.0` measurements (banner pill regenerated to `v14.
 - [x] Build a static docs/cookbook site generator powered by `lust doc` (`scripts/build_docs_site.lust`, emitting linked HTML + cookbook from `lust doc --json` and `lust guide --section examples --json`, link-verified and tested in `./verify`).
 - [x] Ship a second substantial multi-module pure-Lust dogfood app (`examples/repo_index/`, exercising `std/fs`, `std/io`, `std/json`, `std/csv`, `std/args`, `std/path`, `std/time`, and typed error enums; human/JSON/CSV modes, tested in `./verify`).
 - [x] Sync `README.md`, `SPEC.md`, `CHANGELOG.md`, `docs/getting-started.md`, `bench/results.json`, `src/guide.rs`, and `assets/banner.svg`, and run full `./verify` (incl. WebGPU + WebGL2 browser smoke).
+
+## `v15.0` — Release Resilience, Ergonomic Macros, Shared Daemon Wiring & Ecosystem Distribution
+
+### P0 — Release Resilience, Fuzz Indexing, Ergonomics & Temp-Dir Safety
+
+- [x] Decouple `.github/workflows/release.yml` `publish` from `macos-latest` queue cancellations (`continue-on-error: ${{ matrix.os == 'macos-latest' }}`, skip `dist/lust.rb` with a warning when macOS tarballs are absent while always publishing Linux x64/arm64, Windows zip, `.vsix`, and `dist/lust.json`) so `v14.0` releases publish reliably.
+- [ ] Verify `.github/workflows/fuzz.yml` indexes and passes across all 4 targets on `master` (added `push.paths` trigger so GitHub indexes the workflow on next push).
+- [x] Add `if-let` / `when-let` prelude macros (`src/expand.rs`) and support owned `string` / `(ref string)` scrutinees in `case` (`src/check_forms.rs`) to eliminate nested `let`/`cond` pyramids in real CLIs and scripts.
+- [x] Make `./verify` automatically fall back `TMPDIR` to `target/tmp-verify` when `/tmp` has `< 3 GiB` free (cleaned up on exit).
+
+### P1 — Real Shared Daemon, True Lazy LSP & Large-Scale Incremental Bench
+
+- [ ] Wire `lust lsp` and CLI `lust check`/`inspect` into `LUST_DAEMON_ADDR` with automatic socket discovery (`$XDG_RUNTIME_DIR/lust.sock`), concurrent client threads, and a `(mtime_ns, size)` fast path before SHA-256 re-hashing.
+- [ ] Make `textDocument/codeAction` emit lightweight stub actions and construct `WorkspaceEdit`s lazily inside `codeAction/resolve`; measure warm LSP latency deltas in `./bench/run --ide`.
+- [ ] Add a synthetic 50-module incremental benchmark measuring cold vs leaf-edit vs trait-impl-edit vs re-export-edit rebuilds against `IncrementalDb` + `--separate`.
+- [ ] Add `lust run --map-trace` (or auto-remap panics when a `.lustmap.json` exists in `target/lust/`).
+
+### P2 — Language Depth & Networking/Web Maturity
+
+- [ ] Support generic multi-arity `defn` (`(defn f (T) (((x T)) ...) (((x T) (y T)) ...))`) across parser, checker, `inspect`, `codegen`, and `patch_multi_arity.rs`.
+- [ ] Extend `convert-to-typed-error` to update same-file/multi-file caller `match` arms (`(Err m)` -> `(Err (Variant m))`) in the same atomic transaction.
+- [ ] Add flat `#[repr(C)]` struct marshaling on `js` `defextern`/`defexport` (alongside existing `&[T]`/`&mut [T]` views).
+- [ ] Add `examples/http_demo/` exercising `std/http.lust` + `host/lust-http` end-to-end, and optional TLS flags (`--tls-cert`/`--tls-key`) in `lust serve` behind a Cargo feature.
+
+### P3 — Real Ecosystem Distribution & Adoption
+
+- [ ] Publish `editors/vscode/` (`lust-lang`) to Open VSX and VS Code Marketplace via automated `release.yml` step once publisher tokens are configured.
+- [ ] Create `alephnot/homebrew-tap` and `alephnot/scoop-bucket` fed directly by `dist/lust.rb` and `dist/lust.json` from `release.yml`.
+- [ ] Publish the static HTML docs/cookbook site (`scripts/build_docs_site.lust`) to GitHub Pages on every release tag.

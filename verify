@@ -2,7 +2,25 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 verify_json="$(mktemp)"
-trap 'rm -f "$verify_json"' EXIT
+verify_tmpdir=""
+cleanup_verify() {
+  rm -f "$verify_json"
+  if [[ -n "$verify_tmpdir" ]]; then
+    rm -rf "$verify_tmpdir"
+  fi
+}
+trap cleanup_verify EXIT
+
+# Avoid parallel rustc ENOSPC when /tmp is a tight tmpfs.
+if [[ -z "${TMPDIR:-}" ]]; then
+  tmp_avail_kb="$(df -Pk /tmp 2>/dev/null | awk 'NR==2 {print $4}' || echo 0)"
+  if [[ "${tmp_avail_kb:-0}" -lt 3145728 ]]; then
+    verify_tmpdir="$PWD/target/tmp-verify"
+    mkdir -p "$verify_tmpdir"
+    export TMPDIR="$verify_tmpdir"
+    echo "note: /tmp has <3 GiB free; using TMPDIR=$TMPDIR"
+  fi
+fi
 
 cargo build --bin lust >/dev/null
 lust_bin="target/debug/lust"

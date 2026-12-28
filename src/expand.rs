@@ -169,6 +169,18 @@ impl Expander {
   (()
    (quasiquote (panic "cond: no clause matched"))))
 
+(defmacro if-let (pat expr then-branch else-branch)
+  (quasiquote
+    (match (unquote expr)
+      ((unquote pat) (unquote then-branch))
+      (_ (unquote else-branch)))))
+
+(defmacro when-let (pat expr body ...)
+  (quasiquote
+    (match (unquote expr)
+      ((unquote pat) (do (unquote-splicing body)))
+      (_ pass))))
+
 (defmacro unwrap (e)
   (quasiquote
     (match (unquote e)

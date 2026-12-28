@@ -399,6 +399,13 @@ pub(super) fn hygienize_template(template: &Expr, hygiene_id: usize) -> Expr {
                 rebuilt.provenance = pattern.provenance.clone();
                 rebuilt
             }
+            ExprKind::List(items)
+                if items
+                    .first()
+                    .is_some_and(|h| h.is_symbol("unquote") || h.is_symbol("unquote-splicing")) =>
+            {
+                pattern.clone()
+            }
             ExprKind::List(items) if items.first().is_some_and(|h| h.is_symbol("or")) => {
                 let mut out = vec![items[0].clone()];
                 for alt in &items[1..] {
@@ -443,6 +450,9 @@ pub(super) fn hygienize_template(template: &Expr, hygiene_id: usize) -> Expr {
         let Some(head) = items.first().and_then(Expr::as_symbol) else {
             return pattern.clone();
         };
+        if matches!(head, "unquote" | "unquote-splicing") {
+            return pattern.clone();
+        }
         if head == "mut" && items.len() == 2 {
             let new_name = hygienize_destr_pattern(&items[1], hygiene_id, env);
             let mut rebuilt = Expr::new(

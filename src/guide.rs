@@ -599,12 +599,20 @@ fn guide_forms() -> Value {
             "prelude macro: (cond (test1 body1) (test2 body2) (true fallback)); expands to nested if — use (true ...) as the catch-all (no Scheme else keyword); panics if no clause matches",
         ),
         (
+            "if-let",
+            "prelude macro: (if-let pattern expr then-expr else-expr); matches expr against pattern (e.g. (Some v), (Ok x)) and evaluates then-expr with bindings or else-expr otherwise",
+        ),
+        (
+            "when-let",
+            "prelude macro: (when-let pattern expr body ...); matches expr against pattern and evaluates body ... with bindings, or pass otherwise",
+        ),
+        (
             "define",
             "(define name Type init), (define mut name Type init), or (define (name (param Type) ...) ReturnType body ...); valid inside block sequences and must precede at least one expression; consecutive value defines lower to let and consecutive function defines lower to letrec (with mutual recursion and TCO)",
         ),
         (
             "case",
-            "(case expr ((datum ...) body ...) ... (else body ...)); shorthand over literal match for integer/string/char/bool datums",
+            "(case expr ((datum ...) body ...) ... (else body ...)); shorthand over literal match for integer/str/string/(ref string)/char/bool datums (string/(ref string) scrutinees evaluate once and compare with =)",
         ),
         (
             "letrec",
@@ -1370,7 +1378,7 @@ pub fn guide_human() -> String {
     format!(
         "lust❤️‍🔥 v{} — Rust-native agentic Lisp\n\
          \n\
-         Core forms: defn, defgen, defextern, defopaque, defasync, defexport, defstruct, defenum, deftrait, impl, match, case, cond, defmacro, defsyntax, defproc, let, let*, letrec, define, if, while, for, vector, array, hashmap, hashset, make, field, ref, mutref, deref, clone, fmt.\n\
+         Core forms: defn, defgen, defextern, defopaque, defasync, defexport, defstruct, defenum, deftrait, impl, match, case, cond, if-let, when-let, defmacro, defsyntax, defproc, let, let*, letrec, define, if, while, for, vector, array, hashmap, hashset, make, field, ref, mutref, deref, clone, fmt.\n\
          Agent contract: frozen schemaVersion=1 JSON envelopes, MCP stdio (2025-06-18), canonical formatting, explicit types, hygienic macros, inspectable provenance stacks.\n\
          Run `lust guide --json` for the complete versioned machine-readable grammar and diagnostic registry.\n",
         env!("CARGO_PKG_VERSION")

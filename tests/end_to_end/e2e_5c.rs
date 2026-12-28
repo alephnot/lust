@@ -3073,3 +3073,48 @@ fn v14_p2_convert_to_typed_error_patch_op() {
         "{p3}"
     );
 }
+
+#[test]
+fn v15_p0_if_let_when_let_and_case_string() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let file = root.join("ergonomics.lust");
+    fs::write(
+        &file,
+        "(defn pick-opt ((x (Maybe i64))) i64\n\
+  (if-let (Some v) x (+ v 10) -1))\n\
+(defn fmt-kind ((k string)) str\n\
+  (case k\n\
+    ((\"json\" \"js\") \"structured\")\n\
+    ((\"csv\") \"tabular\")\n\
+    (else \"plain\")))\n\
+(defn fmt-kind-ref ((k (ref string))) str\n\
+  (case k\n\
+    ((\"ok\") \"yes\")\n\
+    (else \"no\")))\n\
+(defn main () unit\n\
+  (println (pick-opt (Some 5)))\n\
+  (println (pick-opt (None)))\n\
+  (when-let (Some v) (Some 99)\n\
+    (println v))\n\
+  (let ((none-val (Maybe i64) (None)))\n\
+    (when-let (Some v) none-val\n\
+      (println v)))\n\
+  (println (fmt-kind (string \"js\")))\n\
+  (println (fmt-kind (string \"csv\")))\n\
+  (println (fmt-kind (string \"txt\")))\n\
+  (let ((s string (string \"ok\")))\n\
+    (println (fmt-kind-ref (ref s)))))\n",
+    )
+    .unwrap();
+    let run = run_lust(&["run", file.to_str().unwrap()], root);
+    assert!(
+        run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&run.stdout),
+        "15\n-1\n99\nstructured\ntabular\nplain\nyes\n"
+    );
+}

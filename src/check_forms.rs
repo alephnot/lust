@@ -1348,6 +1348,21 @@ impl Checker {
             );
             return TypedExpr::error(expression.span);
         }
+        let saved_env = (*env).clone();
+        let saved_diags = self.diagnostics.len();
+        let saved_members = self.member_references.len();
+        let probe_scrut_ty = self.check_expr(&args[0], env, None).ty;
+        *env = saved_env;
+        self.diagnostics.truncate(saved_diags);
+        self.member_references.truncate(saved_members);
+        let is_owned_or_ref_string = matches!(probe_scrut_ty.strip_lifetimes(), Type::String)
+            || matches!(
+                probe_scrut_ty.strip_lifetimes(),
+                Type::Ref { inner, .. } if matches!(inner.strip_lifetimes(), Type::String)
+            );
+        if is_owned_or_ref_string {
+            return self.check_case_string(expression, args, &probe_scrut_ty, env, expected);
+        }
         let mut match_args = Vec::with_capacity(args.len());
         match_args.push(args[0].clone());
         for clause in &args[1..] {
@@ -1437,6 +1452,151 @@ impl Checker {
             return TypedExpr::error(expression.span);
         }
         self.check_match(expression, &match_args, env, expected)
+    }
+
+    fn check_case_string(
+        &mut self,
+        expression: &Expr,
+        args: &[Expr],
+        scrut_ty: &Type,
+        env: &mut Env,
+        expected: Option<&Type>,
+    ) -> TypedExpr {
+        let scrutinee_sym = format!("__lust_case_str_{}", args[0].span.start);
+        let mut else_expr: Option<Expr> = None;
+        let mut clauses: Vec<(Vec<Expr>, Expr)> = Vec::new();
+        for clause in &args[1..] {
+            let Some(clause_items) = clause.as_list() else {
+                self.diagnostics.push(
+                    Diagnostic::error("LST3003", "case clause must be a list", Some(clause.span))
+                        .expected("((datum ...) body ...) or (else body ...)"),
+                );
+                continue;
+            };
+            if clause_items.len() < 2 {
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        "LST3003",
+                        "case clause requires datums and at least one body expression",
+                        Some(clause.span),
+                    )
+                    .expected("((datum ...) body ...) or (else body ...)"),
+                );
+                continue;
+            }
+            let body = if clause_items.len() == 2 {
+                clause_items[1].clone()
+            } else {
+                let mut do_items = Vec::with_capacity(clause_items.len());
+                do_items.push(Expr::symbol("do", clause.span));
+                do_items.extend_from_slice(&clause_items[1..]);
+                Expr::new(ExprKind::List(do_items), clause.span)
+            };
+            if clause_items[0].is_symbol("else") {
+                else_expr = Some(body);
+                continue;
+            }
+            let Some(datums) = clause_items[0].as_list() else {
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        "LST3003",
+                        "case clause key must be a list of literal datums or else",
+                        Some(clause_items[0].span),
+                    )
+                    .expected("(datum ...) or else"),
+                );
+                continue;
+            };
+            let mut valid = Vec::with_capacity(datums.len());
+            for datum in datums {
+                if matches!(datum.kind, ExprKind::String(_)) {
+                    valid.push(datum.clone());
+                } else {
+                    self.diagnostics.push(
+                        Diagnostic::error(
+                            "LST3031",
+                            "case datums on a string scrutinee must be string literals",
+                            Some(datum.span),
+                        )
+                        .actual(datum.flat()),
+                    );
+                }
+            }
+            if !valid.is_empty() {
+                clauses.push((valid, body));
+            }
+        }
+        let mut acc = else_expr.unwrap_or_else(|| {
+            Expr::new(
+                ExprKind::List(vec![
+                    Expr::symbol("panic", expression.span),
+                    Expr::new(
+                        ExprKind::String("case: no clause matched".to_owned()),
+                        expression.span,
+                    ),
+                ]),
+                expression.span,
+            )
+        });
+        for (datums, body) in clauses.into_iter().rev() {
+            let cond = if datums.len() == 1 {
+                Expr::new(
+                    ExprKind::List(vec![
+                        Expr::symbol("=", datums[0].span),
+                        Expr::symbol(&scrutinee_sym, args[0].span),
+                        datums[0].clone(),
+                    ]),
+                    datums[0].span,
+                )
+            } else {
+                let mut or_items = Vec::with_capacity(datums.len() + 1);
+                or_items.push(Expr::symbol("or", expression.span));
+                for d in datums {
+                    or_items.push(Expr::new(
+                        ExprKind::List(vec![
+                            Expr::symbol("=", d.span),
+                            Expr::symbol(&scrutinee_sym, args[0].span),
+                            d,
+                        ]),
+                        expression.span,
+                    ));
+                }
+                Expr::new(ExprKind::List(or_items), expression.span)
+            };
+            acc = Expr::new(
+                ExprKind::List(vec![Expr::symbol("if", expression.span), cond, body, acc]),
+                expression.span,
+            );
+        }
+        let ty_expr = match scrut_ty.strip_lifetimes() {
+            Type::String => Expr::symbol("string", args[0].span),
+            _ => Expr::new(
+                ExprKind::List(vec![
+                    Expr::symbol("ref", args[0].span),
+                    Expr::symbol("string", args[0].span),
+                ]),
+                args[0].span,
+            ),
+        };
+        let let_expr = Expr::new(
+            ExprKind::List(vec![
+                Expr::symbol("let", expression.span),
+                Expr::new(
+                    ExprKind::List(vec![Expr::new(
+                        ExprKind::List(vec![
+                            Expr::symbol(&scrutinee_sym, args[0].span),
+                            ty_expr,
+                            args[0].clone(),
+                        ]),
+                        args[0].span,
+                    )]),
+                    args[0].span,
+                ),
+                acc,
+            ]),
+            expression.span,
+        );
+        self.check_let(&let_expr, &let_expr.as_list().unwrap()[1..], env, expected)
     }
 
     pub(super) fn check_let(

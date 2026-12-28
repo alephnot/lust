@@ -491,7 +491,7 @@ struct VarInfo {
     fn_static: bool,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Env {
     scopes: Vec<HashMap<String, VarInfo>>,
 }

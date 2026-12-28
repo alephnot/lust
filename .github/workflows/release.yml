@@ -40,6 +40,9 @@ jobs:
             ext: zip
             cross: false
     runs-on: ${{ matrix.os }}
+    # macOS arm64 runners periodically cancel while queued; do not block
+    # Linux x64/arm64, Windows, and VS Code extension releases when that happens.
+    continue-on-error: ${{ matrix.os == 'macos-latest' }}
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
@@ -160,22 +163,27 @@ jobs:
           set -euo pipefail
           ver="${TAG#v}"
           sha_for() { awk '{print $1}' "dist/lust-${TAG}-${1}.sha256"; }
-          arm_mac="$(sha_for aarch64-apple-darwin.tar.gz)"
-          x64_mac="$(sha_for x86_64-apple-darwin.tar.gz)"
-          arm_lin="$(sha_for aarch64-unknown-linux-gnu.tar.gz)"
-          x64_lin="$(sha_for x86_64-unknown-linux-gnu.tar.gz)"
           x64_win="$(sha_for x86_64-pc-windows-msvc.zip)"
-          sed -e "s/VERSION/${ver}/g" \
-              -e "s/SHA256_AARCH64_APPLE_DARWIN/${arm_mac}/g" \
-              -e "s/SHA256_X86_64_APPLE_DARWIN/${x64_mac}/g" \
-              -e "s/SHA256_AARCH64_UNKNOWN_LINUX_GNU/${arm_lin}/g" \
-              -e "s/SHA256_X86_64_UNKNOWN_LINUX_GNU/${x64_lin}/g" \
-              packaging/homebrew/lust.rb > dist/lust.rb
           sed -e "s/VERSION/${ver}/g" \
               -e "s/SHA256_X86_64_PC_WINDOWS_MSVC/${x64_win}/g" \
               packaging/scoop/lust.json > dist/lust.json
-          ! grep -qE 'SHA256_[A-Z0-9_]+|VERSION' dist/lust.rb dist/lust.json
+          ! grep -qE 'SHA256_[A-Z0-9_]+|VERSION' dist/lust.json
           jq -e .version dist/lust.json >/dev/null
+          if [[ -f "dist/lust-${TAG}-aarch64-apple-darwin.tar.gz.sha256" && -f "dist/lust-${TAG}-x86_64-apple-darwin.tar.gz.sha256" ]]; then
+            arm_mac="$(sha_for aarch64-apple-darwin.tar.gz)"
+            x64_mac="$(sha_for x86_64-apple-darwin.tar.gz)"
+            arm_lin="$(sha_for aarch64-unknown-linux-gnu.tar.gz)"
+            x64_lin="$(sha_for x86_64-unknown-linux-gnu.tar.gz)"
+            sed -e "s/VERSION/${ver}/g" \
+                -e "s/SHA256_AARCH64_APPLE_DARWIN/${arm_mac}/g" \
+                -e "s/SHA256_X86_64_APPLE_DARWIN/${x64_mac}/g" \
+                -e "s/SHA256_AARCH64_UNKNOWN_LINUX_GNU/${arm_lin}/g" \
+                -e "s/SHA256_X86_64_UNKNOWN_LINUX_GNU/${x64_lin}/g" \
+                packaging/homebrew/lust.rb > dist/lust.rb
+            ! grep -qE 'SHA256_[A-Z0-9_]+|VERSION' dist/lust.rb
+          else
+            echo "warning: macOS tarballs missing (runner queue cancellation?); skipping dist/lust.rb for ${TAG}" >&2
+          fi
       - name: Publish GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
