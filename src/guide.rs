@@ -1258,6 +1258,26 @@ fn guide_examples() -> Value {
             "typedError",
             "(defenum AppError\n  (NotFound string)\n  (Failed string))\n\n(defn err-msg ((e (ref AppError))) string\n  (match e\n    ((NotFound msg) (clone (deref msg)))\n    ((Failed msg) (clone (deref msg)))))\n;; stdlib follows this pattern: IoError, JsonError, CsvError, FsError, ConcurrencyError, ArgError, PathError",
         ),
+        (
+            "ifLetWhenLet",
+            "(defn inc-or-zero ((x (Maybe i64))) i64\n  (if-let (Some v) x (+ v 1) 0))\n\n(defn log-ok ((r (Result string string))) unit\n  (when-let (Ok msg) r\n    (println msg)))",
+        ),
+        (
+            "caseString",
+            "(defn format-kind ((k string)) str\n  (case k\n    ((\"json\" \"js\") \"structured\")\n    ((\"csv\") \"tabular\")\n    (else \"plain\")))",
+        ),
+        (
+            "genericMultiArity",
+            "(defn pick (T)\n  (((x T)) T x)\n  (((x T) (y T)) T y))\n\n(defn main () unit\n  (println (pick 42))\n  (println (pick \"a\" \"b\")))",
+        ),
+        (
+            "tryWithMapErr",
+            "(defenum ReadErr\n  (Failed string))\n\n(defn load ((path str)) (Result string ReadErr)\n  (let ((text string (try (read-file path) (fn ((e string)) (Failed e)))))\n    (Ok text)))",
+        ),
+        (
+            "jsZeroCopyView",
+            "(defstruct pub Vec2\n  (repr C)\n  (x f32)\n  (y f32))\n\n(defextern upload-bytes (js \"uploadBytes\") ((buf (ref (vec u8)))) unit)\n(defexport js scale-vec2 ((p Vec2) (k f32)) Vec2\n  (make Vec2 (x (* (field p x) k)) (y (* (field p y) k))))\n;; Requires [crates] wasm-bindgen = \"=0.2.105\" and --target wasm32-unknown-unknown",
+        ),
     ] {
         insert_str(&mut m, k, v);
     }
