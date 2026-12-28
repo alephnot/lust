@@ -564,7 +564,7 @@ Scaffolded from live post-`v13.0` measurements (banner pill regenerated to `v14.
 ### P0 — Release Resilience, Fuzz Indexing, Ergonomics & Temp-Dir Safety
 
 - [x] Decouple `.github/workflows/release.yml` `publish` from `macos-latest` queue cancellations (`continue-on-error: ${{ matrix.os == 'macos-latest' }}`, skip `dist/lust.rb` with a warning when macOS tarballs are absent while always publishing Linux x64/arm64, Windows zip, `.vsix`, and `dist/lust.json`) so `v14.0` releases publish reliably.
-- [ ] Verify `.github/workflows/fuzz.yml` indexes and passes across all 4 targets on `master` (added `push.paths` trigger so GitHub indexes the workflow on next push).
+- [x] Verify `.github/workflows/fuzz.yml` indexes and passes across all 4 targets on `master` (run `52376695396`: `lexer`, `parser`, `formatter`, and `schema_max_bytes` all **success**).
 - [x] Add `if-let` / `when-let` prelude macros (`src/expand.rs`) and support owned `string` / `(ref string)` scrutinees in `case` (`src/check_forms.rs`) to eliminate nested `let`/`cond` pyramids in real CLIs and scripts.
 - [x] Make `./verify` automatically fall back `TMPDIR` to `target/tmp-verify` when `/tmp` has `< 3 GiB` free (cleaned up on exit).
 
