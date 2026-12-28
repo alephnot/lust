@@ -105,7 +105,7 @@ fn guide_commands() -> Value {
         ),
         (
             "patch",
-            "apply atomic multi-file byte/definition transactions, graph-aware rename by id or persistentId (incl. macros and deftype aliases), convert-to-ref, extract-function, extract-constant, apply-hint, change-signature (incl. optional \"arity\": N and default-param normalization), and inline-function (incl. default params and unambiguous multi-arity) with verificationOk/patchedSha256 chaining",
+            "apply atomic multi-file byte/definition transactions, graph-aware rename by id or persistentId (incl. macros and deftype aliases), convert-to-ref, convert-to-typed-error, extract-function, extract-constant, apply-hint, change-signature (incl. optional \"arity\": N and default-param normalization), and inline-function (incl. default params and unambiguous multi-arity) with verificationOk/patchedSha256 chaining",
         ),
         (
             "explain",
@@ -1061,6 +1061,10 @@ fn guide_patching() -> Value {
         (
             "convert-to-ref",
             "{\"op\": \"convert-to-ref\", \"id\": \"function/name\", \"param\": \"s\"}; rewrites an owned parameter annotation (s T) into (s (ref T))",
+        ),
+        (
+            "convert-to-typed-error",
+            "{\"op\": \"convert-to-typed-error\", \"id\": \"function/name\", \"errorType\": \"AppError\", \"variant\": \"Failed\"} | \"mapper\": \"wrap\"; converts a single-arity (Result T string) defn to (Result T ErrorType), rewriting (try ...), (Err ...), (make (Result T string) ...), and tail/returned Result expressions without crossing nested fn/letrec/defgen scopes",
         ),
         (
             "extract-function",

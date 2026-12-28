@@ -2,11 +2,14 @@ use super::*;
 
 #[path = "patch_multi_arity.rs"]
 mod patch_multi_arity;
+#[path = "patch_typed_error.rs"]
+mod patch_typed_error;
 
 use patch_multi_arity::{
     is_multi_arity_clause, parse_multi_arity_clauses, parse_param_specs,
     resolve_change_signature_multi_arity, resolve_defn_form_span,
 };
+pub(in crate::patch) use patch_typed_error::resolve_convert_to_typed_error;
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn resolve_extract_function(

@@ -2930,3 +2930,146 @@ fn v14_p2_change_signature_arity_extract_constant_and_cache_stats() {
         "{stats}"
     );
 }
+
+#[test]
+fn v14_p2_convert_to_typed_error_patch_op() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+
+    let patch_file = |file: &std::path::Path, ops: Value| -> Value {
+        let ops_path = root.join(format!(
+            "ops_{}.json",
+            file.file_stem().unwrap().to_string_lossy()
+        ));
+        fs::write(&ops_path, ops.to_string()).unwrap();
+        json_stdout(&run_lust(
+            &[
+                "patch",
+                file.to_str().unwrap(),
+                "--ops",
+                ops_path.to_str().unwrap(),
+                "--require-clean",
+                "--json",
+            ],
+            root,
+        ))
+    };
+
+    // 1. Convert using `"variant"` shorthand: rewrites try, Err, if-branch tail, and bare call.
+    let vfile = root.join("cte_variant.lust");
+    let vsrc = "(defenum AppError (Failed string))\n\
+(defn load ((p str) (ok bool)) (Result string string)\n\
+  (if ok\n\
+    (let ((t string (try (read-file p))))\n\
+      (Ok t))\n\
+    (if (= p \"bad\")\n\
+      (Err (string \"bad path\"))\n\
+      (read-file p))))\n\
+(defn main () unit\n\
+  (match (load \"bad\" false)\n\
+    ((Ok _) (println \"ok\"))\n\
+    ((Err m) (println m))))\n";
+    fs::write(&vfile, vsrc).unwrap();
+    let v_arm = vsrc.find("(Err m)").unwrap();
+    let p1 = patch_file(
+        &vfile,
+        json!({
+            "schemaVersion": 1,
+            "operations": [
+                {
+                    "op": "convert-to-typed-error",
+                    "id": "function/load",
+                    "errorType": "AppError",
+                    "variant": "Failed"
+                },
+                {
+                    "op": "replace",
+                    "span": { "startByte": v_arm, "endByte": v_arm + "(Err m)".len() },
+                    "text": "(Err (Failed m))"
+                }
+            ]
+        }),
+    );
+    assert_eq!(p1["ok"], true, "{p1}");
+    assert_eq!(p1["verificationOk"], true, "{p1}");
+    let r1 = run_lust(&["run", vfile.to_str().unwrap()], root);
+    assert!(
+        r1.status.success(),
+        "{}",
+        String::from_utf8_lossy(&r1.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&r1.stdout), "bad path\n");
+
+    // 2. Convert using explicit `"mapper"` function + `return`.
+    let mfile = root.join("cte_mapper.lust");
+    let msrc = "(defenum IoErr (Missing string) (Other string))\n\
+(defn classify ((msg string)) IoErr\n\
+  (if (contains (ref msg) \"no-such\") (Missing msg) (Other msg)))\n\
+(defn open-it ((p str)) (Result string string)\n\
+  (if (= p \"stop\")\n\
+    (return (Err (string \"no-such\")))\n\
+    pass)\n\
+  (read-file p))\n\
+(defn main () unit\n\
+  (match (open-it \"stop\")\n\
+    ((Ok _) (println \"ok\"))\n\
+    ((Err m) (println m))))\n";
+    fs::write(&mfile, msrc).unwrap();
+    let m_arm = msrc.find("((Err m) (println m))").unwrap();
+    let p2 = patch_file(
+        &mfile,
+        json!({
+            "schemaVersion": 1,
+            "operations": [
+                {
+                    "op": "convert-to-typed-error",
+                    "id": "function/open-it",
+                    "errorType": "IoErr",
+                    "mapper": "classify"
+                },
+                {
+                    "op": "replace",
+                    "span": { "startByte": m_arm, "endByte": m_arm + "((Err m) (println m))".len() },
+                    "text": "((Err (Missing m)) (println m))\n    ((Err (Other m)) (println m))"
+                }
+            ]
+        }),
+    );
+    assert_eq!(p2["ok"], true, "{p2}");
+    let r2 = run_lust(&["run", mfile.to_str().unwrap()], root);
+    assert!(
+        r2.status.success(),
+        "{}",
+        String::from_utf8_lossy(&r2.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&r2.stdout), "no-such\n");
+
+    // 3. Guard non-(Result T string) return types with LST8007.
+    let bad = root.join("cte_bad.lust");
+    fs::write(
+        &bad,
+        "(defn plain () i64 1)\n(defn main () unit (println (plain)))\n",
+    )
+    .unwrap();
+    let p3 = patch_file(
+        &bad,
+        json!({
+            "schemaVersion": 1,
+            "operations": [{
+                "op": "convert-to-typed-error",
+                "id": "function/plain",
+                "errorType": "IoErr",
+                "mapper": "classify"
+            }]
+        }),
+    );
+    assert_eq!(p3["ok"], false, "{p3}");
+    assert!(
+        p3["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["code"] == "LST8007"),
+        "{p3}"
+    );
+}

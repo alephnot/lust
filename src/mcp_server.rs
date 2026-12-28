@@ -312,7 +312,7 @@ fn tool_definitions() -> Value {
                 "span edits (replace/insert/delete with byte positions), definition edits ",
                 "(insert-definition/replace-definition/delete-definition using inspect ids), graph-aware rename ",
                 "(by id or persistentId, including macros, deftype aliases, variant fields, assoc projections, defextern, lifetimes, and shorthand pattern expansion), ",
-                "and structural refactors (convert-to-ref, extract-function, apply-hint, change-signature, inline-function). ",
+                "and structural refactors (convert-to-ref, convert-to-typed-error, extract-function, extract-constant, apply-hint, change-signature, inline-function). ",
                 "Edits are validated for overlap and applied atomically across every file they touch ",
                 "(rolled back exactly if any write fails). The patched project is recompiled and diagnostics ",
                 "are returned. Include baseSha256 from a prior response for optimistic concurrency."

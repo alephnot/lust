@@ -59,6 +59,12 @@ pub enum PatchOperation {
         id: String,
         param: String,
     },
+    ConvertToTypedError {
+        id: String,
+        error_type: String,
+        mapper: Option<String>,
+        variant: Option<String>,
+    },
     ExtractFunction {
         start: usize,
         end: usize,
@@ -95,6 +101,7 @@ impl PatchOperation {
             self,
             PatchOperation::Rename { .. }
                 | PatchOperation::ConvertToRef { .. }
+                | PatchOperation::ConvertToTypedError { .. }
                 | PatchOperation::ApplyHint { .. }
                 | PatchOperation::ChangeSignature { .. }
                 | PatchOperation::InlineFunction { .. }
@@ -117,6 +124,7 @@ impl PatchOperation {
                 | PatchOperation::DeleteDefinition { .. }
                 | PatchOperation::Rename { .. }
                 | PatchOperation::ConvertToRef { .. }
+                | PatchOperation::ConvertToTypedError { .. }
                 | PatchOperation::ExtractFunction { .. }
                 | PatchOperation::ExtractConstant { .. }
                 | PatchOperation::ApplyHint { .. }
@@ -497,6 +505,71 @@ fn parse_operation(index: usize, value: &Value) -> Result<PatchOperation, Vec<Di
                 Err(errors)
             }
         }
+        "convert-to-typed-error" => {
+            let fn_id = id(&mut errors);
+            let error_type = match object.get("errorType").and_then(Value::as_str) {
+                Some(t) if !t.trim().is_empty() => Some(t.trim().to_owned()),
+                _ => {
+                    errors.push(op_error(
+                        index,
+                        "LST8001",
+                        "convert-to-typed-error requires a non-empty \"errorType\" string",
+                    ));
+                    None
+                }
+            };
+            let mapper = match object.get("mapper") {
+                None | Some(Value::Null) => None,
+                Some(v) => match v.as_str() {
+                    Some(s) if !s.trim().is_empty() => Some(s.trim().to_owned()),
+                    _ => {
+                        errors.push(op_error(
+                            index,
+                            "LST8001",
+                            "convert-to-typed-error \"mapper\" must be a non-empty string",
+                        ));
+                        None
+                    }
+                },
+            };
+            let variant = match object.get("variant") {
+                None | Some(Value::Null) => None,
+                Some(v) => match v.as_str() {
+                    Some(s) if !s.trim().is_empty() => Some(s.trim().to_owned()),
+                    _ => {
+                        errors.push(op_error(
+                            index,
+                            "LST8001",
+                            "convert-to-typed-error \"variant\" must be a non-empty string",
+                        ));
+                        None
+                    }
+                },
+            };
+            if mapper.is_some() && variant.is_some() {
+                errors.push(op_error(
+                    index,
+                    "LST8010",
+                    "convert-to-typed-error accepts either \"mapper\" or \"variant\", not both",
+                ));
+            } else if mapper.is_none() && variant.is_none() {
+                errors.push(op_error(
+                    index,
+                    "LST8001",
+                    "convert-to-typed-error requires \"mapper\" or \"variant\"",
+                ));
+            }
+            if errors.is_empty() {
+                Ok(PatchOperation::ConvertToTypedError {
+                    id: fn_id.expect("validated"),
+                    error_type: error_type.expect("validated"),
+                    mapper,
+                    variant,
+                })
+            } else {
+                Err(errors)
+            }
+        }
         "extract-function" => {
             let span = object
                 .get("span")
@@ -803,7 +876,7 @@ fn parse_operation(index: usize, value: &Value) -> Result<PatchOperation, Vec<Di
             format!("unknown operation '{}'", other),
         )
         .expected(
-            "replace | insert | delete | replace-definition | insert-definition | delete-definition | rename | convert-to-ref | extract-function | apply-hint | change-signature | inline-function",
+            "replace | insert | delete | replace-definition | insert-definition | delete-definition | rename | convert-to-ref | convert-to-typed-error | extract-function | extract-constant | apply-hint | change-signature | inline-function",
         )]),
     }
 }
@@ -1302,6 +1375,23 @@ fn resolve_operation(
                 end: param_def.span.end,
                 replacement,
             });
+        }
+        PatchOperation::ConvertToTypedError {
+            id,
+            error_type,
+            mapper,
+            variant,
+        } => {
+            patch_refactors::resolve_convert_to_typed_error(
+                index,
+                id,
+                error_type,
+                mapper.as_deref(),
+                variant.as_deref(),
+                input,
+                edits,
+                diagnostics,
+            );
         }
         PatchOperation::ExtractFunction {
             start,
