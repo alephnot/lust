@@ -607,7 +607,7 @@ Scaffolded from live post-`v15.0` measurements:
 ### P1 — Full Shared Daemon, Browser ABI Runtime Smoke & Expanded Fuzzing
 
 - [x] Route `lust lsp` pull diagnostics (`textDocument/diagnostic` when clean on disk) through `lust daemon` (`LUST_DAEMON_ADDR` / `$XDG_RUNTIME_DIR/lust.sock`) alongside `lust.explainDiagnostic`, enrich daemon `check` diagnostics with `file`/`startByte`/`endByte`, and add daemon `doc`/`symbol`/`references` endpoints so editors and MCP agents share one warm graph.
-- [ ] Extend `scripts/browser_smoke_test.sh` with a live headless-Chromium JS<->WASM round-trip verifying flat `#[repr(C)]` struct marshaling and zero-copy `(ref (vec T))`/`(mutref (vec T))` typed-array views (`wasm-bindgen 0.2.105`).
+- [x] Extend `scripts/browser_smoke_test.sh` (and `scripts/smoke_oracle.lust`) with a live headless-Chromium JS<->WASM round-trip verifying flat `#[repr(C)]` struct marshaling (`Vec2` import + `make_vec2`/`scale_vec2` export -> `{x: 7.5, y: 10}`) and zero-copy `(ref (vec u8))`/`(mutref (vec f32))` typed-array views (`Uint8Array` sum `60`, `Float32Array` scaled `[2, 4, 6]`) against `wasm-bindgen 0.2.105`.
 - [x] Add `fuzz/` libFuzzer targets for `expand` (hygienic macros/provenance), `check` (typechecker panic freedom), and `patch` (multi-file UTF-8 byte-coordinate safety) alongside `lexer`/`parser`/`formatter`/`schema_max_bytes` in `.github/workflows/fuzz.yml`.
 - [x] Add raw WebSocket upgrade/frame echo smoke coverage for `host/lust-http` (`raw_websocket_upgrade_and_frame_echo_roundtrip`) and a live loopback health probe (`lust run examples/http_demo`) in `./verify`.
 

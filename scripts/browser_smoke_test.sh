@@ -57,14 +57,46 @@ scripts = ["src/host.js"]
 TOML
 cat > "$pkg/src/host.js" <<'JS'
 globalThis.notify = (value) => console.log("notify", value);
+globalThis.checkVec2 = (p) => {
+  console.log("vec2-in", p.x, p.y);
+  const sum = p.x + p.y;
+  if (typeof p.free === "function") p.free();
+  return sum;
+};
+globalThis.sumBytes = (buf) => {
+  let sum = 0;
+  for (let i = 0; i < buf.length; i += 1) sum += buf[i];
+  console.log("bytes-sum", sum, buf instanceof Uint8Array);
+  return sum >>> 0;
+};
 JS
 cat > "$pkg/src/main.lust" <<'LUST'
+(defstruct pub Vec2
+  (repr C)
+  (x f32)
+  (y f32))
+
 (defextern notify (js "notify") ((x f32)) unit)
+(defextern check-vec2 (js "checkVec2") ((p Vec2)) f32)
+(defextern sum-bytes (js "sumBytes") ((buf (ref (vec u8)))) u32)
+
 (defexport js double ((x f32)) f32 (+ x x))
+(defexport js make-vec2 ((x f32) (y f32)) Vec2 (make Vec2 (x x) (y y)))
+(defexport js scale-vec2 ((p Vec2) (k f32)) Vec2
+  (make Vec2 (x (* (field p x) k)) (y (* (field p y) k))))
+(defexport js scale-floats ((buf (mutref (vec f32))) (k f32)) unit
+  (let ((mut i usize 0))
+    (while (< i (len (deref buf)))
+      (set! (at (deref buf) i) (* (at (deref buf) i) k))
+      (set! i (+ i 1)))))
 
 (defn main () unit
   (println "booted")
-  (notify (as 1.5 f32)))
+  (notify (as 1.5 f32))
+  (let ((p Vec2 (make Vec2 (x (as 3.0 f32)) (y (as 4.0 f32)))))
+    (println (fmt "vec2-sum {}" (check-vec2 p))))
+  (let ((bytes (vec u8) (vector u8 (as 10 u8) (as 20 u8) (as 30 u8))))
+    (println (fmt "bytes-ret {}" (sum-bytes (ref bytes))))))
 LUST
 
 cat > "$rawpkg/lust.toml" <<'TOML'
@@ -216,9 +248,14 @@ run_smoke bindgen "$root/result.json" \
   "http://127.0.0.1:$port/bindgen/index.html" \
   --expect running \
   --expect-console 'notify 1.5' \
+  --expect-console 'vec2-in 3 4' \
+  --expect-console 'vec2-sum 7' \
+  --expect-console 'bytes-sum 60 true' \
+  --expect-console 'bytes-ret 60' \
   --require-webgpu \
   --eval 'globalThis.lust.double(21)' \
-  --eval 'document.getElementById("lust-status").textContent'
+  --eval 'document.getElementById("lust-status").textContent' \
+  --eval '(() => { const v = globalThis.lust.scale_vec2(globalThis.lust.make_vec2(3, 4), 2.5); const out = { x: v.x, y: v.y }; if (typeof v.free === "function") v.free(); const a = new Float32Array([1, 2, 3]); globalThis.lust.scale_floats(a, 2); return { out, floats: Array.from(a) }; })()'
 
 run_smoke raw "$root/raw-result.json" \
   "http://127.0.0.1:$port/raw/index.html" \
