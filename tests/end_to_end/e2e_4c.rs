@@ -1986,16 +1986,20 @@ fn v3_web_prod_bundle_omits_source_map_and_precompresses() {
     let loader = fs::read_to_string(&report.loader_js).unwrap();
     assert!(loader.contains("const LUST_MAP_URL = \"\";"), "{loader}");
 
-    // Precompressed siblings exist exactly for the encodings reported, and
-    // each is smaller than the wasm it replaces.
+    // Precompressed siblings exist for the wasm and companion text files.
     for encoding in &report.wasm_encodings {
         assert!(*encoding == "br" || *encoding == "gzip");
-        let sibling = match *encoding {
-            "br" => web_dir.join("prod_game.wasm.br"),
-            _ => web_dir.join("prod_game.wasm.gz"),
+        let suffix = match *encoding {
+            "br" => ".br",
+            _ => ".gz",
         };
+        let sibling = web_dir.join(format!("prod_game.wasm{suffix}"));
         assert!(sibling.is_file(), "missing {sibling:?}");
         assert!(fs::metadata(&sibling).unwrap().len() < wasm.len() as u64);
+        for companion in ["index.html", "loader.js"] {
+            let csib = web_dir.join(format!("{companion}{suffix}"));
+            assert!(csib.is_file(), "missing companion {csib:?}");
+        }
     }
 
     // Switching prod -> dev removes stale precompressed siblings; switching
@@ -2015,8 +2019,10 @@ fn v3_web_prod_bundle_omits_source_map_and_precompresses() {
     .unwrap();
     assert!(dev_report.source_map.is_some());
     assert!(web_dir.join("prod_game.lustmap.json").is_file());
-    assert!(!web_dir.join("prod_game.wasm.br").exists());
-    assert!(!web_dir.join("prod_game.wasm.gz").exists());
+    for stem_file in ["prod_game.wasm", "index.html", "loader.js"] {
+        assert!(!web_dir.join(format!("{stem_file}.br")).exists());
+        assert!(!web_dir.join(format!("{stem_file}.gz")).exists());
+    }
 
     let prod_again = lust::web::emit_web_bundle(
         &web_dir,

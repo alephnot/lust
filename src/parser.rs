@@ -118,14 +118,33 @@ impl Parser<'_, '_> {
                             if actual == expected_close || bracket_pair(actual, open) {
                                 closed = true;
                             } else {
+                                let opener_hint = self.source.map_or_else(
+                                    || {
+                                        format!(
+                                            "replace '{}' with '{}' or close the inner form first",
+                                            actual, expected_close
+                                        )
+                                    },
+                                    |source| {
+                                        let (line, column) = source.line_col(token.span.start);
+                                        format!(
+                                            "opening '{}' is at line {line} column {column}; replace '{}' with '{}' or close the inner form first",
+                                            open, actual, expected_close
+                                        )
+                                    },
+                                );
                                 self.diagnostics.push(
                                     Diagnostic::error(
                                         "LST1002",
-                                        format!("mismatched delimiter: opened with '{}' and closed with '{}'", open, actual),
+                                        format!(
+                                            "mismatched delimiter: opened with '{}' and closed with '{}'",
+                                            open, actual
+                                        ),
                                         Some(close_span),
                                     )
                                     .expected(expected_close.to_string())
-                                    .actual(actual.to_string()),
+                                    .actual(actual.to_string())
+                                    .help(opener_hint),
                                 );
                                 closed = true;
                             }
@@ -356,5 +375,19 @@ mod tests {
                 .unwrap_or("")
                 .starts_with("close the list")
         );
+    }
+
+    #[test]
+    fn mismatched_delimiter_help_points_at_opener() {
+        let source = SourceFile::new("test.lust", "(defn f () unit\n  [+ 1 2)\n");
+        let parsed = parse_source(&source);
+        let mismatch = parsed
+            .diagnostics
+            .iter()
+            .find(|d| d.code == "LST1002")
+            .expect("expected LST1002");
+        let help = mismatch.help.as_deref().unwrap_or("");
+        assert!(help.contains("opening '[' is at line 2 column 3"), "{help}");
+        assert!(help.contains("replace ')' with ']'"), "{help}");
     }
 }

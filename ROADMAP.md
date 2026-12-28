@@ -539,9 +539,9 @@ Scaffolded from live post-`v13.0` measurements (banner pill regenerated to `v14.
 ### P1 — Game-Dev & Web Production Tooling
 
 - [ ] Ship partial `write-buffer-slice` (`count`/offset) and native headless RGBA8-to-PNG dump helpers (`host/lust-wgpu` + `std/wgpu.lust`) to enable fast `< 1 s` deterministic visual regression checks in `lust test`.
-- [ ] Extend `lust build --web --prod` to precompress companion text assets (`loader.js`, `index.html`, `{stem}.js`) alongside `.wasm`, add optional `[web]` raw/brotli size-budget enforcement (`--verify-budgets`), and add `ETag`/`304 Not Modified` + optional TLS flags (`--tls-cert`/`--tls-key`) to `lust serve` for local mobile PWA/WebGPU testing.
+- [ ] Extend `lust build --web --prod` with optional `[web]` raw/brotli size-budget enforcement (`--verify-budgets`) and add optional TLS flags (`--tls-cert`/`--tls-key`) to `lust serve`. (Companion text-asset precompression for `loader.js`/`index.html`/`{stem}.js` and encoding-specific `ETag`/`304 Not Modified` in `lust serve` done.)
 - [ ] Add typed-array zero-copy views (`Uint8Array`/`Float32Array` slices) or flat struct marshaling for `js` `defextern`/`defexport` boundaries to remove per-frame buffer copy glue in WebGPU games.
-- [ ] Expand diagnostics: add Lust-vocabulary help on `rustc` `E0502` (mutable + immutable borrow conflict) alongside `E0499`, extend `LST1001` hints to flag mismatched `[`/`{` vs `(`, and surface `cond`/`let*`/`lerp` + runnable cookbook snippets prominently in `src/guide.rs`.
+- [ ] Surface `cond`/`let*`/`lerp` + runnable cookbook snippets prominently in `src/guide.rs`. (Targeted `E0502` read-before-mutate hint in `src/backend.rs` and `LST1002` opener line/column hint in `src/parser.rs` done.)
 
 ### P2 — Incremental Build Scale, Shared Agent Daemon & Richer Refactors
 

@@ -3,6 +3,7 @@
 //! `SharedArrayBuffer`/threads, strict path-traversal rejection, and a live
 //! reload SSE stream (`/__lust_reload`) plus a cheap probe endpoint.
 
+use sha2::{Digest, Sha256};
 use std::fs;
 use std::io::{BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -223,6 +224,49 @@ fn coding_accepted(accepted: &[String], rejected: &[String], coding: &str) -> bo
     matches_coding(accepted) || accepted.iter().any(|item| item == "*")
 }
 
+fn representation_etag(bytes: &[u8], content_encoding: Option<&str>) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let digest = Sha256::digest(bytes);
+    let mut tag = String::with_capacity(24);
+    tag.push('"');
+    for byte in &digest[..8] {
+        tag.push(HEX[(byte >> 4) as usize] as char);
+        tag.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    if let Some(coding) = content_encoding {
+        tag.push('-');
+        tag.push_str(coding);
+    }
+    tag.push('"');
+    tag
+}
+
+/// Match `If-None-Match` against `etag` using weak comparison (RFC 9110
+/// §8.8.3.2), supporting comma-separated tags and `*`.
+fn if_none_match_hits(headers: &[u8], etag: &str) -> bool {
+    fn strip_weak(s: &str) -> &str {
+        let trimmed = s.trim();
+        trimmed.strip_prefix("W/").unwrap_or(trimmed)
+    }
+    let target = strip_weak(etag);
+    let text = String::from_utf8_lossy(headers);
+    for line in text.lines() {
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
+        if !name.trim().eq_ignore_ascii_case("if-none-match") {
+            continue;
+        }
+        for candidate in value.split(',') {
+            let trimmed = candidate.trim();
+            if trimmed == "*" || strip_weak(trimmed) == target {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// `path` with a precompression suffix appended to the whole file name
 /// (`a.wasm` -> `a.wasm.br`).
 fn suffixed_sibling(path: &Path, suffix: &str) -> PathBuf {
@@ -326,6 +370,20 @@ fn handle_client(mut stream: TcpStream, root: PathBuf) {
         precompressed_variant(&file_path, &canon_root, &accepted_encodings(&headers));
     match fs::read(&serve_path) {
         Ok(bytes) => {
+            let etag = representation_etag(&bytes, content_encoding);
+            let encoding_headers = match content_encoding {
+                Some(coding) => format!("Content-Encoding: {coding}\r\nVary: Accept-Encoding\r\n"),
+                None if any_variant => "Vary: Accept-Encoding\r\n".to_owned(),
+                None => String::new(),
+            };
+            if if_none_match_hits(&headers, &etag) {
+                let header = format!(
+                    "HTTP/1.1 304 Not Modified\r\nETag: {etag}\r\n{encoding_headers}Cache-Control: no-cache\r\nCross-Origin-Opener-Policy: same-origin\r\nCross-Origin-Embedder-Policy: require-corp\r\nConnection: close\r\n\r\n"
+                );
+                let _ = stream.write_all(header.as_bytes());
+                let _ = stream.flush();
+                return;
+            }
             let body = if method == "HEAD" {
                 &[][..]
             } else {
@@ -338,14 +396,10 @@ fn handle_client(mut stream: TcpStream, root: PathBuf) {
             } else {
                 ""
             };
-            let encoding_headers = match content_encoding {
-                Some(coding) => format!("Content-Encoding: {coding}\r\nVary: Accept-Encoding\r\n"),
-                None if any_variant => "Vary: Accept-Encoding\r\n".to_owned(),
-                None => String::new(),
-            };
             let header = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: {}\r\nX-Content-Type-Options: nosniff\r\nContent-Length: {}\r\n{}{}Cross-Origin-Opener-Policy: same-origin\r\nCross-Origin-Embedder-Policy: require-corp\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+                "HTTP/1.1 200 OK\r\nContent-Type: {}\r\nX-Content-Type-Options: nosniff\r\nETag: {}\r\nContent-Length: {}\r\n{}{}Cross-Origin-Opener-Policy: same-origin\r\nCross-Origin-Embedder-Policy: require-corp\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n",
                 content_type_for(&file_path),
+                etag,
                 bytes.len(),
                 encoding_headers,
                 serve_hint
@@ -572,5 +626,58 @@ mod tests {
         };
         assert!(probe("/__lust_reload_probe?t=1").starts_with("HTTP/1.1 200 OK"));
         assert!(probe("/__lust_reload_probe_extra").starts_with("HTTP/1.1 404 Not Found"));
+    }
+
+    #[test]
+    fn serve_emits_encoding_specific_etag_and_304() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        fs::write(root.join("app.wasm"), b"identity-bytes").unwrap();
+        fs::write(root.join("app.wasm.br"), b"br-bytes").unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().take(3).flatten() {
+                handle_client(stream, root.clone());
+            }
+        });
+        let probe = |accept: &str, inm: Option<&str>| -> (String, Vec<u8>) {
+            let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            let inm_line = inm
+                .map(|v| format!("If-None-Match: {v}\r\n"))
+                .unwrap_or_default();
+            write!(
+                stream,
+                "GET /app.wasm HTTP/1.1\r\nHost: 127.0.0.1\r\nAccept-Encoding: {accept}\r\n{inm_line}\r\n"
+            )
+            .unwrap();
+            let mut response = Vec::new();
+            stream.read_to_end(&mut response).unwrap();
+            let split = response.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+            (
+                String::from_utf8_lossy(&response[..split]).into_owned(),
+                response[split + 4..].to_vec(),
+            )
+        };
+        let (h_br, _) = probe("br", None);
+        let etag_br = h_br
+            .lines()
+            .find_map(|l| l.strip_prefix("ETag: "))
+            .expect("ETag header")
+            .to_owned();
+        let (h_id, _) = probe("identity", None);
+        let etag_id = h_id
+            .lines()
+            .find_map(|l| l.strip_prefix("ETag: "))
+            .expect("ETag header")
+            .to_owned();
+        assert_ne!(etag_br, etag_id);
+
+        let weak_list = format!("\"other\", W/{etag_br}");
+        let (h_304, body_304) = probe("br", Some(&weak_list));
+        assert!(h_304.starts_with("HTTP/1.1 304 Not Modified"), "{h_304}");
+        assert!(h_304.contains(&format!("ETag: {etag_br}")), "{h_304}");
+        assert!(h_304.contains("Vary: Accept-Encoding"), "{h_304}");
+        assert!(body_304.is_empty());
     }
 }

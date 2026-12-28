@@ -903,6 +903,46 @@ fn convert_diagnostic(
             });
         }
     }
+    // E0502's common Lust shape mixes a `(ref ...)` read and a `(mutref ...)`
+    // borrow or mutating call inside one expression; point directly at the
+    // read-before-mutate sequencing fix.
+    if rustc.code.as_ref().is_some_and(|code| code.code == "E0502") {
+        let mut saw_ref = false;
+        let mut saw_mut = false;
+        for span in rustc
+            .spans
+            .iter()
+            .chain(rustc.children.iter().flat_map(|child| child.spans.iter()))
+        {
+            let Some(segment) =
+                rust.map_segment_in(&span.file_name, generated_path, span.byte_start)
+            else {
+                continue;
+            };
+            let source_text = rust.source_text_for_file(&span.file_name, generated_path);
+            if let Some(slice) = source_text.get(segment.source_span.start..segment.source_span.end)
+            {
+                let trimmed = slice.trim_start();
+                if trimmed.starts_with("(ref ") || trimmed.starts_with("(len ") {
+                    saw_ref = true;
+                }
+                if trimmed.starts_with("(mutref ")
+                    || trimmed.starts_with("(push! ")
+                    || trimmed.starts_with("(set! ")
+                    || trimmed.starts_with("(pop! ")
+                {
+                    saw_mut = true;
+                }
+            }
+        }
+        if saw_ref && saw_mut {
+            let targeted = "a `(ref ...)` read and a mutable borrow/update overlap in this expression; bind the read value to a `let` (or `(clone ...)` a scalar/copy) before mutating";
+            diagnostic.help = Some(match diagnostic.help.take() {
+                Some(existing) => format!("{existing}; {targeted}"),
+                None => targeted.to_owned(),
+            });
+        }
+    }
     // Translate common rustc ownership/borrow/trait codes into Lust-vocabulary
     // guidance via the single shared table in `diagnostic::explain_code`.
     if let Some(code) = rustc.code.as_ref()

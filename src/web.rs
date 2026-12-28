@@ -302,18 +302,23 @@ fn precompress_with(tool: &str, args: &[&str], input: &Path, suffix: &str) -> bo
     crate::fsutil::write_file_atomic(&dest, &output.stdout).is_ok()
 }
 
-/// `--prod` precompression: brotli then gzip siblings of the shipped wasm.
-/// Static hosts with `gzip_static`/`brotli_static` (and `lust serve`'s
-/// Accept-Encoding negotiation) pick these up without runtime CPU cost.
-fn precompress_wasm(wasm_file: &Path) -> Vec<&'static str> {
+/// Precompress a generated bundle file to `.br`/`.gz` siblings when the
+/// corresponding CLI tools are available. Returns the encodings emitted.
+fn precompress_file(path: &Path) -> Vec<&'static str> {
     let mut encodings = Vec::new();
-    if precompress_with("brotli", &["-q", "11", "-c"], wasm_file, ".br") {
+    if precompress_with("brotli", &["-q", "11", "-c"], path, ".br") {
         encodings.push("br");
     }
-    if precompress_with("gzip", &["-9", "-n", "-c"], wasm_file, ".gz") {
+    if precompress_with("gzip", &["-9", "-n", "-c"], path, ".gz") {
         encodings.push("gzip");
     }
     encodings
+}
+
+fn remove_precompressed_siblings(path: &Path) {
+    for suffix in [".br", ".gz"] {
+        let _ = fs::remove_file(suffixed_sibling(path, suffix));
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -426,12 +431,10 @@ pub fn emit_web_bundle(
 
     let wasm_opt_used = run_wasm_opt(&wasm_file);
     // Remove stale precompressed siblings before (re)compressing or switching
-    // back to a dev build so `lust serve` never serves an outdated wasm.
-    for suffix in [".br", ".gz"] {
-        let _ = fs::remove_file(suffixed_sibling(&wasm_file, suffix));
-    }
+    // back to a dev build so `lust serve` never serves outdated bytes.
+    remove_precompressed_siblings(&wasm_file);
     let wasm_encodings = if prod {
-        precompress_wasm(&wasm_file)
+        precompress_file(&wasm_file)
     } else {
         Vec::new()
     };
@@ -473,6 +476,18 @@ pub fn emit_web_bundle(
         render_loader_js(stem, &wasm_url, &glue_url, abi, prod).as_bytes(),
     )
     .map_err(|e| io_error("failed to write loader.js", &e))?;
+
+    // Precompress companion text assets alongside the wasm in `--prod` mode.
+    let mut companion_files = vec![index_html.clone(), loader_js.clone()];
+    if abi == BrowserAbi::Bindgen {
+        companion_files.push(bundle_dir.join(format!("{stem}.js")));
+    }
+    for companion in &companion_files {
+        remove_precompressed_siblings(companion);
+        if prod && companion.is_file() {
+            let _ = precompress_file(companion);
+        }
+    }
 
     Ok(WebBundleReport {
         bundle_dir: bundle_dir.to_path_buf(),
