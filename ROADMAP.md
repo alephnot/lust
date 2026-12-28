@@ -501,7 +501,7 @@ Planned from live post-`v12.0` measurements and real-world WebGPU game field not
 - [x] Allow `bool`, `char`, `str` (param-only), `string`, and scalar `(vec T)` in `js` `defextern` imports (`src/check_sigs.rs`, same ABI set as `defexport js`; `str` returns get a targeted `LST2050` help; `bool` also allowed on `c` imports). Verified end-to-end: emitted `extern "C"` signatures compile under `wasm-bindgen 0.2.105`.
 - [ ] Add partial `write-buffer-slice` (`count`/offset) and native headless RGBA8-to-PNG dump helpers to `host/lust-wgpu` and `std/wgpu.lust`.
 - [x] Add `fract`/`fract-f32` and `clamp01`/`clamp01-f32` to `std/math.lust`; add indentation-drift help on `LST1001` (`src/parser.rs` cross-references the innermost unclosed list by line/column) and multi-`(mutref ...)`-arg help on rustc `E0499` remaps (`src/backend.rs`).
-- [ ] Surface existing `cond`/`let*`/`lerp` prominently in `src/guide.rs`.
+- [x] Surface existing `cond`/`let*`/`lerp` (plus `fract`/`clamp01`, `extract-constant`, `change-signature` `"arity"`, `--prod`/`--verify-budgets`, and typed stdlib errors) prominently in `src/guide.rs`.
 
 ### P2 — Sub-2.5k Compiler Hygiene, Typed Stdlib Errors & Agent Daemon
 
@@ -541,7 +541,7 @@ Scaffolded from live post-`v13.0` measurements (banner pill regenerated to `v14.
 - [ ] Ship partial `write-buffer-slice` (`count`/offset) and native headless RGBA8-to-PNG dump helpers (`host/lust-wgpu` + `std/wgpu.lust`) to enable fast `< 1 s` deterministic visual regression checks in `lust test`.
 - [ ] Add optional TLS flags (`--tls-cert`/`--tls-key`) to `lust serve`. (Companion text-asset precompression, encoding-specific `ETag`/`304 Not Modified`, and `[web].max_wasm_bytes`/`max_wasm_br_bytes` + `lust build --web --verify-budgets` done.)
 - [ ] Add typed-array zero-copy views (`Uint8Array`/`Float32Array` slices) or flat struct marshaling for `js` `defextern`/`defexport` boundaries to remove per-frame buffer copy glue in WebGPU games.
-- [ ] Surface `cond`/`let*`/`lerp` + runnable cookbook snippets prominently in `src/guide.rs`. (Targeted `E0502` read-before-mutate hint in `src/backend.rs` and `LST1002` opener line/column hint in `src/parser.rs` done.)
+- [x] Expand diagnostics and guide discoverability: targeted `E0502` read-before-mutate hint (`src/backend.rs`), `LST1002` opener line/column hint (`src/parser.rs`), and `cond`/`let*`/`lerp`/`fract`/`clamp01` + runnable cookbook snippets + v13/v14 updates in `src/guide.rs`.
 
 ### P2 — Incremental Build Scale, Shared Agent Daemon & Richer Refactors
 

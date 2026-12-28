@@ -44,12 +44,12 @@ fn guide_commands() -> Value {
         ),
         (
             "build",
-            "build a native binary, wasm artifact, linkable Rust .rlib, Cargo crate graph, [workspace] member(s) (--member), --separate .rlib-linked root binary, or self-contained --web browser bundle (--locked enforces lust.lock)",
+            "build a native binary, wasm artifact, linkable Rust .rlib, Cargo crate graph, [workspace] member(s) (--member), --separate .rlib-linked root binary, or self-contained --web browser bundle (--prod omits .lustmap.json and precompresses .wasm + companion text assets to .br/.gz; --verify-budgets enforces [web].max_wasm_bytes / max_wasm_br_bytes; --locked enforces lust.lock)",
         ),
         ("run", "build and execute a native program"),
         (
             "serve",
-            "serve a directory or web bundle with application/wasm, COOP/COEP headers, path hardening, and recursive live-reload SSE",
+            "serve a directory or web bundle with application/wasm, application/manifest+json (.webmanifest), COOP/COEP headers, Accept-Encoding (.br/.gz with Vary and ;q=0/*), encoding-specific ETag / 304 Not Modified, path hardening, and recursive live-reload SSE",
         ),
         (
             "new",
@@ -65,7 +65,7 @@ fn guide_commands() -> Value {
         ),
         (
             "cache",
-            "inspect (with per-project incrementalDb hit/miss and .rlib stats), prune, clear, or export/import SHA-256-verified compiler cache bundles including rlibs/",
+            "status or stats (per-project incrementalDb hit/miss, hitRate/totalHitRate, and .rlib stats), prune, clear, or export/import SHA-256-verified compiler cache bundles including rlibs/",
         ),
         (
             "registry",
@@ -105,7 +105,7 @@ fn guide_commands() -> Value {
         ),
         (
             "patch",
-            "apply atomic multi-file byte/definition transactions, graph-aware rename by id or persistentId (incl. macros and deftype aliases), convert-to-ref, extract-function, apply-hint, change-signature, and inline-function with verificationOk/patchedSha256 chaining",
+            "apply atomic multi-file byte/definition transactions, graph-aware rename by id or persistentId (incl. macros and deftype aliases), convert-to-ref, extract-function, extract-constant, apply-hint, change-signature (incl. optional \"arity\": N and default-param normalization), and inline-function (incl. default params and unambiguous multi-arity) with verificationOk/patchedSha256 chaining",
         ),
         (
             "explain",
@@ -119,7 +119,7 @@ fn guide_commands() -> Value {
             "watch",
             "poll .lust/.wgsl/lust.toml changes and re-run check or test (--once for CI-style single passes)",
         ),
-        ("mcp", "run the 24-tool stdio Model Context Protocol server"),
+        ("mcp", "run the 25-tool stdio Model Context Protocol server"),
         (
             "completions",
             "emit zero-dependency bash, zsh, or fish shell completion scripts",
@@ -201,7 +201,7 @@ fn guide_grammar() -> Value {
         ),
         (
             "defextern",
-            "(defextern pub? name [target-spec] ((param Type) ...) ReturnType) — bind an external implementation. target-spec is a bare \"crate::path\", or (callback \"path\") marking function params 'static, (method \"name\") emitting (receiver).name(rest), (async \"path\") wrapping an async Rust future, (js \"name\") importing a JS global on the wasm-bindgen browser ABI, or (c \"name\") declaring a trusted C import restricted to i32/u32/f32/f64/unit",
+            "(defextern pub? name [target-spec] ((param Type) ...) ReturnType) — bind an external implementation. target-spec is a bare \"crate::path\", or (callback \"path\") marking function params 'static, (method \"name\") emitting (receiver).name(rest), (async \"path\") wrapping an async Rust future, (js \"name\") importing a JS global on the wasm-bindgen browser ABI (numeric scalars, bool, char, unit, str param-only, string, or scalar (vec T)), or (c \"name\") declaring a trusted C import restricted to i32/u32/f32/f64/bool/unit",
         ),
         (
             "defopaque",
@@ -584,9 +584,16 @@ fn guide_forms() -> Value {
         ),
         (
             "let",
-            "(let ((name Type init) (mut name Type init) ...) body ...); bindings are sequential and support irrefutable destructuring patterns (pair a b) and (Struct field (mut f) (f pat) _) including nested patterns",
+            "(let ((name Type init) (mut name Type init) ...) body ...); bindings are sequential (let* is an alias) and support irrefutable destructuring patterns (pair a b) and (Struct field (mut f) (f pat) _) including nested patterns",
         ),
-        ("let*", "alias of let with sequential bindings"),
+        (
+            "let*",
+            "sequential-binding alias of let; prefer let* when highlighting dependent bindings such as (let* ((a i64 1) (b i64 (+ a 1))) b)",
+        ),
+        (
+            "cond",
+            "prelude macro: (cond (test1 body1) (test2 body2) (true fallback)); expands to nested if — use (true ...) as the catch-all (no Scheme else keyword); panics if no clause matches",
+        ),
         (
             "define",
             "(define name Type init), (define mut name Type init), or (define (name (param Type) ...) ReturnType body ...); valid inside block sequences and must precede at least one expression; consecutive value defines lower to let and consecutive function defines lower to letrec (with mutual recursion and TCO)",
@@ -762,7 +769,12 @@ fn guide_forms() -> Value {
             "min",
             "max",
             "clamp",
+            "clamp01 (std/math)",
+            "clamp01-f32 (std/math)",
+            "fract (std/math)",
+            "fract-f32 (std/math)",
             "lerp",
+            "lerp-f32 (std/math)",
             "to-radians",
             "to-degrees",
             "(pi)",
@@ -995,7 +1007,7 @@ fn guide_ownership() -> Value {
     insert_str(
         &mut m,
         "currentLimitation",
-        "rustc remains the ownership/borrow authority (src/ownership.rs emits advisory borrow-param/mutref-param/unused-let/dead-defn/redundant-lifetime hints and LST3502 redundant-clone fixes); unannotated reference fields in named structs/enums are rejected with LST2017 (add an explicit lifetime parameter such as (defstruct (View 'a) (r (ref 'a T)))), unannotated str fields are static-only, and direct infinitely sized type recursion is rejected",
+        "rustc remains the ownership/borrow authority (src/ownership.rs emits advisory borrow-param/mutref-param/unused-let/dead-defn/redundant-lifetime hints and LST3502 redundant-clone fixes; E0499 adds multi-(mutref ...) sequencing help and E0502 flags overlapping (ref ...)/(len ...) reads with mutable updates; LST1001 points at the innermost unclosed list and LST1002 points at the mismatched opener); unannotated reference fields in named structs/enums are rejected with LST2017 (add an explicit lifetime parameter such as (defstruct (View 'a) (r (ref 'a T)))), unannotated str fields are static-only, and direct infinitely sized type recursion is rejected",
     );
     Value::Object(m)
 }
@@ -1055,16 +1067,20 @@ fn guide_patching() -> Value {
             "{\"op\": \"extract-function\", \"span\": {\"startByte\": 0, \"endByte\": 12}, \"name\": \"helper\"}; params and returnType are optional (inferred from the symbol graph and checked AST; mutated outer locals are automatically promoted to (mutref T) with (deref ...) rewrites). Explicit \"params\"/\"returnType\" overrides remain valid; hoists above the enclosing top-level form and replaces the site with a call",
         ),
         (
+            "extract-constant",
+            "{\"op\": \"extract-constant\", \"span\": {\"startByte\": 0, \"endByte\": 4}, \"name\": \"max-retries\", \"type\": \"i64\"}; \"type\" is optional (inferred from the checked AST or literal fallback); hoists (defconst name Type expr) above the enclosing top-level form and replaces the span with name (names validated via is_value_ident, LST8009)",
+        ),
+        (
             "apply-hint",
             "{\"op\": \"apply-hint\", \"fixId\": \"prefix-unused-dead\", \"function\": \"function/main\"}; applies an ownershipHints TextEdit atomically (\"function\" disambiguates duplicate fixIds)",
         ),
         (
             "change-signature",
-            "{\"op\": \"change-signature\", \"id\": \"function/name\", \"appendParams\": [{\"name\": \"extra\", \"type\": \"i64\", \"default\": \"0\"}]} | \"removeParams\": [\"old\"] | \"reorderParams\": [\"b\", \"a\"]; updates parameter list and call sites across the project atomically (one mode per op)",
+            "{\"op\": \"change-signature\", \"id\": \"function/name\", \"arity\": 2, \"appendParams\": [{\"name\": \"extra\", \"type\": \"i64\", \"default\": \"0\"}]} | \"removeParams\": [\"old\"] | \"reorderParams\": [\"b\", \"a\"]; updates parameter list and call sites across the project atomically (one mode per op; normalizes omitted trailing default args; optional \"arity\" targets one clause of a multi-arity defn and rejects collisions with LST8007)",
         ),
         (
             "inline-function",
-            "{\"op\": \"inline-function\", \"id\": \"function/name\", \"removeDef\": true}; replaces call sites with a let-bound body across the project and optionally removes the definition (supports unbounded/bounded single- and multi-type-parameter generics and explicit lifetimes via checked-AST type inference; rejects recursive/default/rest/multi-arity/main and non-call refs with LST8007)",
+            "{\"op\": \"inline-function\", \"id\": \"function/name\", \"removeDef\": true}; replaces call sites with a let-bound body across the project and optionally removes the definition (supports default params, unambiguous multi-arity clauses, unbounded/bounded single- and multi-type-parameter generics, and explicit lifetimes; rejects recursive/ambiguous-multi-arity/rest/main and non-call refs with LST8007)",
         ),
     ] {
         insert_str(&mut ops, k, v);
@@ -1206,6 +1222,22 @@ fn guide_examples() -> Value {
             "closureStorage",
             "(defstruct Handler\n  (callback (fn (i64) i64)))\n\n(defn main () unit\n  (println ((field (make Handler (callback (fn ((x i64)) (* x 2)))) callback) 21)))",
         ),
+        (
+            "condBranch",
+            "(defn classify ((n i64)) str\n  (cond\n    ((< n 0) \"negative\")\n    ((= n 0) \"zero\")\n    (true \"positive\")))",
+        ),
+        (
+            "letSequential",
+            "(defn total ((base i64)) i64\n  (let* ((step i64 (* base 2))\n         (with-bonus i64 (+ step 10)))\n    with-bonus))",
+        ),
+        (
+            "mathHelpers",
+            "(defn blend01 ((a f64) (b f64) (t f64)) f64\n  (let ((u f64 (clamp t 0.0 1.0)))\n    (lerp a b u)))\n;; std/math.lust adds clamp01, clamp01-f32, fract, fract-f32, and lerp-f32",
+        ),
+        (
+            "typedError",
+            "(defenum AppError\n  (NotFound string)\n  (Failed string))\n\n(defn err-msg ((e (ref AppError))) string\n  (match e\n    ((NotFound msg) (clone (deref msg)))\n    ((Failed msg) (clone (deref msg)))))\n;; stdlib follows this pattern: IoError, JsonError, CsvError, FsError, ConcurrencyError, ArgError, PathError",
+        ),
     ] {
         insert_str(&mut m, k, v);
     }
@@ -1228,7 +1260,8 @@ fn guide_roadmap() -> Value {
             "v10.0 P0-P3: all shipped (5/5 green Linux/macOS/Windows/MSRV-1.89/benchmark CI, boxed clap subcommands + small-stack guide_json, lavapipe headless Vulkan CI, structured codegen::EmitOptions, cross-module pub macro auto-qualification, persistent-collection & user-trait Iterable for iteration, first-class trait method values, multi-param generic inline-function, AST-based 0-param generic change-signature, JSON serializer + typed JsonError/IoError, std/io + std/time + std/collections with 21 deftests across 10 pure-Lust modules, zero-dep VS Code LSP extension + Neovim config + Windows release target + scripts/install.sh)",
             "v11.0 P0-P3: all shipped (generic std/collections helpers + prop-checks, std/csv + std/fs, inline game/wgpu deftests, bounded-generic/lifetime inline-function + AST-driven change-signature via parse_defn_header, type-directed bigint/rational/complex literals, check_captures.rs split, json j-arr/j-obj, interactive 7-cube instanced examples/webgpu_3d with orbit/audio-pan/clipboard JSON export, scripts/doc_check.lust pure-Lust link checker, deterministic --bench & for/Iterable/EmitOptions differential fuzzing, scripts/package_vsix.sh + .vsix release job, scripts/install.ps1 + 5 release targets, PR benchmark deltas + macOS queue resilience)",
             "v12.0 P0-P3: all shipped (Draft 2020-12 JSON Schemas via lust schema + schemas/*.schema.json, uniform --max-bytes/--cursor & MCP maxBytes/cursor slicing, additive Diagnostic relatedInformation/tags/why/fix.cost, 25-tool MCP with outputSchema/annotations/resources/prompts/logging/progress/cancelled/batch, LSP 3.17 pull diagnostics/cancel/rangeFormatting/refresh/codeAction.data/lust.explainDiagnostic/lust.previewPatch, lsp_extras.rs split, shared sessionId/etag bridge, IDE telemetry, cross-protocol parity & cancel fuzzing)",
-            "v13.0 planned: CI resilience (diagnosable browser_smoke_test.sh, aarch64 artifact check, bench regression highlights), sub-2.5k src/ splits & cargo-fuzz, typed stdlib errors & shared MCP<->LSP daemon, Open VSX/Homebrew/Scoop packaging & lust-doc site",
+            "v13.0 in progress (11/20 shipped): WebGL2 downlevel limits + max_texture_dimension_2d clamp + AutoFinish + sRGB helper, diagnosable browser_smoke_test.sh + WebGL2 pass, aarch64 artifact check + >10% bench warnings, lust build --web --prod, lust serve .webmanifest + Accept-Encoding, multiline TOML [web] arrays, widened js/c extern ABI, std/math fract/clamp01, LST1001/E0499 hints, fuzz/ libFuzzer targets (+ 2 lexer UTF-8 fixes), inspect --max-bytes 71ms->42ms, typed FsError/ConcurrencyError/ArgError, default-param & multi-arity patch refactors",
+            "v14.0 in progress: wasm32 std/concurrency.lust parity, scheduled .github/workflows/fuzz.yml, inspect_budget.rs & patch_multi_arity.rs splits, companion text precompression + ETag/304 + [web] --verify-budgets, E0502/LST1002 hints, PathError, change-signature \"arity\": N, extract-constant, lust cache stats, Homebrew/Scoop templates & release.yml rendering, guide refresh",
         ]
         .iter()
         .map(|s| Value::String((*s).to_owned()))
@@ -1328,7 +1361,7 @@ pub fn guide_human() -> String {
     format!(
         "lust❤️‍🔥 v{} — Rust-native agentic Lisp\n\
          \n\
-         Core forms: defn, defgen, defextern, defopaque, defasync, defexport, defstruct, defenum, deftrait, impl, match, case, defmacro, defsyntax, defproc, let, let*, letrec, define, if, while, for, vector, array, hashmap, hashset, make, field, ref, mutref, deref, clone, fmt.\n\
+         Core forms: defn, defgen, defextern, defopaque, defasync, defexport, defstruct, defenum, deftrait, impl, match, case, cond, defmacro, defsyntax, defproc, let, let*, letrec, define, if, while, for, vector, array, hashmap, hashset, make, field, ref, mutref, deref, clone, fmt.\n\
          Agent contract: frozen schemaVersion=1 JSON envelopes, MCP stdio (2025-06-18), canonical formatting, explicit types, hygienic macros, inspectable provenance stacks.\n\
          Run `lust guide --json` for the complete versioned machine-readable grammar and diagnostic registry.\n",
         env!("CARGO_PKG_VERSION")
