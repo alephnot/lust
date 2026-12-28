@@ -5,51 +5,51 @@
   "runtimeParity": [
     {
       "kernel": "closures",
-      "lustMs": 8.1,
-      "rustMs": 8.01,
-      "ratio": 1.012,
+      "lustMs": 6.06,
+      "rustMs": 5.87,
+      "ratio": 1.032,
       "outputsAgree": true
     },
     {
       "kernel": "fib",
-      "lustMs": 9.04,
-      "rustMs": 8.08,
-      "ratio": 1.119,
+      "lustMs": 7.27,
+      "rustMs": 7.05,
+      "ratio": 1.031,
       "outputsAgree": true
     },
     {
       "kernel": "strings",
-      "lustMs": 1.87,
-      "rustMs": 1.71,
-      "ratio": 1.094,
+      "lustMs": 1.27,
+      "rustMs": 1.27,
+      "ratio": 1.007,
       "outputsAgree": true
     },
     {
       "kernel": "vec_sum",
-      "lustMs": 11.38,
-      "rustMs": 11.34,
-      "ratio": 1.004,
+      "lustMs": 7.7,
+      "rustMs": 7.94,
+      "ratio": 0.97,
       "outputsAgree": true
     }
   ],
   "compileLatency": [
     {
       "functions": 10,
-      "lustCheckMs": 31.5,
-      "rustcBaselineMs": 30.7,
-      "pipelineOverheadMs": 0.8
+      "lustCheckMs": 12.6,
+      "rustcBaselineMs": 21.4,
+      "pipelineOverheadMs": -8.7
     },
     {
       "functions": 100,
-      "lustCheckMs": 51.2,
-      "rustcBaselineMs": 41.5,
-      "pipelineOverheadMs": 9.7
+      "lustCheckMs": 16.5,
+      "rustcBaselineMs": 29.6,
+      "pipelineOverheadMs": -13.1
     },
     {
       "functions": 500,
-      "lustCheckMs": 141.1,
-      "rustcBaselineMs": 89.9,
-      "pipelineOverheadMs": 51.3
+      "lustCheckMs": 29.2,
+      "rustcBaselineMs": 63.6,
+      "pipelineOverheadMs": -34.3
     }
   ]
 }

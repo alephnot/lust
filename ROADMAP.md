@@ -545,14 +545,14 @@ Scaffolded from live post-`v13.0` measurements (banner pill regenerated to `v14.
 
 ### P2 — Incremental Build Scale, Shared Agent Daemon & Richer Refactors
 
-- [ ] Prototype and benchmark a shared local MCP<->LSP warm workspace daemon (Unix socket / loopback) so CLI/MCP tool calls and editor LSP requests share one in-memory `CompileResult`/`Inspection` cache without cold recompiles, plus lazy `codeAction/resolve`. (Per-file streaming `notifications/progress` for parallel/serial `lust test` via `LUST_TEST_PROGRESS=1` done.)
-- [ ] Expand `lust build --separate` / `IncrementalDb` caching across re-exports, cyclic modules, and trait-impl invalidation; refresh `bench/results.json` and track compile-latency p50/p95 deltas in CI. (`lust cache stats --json` + `hitRate`/`totalHitRate` done.)
+- [ ] Prototype and benchmark a shared local MCP<->LSP warm workspace daemon (Unix socket / loopback) so CLI/MCP tool calls and editor LSP requests share one in-memory `CompileResult`/`Inspection` cache without cold recompiles. (`codeAction/resolve` in `src/lsp_server.rs` and per-file streaming `notifications/progress` for parallel/serial `lust test` via `LUST_TEST_PROGRESS=1` done.)
+- [ ] Expand `lust build --separate` / `IncrementalDb` caching across re-exports, cyclic modules, and trait-impl invalidation; track compile-latency p50/p95 deltas in CI. (`lust cache stats --json` + `hitRate`/`totalHitRate` and `bench/results.json` refresh done.)
 - [x] Extend refactors (`change-signature` optional `"arity": N` with collision guards, default-param normalization, `extract-constant`, and `convert-to-typed-error` patch ops). Generic multi-arity `defn` itself is not part of Lust's grammar yet (`try_parse_multi_arity_defn` parses non-generic clauses only).
-- [ ] Review `std/http.lust` integration tests once `host/lust-http/` lands. (`std/path.lust` `PathError` + `validate-relative-path` + `deftest path-typed-errors` done; `std/json.lust` `JsonError` and `std/csv.lust` `CsvError` audited and already match the `<Mod>Error` + `<mod>-error-message` + `deftest` pattern.)
+- [x] Add `std/http.lust` + `host/lust-http` loopback integration test (`loopback_server_and_client_roundtrip`, run in `./verify`), audit `std/json.lust` (`JsonError`) and `std/csv.lust` (`CsvError`), and add `std/path.lust` (`PathError` + `validate-relative-path` + `deftest path-typed-errors`).
 
 ### P3 — Ecosystem Packaging, Static Docs Site & Dogfooding
 
 - [ ] Publish `editors/vscode/` (`lust-lang`) to Open VSX / VS Code Marketplace from existing `scripts/package_vsix.sh` metadata. (`packaging/homebrew/lust.rb` and `packaging/scoop/lust.json` templates added and automatically rendered/attached by `release.yml`.)
 - [x] Build a static docs/cookbook site generator powered by `lust doc` (`scripts/build_docs_site.lust`, emitting linked HTML + cookbook from `lust doc --json` and `lust guide --section examples --json`, link-verified and tested in `./verify`).
 - [x] Ship a second substantial multi-module pure-Lust dogfood app (`examples/repo_index/`, exercising `std/fs`, `std/io`, `std/json`, `std/csv`, `std/args`, `std/path`, `std/time`, and typed error enums; human/JSON/CSV modes, tested in `./verify`).
-- [ ] Sync remaining WIP-blocked `README.md` entries, finalize `v14.0` banner once WIP-blocked items close, and pass full `./verify` + hosted CI (incl. macOS runner). (`SPEC.md`, `CHANGELOG.md`, `docs/getting-started.md`, and `src/guide.rs` synced for all shipped items.)
+- [x] Sync `README.md`, `SPEC.md`, `CHANGELOG.md`, `docs/getting-started.md`, `bench/results.json`, `src/guide.rs`, and `assets/banner.svg`, and run full `./verify` (incl. WebGPU + WebGL2 browser smoke).

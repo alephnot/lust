@@ -453,3 +453,45 @@ pub fn resp_close(handle: i64) {
         map.remove(&(handle as u64));
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn loopback_server_and_client_roundtrip() {
+        // Reserve a free loopback port, then rebind through server_bind.
+        let probe = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+        let addr = probe.local_addr().expect("local addr");
+        drop(probe);
+
+        let srv = server_bind(&addr.to_string());
+        assert!(srv > 0, "server_bind failed: {}", last_error());
+        let handle = std::thread::spawn(move || {
+            let conn = server_accept(srv);
+            assert!(conn > 0, "server_accept failed: {}", last_error());
+            let req = conn_read(conn, 4096);
+            let req_text = String::from_utf8_lossy(&req);
+            assert!(req_text.starts_with("GET /hello HTTP/1.1"), "{req_text}");
+            let body = "hello from lust-http";
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            assert!(conn_write_text(conn, &resp) > 0);
+            conn_close(conn);
+            server_close(srv);
+        });
+
+        let url = format!("http://{addr}/hello");
+        let resp = client_request("GET", &url, "", Vec::new());
+        assert!(resp > 0, "client_request failed: {}", last_error());
+        assert_eq!(resp_status(resp), 200);
+        assert_eq!(resp_header(resp, "content-type"), "text/plain");
+        assert_eq!(resp_body_text(resp), "hello from lust-http");
+        assert_eq!(resp_body_bytes(resp), b"hello from lust-http");
+        resp_close(resp);
+        handle.join().expect("server thread");
+    }
+}

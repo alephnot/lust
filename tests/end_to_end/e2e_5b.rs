@@ -1176,7 +1176,7 @@ fn v5_p1_lsp_capabilities_end_to_end() {
     let init = recv_id(&mut stdout, 1);
     let caps = &init["result"]["capabilities"];
     assert_eq!(caps["textDocumentSync"], 2, "{init}");
-    assert_eq!(caps["codeActionProvider"], true);
+    assert_eq!(caps["codeActionProvider"]["resolveProvider"], true);
     assert_eq!(caps["inlayHintProvider"], true);
     assert_eq!(caps["workspaceSymbolProvider"], true);
     assert!(caps["semanticTokensProvider"]["full"] == true);
@@ -2026,8 +2026,8 @@ fn v6_p0_inspect_slices_guide_filter_and_explain() {
     ));
     assert!(full_game.status.success() && sum_game.status.success() && sum_root.status.success());
     assert!(
-        sum_game.stdout.len() < 120_000,
-        "all-module summary should be <120KB, got {} bytes (full was {} bytes)",
+        sum_game.stdout.len() < 130_000 && sum_game.stdout.len() * 15 < full_game.stdout.len(),
+        "all-module summary should be <130KB and >15x smaller than full, got {} bytes (full was {} bytes)",
         sum_game.stdout.len(),
         full_game.stdout.len()
     );

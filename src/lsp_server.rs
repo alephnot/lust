@@ -180,7 +180,7 @@ pub fn serve() -> ExitCode {
                         },
                         "completionProvider": { "triggerCharacters": ["(", "/", " "] },
                         "signatureHelpProvider": { "triggerCharacters": ["(", " "] },
-                        "codeActionProvider": true,
+                        "codeActionProvider": { "resolveProvider": true },
                         "inlayHintProvider": true,
                         "semanticTokensProvider": {
                             "legend": {
@@ -347,6 +347,12 @@ pub fn serve() -> ExitCode {
             "textDocument/codeAction" => {
                 if let Some(id) = id {
                     let result = handle_code_action(&state, &params);
+                    let _ = write_response(&mut writer, id, result);
+                }
+            }
+            "codeAction/resolve" => {
+                if let Some(id) = id {
+                    let result = handle_code_action_resolve(&state, &params);
                     let _ = write_response(&mut writer, id, result);
                 }
             }
@@ -1525,6 +1531,35 @@ fn handle_signature_help(state: &LspState, params: &Value) -> Value {
         "activeSignature": 0,
         "activeParameter": clamped_param,
     })
+}
+
+fn handle_code_action_resolve(state: &LspState, params: &Value) -> Value {
+    let mut action = params.clone();
+    if action.get("edit").is_some() {
+        return action;
+    }
+    let Some(data) = action.get("data").cloned() else {
+        return action;
+    };
+    let Some(uri) = data.get("uri").and_then(Value::as_str) else {
+        return action;
+    };
+    let Some(fix_id) = data.get("fixId").and_then(Value::as_str) else {
+        return action;
+    };
+    let lookup_params = json!({
+        "textDocument": { "uri": uri },
+        "range": data.get("range").cloned().unwrap_or_else(|| json!({})),
+    });
+    if let Some(actions) = handle_code_action(state, &lookup_params).as_array()
+        && let Some(matched) = actions
+            .iter()
+            .find(|a| a.pointer("/data/fixId").and_then(Value::as_str) == Some(fix_id))
+        && let Some(edit) = matched.get("edit")
+    {
+        action["edit"] = edit.clone();
+    }
+    action
 }
 
 fn handle_code_action(state: &LspState, params: &Value) -> Value {
