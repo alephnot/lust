@@ -1,0 +1,29 @@
+{
+  "version": "VERSION",
+  "description": "Rust-native Lisp compiler with explicit ownership, native codegen, and JSON/MCP/LSP tooling",
+  "homepage": "https://github.com/alephnot/lust",
+  "license": {
+    "identifier": "MITNC-1.0",
+    "url": "https://github.com/alephnot/lust/blob/vVERSION/LICENSE"
+  },
+  "architecture": {
+    "64bit": {
+      "url": "https://github.com/alephnot/lust/releases/download/vVERSION/lust-vVERSION-x86_64-pc-windows-msvc.zip",
+      "hash": "SHA256_X86_64_PC_WINDOWS_MSVC",
+      "extract_dir": "lust-vVERSION-x86_64-pc-windows-msvc"
+    }
+  },
+  "bin": "lust.exe",
+  "checkver": "github",
+  "autoupdate": {
+    "architecture": {
+      "64bit": {
+        "url": "https://github.com/alephnot/lust/releases/download/v$version/lust-v$version-x86_64-pc-windows-msvc.zip",
+        "hash": {
+          "url": "$url.sha256"
+        },
+        "extract_dir": "lust-v$version-x86_64-pc-windows-msvc"
+      }
+    }
+  }
+}

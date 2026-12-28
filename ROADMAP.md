@@ -539,7 +539,7 @@ Scaffolded from live post-`v13.0` measurements (banner pill regenerated to `v14.
 ### P1 — Game-Dev & Web Production Tooling
 
 - [ ] Ship partial `write-buffer-slice` (`count`/offset) and native headless RGBA8-to-PNG dump helpers (`host/lust-wgpu` + `std/wgpu.lust`) to enable fast `< 1 s` deterministic visual regression checks in `lust test`.
-- [ ] Extend `lust build --web --prod` with optional `[web]` raw/brotli size-budget enforcement (`--verify-budgets`) and add optional TLS flags (`--tls-cert`/`--tls-key`) to `lust serve`. (Companion text-asset precompression for `loader.js`/`index.html`/`{stem}.js` and encoding-specific `ETag`/`304 Not Modified` in `lust serve` done.)
+- [ ] Add optional TLS flags (`--tls-cert`/`--tls-key`) to `lust serve`. (Companion text-asset precompression, encoding-specific `ETag`/`304 Not Modified`, and `[web].max_wasm_bytes`/`max_wasm_br_bytes` + `lust build --web --verify-budgets` done.)
 - [ ] Add typed-array zero-copy views (`Uint8Array`/`Float32Array` slices) or flat struct marshaling for `js` `defextern`/`defexport` boundaries to remove per-frame buffer copy glue in WebGPU games.
 - [ ] Surface `cond`/`let*`/`lerp` + runnable cookbook snippets prominently in `src/guide.rs`. (Targeted `E0502` read-before-mutate hint in `src/backend.rs` and `LST1002` opener line/column hint in `src/parser.rs` done.)
 
@@ -548,11 +548,11 @@ Scaffolded from live post-`v13.0` measurements (banner pill regenerated to `v14.
 - [ ] Prototype and benchmark a shared local MCP<->LSP warm workspace daemon (Unix socket / loopback) so CLI/MCP tool calls and editor LSP requests share one in-memory `CompileResult`/`Inspection` cache without cold recompiles, plus lazy `codeAction/resolve` and streaming `notifications/progress` for parallel `lust test`.
 - [ ] Expand `lust build --separate` / `IncrementalDb` caching across re-exports, cyclic modules, and trait-impl invalidation; add `lust cache stats --json` hit-rate reporting; refresh `bench/results.json` and track compile-latency p50/p95 deltas in CI.
 - [ ] Extend `change-signature` to target an unambiguous multi-arity clause via optional `"arity": N`, extend `inline-function` to generic multi-arity functions when type args infer cleanly, and add `extract-constant` / `convert-to-typed-error` patch ops.
-- [ ] Complete typed error coverage across remaining stdlib modules (e.g. `std/path.lust` validation errors, `std/json.lust`/`std/csv.lust` parity review) and add `std/http.lust` integration tests once `host/lust-http/` lands.
+- [ ] Review `std/json.lust`/`std/csv.lust` typed error parity and add `std/http.lust` integration tests once `host/lust-http/` lands. (`std/path.lust` `PathError` + `validate-relative-path` + `deftest path-typed-errors` done.)
 
 ### P3 — Ecosystem Packaging, Static Docs Site & Dogfooding
 
-- [ ] Publish `editors/vscode/` (`lust-lang`) to Open VSX / VS Code Marketplace from existing `scripts/package_vsix.sh` metadata, and add Homebrew formula (`packaging/homebrew/lust.rb`) and Scoop manifest (`packaging/scoop/lust.json`) templates updated automatically by `release.yml`.
+- [ ] Publish `editors/vscode/` (`lust-lang`) to Open VSX / VS Code Marketplace from existing `scripts/package_vsix.sh` metadata and wire automated updates for `packaging/homebrew/lust.rb` and `packaging/scoop/lust.json` into `release.yml`. (Templates added and syntax-checked.)
 - [ ] Build a static docs/cookbook site generator powered by `lust doc` + `scripts/doc_check.lust` (checking generated HTML/Markdown links and fenced doc-test examples in `./verify`).
 - [ ] Ship a second substantial multi-module pure-Lust dogfood app (e.g. static site/markdown indexer or JSON/LSP inspector CLI exercising `std/fs`, `std/io`, `std/json`, `std/csv`, `std/args`, `std/time`, and typed error enums).
 - [ ] Sync `README.md`, `SPEC.md`, `CHANGELOG.md`, `docs/`, `assets/badges/`, and `src/guide.rs`, regenerate `assets/banner.svg`, and pass full `./verify` + hosted CI (Linux, macOS, Windows, MSRV `1.89`, fuzz smoke, WebGPU + WebGL2 browser smoke).

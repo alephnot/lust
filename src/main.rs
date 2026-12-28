@@ -84,6 +84,9 @@ struct BuildArgs {
     /// Production web bundle: omit .lustmap.json and precompress the wasm (.br/.gz) when compressors are installed
     #[arg(long, requires = "web")]
     prod: bool,
+    /// Enforce optional [web].max_wasm_bytes and [web].max_wasm_br_bytes ceilings from lust.toml
+    #[arg(long, requires = "web")]
+    verify_budgets: bool,
     /// Require lust.lock and the Cargo.lock seed to match the resolved graph exactly
     #[arg(long)]
     locked: bool,
@@ -499,6 +502,7 @@ fn main() -> ExitCode {
             args.lib,
             args.web,
             args.prod,
+            args.verify_budgets,
             args.locked,
             args.separate,
             args.json,

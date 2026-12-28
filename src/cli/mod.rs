@@ -1195,6 +1195,7 @@ pub fn build_command(
     library: bool,
     web: bool,
     prod: bool,
+    verify_budgets: bool,
     locked: bool,
     separate: bool,
     json_output: bool,
@@ -1358,6 +1359,17 @@ pub fn build_command(
             prod,
         ) {
             Ok(report) => {
+                if verify_budgets {
+                    let (max_wasm, max_wasm_br) = result
+                        .manifest
+                        .as_ref()
+                        .map(|m| (m.web.max_wasm_bytes, m.web.max_wasm_br_bytes))
+                        .unwrap_or((None, None));
+                    if let Err(diag) = lust::web::verify_web_budgets(&report, max_wasm, max_wasm_br)
+                    {
+                        result.diagnostics.push(diag);
+                    }
+                }
                 extra.insert(
                     "webBundle".to_owned(),
                     json!({

@@ -32,3 +32,42 @@
     (assert (not (has-ext? "Makefile" "lust")))
     (assert (= (base-name "single.txt") "single.txt"))
     (assert (= (base-name "/") "/"))))
+
+(defenum pub PathError
+  (Empty string)
+  (Absolute string)
+  (ParentTraversal string))
+
+(defn pub path-error-message ((err (ref PathError))) string
+  (match err
+    ((Empty msg) (clone (deref msg)))
+    ((Absolute msg) (clone (deref msg)))
+    ((ParentTraversal msg) (clone (deref msg)))))
+
+(defn pub validate-relative-path ((path str)) (Result string PathError)
+  (if (= (len path) 0)
+    (Err (Empty (string "path must not be empty")))
+    (if (starts-with path "/")
+      (Err (Absolute (fmt "path '{}' must be relative" path)))
+      (let ((parts (vec string) (split path "/")))
+        (for ((seg (ref string)) (ref parts))
+          (when (= (deref seg) "..")
+            (return (Err (ParentTraversal (fmt "path '{}' must not contain '..'" path))))))
+        (Ok (string path))))))
+
+(deftest path-typed-errors
+  (assert (match (validate-relative-path "") ((Err (Empty _)) true) (_ false)))
+  (assert
+    (match (validate-relative-path "/etc/passwd")
+      ((Err (Absolute _)) true)
+      (_ false)))
+  (assert
+    (match (validate-relative-path "a/../b")
+      ((Err (ParentTraversal _)) true)
+      (_ false)))
+  (match (validate-relative-path "assets/sprite.png")
+    ((Ok clean) (assert (= clean "assets/sprite.png")))
+    ((Err _) (assert false)))
+  (match (validate-relative-path "a/../b")
+    ((Err e) (assert (> (len (path-error-message (ref e))) 0)))
+    ((Ok _) (assert false))))

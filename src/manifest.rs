@@ -173,6 +173,10 @@ pub struct WebConfig {
     /// Static assets copied under the same package-relative paths in a
     /// `--web` bundle, making them fetchable by browser game code.
     pub assets: Vec<PathBuf>,
+    /// Optional raw `.wasm` byte ceiling enforced by `lust build --web --verify-budgets`.
+    pub max_wasm_bytes: Option<u64>,
+    /// Optional Brotli-compressed `.wasm.br` byte ceiling enforced by `lust build --web --verify-budgets`.
+    pub max_wasm_br_bytes: Option<u64>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -584,6 +588,24 @@ pub fn load_manifest(path: &Path) -> (Option<Manifest>, Vec<Diagnostic>) {
                 "assets" => match parse_web_paths(value, "assets", false) {
                     Ok(assets) => manifest.web.assets = assets,
                     Err(msg) => push_error(&mut diagnostics, msg, line_span),
+                },
+                "max_wasm_bytes" => match value.trim().parse::<u64>() {
+                    Ok(n) if n > 0 => manifest.web.max_wasm_bytes = Some(n),
+                    _ => push_error(
+                        &mut diagnostics,
+                        format!("[web].max_wasm_bytes must be a positive integer, got '{value}'"),
+                        line_span,
+                    ),
+                },
+                "max_wasm_br_bytes" => match value.trim().parse::<u64>() {
+                    Ok(n) if n > 0 => manifest.web.max_wasm_br_bytes = Some(n),
+                    _ => push_error(
+                        &mut diagnostics,
+                        format!(
+                            "[web].max_wasm_br_bytes must be a positive integer, got '{value}'"
+                        ),
+                        line_span,
+                    ),
                 },
                 other => push_error(
                     &mut diagnostics,
@@ -1078,6 +1100,7 @@ fn validate_version_req(name: &str, raw: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     #[test]
     fn toml_helpers_handle_literal_strings_and_multiline_arrays() {
@@ -1095,5 +1118,29 @@ mod tests {
         assert!(lines[0].0.contains("'a#1.png'"));
         assert!(lines[0].0.contains("\"b[2].png\""));
         assert!(!lines[0].0.contains("inline comment"));
+    }
+
+    #[test]
+    fn web_budget_keys_parse_and_reject_zero() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("lust.toml");
+        fs::write(
+            &path,
+            "[package]\nname = \"g\"\n[web]\nmax_wasm_bytes = 500000\nmax_wasm_br_bytes = 120000\n",
+        )
+        .unwrap();
+        let (manifest, diags) = load_manifest(&path);
+        assert!(diags.is_empty(), "{diags:?}");
+        let m = manifest.unwrap();
+        assert_eq!(m.web.max_wasm_bytes, Some(500_000));
+        assert_eq!(m.web.max_wasm_br_bytes, Some(120_000));
+
+        fs::write(
+            &path,
+            "[package]\nname = \"g\"\n[web]\nmax_wasm_bytes = 0\n",
+        )
+        .unwrap();
+        let (_, diags) = load_manifest(&path);
+        assert!(!diags.is_empty(), "expected error for zero budget");
     }
 }

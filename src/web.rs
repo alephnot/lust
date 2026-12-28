@@ -321,6 +321,59 @@ fn remove_precompressed_siblings(path: &Path) {
     }
 }
 
+/// Enforce optional `[web].max_wasm_bytes` and `[web].max_wasm_br_bytes`
+/// ceilings against an emitted web bundle.
+pub fn verify_web_budgets(
+    report: &WebBundleReport,
+    max_wasm_bytes: Option<u64>,
+    max_wasm_br_bytes: Option<u64>,
+) -> Result<(), Diagnostic> {
+    if let Some(limit) = max_wasm_bytes {
+        let actual = fs::metadata(&report.wasm_file)
+            .map_err(|e| io_error("failed to stat wasm artifact for budget check", &e))?
+            .len();
+        if actual > limit {
+            return Err(Diagnostic::error(
+                "LST6029",
+                format!(
+                    "web wasm '{}' is {actual} bytes, exceeding [web].max_wasm_bytes ({limit})",
+                    report.wasm_file.display()
+                ),
+                None,
+            )
+            .help("build with --release --prod, install wasm-opt, or raise [web].max_wasm_bytes"));
+        }
+    }
+    if let Some(limit) = max_wasm_br_bytes {
+        let br_path = suffixed_sibling(&report.wasm_file, ".br");
+        if !br_path.is_file() {
+            return Err(Diagnostic::error(
+                "LST6029",
+                format!(
+                    "[web].max_wasm_br_bytes ({limit}) requires '{}' (run with --prod and install brotli)",
+                    br_path.display()
+                ),
+                None,
+            ));
+        }
+        let actual = fs::metadata(&br_path)
+            .map_err(|e| io_error("failed to stat brotli wasm artifact for budget check", &e))?
+            .len();
+        if actual > limit {
+            return Err(Diagnostic::error(
+                "LST6029",
+                format!(
+                    "web wasm.br '{}' is {actual} bytes, exceeding [web].max_wasm_br_bytes ({limit})",
+                    br_path.display()
+                ),
+                None,
+            )
+            .help("trim assets/code or raise [web].max_wasm_br_bytes in lust.toml"));
+        }
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn emit_web_bundle(
     bundle_dir: &Path,

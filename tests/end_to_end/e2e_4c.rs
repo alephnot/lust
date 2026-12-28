@@ -2039,6 +2039,14 @@ fn v3_web_prod_bundle_omits_source_map_and_precompresses() {
     .unwrap();
     assert!(prod_again.source_map.is_none());
     assert!(!web_dir.join("prod_game.lustmap.json").exists());
+
+    assert!(lust::web::verify_web_budgets(&prod_again, Some(wasm.len() as u64), None).is_ok());
+    let over = lust::web::verify_web_budgets(&prod_again, Some(64), None).unwrap_err();
+    assert_eq!(over.code, "LST6029");
+    if prod_again.wasm_encodings.contains(&"br") {
+        assert!(lust::web::verify_web_budgets(&prod_again, None, Some(wasm.len() as u64)).is_ok());
+        assert!(lust::web::verify_web_budgets(&prod_again, None, Some(1)).is_err());
+    }
 }
 
 #[test]
