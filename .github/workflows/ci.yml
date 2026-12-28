@@ -30,7 +30,7 @@ jobs:
   cross-platform:
     # GitHub arm64 macos-latest runners can queue under capacity spikes; if this
     # job cancels while queued rather than failing in a step, retry with
-    # `gh run rerun <run-id> --failed` (or re-run failed jobs in the Actions UI).
+    # `gh run rerun <run-id> --failed` (or trigger `workflow_dispatch` / Actions UI).
     strategy:
       fail-fast: false
       matrix:
@@ -96,6 +96,8 @@ jobs:
             def fmt_delta(a; b):
               ((b - a) * 1000 | round / 1000) as $d |
               if $d >= 0 then "+\($d)" else "\($d)" end;
+            def flag_reg(a; b):
+              if a > 0 and ((b - a) / a) > 0.10 then " WARN (>10%)" else "" end;
             ($base[0].runtimeParity | map({key: .kernel, value: .}) | from_entries) as $br |
             ($base[0].compileLatency | map({key: (.functions | tostring), value: .}) | from_entries) as $bl |
             "",
@@ -103,11 +105,15 @@ jobs:
             "| Metric | Base | PR | Delta |",
             "| --- | ---: | ---: | ---: |",
             ($cur[0].runtimeParity[] | select($br[.kernel] != null) |
-              "| `\(.kernel)` ratio | \($br[.kernel].ratio)x | \(.ratio)x | \(fmt_delta($br[.kernel].ratio; .ratio))x |"),
+              "| `\(.kernel)` ratio | \($br[.kernel].ratio)x | \(.ratio)x | \(fmt_delta($br[.kernel].ratio; .ratio))x\(flag_reg($br[.kernel].ratio; .ratio)) |"),
             ($cur[0].compileLatency[] | select($bl[.functions | tostring] != null) |
-              "| check `\(.functions)` fn | \($bl[.functions | tostring].lustCheckMs) ms | \(.lustCheckMs) ms | \(fmt_delta($bl[.functions | tostring].lustCheckMs; .lustCheckMs)) ms |")
-          ' >> "$GITHUB_STEP_SUMMARY"
-          rm -f /tmp/base_bench.json
+              "| check `\(.functions)` fn | \($bl[.functions | tostring].lustCheckMs) ms | \(.lustCheckMs) ms | \(fmt_delta($bl[.functions | tostring].lustCheckMs; .lustCheckMs)) ms\(flag_reg($bl[.functions | tostring].lustCheckMs; .lustCheckMs)) |")
+          ' > /tmp/bench_delta.md
+          cat /tmp/bench_delta.md >> "$GITHUB_STEP_SUMMARY"
+          if grep -q 'WARN (>10%)' /tmp/bench_delta.md; then
+            echo "::warning::One or more benchmark metrics regressed by >10% relative to ${BASE_REF}."
+          fi
+          rm -f /tmp/base_bench.json /tmp/bench_delta.md
       - uses: actions/upload-artifact@v7
         if: always()
         with:

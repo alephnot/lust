@@ -4,6 +4,12 @@ on:
   push:
     tags:
       - "v*"
+  # Manual retry path: if a job is cancelled while queued (observed on
+  # macos-latest for v12.0), rerun it from the Actions UI or dispatch this
+  # workflow on the tag ref (`gh workflow run release.yml --ref vX.Y.Z`).
+  # The publish job keys off github.ref_name, so dispatching on a tag ref
+  # uploads to (or creates) that tag's release idempotently.
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -22,6 +28,8 @@ jobs:
             target: aarch64-unknown-linux-gnu
             ext: tar.gz
             cross: true
+          # Both Apple targets build in this single macos-latest job so a
+          # queue cancellation only costs one slot instead of two.
           - os: macos-latest
             target: aarch64-apple-darwin
             extra_target: x86_64-apple-darwin
@@ -62,6 +70,20 @@ jobs:
             "./target/${{ matrix.target }}/release/lust.exe" --version
           else
             "./target/${{ matrix.target }}/release/lust" --version
+          fi
+      - name: Verify cross-compiled artifact
+        if: matrix.cross
+        shell: bash
+        run: |
+          set -euo pipefail
+          bin="target/${{ matrix.target }}/release/lust"
+          info="$(file "$bin")"
+          echo "$info"
+          if [[ "${{ matrix.target }}" == "aarch64-unknown-linux-gnu" ]]; then
+            echo "$info" | grep -qiE 'ARM aarch64|aarch64'
+          fi
+          if command -v qemu-aarch64 >/dev/null 2>&1; then
+            qemu-aarch64 "$bin" --version
           fi
       - name: Package archive
         shell: bash

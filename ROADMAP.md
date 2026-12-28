@@ -477,30 +477,36 @@ Grounded in live post-`v11.0` measurements:
 - [x] Add differential MCP-vs-CLI-vs-LSP parity, `etag` chaining/staleness (`LST8002`), and 20-round MCP/LSP cancellation fuzzing (`v12_p3_cross_protocol_parity_etag_and_cancel_fuzz` in `tests/fuzz_and_mutation.rs`).
 - [x] Sync `SPEC.md`, `docs/agent-workflow.md`, `README.md`, `CHANGELOG.md`, `assets/badges/`, and `src/guide.rs`, regenerate `assets/banner.svg` to `v12.0`, and pass full `./verify`.
 
-## `v13.0` — CI Resilience, Sub-2.5k Architecture, Stdlib Error Depth & Ecosystem Adoption
+## `v13.0` — Game-Dev Field Fixes, CI Resilience, Sub-2.5k Architecture & Ecosystem Adoption
 
-Planned from live post-`v12.0` measurements (`assets/banner.svg` remains `v12.0` until the first `v13.0` item lands):
+Planned from live post-`v12.0` measurements and real-world WebGPU game field notes (`kitty_jewels`) (`assets/banner.svg` remains `v12.0` until the first `v13.0` item lands):
 
 - **CI & release baseline**: `v12.0` Release run `52159883827` is **6/6 green** (`.vsix`, Linux x64, Linux `aarch64`, macOS `arm64`+`x64`, Windows x64, publish). `v12.0` CI run `52159881489` passed all Rust/Lust tests (`132` lib, `5` bin, `309` e2e, `7` fuzz, `4` schema, `msrv`, `windows-latest`) while `browser_smoke_test.sh` exited `1` silently 8s after `live reload SSE ok` (no JSON dumped on failure) and `macos-latest` was cancelled while queued.
+- **Game-dev field baseline**: `host/lust-wgpu/src/lib.rs` requests `wgpu::DeviceDescriptor::default()` (panicking on WebGL2 tablets where `max_compute_workgroups_per_dimension == 0`), does not clamp surface dims to `max_texture_dimension_2d` or normalize WebGL2/WebGPU sRGB gamma, lacks partial `write_buffer` slices and native headless PNG dump. `src/web.rs` always emits `.lustmap.json` (4.6 MB on a full game), `src/cli/serve.rs` lacks `.webmanifest` MIME type and optional LAN HTTPS, `src/manifest.rs` rejects multiline `[web].scripts`/`[web].assets` arrays, `src/check_sigs.rs` rejects `bool`/`str`/`string` on `js` externs (`LST2050`), `std/math.lust` lacks `fract`/`clamp01` (`lerp`/`lerp-f32`, `cond`, and `let*` already exist, though `cond` is under-documented in `src/guide.rs`), and `LST1001`/`E0499` lack indentation-drift and multi-`mutref`-arg hints.
 - **Architecture baseline (`67,665` LOC in `src/*.rs`)**: two files remain slightly above `2,500` LOC (`src/check_builtins.rs` `2,641`, `src/check_exprs.rs` `2,516`; next largest `src/lsp_server.rs` `2,350`, `src/ownership.rs` `2,196`, `src/inspect.rs` `2,085`).
 - **Stdlib & language baseline**: `14` `std/*.lust` modules (`29` inline `deftest`s); typed error enums exist for `JsonError`, `IoError`, and `CsvError`, while `std/fs.lust`, `std/path.lust`, `std/args.lust`, and `std/concurrency.lust` still return plain `string` errors or booleans. `inline-function` and `change-signature` still guard rest/multi-arity functions with `LST8007`.
 - **Agent & telemetry baseline (`./bench/run --ide`)**: `guide --json` `62,229 B / 3 ms`, `inspect webgpu_game --summary` `117,237 B / 43 ms`, `--hints-only` `1,664 B / 40 ms`, `--max-bytes 4096` `5,819 B / 71 ms`, warm LSP `sym+lens+fold` `2.0 ms`, LSP pull-diagnostic `unchanged` `0.0 ms`, MCP `tools+resource+batch` `74,835 B / 3.9 ms`. Checked-in `bench/results.json` baseline ratios: `1.004x–1.119x`; `lust check` `31.5 / 51.2 / 141.1 ms` (`10 / 100 / 500` fn).
 
-### P0 — Browser Smoke Diagnostics & Cross-Platform CI Reliability
+### P0 — WebGL2 Tablet Safety, Browser Smoke Diagnostics & CI Reliability
 
-- [ ] Dump failing `browser_smoke.mjs` JSON/stderr tail in `scripts/browser_smoke_test.sh` (with single transient retry for headless SwiftShader/WebGPU startup flakes in Linux CI) so CI failures are immediately diagnosable.
-- [ ] Pin/validate `aarch64-unknown-linux-gnu` release artifacts (e.g. `file` architecture check in `release.yml` and optional `qemu-aarch64` `--version` smoke when available) and document `macos-latest` queue fallback / `workflow_dispatch` retry guidance.
-- [ ] Add automated regression-threshold checks in `.github/workflows/ci.yml` PR benchmark delta reporting (highlighting `> 10%` ratio or latency regressions in `$GITHUB_STEP_SUMMARY`).
+- [x] Use `wgpu::Limits::downlevel_webgl2_defaults()` on `wgpu::Backend::Gl` in `host/lust-wgpu/src/lib.rs`, clamp surface dimensions to `device.limits().max_texture_dimension_2d` (init + resize), set `GlFenceBehavior::AutoFinish` on wasm so WebGL2 `map_async` readbacks complete without compositor-driven fence signals (GL buffer reads are synchronous with prior commands), and expose `surface_is_srgb` + shared `choose_surface_format` for WebGL2/WebGPU gamma parity.
+- [x] Dump failing `browser_smoke.mjs` JSON/stderr tail in `scripts/browser_smoke_test.sh` (with single transient retry for headless SwiftShader/WebGPU startup flakes in Linux CI) and add a `--disable-unsafe-webgpu` WebGL2 fallback smoke pass (`scripts/browser_smoke.mjs` omits `--enable-unsafe-webgpu` when disabled).
+- [x] Pin/validate `aarch64-unknown-linux-gnu` release artifacts (`file` architecture check + optional `qemu-aarch64` `--version` smoke in `release.yml`) and document `macos-latest` queue fallback / `workflow_dispatch` retry guidance.
+- [x] Add automated `> 10%` regression-threshold highlights and `::warning::` annotations in `.github/workflows/ci.yml` PR benchmark delta reporting.
 
-### P1 — Sub-2.5k Compiler Hygiene & Performance
+### P1 — Web Build/Serve Ergonomics, JS ABI, Game Loop & Diagnostics
+
+- [ ] Add `--prod` (omit `.lustmap.json`, optional `.gz`/`.br` precompression) to `lust build --web` in `src/web.rs` and confirm `src/web/loader.js` only fetches `.lustmap.json` lazily on panic.
+- [ ] Serve `.webmanifest` as `application/manifest+json` in `src/cli/serve.rs`, consider an optional LAN HTTPS flag for phone/tablet Service Worker/WebGPU testing, and support multiline TOML arrays for `[web].scripts` and `[web].assets` in `src/manifest.rs`.
+- [ ] Allow `bool` and `str`/`string` in `js` `defextern`/`defexport` ABI (`src/check_sigs.rs`, replacing `LST2050` rejection on `wasm-bindgen` targets).
+- [ ] Add partial `write-buffer-slice` (`count`/offset) and native headless RGBA8-to-PNG dump helpers to `host/lust-wgpu` and `std/wgpu.lust`.
+- [ ] Add `fract`/`fract-f32` and `clamp01`/`clamp01-f32` to `std/math.lust`, surface existing `cond`/`let*`/`lerp` prominently in `src/guide.rs`, add indentation-drift hints on `LST1001` (`src/parser.rs`), and tailor `E0499` help (`src/diagnostic.rs`) for multiple `(mutref ...)` calls in one argument list.
+
+### P2 — Sub-2.5k Compiler Hygiene, Typed Stdlib Errors & Agent Daemon
 
 - [ ] Split `src/check_builtins.rs` (`2,641` LOC) and `src/check_exprs.rs` (`2,516` LOC) below `2,500` LOC using pure `#[path]` submodules (zero `include!`).
 - [ ] Add optional `cargo-fuzz` / libFuzzer targets (`fuzz/`) for lexer, parser, formatter round-trip, and `schema::apply_max_bytes`, keeping deterministic smoke fuzzing in `tests/fuzz_and_mutation.rs`.
-- [ ] Expand `lust build --separate` / `IncrementalDb` caching to cover more re-export/cyclic edge cases and profile `inspect webgpu_game --max-bytes` (`71 ms` -> target `<= 55 ms` by caching element byte lengths instead of recomputing).
-- [ ] Refresh `bench/results.json` baseline after compiler optimizations.
-
-### P2 — Typed Stdlib Errors, Deeper Refactors & Agent Daemon
-
+- [ ] Expand `lust build --separate` / `IncrementalDb` caching to cover more re-export/cyclic edge cases, profile `inspect webgpu_game --max-bytes` (`71 ms` -> target `<= 55 ms` by caching element byte lengths), and refresh `bench/results.json`.
 - [ ] Add backwards-compatible typed error enums (`FsError`, `ConcurrencyError`, `ArgError`) alongside existing `string`-returning APIs in `std/fs.lust`, `std/concurrency.lust`, and `std/args.lust`, backed by inline `deftest`s.
 - [ ] Extend AST-driven `inline-function` / `change-signature` to cover default-parameter call-site normalization and safe multi-arity target selection where unambiguous (preserving explicit `LST8007` guards for genuinely ambiguous cases).
 - [ ] Prototype a shared local MCP<->LSP warm workspace daemon (loopback/Unix socket) so MCP tool calls and editor LSP requests share one in-memory `CompileResult`/`Inspection` cache without cold recompiles, plus lazy `codeAction/resolve` and streaming `notifications/progress` for parallel `lust test`.

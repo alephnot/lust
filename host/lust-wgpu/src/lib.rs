@@ -252,6 +252,23 @@ async fn create_instance() -> wgpu::Instance {
         backends: instance_backends(),
         ..Default::default()
     };
+    // WebGL2 cannot block on GL fences, so wgpu's default Normal behavior can
+    // leave device.poll/maintain waiting on a fence that only signals after
+    // compositor-driven work. AutoFinish reports submissions complete at
+    // submit time; buffer readbacks stay correct because WebGL's
+    // glGetBufferSubData/glMapBufferRange are synchronous with respect to
+    // previously enqueued commands on the same context.
+    #[cfg(target_arch = "wasm32")]
+    let descriptor = wgpu::InstanceDescriptor {
+        backend_options: wgpu::BackendOptions {
+            gl: wgpu::GlBackendOptions {
+                fence_behavior: wgpu::GlFenceBehavior::AutoFinish,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        ..descriptor
+    };
     #[cfg(target_arch = "wasm32")]
     {
         wgpu::util::new_instance_with_webgpu_detection(&descriptor).await
@@ -260,6 +277,28 @@ async fn create_instance() -> wgpu::Instance {
     {
         wgpu::Instance::new(&descriptor)
     }
+}
+
+fn required_limits_for(backend: wgpu::Backend, adapter_limits: &wgpu::Limits) -> wgpu::Limits {
+    if backend == wgpu::Backend::Gl {
+        wgpu::Limits::downlevel_webgl2_defaults().using_resolution(adapter_limits.clone())
+    } else {
+        wgpu::Limits::default()
+    }
+}
+
+fn clamp_surface_dims_for_limit(width: u32, height: u32, max_dim: u32) -> (u32, u32) {
+    let limit = max_dim.max(1);
+    (width.clamp(1, limit), height.clamp(1, limit))
+}
+
+fn choose_surface_format(formats: &[wgpu::TextureFormat]) -> wgpu::TextureFormat {
+    formats
+        .iter()
+        .copied()
+        .find(wgpu::TextureFormat::is_srgb)
+        .or_else(|| formats.first().copied())
+        .unwrap_or(wgpu::TextureFormat::Rgba8UnormSrgb)
 }
 
 async fn request_device(
@@ -279,8 +318,12 @@ async fn request_device(
         })
         .await
         .map_err(|error| format!("request_adapter failed: {error}"))?;
+    let required_limits = required_limits_for(adapter.get_info().backend, &adapter.limits());
     let (device, queue) = adapter
-        .request_device(&wgpu::DeviceDescriptor::default())
+        .request_device(&wgpu::DeviceDescriptor {
+            required_limits,
+            ..wgpu::DeviceDescriptor::default()
+        })
         .await
         .map_err(|error| format!("request_device failed: {error}"))?;
     device.on_uncaptured_error(Box::new(|err| {
@@ -350,7 +393,7 @@ pub async fn init_headless(width: u32, height: u32, force_fallback: bool) -> u32
         },
         (result, _) => result,
     };
-    let (_adapter, device, queue) = match fallback_retry {
+    let (_, device, queue) = match fallback_retry {
         Ok(parts) => parts,
         Err(error) => {
             set_error(error);
@@ -441,13 +484,9 @@ async fn configure_and_insert_surface(
         }
     };
     let capabilities = surface.get_capabilities(&adapter);
-    let format = capabilities
-        .formats
-        .iter()
-        .copied()
-        .find(wgpu::TextureFormat::is_srgb)
-        .or_else(|| capabilities.formats.first().copied())
-        .unwrap_or(wgpu::TextureFormat::Rgba8UnormSrgb);
+    let format = choose_surface_format(&capabilities.formats);
+    let (width, height) =
+        clamp_surface_dims_for_limit(width, height, device.limits().max_texture_dimension_2d);
     let config = wgpu::SurfaceConfiguration {
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
         format,
@@ -558,6 +597,14 @@ pub fn resize_device(device_id: u32, width: u32, height: u32) -> bool {
         if state.width == width && state.height == height {
             return true;
         }
+        let (width, height) = clamp_surface_dims_for_limit(
+            width,
+            height,
+            state.device.limits().max_texture_dimension_2d,
+        );
+        if state.width == width && state.height == height {
+            return true;
+        }
         state.width = width;
         state.height = height;
         set_canvas_backing_size(state.canvas_id.as_deref(), width, height);
@@ -573,6 +620,18 @@ pub fn resize_device(device_id: u32, width: u32, height: u32) -> bool {
         state.target_texture = Some(texture);
         state.target_view = Some(view);
         true
+    })
+}
+
+/// Returns whether the device's configured surface/target format is sRGB.
+/// Games targeting both WebGPU and WebGL2 fallbacks can query this to avoid
+/// double- or missing gamma encoding across devices.
+pub fn surface_is_srgb(device_id: u32) -> bool {
+    with_tables(|tables| {
+        tables
+            .devices
+            .get(&device_id)
+            .is_some_and(|state| state.format.is_srgb())
     })
 }
 
@@ -2085,7 +2144,6 @@ fn create_bind_group_with_layout(
     })
 }
 
-
 mod frame;
 pub use self::frame::*;
 
@@ -2191,5 +2249,30 @@ mod tests {
                     | wgpu::BufferUsages::COPY_SRC
             )
         );
+    }
+
+    #[test]
+    fn webgl2_limits_surface_clamp_and_format_selection() {
+        let gl_limits = required_limits_for(
+            wgpu::Backend::Gl,
+            &wgpu::Limits::downlevel_webgl2_defaults(),
+        );
+        assert_eq!(gl_limits.max_compute_workgroups_per_dimension, 0);
+        let default_limits = required_limits_for(wgpu::Backend::Vulkan, &wgpu::Limits::default());
+        assert!(default_limits.max_compute_workgroups_per_dimension > 0);
+        assert_eq!(clamp_surface_dims_for_limit(0, 8192, 4096), (1, 4096));
+        assert_eq!(clamp_surface_dims_for_limit(640, 480, 2048), (640, 480));
+        assert_eq!(
+            choose_surface_format(&[
+                wgpu::TextureFormat::Bgra8Unorm,
+                wgpu::TextureFormat::Rgba8UnormSrgb,
+            ]),
+            wgpu::TextureFormat::Rgba8UnormSrgb
+        );
+        assert_eq!(
+            choose_surface_format(&[wgpu::TextureFormat::Rgba8Unorm]),
+            wgpu::TextureFormat::Rgba8Unorm
+        );
+        assert!(!surface_is_srgb(999_999));
     }
 }

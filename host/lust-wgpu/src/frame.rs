@@ -1,6 +1,13 @@
 use super::*;
 
-pub(super) fn frame_begin_impl(device_id: u32, offscreen: bool, r: f32, g: f32, b: f32, a: f32) -> u32 {
+pub(super) fn frame_begin_impl(
+    device_id: u32,
+    offscreen: bool,
+    r: f32,
+    g: f32,
+    b: f32,
+    a: f32,
+) -> u32 {
     let frame_parts = with_tables(|tables| {
         let Some(state) = tables.devices.get(&device_id) else {
             tables.error = format!("invalid device handle {device_id}");
@@ -904,7 +911,14 @@ async fn wait_for_buffer_map(buffer: &wgpu::Buffer, device: &wgpu::Device) -> Re
         }
         #[cfg(target_arch = "wasm32")]
         {
+            // One maintain pass is enough on wasm: WebGL2 instances run with
+            // GlFenceBehavior::AutoFinish so submissions report complete at
+            // submit time, and WebGPU resolves map_async through a JS promise
+            // microtask that wakes the registered waker independently.
             let _ = device.poll(wgpu::PollType::Poll);
+            if let Some(result) = lock_map_callback_state(&state).result.take() {
+                return std::task::Poll::Ready(result);
+            }
         }
         std::task::Poll::Pending
     })
@@ -1065,7 +1079,13 @@ pub async fn readback_checksum_window_async(
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-pub(super) fn readback_window_sync_impl(device_id: u32, x: u32, y: u32, width: u32, height: u32) -> u64 {
+pub(super) fn readback_window_sync_impl(
+    device_id: u32,
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+) -> u64 {
     let copy = match encode_readback_copy(device_id, x, y, width, height) {
         Ok(copy) => copy,
         Err(error) => {
@@ -1137,4 +1157,3 @@ pub fn readback_checksum(device_id: u32) -> u64 {
     };
     readback_checksum_window(device_id, 0, 0, width, height)
 }
-

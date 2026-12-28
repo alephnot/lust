@@ -187,33 +187,55 @@ if [[ "$reload_ok" != 1 ]]; then
 fi
 echo "live reload SSE ok"
 
-node scripts/browser_smoke.mjs \
+run_smoke() {
+  local label="$1"
+  local out_file="$2"
+  shift 2
+  local attempt
+  for attempt in 1 2; do
+    if node scripts/browser_smoke.mjs "$@" > "$out_file" 2> "${out_file}.stderr"; then
+      return 0
+    fi
+    if [[ "$attempt" -eq 1 ]]; then
+      echo "browser smoke transient failure on ${label} (attempt 1); retrying once" >&2
+      sleep 1
+    fi
+  done
+  echo "browser smoke FAILED on ${label}:" >&2
+  if [[ -s "$out_file" ]]; then
+    cat "$out_file" >&2
+  fi
+  if [[ -s "${out_file}.stderr" ]]; then
+    echo "--- stderr (${label}) ---" >&2
+    tail -n 40 "${out_file}.stderr" >&2
+  fi
+  return 1
+}
+
+run_smoke bindgen "$root/result.json" \
   "http://127.0.0.1:$port/bindgen/index.html" \
   --expect running \
   --expect-console 'notify 1.5' \
   --require-webgpu \
   --eval 'globalThis.lust.double(21)' \
-  --eval 'document.getElementById("lust-status").textContent' \
-  > "$root/result.json"
+  --eval 'document.getElementById("lust-status").textContent'
 
-node scripts/browser_smoke.mjs \
+run_smoke raw "$root/raw-result.json" \
   "http://127.0.0.1:$port/raw/index.html" \
   --expect running \
   --expect-console 'raw booted' \
-  --require-webgpu \
-  > "$root/raw-result.json"
+  --require-webgpu
 
-node scripts/browser_smoke.mjs \
+run_smoke panic "$root/panic-result.json" \
   "http://127.0.0.1:$port/panic/index.html" \
   --timeout 10000 \
   --settle 300 \
   --expect-panic \
   --expect-console 'main.lust:1:35' \
   --expect-console 'macros: boom-mac' \
-  --allow-console-error \
-  > "$root/panic-result.json"
+  --allow-console-error
 
-node scripts/browser_smoke.mjs \
+run_smoke game "$root/game-result.json" \
   "http://127.0.0.1:$port/game/index.html" \
   --timeout 20000 \
   --settle 1000 \
@@ -225,19 +247,17 @@ node scripts/browser_smoke.mjs \
   --require-webgpu \
   --eval 'document.title' \
   --eval '({w:document.getElementById("lust-canvas").width,h:document.getElementById("lust-canvas").height,status:document.getElementById("lust-status").textContent})' \
-  --screenshot "$root/game.png" \
-  > "$root/game-result.json"
+  --screenshot "$root/game.png"
 
-node scripts/browser_smoke.mjs \
+run_smoke compute "$root/compute-result.json" \
   "http://127.0.0.1:$port/compute/index.html" \
   --timeout 20000 \
   --settle 500 \
   --expect running \
   --expect-console 'webgpu-compute values 3 5 7 9' \
-  --require-webgpu \
-  > "$root/compute-result.json"
+  --require-webgpu
 
-node scripts/browser_smoke.mjs \
+run_smoke webgpu3d "$root/game3d-result.json" \
   "http://127.0.0.1:$port/webgpu3d/index.html" \
   --timeout 20000 \
   --settle 500 \
@@ -248,18 +268,25 @@ node scripts/browser_smoke.mjs \
   --tap-key ArrowRight \
   --tap-key Space \
   --tap-key KeyC \
-  --require-webgpu \
-  > "$root/game3d-result.json"
+  --require-webgpu
 
-node scripts/browser_smoke.mjs \
+run_smoke template "$root/template-result.json" \
   "http://127.0.0.1:$port/template/index.html" \
   --timeout 20000 \
   --settle 500 \
   --expect running \
   --expect-console 'webgpu-template browser checksum' \
   --require-webgpu \
-  --eval '({w:document.getElementById("lust-canvas").width,h:document.getElementById("lust-canvas").height,status:document.getElementById("lust-status").textContent})' \
-  > "$root/template-result.json"
+  --eval '({w:document.getElementById("lust-canvas").width,h:document.getElementById("lust-canvas").height,status:document.getElementById("lust-status").textContent})'
+
+run_smoke template-webgl2 "$root/template-webgl2-result.json" \
+  "http://127.0.0.1:$port/template/index.html" \
+  --timeout 20000 \
+  --settle 500 \
+  --expect running \
+  --expect-console 'webgpu-template browser checksum' \
+  --browser-flag --disable-unsafe-webgpu \
+  --allow-console-error
 
 "$oracle_bin" \
   "$root/result.json" \

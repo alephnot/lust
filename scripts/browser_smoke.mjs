@@ -135,6 +135,7 @@ function keyNameForCode(code) {
 }
 
 function chromeArgs(profile, extra) {
+  const disableWebgpu = extra.includes("--disable-unsafe-webgpu");
   return [
     "--headless=new",
     "--no-sandbox",
@@ -149,7 +150,7 @@ function chromeArgs(profile, extra) {
     `--user-data-dir=${profile}`,
     // Software WebGPU/WebGL for CI. These flags opt in to SwiftShader only
     // for this throwaway Chromium profile and trusted local test pages.
-    "--enable-unsafe-webgpu",
+    ...(disableWebgpu ? [] : ["--enable-unsafe-webgpu"]),
     "--enable-unsafe-swiftshader",
     "--use-angle=swiftshader",
     // SwiftShader must back both ANGLE/WebGL and Dawn/Vulkan in headless CI.
@@ -282,6 +283,21 @@ async function main() {
       // Give the next rAF tick a chance to observe the edge-triggered input.
       await new Promise((resolve) => setTimeout(resolve, 150));
     }
+    // `--expect running` only proves wasm instantiation returned; async boot
+    // (GPU adapter/device requests, offscreen render, readback, key-triggered
+    // output) keeps running afterwards. Poll for the expected console lines
+    // instead of sampling once after --settle so slow SwiftShader startups do
+    // not flake the smoke.
+    const consoleDeadline = Date.now() + opts.timeout;
+    while (
+      opts.expectConsole.length > 0 &&
+      Date.now() < consoleDeadline &&
+      opts.expectConsole.some(
+        (needle) => !events.console.some((entry) => entry.text.includes(needle)),
+      )
+    ) {
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
     const finalState = await evaluate(cdp, sessionId, stateExpression);
     if (finalState.ok) state = finalState.value;
 
@@ -354,9 +370,14 @@ async function main() {
       } catch { /* best effort */ }
       cdp.close();
     }
-    if (browser.exitCode === null) browser.kill("SIGKILL");
-    await new Promise((resolve) => setTimeout(resolve, 80));
-    await rm(profile, { recursive: true, force: true });
+    if (browser.exitCode === null) {
+      const exited = new Promise((resolve) => browser.once("exit", resolve));
+      browser.kill("SIGKILL");
+      await Promise.race([exited, new Promise((resolve) => setTimeout(resolve, 1500))]);
+    }
+    try {
+      await rm(profile, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    } catch { /* best effort cleanup of Chromium profile */ }
   }
 }
 
