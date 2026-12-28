@@ -350,35 +350,91 @@ pub fn all_schemas() -> BTreeMap<&'static str, Value> {
     map
 }
 
-struct CountingWriter(usize);
-
-impl std::io::Write for CountingWriter {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.0 += buf.len();
-        Ok(buf.len())
+/// Per-byte escape byte overhead for JSON strings, matching `serde_json`:
+/// `\" \\ \b \f \n \r \t` add 1 byte, other C0 controls (`\u00XX`) add 5.
+const JSON_ESCAPE_EXTRA: [u8; 256] = {
+    let mut table = [0u8; 256];
+    let mut i = 0usize;
+    while i < 0x20 {
+        table[i] = 5;
+        i += 1;
     }
+    table[b'"' as usize] = 1;
+    table[b'\\' as usize] = 1;
+    table[0x08] = 1; // \b
+    table[0x0c] = 1; // \f
+    table[b'\n' as usize] = 1;
+    table[b'\r' as usize] = 1;
+    table[b'\t' as usize] = 1;
+    table
+};
 
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
+/// Exact compact-JSON byte length of a string literal's *contents* plus its
+/// quotes, matching `serde_json` escaping.
+pub(crate) fn string_json_len(s: &str) -> usize {
+    let mut extra = 0usize;
+    for &b in s.as_bytes() {
+        extra += JSON_ESCAPE_EXTRA[b as usize] as usize;
+    }
+    s.len() + 2 + extra
+}
+
+fn int_json_len(v: i64) -> usize {
+    let mut u = v.unsigned_abs();
+    let mut digits = 1usize;
+    while u >= 10 {
+        u /= 10;
+        digits += 1;
+    }
+    digits + usize::from(v < 0)
+}
+
+pub(crate) fn uint_json_len(mut v: u64) -> usize {
+    let mut digits = 1usize;
+    while v >= 10 {
+        v /= 10;
+        digits += 1;
+    }
+    digits
+}
+
+/// Exact compact-JSON byte length of `value`, identical to what
+/// `serde_json::to_string` would emit. Computed arithmetically so trimming
+/// large envelopes costs one cheap traversal instead of repeated
+/// serializations. Numbers format via digit counts for integers and
+/// `Number::to_string` (ryu) for floats — both byte-identical to serde.
+pub(crate) fn json_len(value: &Value) -> usize {
+    match value {
+        Value::Null => 4,
+        Value::Bool(b) => 4 + usize::from(!b),
+        Value::Number(n) => match n.as_i64() {
+            Some(i) => int_json_len(i),
+            None => match n.as_u64() {
+                Some(u) => uint_json_len(u),
+                None => n.to_string().len(),
+            },
+        },
+        Value::String(s) => string_json_len(s),
+        Value::Array(items) => {
+            let mut len = 2usize;
+            for (i, item) in items.iter().enumerate() {
+                len += json_len(item) + usize::from(i > 0);
+            }
+            len
+        }
+        Value::Object(map) => map_json_len(map),
     }
 }
 
-fn encoded_len(value: &Value) -> usize {
-    let mut counter = CountingWriter(0);
-    if serde_json::to_writer(&mut counter, value).is_ok() {
-        counter.0
-    } else {
-        usize::MAX
+/// Exact compact-JSON byte length of a JSON object.
+pub(crate) fn map_json_len(map: &Map<String, Value>) -> usize {
+    let mut inner = 0usize;
+    let mut pairs = 0usize;
+    for (key, val) in map {
+        inner += string_json_len(key) + 1 + json_len(val);
+        pairs += 1;
     }
-}
-
-fn map_encoded_len(map: &Map<String, Value>) -> usize {
-    let mut counter = CountingWriter(0);
-    if serde_json::to_writer(&mut counter, map).is_ok() {
-        counter.0
-    } else {
-        usize::MAX
-    }
+    2 + inner + pairs.saturating_sub(1)
 }
 
 fn truncate_utf8(s: &str, max_bytes: usize) -> String {
@@ -392,16 +448,45 @@ fn truncate_utf8(s: &str, max_bytes: usize) -> String {
     s[..end].to_owned()
 }
 
+/// `"key":` pair overhead inside a JSON object (quotes + colon). All keys
+/// measured here are ASCII, so `key.len()` matches the escaped form.
+fn pair_syntax_len(key: &str) -> usize {
+    key.len() + 3
+}
+
+/// Exact compact-size delta of `obj.insert(key, value)` where `value` has
+/// `val_bytes` encoded bytes: replacing an existing pair only changes the
+/// value bytes, while a new pair adds its syntax plus a comma separator
+/// (serde_json Maps are sorted; comma count is pairs-1 either way).
+pub(crate) fn insert_delta(obj: &Map<String, Value>, key: &str, val_bytes: usize) -> i64 {
+    if let Some(old) = obj.get(key) {
+        val_bytes as i64 - json_len(old) as i64
+    } else {
+        (pair_syntax_len(key) + val_bytes + usize::from(!obj.is_empty())) as i64
+    }
+}
+
+/// Exact compact-size delta of removing `key` (whose value encodes to
+/// `val_bytes`) from `obj`: drops the pair syntax and value, plus one comma
+/// when more than one pair remains.
+pub(crate) fn remove_pair_delta(obj: &Map<String, Value>, key: &str, val_bytes: usize) -> i64 {
+    -(pair_syntax_len(key) as i64 + val_bytes as i64 + i64::from(obj.len() > 1))
+}
+
 /// Apply a deterministic byte budget to any JSON envelope. When the compact
 /// serialized payload already fits (and no cursor offset is requested), the
 /// value is left untouched. Otherwise the largest sliceable collection (or
 /// object/string payload) is trimmed with `truncated`, `omittedCount`,
 /// `nextCursor`, and `maxBytes` metadata.
+///
+/// The whole-envelope byte count and per-array sizes are computed in a
+/// single arithmetic pass (`json_len`), then kept exact through
+/// `insert_delta`/`remove_pair_delta` accounting so trimming large `inspect`
+/// envelopes never re-serializes the tree.
 pub fn apply_max_bytes(value: &mut Value, max_bytes: usize, cursor: Option<usize>) {
     let start = cursor.unwrap_or(0);
-    if start == 0 && encoded_len(value) <= max_bytes {
-        return;
-    }
+    // `usize::MAX` budgets (cursor-only pagination) must not wrap when cast.
+    let budget = max_bytes.min(i64::MAX as usize) as i64;
     let Some(obj) = value.as_object_mut() else {
         return;
     };
@@ -416,21 +501,33 @@ pub fn apply_max_bytes(value: &mut Value, max_bytes: usize, cursor: Option<usize
         "ownershipHints",
         "items",
     ];
-    let mut array_keys: Vec<(&str, usize)> = ARRAY_KEYS
-        .iter()
-        .copied()
-        .filter_map(|key| {
-            let val = obj.get(key)?;
-            let arr = val.as_array()?;
-            (!arr.is_empty() || start > 0).then(|| (key, encoded_len(val)))
-        })
-        .collect();
+    let mut inner = 0usize;
+    let mut pairs = 0usize;
+    let mut array_keys: Vec<(&str, usize)> = Vec::new();
+    for (key, val) in obj.iter() {
+        let vlen = json_len(val);
+        inner += string_json_len(key) + 1 + vlen;
+        pairs += 1;
+        if let Some(arr_key) = ARRAY_KEYS.iter().copied().find(|k| *k == key)
+            && let Some(arr) = val.as_array()
+            && (!arr.is_empty() || start > 0)
+        {
+            array_keys.push((arr_key, vlen));
+        }
+    }
+    let mut current = (2 + inner + pairs.saturating_sub(1)) as i64;
+    if start == 0 && current <= budget {
+        return;
+    }
     array_keys.sort_by_key(|(_, bytes)| std::cmp::Reverse(*bytes));
 
     if !array_keys.is_empty() {
         let mut total_omitted = 0usize;
         let mut primary_next_cursor = Value::Null;
-        for (pass_idx, (key, _)) in array_keys.iter().enumerate() {
+        for (pass_idx, (key, arr_bytes)) in array_keys.iter().enumerate() {
+            // Remove the array pair, then stage `key: []` plus worst-case
+            // trim metadata — every step keeps `current` byte-exact.
+            current += remove_pair_delta(obj, key, *arr_bytes);
             let full = obj
                 .remove(*key)
                 .and_then(|v| match v {
@@ -442,29 +539,37 @@ pub fn apply_max_bytes(value: &mut Value, max_bytes: usize, cursor: Option<usize
             let offset = if pass_idx == 0 { start.min(total) } else { 0 };
             let available = &full[offset..];
 
-            // Compute fixed overhead once with an empty array and worst-case metadata width.
             let worst_omitted = total_omitted + total;
             let worst_cursor = if pass_idx == 0 {
                 Value::from(total)
             } else {
                 primary_next_cursor.clone()
             };
+            let delta = insert_delta(obj, key, 2);
             obj.insert((*key).to_owned(), Value::Array(Vec::new()));
-            obj.insert("truncated".to_owned(), json!(true));
-            obj.insert("omittedCount".to_owned(), json!(worst_omitted));
-            obj.insert("nextCursor".to_owned(), worst_cursor);
-            obj.insert("maxBytes".to_owned(), json!(max_bytes));
-            let base_bytes = map_encoded_len(obj);
+            current += delta;
+            for (meta_key, meta_val) in [
+                ("truncated", json!(true)),
+                ("omittedCount", json!(worst_omitted)),
+                ("nextCursor", worst_cursor),
+                ("maxBytes", json!(max_bytes)),
+            ] {
+                let val_bytes = json_len(&meta_val);
+                let delta = insert_delta(obj, meta_key, val_bytes);
+                obj.insert(meta_key.to_owned(), meta_val);
+                current += delta;
+            }
+            let base_bytes = current;
 
             // Single linear scan summing element sizes (plus comma separators).
             let mut running = base_bytes;
             let mut best = 0usize;
             for (idx, elem) in available.iter().enumerate() {
-                let extra = encoded_len(elem) + usize::from(idx > 0);
-                if running + extra > max_bytes {
+                let extra = json_len(elem) + usize::from(idx > 0);
+                if running + extra as i64 > budget {
                     break;
                 }
-                running += extra;
+                running += extra as i64;
                 best = idx + 1;
             }
             let this_omitted = offset + (available.len() - best);
@@ -476,37 +581,63 @@ pub fn apply_max_bytes(value: &mut Value, max_bytes: usize, cursor: Option<usize
                     Value::Null
                 };
             }
+            // `running - base_bytes` is exactly the kept array's inner byte
+            // count (elements plus separators), i.e. the delta over `[]`.
             obj.insert((*key).to_owned(), Value::Array(available[..best].to_vec()));
-            obj.insert("truncated".to_owned(), json!(total_omitted > 0));
-            obj.insert("omittedCount".to_owned(), json!(total_omitted));
-            obj.insert("nextCursor".to_owned(), primary_next_cursor.clone());
-            obj.insert("maxBytes".to_owned(), json!(max_bytes));
-            if map_encoded_len(obj) <= max_bytes {
+            current += running - base_bytes;
+            for (meta_key, meta_val) in [
+                ("truncated", json!(total_omitted > 0)),
+                ("omittedCount", json!(total_omitted)),
+                ("nextCursor", primary_next_cursor.clone()),
+                ("maxBytes", json!(max_bytes)),
+            ] {
+                let val_bytes = json_len(&meta_val);
+                let delta = insert_delta(obj, meta_key, val_bytes);
+                obj.insert(meta_key.to_owned(), meta_val);
+                current += delta;
+            }
+            if current <= budget {
                 return;
             }
         }
         // If object maps such as `effects` still push the envelope over budget, drop entries deterministically.
         for map_key in ["effects", "calls", "members"] {
-            if map_encoded_len(obj) <= max_bytes {
+            if current <= budget {
                 break;
             }
-            if let Some(Value::Object(entries)) = obj.remove(map_key) {
-                obj.insert(map_key.to_owned(), Value::Object(Map::new()));
-                let mut running = map_encoded_len(obj);
-                let mut kept = Map::new();
-                for (k, v) in entries {
-                    let pair_bytes = k.len() + 3 + encoded_len(&v) + usize::from(!kept.is_empty());
-                    if running + pair_bytes <= max_bytes {
-                        running += pair_bytes;
-                        kept.insert(k, v);
-                    } else {
-                        total_omitted += 1;
-                    }
+            let Some(removed_bytes) = obj.get(map_key).map(json_len) else {
+                continue;
+            };
+            current += remove_pair_delta(obj, map_key, removed_bytes);
+            let Some(Value::Object(entries)) = obj.remove(map_key) else {
+                continue;
+            };
+            let delta = insert_delta(obj, map_key, 2);
+            obj.insert(map_key.to_owned(), Value::Object(Map::new()));
+            current += delta;
+            let mut running = current;
+            let mut kept = Map::new();
+            for (k, v) in entries {
+                let pair_bytes =
+                    string_json_len(&k) + 1 + json_len(&v) + usize::from(!kept.is_empty());
+                if running + pair_bytes as i64 <= budget {
+                    running += pair_bytes as i64;
+                    kept.insert(k, v);
+                } else {
+                    total_omitted += 1;
                 }
-                obj.insert(map_key.to_owned(), Value::Object(kept));
-                obj.insert("truncated".to_owned(), json!(total_omitted > 0));
-                obj.insert("omittedCount".to_owned(), json!(total_omitted));
-                obj.insert("maxBytes".to_owned(), json!(max_bytes));
+            }
+            obj.insert(map_key.to_owned(), Value::Object(kept));
+            current = running;
+            for (meta_key, meta_val) in [
+                ("truncated", json!(total_omitted > 0)),
+                ("omittedCount", json!(total_omitted)),
+                ("maxBytes", json!(max_bytes)),
+            ] {
+                let val_bytes = json_len(&meta_val);
+                let delta = insert_delta(obj, meta_key, val_bytes);
+                obj.insert(meta_key.to_owned(), meta_val);
+                current += delta;
             }
         }
         return;
@@ -539,7 +670,7 @@ pub fn apply_max_bytes(value: &mut Value, max_bytes: usize, cursor: Option<usize
             obj.insert("omittedCount".to_owned(), json!(omitted));
             obj.insert("nextCursor".to_owned(), next_cursor);
             obj.insert("maxBytes".to_owned(), json!(max_bytes));
-            if encoded_len(&Value::Object(obj.clone())) <= max_bytes {
+            if map_json_len(obj) <= max_bytes {
                 best = mid;
                 lo = mid + 1;
             } else if mid == 0 {
@@ -627,7 +758,7 @@ pub fn apply_max_bytes(value: &mut Value, max_bytes: usize, cursor: Option<usize
             },
         );
         obj.insert("maxBytes".to_owned(), json!(max_bytes));
-        if encoded_len(&Value::Object(obj.clone())) > max_bytes {
+        if map_json_len(obj) > max_bytes {
             obj.remove(k);
             break;
         }
@@ -757,5 +888,77 @@ fn validate_node(
         for (idx, item) in inst_arr.iter().enumerate() {
             validate_node(item, item_schema, root, &format!("{path}[{idx}]"), errors);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn json_len_matches_serde_compact_length() {
+        let mut all_controls = String::new();
+        for byte in 0u8..=0x7f {
+            all_controls.push(byte as char);
+        }
+        let samples = vec![
+            Value::Null,
+            json!(true),
+            json!(false),
+            json!(0),
+            json!(-0.0),
+            json!(1),
+            json!(-1),
+            json!(i64::MIN),
+            json!(i64::MAX),
+            json!(u64::MAX),
+            json!(0.1),
+            json!(1e300),
+            json!(5e-324),
+            json!(123456789.12345679),
+            json!(""),
+            json!("plain ascii"),
+            json!(all_controls),
+            json!("uni→λ🦀\u{000b}\u{0008}\u{000c}\r\n\t\"\\"),
+            json!([]),
+            json!({}),
+            json!([1, "a\nb", {"k\"\\": [true, null, -42, 3.5]}]),
+        ];
+        for sample in samples {
+            assert_eq!(
+                json_len(&sample),
+                serde_json::to_string(&sample).unwrap().len(),
+                "length mismatch for {sample}"
+            );
+        }
+    }
+
+    #[test]
+    fn apply_max_bytes_handles_cursor_only_and_escaped_map_keys() {
+        let mut cursor_only = json!({
+            "schemaVersion": 1,
+            "definitions": [{"name": "a"}, {"name": "b"}, {"name": "c"}],
+        });
+        apply_max_bytes(&mut cursor_only, usize::MAX, Some(1));
+        assert_eq!(cursor_only["definitions"].as_array().unwrap().len(), 2);
+        assert_eq!(cursor_only["omittedCount"], 1);
+        assert_eq!(cursor_only["truncated"], true);
+
+        let mut escaped = json!({
+            "schemaVersion": 1,
+            "definitions": [{"name": "x"}],
+            "effects": {
+                "a\"b": {"effect": "io"},
+                "c\nd": {"effect": "io"},
+                "e\u{0001}f": {"effect": "io"},
+            },
+        });
+        apply_max_bytes(&mut escaped, 130, None);
+        let serialized = serde_json::to_string(&escaped).unwrap();
+        assert!(
+            serialized.len() <= 130,
+            "exceeded budget: {} > 130 ({serialized})",
+            serialized.len()
+        );
     }
 }

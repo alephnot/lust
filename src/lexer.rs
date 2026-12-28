@@ -169,7 +169,9 @@ pub fn lex(source: &str) -> (Vec<Token>, Vec<Diagnostic>, Vec<Comment>) {
                             )
                             .help("Lust uses explicit forms such as quasiquote/unquote; reader quote is not part of Lust syntax, and char literals need a closing apostrophe"),
                         );
-                        index += 1;
+                        // `index` already sits past the apostrophe; consuming
+                        // one more byte here would skip a leading UTF-8 byte
+                        // and strand the lexer on a continuation byte.
                     }
                 }
             }
@@ -210,18 +212,25 @@ pub fn lex(source: &str) -> (Vec<Token>, Vec<Diagnostic>, Vec<Comment>) {
                                 b'r' => value.push('\r'),
                                 b't' => value.push('\t'),
                                 b'0' => value.push('\0'),
-                                other => {
-                                    let span = Span::new(index.saturating_sub(1), index + 1);
+                                _ => {
+                                    // The escape may be multi-byte: decode the
+                                    // whole char so `index` never lands on a
+                                    // UTF-8 continuation byte.
+                                    let ch = source[index..].chars().next().unwrap_or('\u{FFFD}');
+                                    let end = index + ch.len_utf8();
+                                    let span = Span::new(index.saturating_sub(1), end);
                                     diagnostics.push(
                                         Diagnostic::error(
                                             "LST1007",
-                                            format!("unknown string escape '\\{}'", other as char),
+                                            format!("unknown string escape '\\{ch}'"),
                                             Some(span),
                                         )
                                         .expected("one of \\\\ \\\" \\n \\r \\t \\0")
-                                        .actual(format!("\\{}", other as char)),
+                                        .actual(format!("\\{ch}")),
                                     );
-                                    value.push(other as char);
+                                    value.push(ch);
+                                    index = end;
+                                    continue;
                                 }
                             }
                             index += 1;
@@ -301,5 +310,53 @@ fn utf8_width(first: u8) -> usize {
         3
     } else {
         4
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lone_apostrophe_before_multibyte_char_stays_on_char_boundaries() {
+        // Regression: the unsupported-reader-char fallback consumed one byte
+        // too many, stranding the scan on a UTF-8 continuation byte and
+        // panicking in the atom slice (found by fuzz/fuzz_targets/parser.rs).
+        let text = "'\u{FFFD}\n";
+        let (tokens, diagnostics, _) = lex(text);
+        assert!(diagnostics.iter().any(|d| d.code == "LST1006"));
+        for token in &tokens {
+            assert!(token.span.end <= text.len());
+            assert!(text.is_char_boundary(token.span.start));
+            assert!(text.is_char_boundary(token.span.end));
+        }
+    }
+
+    #[test]
+    fn multibyte_string_escape_advances_by_char_width() {
+        // Regression: `\` + a multi-byte char advanced one byte, landing the
+        // string scan on a continuation byte (found by the same fuzzer).
+        let text = "\"a\\éb\"";
+        let (tokens, diagnostics, _) = lex(text);
+        assert!(diagnostics.iter().any(|d| d.code == "LST1007"));
+        assert_eq!(tokens.len(), 1);
+        assert!(matches!(tokens[0].kind, TokenKind::String(_)));
+        let TokenKind::String(value) = &tokens[0].kind else {
+            unreachable!()
+        };
+        assert_eq!(value, "aéb");
+    }
+
+    #[test]
+    fn lone_apostrophe_before_ascii_no_longer_eats_next_char() {
+        let (_, diagnostics, _) = lex("'!");
+        assert!(diagnostics.iter().any(|d| d.code == "LST1006"));
+        // `!` must survive as its own token instead of being swallowed.
+        let (tokens, _, _) = lex("'!");
+        assert!(
+            tokens
+                .iter()
+                .any(|t| matches!(&t.kind, TokenKind::Atom(a) if a == "!"))
+        );
     }
 }

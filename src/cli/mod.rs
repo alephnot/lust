@@ -1797,6 +1797,36 @@ pub fn inspect_command(
         && let Some(checked) = &result.checked
     {
         let inspection = inspect_program(&checked.program);
+        if filter.is_empty()
+            && result.diagnostics.is_empty()
+            && (!inspection.definitions.is_empty() || !inspection.references.is_empty())
+            && let Some(max_bytes) = budget.max_bytes
+        {
+            let mut value = output::command_json_value_in(
+                "inspect",
+                file,
+                &result.files,
+                &result.source,
+                &result.diagnostics,
+                true,
+                Map::new(),
+            );
+            if let Some(obj) = value.as_object_mut() {
+                lust::inspect::apply_inspection_budget(
+                    obj,
+                    &result.files,
+                    &result.source,
+                    &inspection,
+                    max_bytes,
+                    budget.cursor,
+                );
+            }
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&value).expect("result serializes")
+            );
+            return ExitCode::SUCCESS;
+        }
         let filtered =
             inspection_json_in_filtered(&result.files, &result.source, &inspection, &filter);
         if let Value::Object(graph) = filtered {

@@ -1,0 +1,56 @@
+# Optional libFuzzer targets for the Lust frontend. These live outside the
+# root package ([workspace] keeps them out of `cargo build`/`cargo test`), so
+# they never affect `./verify` or release builds.
+#
+# Run with:
+#   cargo install cargo-fuzz
+#   cargo +nightly fuzz run lexer
+#   cargo +nightly fuzz run parser
+#   cargo +nightly fuzz run formatter
+#   cargo +nightly fuzz run schema_max_bytes
+#
+# Corpus/artifact directories are ignored via fuzz/.gitignore.
+
+[package]
+name = "lust-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+lust = { path = ".." }
+serde_json = "1"
+
+[[bin]]
+name = "lexer"
+path = "fuzz_targets/lexer.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "parser"
+path = "fuzz_targets/parser.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "formatter"
+path = "fuzz_targets/formatter.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "schema_max_bytes"
+path = "fuzz_targets/schema_max_bytes.rs"
+test = false
+doc = false
+bench = false
+
+[workspace]
