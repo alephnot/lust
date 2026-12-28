@@ -265,7 +265,7 @@ pub(in crate::patch) fn resolve_convert_to_typed_error(
     }
 }
 
-fn is_type_param_list(expr: &crate::ast::Expr) -> bool {
+pub(super) fn is_type_param_list(expr: &crate::ast::Expr) -> bool {
     let Some(items) = expr.as_list() else {
         return false;
     };
@@ -282,7 +282,7 @@ fn is_type_param_list(expr: &crate::ast::Expr) -> bool {
         })
 }
 
-fn is_lifetime_list(expr: &crate::ast::Expr) -> bool {
+pub(super) fn is_lifetime_list(expr: &crate::ast::Expr) -> bool {
     expr.as_list().is_some_and(|items| {
         !items.is_empty()
             && items
@@ -636,9 +636,29 @@ fn rewrite_expr(
             rewrite_expr(
                 &list[1], false, base, def_slice, file, op_index, wrap, edits,
             );
-            if in_tail {
-                wrap_with_map_error(expr, base, def_slice, file, op_index, wrap, edits);
-            }
+            // The user mapper yields the old string error type, so compose it
+            // inside the try through map-error and convert with the typed
+            // mapper instead: (try (map-error expr user-mapper) conv). This is
+            // position-independent because the try shape (and its unwrapped
+            // success type) is preserved, unlike a tail wrap of the whole try.
+            edits.push(ResolvedEdit {
+                operation: op_index,
+                file: file.to_owned(),
+                edit: TextEdit {
+                    start: base + list[1].span.start,
+                    end: base + list[1].span.start,
+                    replacement: "(map-error ".to_owned(),
+                },
+            });
+            edits.push(ResolvedEdit {
+                operation: op_index,
+                file: file.to_owned(),
+                edit: TextEdit {
+                    start: base + expr.span.end.saturating_sub(1),
+                    end: base + expr.span.end.saturating_sub(1),
+                    replacement: format!(") {}", wrap.mapper_expr),
+                },
+            });
         }
         "if-let" if list.len() == 5 => {
             rewrite_expr(

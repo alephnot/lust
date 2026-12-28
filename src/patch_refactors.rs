@@ -215,7 +215,11 @@ pub(super) fn resolve_extract_function(
         .join(" ");
     let (enclosing_lts, enclosing_tps) =
         enclosing_defn_generics(&text[enclosing.span.start..enclosing.span.end]);
-    let used_text = format!("{param_list} {return_type} {body}");
+    // Only the extracted signature decides what to forward: type parameters
+    // usable in the body but absent from the signature would be unconstrained
+    // at the call site anyway, and scanning the body risks false positives
+    // from string/char literals containing the same letters.
+    let used_text = format!("{param_list} {return_type}");
     let used_lts: Vec<String> = enclosing_lts
         .into_iter()
         .filter(|lt| contains_ident_token(&used_text, lt))
@@ -265,7 +269,11 @@ pub(super) fn resolve_extract_function(
 }
 
 fn contains_ident_token(haystack: &str, needle: &str) -> bool {
-    let is_ident_char = |c: char| c.is_alphanumeric() || c == '_' || c == '-' || c == '\'';
+    // Boundary detection uses the reader's token delimiters inverted: anything
+    // that cannot terminate a symbol counts as identifier text, so qualified
+    // (`m/T`), dashed, and `?`/`!`-suffixed names never false-match.
+    let is_ident_char =
+        |c: char| !(c.is_whitespace() || matches!(c, '(' | ')' | '[' | ']' | '"' | ';'));
     let mut from = 0;
     while let Some(rel) = haystack[from..].find(needle) {
         let start = from + rel;
@@ -313,11 +321,9 @@ fn enclosing_defn_generics(defn_slice: &str) -> (Vec<String>, Vec<(String, Strin
     }
     idx += 1;
     let mut lifetimes = Vec::new();
-    if let Some(lt_items) = items.get(idx).and_then(crate::ast::Expr::as_list)
-        && !lt_items.is_empty()
-        && lt_items
-            .iter()
-            .all(|e| e.as_symbol().is_some_and(|s| s.starts_with('\'')))
+    if let Some(lt_list) = items.get(idx)
+        && patch_typed_error::is_lifetime_list(lt_list)
+        && let Some(lt_items) = lt_list.as_list()
     {
         lifetimes = lt_items
             .iter()
@@ -326,18 +332,9 @@ fn enclosing_defn_generics(defn_slice: &str) -> (Vec<String>, Vec<(String, Strin
         idx += 1;
     }
     let mut type_params = Vec::new();
-    if let Some(tp_items) = items.get(idx).and_then(crate::ast::Expr::as_list)
-        && !tp_items.is_empty()
-        && tp_items.iter().all(|e| {
-            e.as_symbol()
-                .is_some_and(|s| s.chars().next().is_some_and(|c| c.is_ascii_uppercase()))
-                || e.as_list().is_some_and(|bound| {
-                    bound.len() >= 2
-                        && bound[0].as_symbol().is_some_and(|s| {
-                            s.chars().next().is_some_and(|c| c.is_ascii_uppercase())
-                        })
-                })
-        })
+    if let Some(tp_list) = items.get(idx)
+        && patch_typed_error::is_type_param_list(tp_list)
+        && let Some(tp_items) = tp_list.as_list()
     {
         for e in tp_items {
             let name = e

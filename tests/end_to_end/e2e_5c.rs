@@ -3080,6 +3080,11 @@ fn v16_p2_convert_to_typed_error_generic_multi_arity_and_if_let() {
     (if-let (Some v) x (Ok v) (Err (string \"empty\"))))\n\
   (((x (Maybe T)) (fallback (Maybe T))) (Result T string)\n\
     (if-let (Some v) x (Ok v) (pick fallback))))\n\
+(defn helper () (Result i64 string)\n\
+  (Err (string \"boom\")))\n\
+(defn wrap () (Result i64 string)\n\
+  (let ((v i64 (try (helper) (fn ((e string)) e))))\n\
+    (Ok v)))\n\
 (defn main () unit\n\
   (let ((a (Maybe i64) (None)) (b (Maybe i64) (None)))\n\
     (match (pick (clone a))\n\
@@ -3087,6 +3092,9 @@ fn v16_p2_convert_to_typed_error_generic_multi_arity_and_if_let() {
       ((Err m) (println m)))\n\
     (match (pick a b)\n\
       ((Ok _) (println \"ok2\"))\n\
+      ((Err m) (println m)))\n\
+    (match (wrap)\n\
+      ((Ok v) (println v))\n\
       ((Err m) (println m)))))\n";
     fs::write(&file, src).unwrap();
     let ops_path = root.join("ops_gma_err.json");
@@ -3096,6 +3104,12 @@ fn v16_p2_convert_to_typed_error_generic_multi_arity_and_if_let() {
             {
                 "op": "convert-to-typed-error",
                 "id": "function/pick",
+                "errorType": "AppErr",
+                "variant": "Bad"
+            },
+            {
+                "op": "convert-to-typed-error",
+                "id": "function/wrap",
                 "errorType": "AppErr",
                 "variant": "Bad"
             }
@@ -3121,7 +3135,7 @@ fn v16_p2_convert_to_typed_error_generic_multi_arity_and_if_let() {
         "{}",
         String::from_utf8_lossy(&run.stderr)
     );
-    assert_eq!(String::from_utf8_lossy(&run.stdout), "empty\nempty\n");
+    assert_eq!(String::from_utf8_lossy(&run.stdout), "empty\nempty\nboom\n");
 }
 
 #[test]

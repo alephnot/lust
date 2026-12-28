@@ -47,6 +47,7 @@ standalone_count="$(ls examples/*.lust | wc -l | tr -d ' ')"
 wgpu_tests="$(rg -c '^\s*#\[test\]' host/lust-wgpu/src/lib.rs)"
 http_tests="$(rg -c '^\s*#\[test\]' host/lust-http/src/lib.rs)"
 host_tests="$((wgpu_tests + http_tests))"
+e2e_tests="$(rg -c '#\[test\]' tests/end_to_end/*.rs tests/end_to_end.rs | awk -F: '{s+=$2} END{print s}')"
 
 grep -q "\`${std_mods}\` modules, \`${std_tests}\` inline \`deftest\`s" README.md || {
   echo "drift_check: README.md std count out of sync (expected ${std_mods} modules, ${std_tests} deftests)" >&2
@@ -62,6 +63,10 @@ grep -q "all ${pkg_count} multi-file packages" README.md || {
 }
 grep -q "${host_tests} host · ${std_tests} std" assets/badges/tests.svg || {
   echo "drift_check: assets/badges/tests.svg out of sync (expected ${host_tests} host · ${std_tests} std)" >&2
+  exit 1
+}
+grep -q "· ${e2e_tests} e2e ·" assets/badges/tests.svg || {
+  echo "drift_check: assets/badges/tests.svg e2e count out of sync (expected ${e2e_tests})" >&2
   exit 1
 }
 
