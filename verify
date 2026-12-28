@@ -41,6 +41,7 @@ fi
 
 "$banner_bin" --check
 "$doc_check_bin"
+scripts/drift_check.sh "$lust_bin"
 for license_copy in std/LICENSE host/lust-wgpu/LICENSE host/lust-game/LICENSE host/lust-http/LICENSE; do
   cmp -s LICENSE "$license_copy" || {
     echo "license copy $license_copy is out of sync with LICENSE" >&2

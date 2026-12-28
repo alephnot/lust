@@ -1080,7 +1080,7 @@ fn guide_patching() -> Value {
         ),
         (
             "convert-to-typed-error",
-            "{\"op\": \"convert-to-typed-error\", \"id\": \"function/name\", \"errorType\": \"AppError\", \"variant\": \"Failed\"} | \"mapper\": \"wrap\"; converts a single-arity (Result T string) defn to (Result T ErrorType), rewriting (try ...), (Err ...), (make (Result T string) ...), and tail/returned Result expressions without crossing nested fn/letrec/defgen scopes; \"variant\" also rewrites bare caller (Err bind) match arms to (Err (Variant bind)) across the project in the same transaction",
+            "{\"op\": \"convert-to-typed-error\", \"id\": \"function/name\", \"errorType\": \"AppError\", \"variant\": \"Failed\"} | \"mapper\": \"wrap\"; converts single-arity, multi-arity, or generic multi-arity (Result T string) defn forms to (Result T ErrorType), rewriting (try ...), (if-let ...), (when-let ...), (Err ...), (make (Result T string) ...), and tail/returned Result expressions (skipping direct self-recursive calls) without crossing nested fn/letrec/defgen scopes; \"variant\" also rewrites bare caller (Err bind) match arms to (Err (Variant bind)) across the project in the same transaction",
         ),
         (
             "extract-function",

@@ -3070,6 +3070,61 @@ fn v14_p2_convert_to_typed_error_patch_op() {
 }
 
 #[test]
+fn v16_p2_convert_to_typed_error_generic_multi_arity_and_if_let() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let file = root.join("gma_err.lust");
+    let src = "(defenum AppErr (Bad string))\n\
+(defn pick (T)\n\
+  (((x (Maybe T))) (Result T string)\n\
+    (if-let (Some v) x (Ok v) (Err (string \"empty\"))))\n\
+  (((x (Maybe T)) (fallback (Maybe T))) (Result T string)\n\
+    (if-let (Some v) x (Ok v) (pick fallback))))\n\
+(defn main () unit\n\
+  (let ((a (Maybe i64) (None)) (b (Maybe i64) (None)))\n\
+    (match (pick (clone a))\n\
+      ((Ok _) (println \"ok1\"))\n\
+      ((Err m) (println m)))\n\
+    (match (pick a b)\n\
+      ((Ok _) (println \"ok2\"))\n\
+      ((Err m) (println m)))))\n";
+    fs::write(&file, src).unwrap();
+    let ops_path = root.join("ops_gma_err.json");
+    let ops = json!({
+        "schemaVersion": 1,
+        "operations": [
+            {
+                "op": "convert-to-typed-error",
+                "id": "function/pick",
+                "errorType": "AppErr",
+                "variant": "Bad"
+            }
+        ]
+    });
+    fs::write(&ops_path, ops.to_string()).unwrap();
+    let patched = json_stdout(&run_lust(
+        &[
+            "patch",
+            file.to_str().unwrap(),
+            "--ops",
+            ops_path.to_str().unwrap(),
+            "--require-clean",
+            "--json",
+        ],
+        root,
+    ));
+    assert_eq!(patched["ok"], true, "{patched}");
+    assert_eq!(patched["verificationOk"], true, "{patched}");
+    let run = run_lust(&["run", file.to_str().unwrap()], root);
+    assert!(
+        run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&run.stdout), "empty\nempty\n");
+}
+
+#[test]
 fn v15_p0_if_let_when_let_and_case_string() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();

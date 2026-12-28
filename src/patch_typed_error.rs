@@ -2,6 +2,7 @@ use super::*;
 
 #[derive(Clone, Copy)]
 struct ErrorWrap<'a> {
+    target_name: &'a str,
     error_type: &'a str,
     /// Callable expression for `(try expr <mapper>)` and `(map-error expr <mapper>)`.
     mapper_expr: &'a str,
@@ -100,37 +101,6 @@ pub(in crate::patch) fn resolve_convert_to_typed_error(
         ));
         return;
     };
-    let Some(header) = parse_defn_header(items) else {
-        diagnostics.push(op_error(
-            index,
-            "LST8007",
-            format!(
-                "convert-to-typed-error only supports single-arity defn forms ('{}')",
-                def.id
-            ),
-        ));
-        return;
-    };
-    let Some(ret_expr) = items.get(header.params_idx + 1) else {
-        diagnostics.push(op_error(
-            index,
-            "LST8007",
-            format!("could not locate return type for '{}'", def.id),
-        ));
-        return;
-    };
-    let Some(err_ty_span) = result_string_err_span(ret_expr) else {
-        diagnostics.push(op_error(
-            index,
-            "LST8007",
-            format!(
-                "convert-to-typed-error requires return type (Result T string) on '{}'",
-                def.id
-            ),
-        ));
-        return;
-    };
-
     let closure_mapper;
     let (mapper_expr, direct_ctor) = match (mapper, variant) {
         (Some(m), _) => (m, m),
@@ -148,54 +118,206 @@ pub(in crate::patch) fn resolve_convert_to_typed_error(
         }
     };
     let wrap = ErrorWrap {
+        target_name: &def.name,
         error_type,
         mapper_expr,
         direct_ctor,
     };
 
-    edits.push(ResolvedEdit {
-        operation: index,
-        file: def_file.clone(),
-        edit: TextEdit {
-            start: def_span.start + err_ty_span.start,
-            end: def_span.start + err_ty_span.end,
-            replacement: error_type.to_owned(),
-        },
-    });
-
-    let mut body_start = header.params_idx + 2;
-    if items
-        .get(body_start)
-        .and_then(crate::ast::Expr::head_symbol)
-        == Some("effects")
-    {
-        body_start += 1;
-    }
-    let body_exprs = &items[body_start..];
-    if body_exprs.is_empty() {
+    if let Some(clauses) = multi_arity_clauses(items) {
+        for clause in clauses {
+            let Some(clause_items) = clause.as_list() else {
+                diagnostics.push(op_error(
+                    index,
+                    "LST8007",
+                    format!("malformed multi-arity clause in '{}'", def.id),
+                ));
+                return;
+            };
+            let Some(ret_expr) = clause_items.get(1) else {
+                diagnostics.push(op_error(
+                    index,
+                    "LST8007",
+                    format!("could not locate clause return type for '{}'", def.id),
+                ));
+                return;
+            };
+            let Some(err_ty_span) = result_string_err_span(ret_expr) else {
+                diagnostics.push(op_error(
+                    index,
+                    "LST8007",
+                    format!(
+                        "convert-to-typed-error requires return type (Result T string) on every clause of '{}'",
+                        def.id
+                    ),
+                ));
+                return;
+            };
+            edits.push(ResolvedEdit {
+                operation: index,
+                file: def_file.clone(),
+                edit: TextEdit {
+                    start: def_span.start + err_ty_span.start,
+                    end: def_span.start + err_ty_span.end,
+                    replacement: error_type.to_owned(),
+                },
+            });
+            let mut body_start = 2;
+            if clause_items
+                .get(body_start)
+                .and_then(crate::ast::Expr::head_symbol)
+                == Some("effects")
+            {
+                body_start += 1;
+            }
+            let body_exprs = &clause_items[body_start..];
+            if body_exprs.is_empty() {
+                diagnostics.push(op_error(
+                    index,
+                    "LST8007",
+                    format!("multi-arity clause in '{}' has no body to rewrite", def.id),
+                ));
+                return;
+            }
+            let last_idx = body_exprs.len() - 1;
+            for (idx, expr) in body_exprs.iter().enumerate() {
+                rewrite_expr(
+                    expr,
+                    idx == last_idx,
+                    def_span.start,
+                    def_slice,
+                    &def_file,
+                    index,
+                    wrap,
+                    edits,
+                );
+            }
+        }
+    } else if let Some(header) = parse_defn_header(items) {
+        let Some(ret_expr) = items.get(header.params_idx + 1) else {
+            diagnostics.push(op_error(
+                index,
+                "LST8007",
+                format!("could not locate return type for '{}'", def.id),
+            ));
+            return;
+        };
+        let Some(err_ty_span) = result_string_err_span(ret_expr) else {
+            diagnostics.push(op_error(
+                index,
+                "LST8007",
+                format!(
+                    "convert-to-typed-error requires return type (Result T string) on '{}'",
+                    def.id
+                ),
+            ));
+            return;
+        };
+        edits.push(ResolvedEdit {
+            operation: index,
+            file: def_file.clone(),
+            edit: TextEdit {
+                start: def_span.start + err_ty_span.start,
+                end: def_span.start + err_ty_span.end,
+                replacement: error_type.to_owned(),
+            },
+        });
+        let mut body_start = header.params_idx + 2;
+        if items
+            .get(body_start)
+            .and_then(crate::ast::Expr::head_symbol)
+            == Some("effects")
+        {
+            body_start += 1;
+        }
+        let body_exprs = &items[body_start..];
+        if body_exprs.is_empty() {
+            diagnostics.push(op_error(
+                index,
+                "LST8007",
+                format!("function '{}' has no body to rewrite", def.id),
+            ));
+            return;
+        }
+        let last_idx = body_exprs.len() - 1;
+        for (idx, expr) in body_exprs.iter().enumerate() {
+            rewrite_expr(
+                expr,
+                idx == last_idx,
+                def_span.start,
+                def_slice,
+                &def_file,
+                index,
+                wrap,
+                edits,
+            );
+        }
+    } else {
         diagnostics.push(op_error(
             index,
             "LST8007",
-            format!("function '{}' has no body to rewrite", def.id),
+            format!("convert-to-typed-error could not parse defn '{}'", def.id),
         ));
         return;
-    }
-    let last_idx = body_exprs.len() - 1;
-    for (idx, expr) in body_exprs.iter().enumerate() {
-        rewrite_expr(
-            expr,
-            idx == last_idx,
-            def_span.start,
-            def_slice,
-            &def_file,
-            index,
-            wrap,
-            edits,
-        );
     }
     if let Some(variant_name) = variant {
         rewrite_caller_match_arms(index, &def.id, variant_name, inspection, input, edits);
     }
+}
+
+fn is_type_param_list(expr: &crate::ast::Expr) -> bool {
+    let Some(items) = expr.as_list() else {
+        return false;
+    };
+    !items.is_empty()
+        && items.iter().all(|e| {
+            e.as_symbol()
+                .is_some_and(|s| s.chars().next().is_some_and(|c| c.is_ascii_uppercase()))
+                || e.as_list().is_some_and(|bound| {
+                    bound.len() >= 2
+                        && bound[0].as_symbol().is_some_and(|s| {
+                            s.chars().next().is_some_and(|c| c.is_ascii_uppercase())
+                        })
+                })
+        })
+}
+
+fn is_lifetime_list(expr: &crate::ast::Expr) -> bool {
+    expr.as_list().is_some_and(|items| {
+        !items.is_empty()
+            && items
+                .iter()
+                .all(|e| e.as_symbol().is_some_and(|s| s.starts_with('\'')))
+    })
+}
+
+/// Locate the clause slice of a multi-arity (optionally generic/lifetime) `defn`.
+fn multi_arity_clauses(items: &[crate::ast::Expr]) -> Option<&[crate::ast::Expr]> {
+    if items.first()?.as_symbol()? != "defn" {
+        return None;
+    }
+    let mut idx = 1;
+    if items.get(idx).is_some_and(|e| e.is_symbol("pub")) {
+        idx += 1;
+    }
+    items.get(idx)?.as_symbol()?;
+    idx += 1;
+    if items.get(idx).is_some_and(is_lifetime_list) {
+        idx += 1;
+    }
+    if items.get(idx).is_some_and(is_type_param_list) {
+        idx += 1;
+    }
+    let clauses = items.get(idx..)?;
+    if clauses.is_empty()
+        || !clauses.iter().all(|c| {
+            c.as_list()
+                .is_some_and(|ci| ci.len() >= 3 && ci[0].as_list().is_some())
+        })
+    {
+        return None;
+    }
+    Some(clauses)
 }
 
 /// Rewrite bare `(Err <binding>)` arms in `(match (<fn> ...) ...)` call sites
@@ -510,6 +632,33 @@ fn rewrite_expr(
                 );
             }
         }
+        "try" if list.len() == 3 => {
+            rewrite_expr(
+                &list[1], false, base, def_slice, file, op_index, wrap, edits,
+            );
+            if in_tail {
+                wrap_with_map_error(expr, base, def_slice, file, op_index, wrap, edits);
+            }
+        }
+        "if-let" if list.len() == 5 => {
+            rewrite_expr(
+                &list[2], false, base, def_slice, file, op_index, wrap, edits,
+            );
+            rewrite_expr(
+                &list[3], in_tail, base, def_slice, file, op_index, wrap, edits,
+            );
+            rewrite_expr(
+                &list[4], in_tail, base, def_slice, file, op_index, wrap, edits,
+            );
+        }
+        "when-let" if list.len() >= 4 => {
+            rewrite_expr(
+                &list[2], false, base, def_slice, file, op_index, wrap, edits,
+            );
+            for child in &list[3..] {
+                rewrite_expr(child, false, base, def_slice, file, op_index, wrap, edits);
+            }
+        }
         "if" if list.len() == 4 => {
             rewrite_expr(
                 &list[1], false, base, def_slice, file, op_index, wrap, edits,
@@ -601,7 +750,8 @@ fn rewrite_expr(
             for child in &list[1..] {
                 rewrite_expr(child, false, base, def_slice, file, op_index, wrap, edits);
             }
-            if in_tail {
+            // Direct self-recursive calls already return the converted error type.
+            if in_tail && head != wrap.target_name {
                 wrap_with_map_error(expr, base, def_slice, file, op_index, wrap, edits);
             }
         }
