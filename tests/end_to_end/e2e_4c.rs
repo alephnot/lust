@@ -2236,6 +2236,79 @@ fn v14_js_zero_copy_typed_array_views() {
     }
 }
 
+#[test]
+fn v15_p2_js_flat_repr_c_struct_marshaling() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let pkg = dir.join("pkg");
+    fs::create_dir_all(&pkg).unwrap();
+    write(
+        &pkg.join("lust.toml"),
+        "[package]\nname = \"jsflat\"\nentry = \"main.lust\"\n\n[crates]\nwasm-bindgen = \"=0.2.105\"\n",
+    );
+    let main = pkg.join("main.lust");
+    write(
+        &main,
+        "(defstruct pub Vec2\n  (repr C)\n  (x f32)\n  (y f32))\n\
+(defextern js-scale (js \"jsScale\") ((p Vec2) (k f32)) Vec2)\n\
+(defexport js make-vec2 ((x f32) (y f32)) Vec2\n  (make Vec2 (x x) (y y)))\n\
+(defn main () unit pass)\n",
+    );
+    let j = json_stdout(&run_lust(
+        &[
+            "emit",
+            pkg.to_str().unwrap(),
+            "--target",
+            "wasm32-unknown-unknown",
+            "--json",
+        ],
+        dir,
+    ));
+    assert!(j["diagnostics"].as_array().unwrap().is_empty(), "{j}");
+    let rust = j["rust"].as_str().unwrap();
+    assert!(
+        rust.contains("#[wasm_bindgen::prelude::wasm_bindgen]") && rust.contains("#[repr(C)]"),
+        "{rust}"
+    );
+    assert!(
+        rust.contains("fn __lust_js_js_scale(p: crate::Vec2, k: f32) -> crate::Vec2;")
+            || rust.contains("fn __lust_js_js_scale(p: Vec2, k: f32) -> Vec2;"),
+        "{rust}"
+    );
+    assert!(
+        rust.contains("pub fn make_vec2(x: f32, y: f32) -> crate::Vec2")
+            || rust.contains("pub fn make_vec2(x: f32, y: f32) -> Vec2"),
+        "{rust}"
+    );
+
+    // Reject non-repr(C) structs and repr(C) structs with non-scalar fields.
+    for bad_src in [
+        "(defstruct Plain (x f32))\n(defexport js bad ((p Plain)) unit pass)\n(defn main () unit pass)\n",
+        "(defstruct Named (repr C) (s string))\n(defextern bad (js \"bad\") ((p Named)) unit)\n(defn main () unit pass)\n",
+    ] {
+        write(&main, bad_src);
+        let err = json_stdout(&run_lust(
+            &[
+                "check",
+                pkg.to_str().unwrap(),
+                "--target",
+                "wasm32-unknown-unknown",
+                "--frontend-only",
+                "--json",
+            ],
+            dir,
+        ));
+        assert!(
+            err["diagnostics"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|d| d["code"] == "LST2050"),
+            "{bad_src} -> {err}"
+        );
+    }
+}
+
 // ---------------------------------------------------------------------------
 // v3 package resolution: versioned [dependencies] sources, lust.lock, and
 // real Cargo builds for [crates].

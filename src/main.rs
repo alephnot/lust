@@ -368,6 +368,12 @@ enum Commands {
         dir: PathBuf,
         #[arg(long, default_value_t = 8080)]
         port: u16,
+        /// Optional TLS certificate PEM path (requires --features serve-tls and --tls-key)
+        #[arg(long)]
+        tls_cert: Option<PathBuf>,
+        /// Optional TLS private key PEM path (requires --features serve-tls and --tls-cert)
+        #[arg(long)]
+        tls_key: Option<PathBuf>,
     },
     /// Remap Rust panic/DWARF/PDB stack frames back to .lust lines via a source map
     MapTrace {
@@ -523,7 +529,12 @@ fn main() -> ExitCode {
             args.separate,
             args.json,
         ),
-        Commands::Serve { dir, port } => cli::serve::serve_command(&dir, port),
+        Commands::Serve {
+            dir,
+            port,
+            tls_cert,
+            tls_key,
+        } => cli::serve::serve_command(&dir, port, tls_cert.as_deref(), tls_key.as_deref()),
         Commands::MapTrace { map, trace, json } => {
             cli::map_trace_command(&map, trace.as_deref(), json)
         }

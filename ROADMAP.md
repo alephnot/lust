@@ -579,8 +579,8 @@ Scaffolded from live post-`v13.0` measurements (banner pill regenerated to `v14.
 
 - [x] Support generic multi-arity `defn` (`(defn f (T) (((x T)) ...) (((x T) (y T)) ...))`) in `src/check_sigs.rs` (`parse_function_type_params`, `qualify_type_params`, shared `lifetimes`/`type_params` across clauses).
 - [x] Extend `convert-to-typed-error` (`src/patch_typed_error.rs`) to automatically rewrite bare caller `(Err <binding>)` match arms into `(Err (<Variant> <binding>))` across the project in the same atomic transaction.
-- [ ] Add flat `#[repr(C)]` struct marshaling on `js` `defextern`/`defexport` (alongside existing zero-copy `&[T]`/`&mut [T]` views).
-- [x] Add `examples/http_demo/` exercising `std/http.lust` + `host/lust-http` end-to-end (verified live and checked in `./verify`). (Optional TLS flags `--tls-cert`/`--tls-key` in `lust serve` remain deferred pending TLS crate choice.)
+- [x] Add flat `#[repr(C)]` struct marshaling on `js` `defextern`/`defexport` (emitting `#[wasm_bindgen]` on concrete scalar/`bool` `#[repr(C)]` structs used across JS boundaries, rejecting non-`repr(C)`/non-scalar structs with `LST2050`, verified live against `wasm-bindgen 0.2.105`).
+- [x] Add `examples/http_demo/` exercising `std/http.lust` + `host/lust-http` end-to-end (verified live and checked in `./verify`), plus optional `--tls-cert`/`--tls-key` flags in `lust serve` behind Cargo feature `serve-tls` (`rustls` + `rustls-pki-types`, default off).
 
 ### P3 — Real Ecosystem Distribution & Adoption
 

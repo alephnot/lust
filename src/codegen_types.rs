@@ -249,6 +249,7 @@ pub(super) fn emit_layout_attrs(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn emit_struct(
     emitter: &mut Emitter,
     struct_def: &crate::typed::CheckedStruct,
@@ -257,6 +258,7 @@ pub(super) fn emit_struct(
     pe_blocked: &std::collections::HashSet<String>,
     eq_blocked: &std::collections::HashSet<String>,
     hash_blocked: &std::collections::HashSet<String>,
+    js_flat_structs: &std::collections::HashSet<String>,
 ) {
     // `(defopaque name "rust::path")` lowers to a non-constructible alias:
     // no fields, no derives, no layout attributes — the foreign type keeps
@@ -280,6 +282,10 @@ pub(super) fn emit_struct(
         emitter.writeln("#[allow(dead_code)]");
     }
     let derive_key = crate::check::canonical_key(root_module, &struct_def.module, &struct_def.name);
+    let is_js_flat = js_flat_structs.contains(&derive_key);
+    if is_js_flat {
+        emitter.writeln("#[wasm_bindgen::prelude::wasm_bindgen]");
+    }
     emit_layout_attrs(
         emitter,
         &derive_key,
@@ -290,7 +296,11 @@ pub(super) fn emit_struct(
         eq_blocked,
         hash_blocked,
     );
-    let vis = vis_prefix(struct_def.public, emitter.export_pub);
+    let vis = if is_js_flat {
+        "pub "
+    } else {
+        vis_prefix(struct_def.public, emitter.export_pub)
+    };
     emitter.writeln(&format!(
         "{}struct {}{} {{",
         vis,

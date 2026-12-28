@@ -121,7 +121,7 @@ fn dir_latest_mtime(root: &Path) -> SystemTime {
     latest
 }
 
-fn send_response(stream: &mut TcpStream, status: &str, mime: &str, body: &[u8]) {
+fn send_response<W: Write>(stream: &mut W, status: &str, mime: &str, body: &[u8]) {
     let header = format!(
         "HTTP/1.1 {status}\r\nContent-Type: {mime}\r\nX-Content-Type-Options: nosniff\r\nContent-Length: {}\r\nCross-Origin-Opener-Policy: same-origin\r\nCross-Origin-Embedder-Policy: require-corp\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
         body.len()
@@ -131,7 +131,7 @@ fn send_response(stream: &mut TcpStream, status: &str, mime: &str, body: &[u8]) 
     let _ = stream.flush();
 }
 
-fn read_request_line(reader: &mut BufReader<TcpStream>) -> Option<String> {
+fn read_request_line<R: std::io::Read>(reader: &mut BufReader<R>) -> Option<String> {
     // A dev server must not let an idle or one-line-without-newline client
     // pin a thread or grow memory without bound. 8 KiB is far beyond any
     // static asset path this server can legitimately serve.
@@ -153,7 +153,7 @@ fn read_request_line(reader: &mut BufReader<TcpStream>) -> Option<String> {
 
 /// Drain request headers (capped at 64 KiB) and return them so callers can
 /// honor `Accept-Encoding`; returns `None` on EOF/overflow like before.
-fn drain_request_headers(reader: &mut BufReader<TcpStream>) -> Option<Vec<u8>> {
+fn drain_request_headers<R: std::io::Read>(reader: &mut BufReader<R>) -> Option<Vec<u8>> {
     // Draining before close keeps browsers from observing sporadic TCP RSTs
     // on unread header bytes.
     let mut buf = Vec::with_capacity(1024);
@@ -305,13 +305,15 @@ fn precompressed_variant(
     (file_path.to_path_buf(), None, any_variant)
 }
 
-fn handle_client(mut stream: TcpStream, root: PathBuf) {
+fn handle_client(stream: TcpStream, root: PathBuf) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
-    let Ok(clone) = stream.try_clone() else {
-        return;
-    };
-    let mut reader = BufReader::new(clone);
+    let mut stream = stream;
+    handle_rw(&mut stream, root);
+}
+
+fn handle_rw<S: std::io::Read + Write>(mut stream: &mut S, root: PathBuf) {
+    let mut reader = BufReader::new(&mut *stream);
     let Some(request_line) = read_request_line(&mut reader) else {
         return;
     };
@@ -325,6 +327,7 @@ fn handle_client(mut stream: TcpStream, root: PathBuf) {
     let Some(headers) = drain_request_headers(&mut reader) else {
         return;
     };
+    drop(reader);
     if method != "GET" && method != "HEAD" {
         send_response(
             &mut stream,
@@ -419,7 +422,12 @@ fn handle_client(mut stream: TcpStream, root: PathBuf) {
     }
 }
 
-pub fn serve_command(dir: &Path, port: u16) -> ExitCode {
+pub fn serve_command(
+    dir: &Path,
+    port: u16,
+    tls_cert: Option<&Path>,
+    tls_key: Option<&Path>,
+) -> ExitCode {
     if !dir.is_dir() {
         eprintln!(
             "error[LST0001]: serve directory '{}' does not exist",
@@ -427,6 +435,33 @@ pub fn serve_command(dir: &Path, port: u16) -> ExitCode {
         );
         return ExitCode::FAILURE;
     }
+    let tls_pair = match (tls_cert, tls_key) {
+        (Some(c), Some(k)) => Some((c, k)),
+        (None, None) => None,
+        _ => {
+            eprintln!("error[LST6020]: --tls-cert and --tls-key must be supplied together");
+            return ExitCode::FAILURE;
+        }
+    };
+    #[cfg(not(feature = "serve-tls"))]
+    if tls_pair.is_some() {
+        eprintln!(
+            "error[LST6020]: HTTPS serving requires rebuilding lust with `--features serve-tls`"
+        );
+        return ExitCode::FAILURE;
+    }
+    #[cfg(feature = "serve-tls")]
+    let tls_config = if let Some((cert_path, key_path)) = tls_pair {
+        match load_tls_config(cert_path, key_path) {
+            Ok(cfg) => Some(std::sync::Arc::new(cfg)),
+            Err(msg) => {
+                eprintln!("error[LST6020]: {msg}");
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        None
+    };
     let addr = format!("127.0.0.1:{}", port);
     let listener = match TcpListener::bind(&addr) {
         Ok(l) => l,
@@ -436,8 +471,10 @@ pub fn serve_command(dir: &Path, port: u16) -> ExitCode {
         }
     };
     let bound_addr = listener.local_addr().map(|a| a.to_string()).unwrap_or(addr);
+    let scheme = if tls_pair.is_some() { "https" } else { "http" };
     println!(
-        "lust serve listening at http://{} (root: {}, COOP/COEP + application/wasm + live reload)",
+        "lust serve listening at {}://{} (root: {}, COOP/COEP + application/wasm + live reload)",
+        scheme,
         bound_addr,
         dir.display()
     );
@@ -445,9 +482,48 @@ pub fn serve_command(dir: &Path, port: u16) -> ExitCode {
     let root = dir.to_path_buf();
     for stream in listener.incoming().flatten() {
         let root_clone = root.clone();
+        #[cfg(feature = "serve-tls")]
+        if let Some(ref cfg) = tls_config {
+            let cfg_clone = std::sync::Arc::clone(cfg);
+            std::thread::spawn(move || {
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+                if let Ok(conn) = rustls::ServerConnection::new(cfg_clone) {
+                    let mut tls_stream = rustls::StreamOwned::new(conn, stream);
+                    handle_rw(&mut tls_stream, root_clone);
+                }
+            });
+            continue;
+        }
         std::thread::spawn(move || handle_client(stream, root_clone));
     }
     ExitCode::SUCCESS
+}
+
+#[cfg(feature = "serve-tls")]
+fn load_tls_config(cert_path: &Path, key_path: &Path) -> Result<rustls::ServerConfig, String> {
+    use rustls_pki_types::pem::PemObject;
+    use rustls_pki_types::{CertificateDer, PrivateKeyDer};
+    let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_file_iter(cert_path)
+        .map_err(|e| format!("failed to read TLS cert '{}': {e}", cert_path.display()))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| format!("invalid TLS cert PEM '{}': {e}", cert_path.display()))?;
+    if certs.is_empty() {
+        return Err(format!(
+            "no certificates found in '{}'",
+            cert_path.display()
+        ));
+    }
+    let key = PrivateKeyDer::from_pem_file(key_path)
+        .map_err(|e| format!("failed to read TLS key '{}': {e}", key_path.display()))?;
+    #[allow(deprecated)]
+    let provider = rustls::crypto::ring::default_provider();
+    rustls::ServerConfig::builder_with_provider(std::sync::Arc::new(provider))
+        .with_safe_default_protocol_versions()
+        .map_err(|e| format!("TLS protocol config failed: {e}"))?
+        .with_no_client_auth()
+        .with_single_cert(certs, key)
+        .map_err(|e| format!("invalid TLS cert/key pair: {e}"))
 }
 
 #[cfg(test)]

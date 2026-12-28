@@ -1101,6 +1101,29 @@ fn emit_rust_internal(
         } else {
             options.export_pub || options.module_export_pub
         };
+        let mut js_flat_structs: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
+        if program.browser_abi == BrowserAbi::Bindgen {
+            for f in &program.functions {
+                let is_js = f.export_kind == Some(crate::typed::ExportKind::Js)
+                    || f.extern_spec
+                        .as_ref()
+                        .is_some_and(|s| s.kind == crate::typed::ExternKind::Js);
+                if !is_js {
+                    continue;
+                }
+                for ty in f
+                    .params
+                    .iter()
+                    .map(|p| &p.ty)
+                    .chain(std::iter::once(&f.return_type))
+                {
+                    if let Type::Struct(name) = ty.strip_lifetimes() {
+                        js_flat_structs.insert(name.to_owned());
+                    }
+                }
+            }
+        }
         for struct_def in program
             .structs
             .iter()
@@ -1123,6 +1146,7 @@ fn emit_rust_internal(
                 &pe_blocked,
                 &eq_blocked,
                 &hash_blocked,
+                &js_flat_structs,
             );
         }
         for enum_def in program

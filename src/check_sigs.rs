@@ -890,12 +890,13 @@ impl Checker {
                 // c imports stay scalar plus bool (C `_Bool`).
                 let ok = if kind == ExternKind::Js {
                     js_export_type_ok(&param.ty, true)
+                        || matches!(param.ty.strip_lifetimes(), Type::Struct(_))
                 } else {
                     ffi_scalar_type(&param.ty) || matches!(param.ty.strip_lifetimes(), Type::Bool)
                 };
                 if !ok {
                     let requirement = if kind == ExternKind::Js {
-                        "must be a numeric scalar, bool, char, unit, str, string, scalar (vec T), or scalar (ref|mutref (vec T))"
+                        "must be a numeric scalar, bool, char, unit, str, string, scalar (vec T), scalar (ref|mutref (vec T)), or flat (repr C) struct"
                     } else {
                         "must be i32, u32, f32, f64, bool, or unit"
                     };
@@ -911,13 +912,14 @@ impl Checker {
             }
             let ret_ok = if kind == ExternKind::Js {
                 js_export_type_ok(&signature.return_type, false)
+                    || matches!(signature.return_type.strip_lifetimes(), Type::Struct(_))
             } else {
                 ffi_scalar_type(&signature.return_type)
                     || matches!(signature.return_type.strip_lifetimes(), Type::Bool)
             };
             if !ret_ok {
                 let requirement = if kind == ExternKind::Js {
-                    "must be a numeric scalar, bool, char, unit, string, or scalar (vec T)"
+                    "must be a numeric scalar, bool, char, unit, string, scalar (vec T), or flat (repr C) struct"
                 } else {
                     "must be i32, u32, f32, f64, bool, or unit"
                 };
@@ -1093,7 +1095,13 @@ impl Checker {
             .functions
             .values()
             .filter_map(|sig| {
-                sig.export_kind.map(|kind| ExportInfo {
+                let kind = sig.export_kind.or_else(|| {
+                    sig.extern_spec
+                        .as_ref()
+                        .filter(|s| s.kind == ExternKind::Js)
+                        .map(|_| ExportKind::Js)
+                })?;
+                Some(ExportInfo {
                     kind,
                     params: sig
                         .params
@@ -1118,15 +1126,27 @@ impl Checker {
                 }),
                 _ => false,
             };
+            let is_js_flat_struct = |ty: &Type| match ty.strip_lifetimes() {
+                Type::Struct(name) => self.structs.get(&name).is_some_and(|s| {
+                    s.repr.is_some()
+                        && s.type_params.is_empty()
+                        && s.lifetimes.is_empty()
+                        && s.fields.iter().all(|f| {
+                            is_numeric_export_scalar(&f.ty)
+                                || matches!(f.ty.strip_lifetimes(), Type::Bool)
+                        })
+                }),
+                _ => false,
+            };
             match kind {
                 ExportKind::Js => {
                     for (name, ty, pspan) in params {
-                        if !js_export_type_ok(&ty, true) {
+                        if !js_export_type_ok(&ty, true) && !is_js_flat_struct(&ty) {
                             self.diagnostics.push(
                                 Diagnostic::error(
                                     "LST2050",
                                     format!(
-                                        "defexport js parameter '{}' must be a numeric scalar, bool, char, unit, str, string, scalar (vec T), or scalar (ref|mutref (vec T)), found {}",
+                                        "js parameter '{}' must be a numeric scalar, bool, char, unit, str, string, scalar (vec T), scalar (ref|mutref (vec T)), or flat (repr C) struct, found {}",
                                         name, ty
                                     ),
                                     Some(pspan),
@@ -1134,17 +1154,17 @@ impl Checker {
                             );
                         }
                     }
-                    if !js_export_type_ok(&ret, false) {
+                    if !js_export_type_ok(&ret, false) && !is_js_flat_struct(&ret) {
                         self.diagnostics.push(
                             Diagnostic::error(
                                 "LST2050",
                                 format!(
-                                    "defexport js return type must be a numeric scalar, bool, char, unit, string, or scalar (vec T), found {}",
+                                    "js return type must be a numeric scalar, bool, char, unit, string, scalar (vec T), or flat (repr C) struct, found {}",
                                     ret
                                 ),
                                 Some(span),
                             )
-                            .help("borrowed str cannot be returned from js exports; return owned string"),
+                            .help("borrowed str cannot be returned from js boundaries; return owned string"),
                         );
                     }
                 }

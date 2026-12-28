@@ -52,7 +52,7 @@ fn guide_commands() -> Value {
         ),
         (
             "serve",
-            "serve a directory or web bundle with application/wasm, application/manifest+json (.webmanifest), COOP/COEP headers, Accept-Encoding (.br/.gz with Vary and ;q=0/*), encoding-specific ETag / 304 Not Modified, path hardening, and recursive live-reload SSE",
+            "serve a directory or web bundle with application/wasm, application/manifest+json (.webmanifest), COOP/COEP headers, Accept-Encoding (.br/.gz with Vary and ;q=0/*), encoding-specific ETag / 304 Not Modified, optional --tls-cert/--tls-key (behind --features serve-tls), path hardening, and recursive live-reload SSE",
         ),
         (
             "new",
@@ -208,7 +208,7 @@ fn guide_grammar() -> Value {
         ),
         (
             "defextern",
-            "(defextern pub? name [target-spec] ((param Type) ...) ReturnType) — bind an external implementation. target-spec is a bare \"crate::path\", or (callback \"path\") marking function params 'static, (method \"name\") emitting (receiver).name(rest), (async \"path\") wrapping an async Rust future, (js \"name\") importing a JS global on the wasm-bindgen browser ABI (numeric scalars, bool, char, unit, str param-only, string, scalar (vec T), or zero-copy scalar (ref|mutref (vec T)) views lowered to &[T]/&mut [T]), or (c \"name\") declaring a trusted C import restricted to i32/u32/f32/f64/bool/unit",
+            "(defextern pub? name [target-spec] ((param Type) ...) ReturnType) — bind an external implementation. target-spec is a bare \"crate::path\", or (callback \"path\") marking function params 'static, (method \"name\") emitting (receiver).name(rest), (async \"path\") wrapping an async Rust future, (js \"name\") importing a JS global on the wasm-bindgen browser ABI (numeric scalars, bool, char, unit, str param-only, string, scalar (vec T), zero-copy scalar (ref|mutref (vec T)) views lowered to &[T]/&mut [T], or flat scalar/bool (repr C) structs), or (c \"name\") declaring a trusted C import restricted to i32/u32/f32/f64/bool/unit",
         ),
         (
             "defopaque",
