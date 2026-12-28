@@ -521,7 +521,7 @@ Planned from live post-`v12.0` measurements and real-world WebGPU game field not
 
 ## `v14.0` — Multi-Arity/Wasm32 Hygiene, Continuous Fuzzing, WebGPU Production Tooling & Shared Daemon
 
-Scaffolded from live post-`v13.0` measurements (no `[x]` items yet — `assets/banner.svg` remains `v13.0-dev` until `v13.0` closes):
+Scaffolded from live post-`v13.0` measurements (banner pill regenerated to `v14.0-dev` via `scripts/generate_banner.lust`):
 
 - **Measured `v13.0` progress (`11/20` items shipped)**: WebGL2 downlevel limits + `max_texture_dimension_2d` clamp + `GlFenceBehavior::AutoFinish` + sRGB parity helper; diagnosable `browser_smoke_test.sh` + `--disable-unsafe-webgpu` WebGL2 pass; `aarch64` artifact check + PR `> 10%` bench warnings; `lust build --web --prod` (omit `.lustmap.json`, precompress `.wasm` to `.br`/`.gz`, stale-artifact cleanup); `lust serve` `.webmanifest` + `Accept-Encoding` negotiation (`*`, `;q=0`, `Vary: Accept-Encoding`, symlink guard); multiline TOML `[web]` arrays (basic + literal strings); widened `js` extern ABI (`bool`/`char`/`str`/string/scalar `vec`) + `c` `bool`; `std/math.lust` `fract`/`clamp01` (+`f32`); `LST1001` innermost-unclosed hint + `E0499` multi-`mutref` hint; `fuzz/` libFuzzer targets (caught and fixed 2 lexer UTF-8 continuation-byte panics); `inspect webgpu_game --max-bytes` `71 ms -> 42 ms` (CLI + MCP parity); typed `FsError`/`ConcurrencyError`/`ArgError` (`32` inline `deftest`s across `14` tracked `std/*.lust` modules); default-param & unambiguous multi-arity `inline-function` / `change-signature` + `resolve_defn_form_span`.
 - **Architecture baseline (`69,056` LOC in `src/*.rs`)**: two files remain above `2,500` LOC (`src/check_builtins.rs` `2,648`, `src/check_exprs.rs` `2,562`; next largest `src/inspect.rs` `2,434`, `src/lsp_server.rs` `2,351`, `src/ownership.rs` `2,196`, `src/patch_refactors.rs` `2,193`, `src/check_sigs.rs` `2,091`).
@@ -531,9 +531,9 @@ Scaffolded from live post-`v13.0` measurements (no `[x]` items yet — `assets/b
 ### P0 — Compiler Hygiene, Multi-Arity Spans, Wasm32 Stdlib Parity & Continuous Fuzzing
 
 - [ ] Store the enclosing `defn` span separately from `clause_span` on multi-arity `FunctionSig`s (`src/check_sigs.rs:657` -> `src/inspect.rs`) so `inspect`, `contentHash`, `hover`, `documentSymbol`, `delete-definition`, and `replace-definition` cover the full multi-arity form (and simplify `resolve_defn_form_span` in `src/patch_refactors.rs`).
-- [ ] Gate native-only threading functions in `std/concurrency.lust` (`thread-join`, `sleep-ms`, `thread-finished?`, and callers/tests) under `(cfg native ...)` so `lust check std/concurrency.lust --target wasm32-unknown-unknown` passes cleanly.
-- [ ] Add a scheduled/manual `.github/workflows/fuzz.yml` running bounded `cargo-fuzz` passes (e.g. 60 s per target on `lexer`, `parser`, `formatter`, `schema_max_bytes`) and uploading reproducer artifacts on failure.
-- [ ] Split `src/check_builtins.rs` (`2,648` LOC) and `src/check_exprs.rs` (`2,562` LOC) below `2,500` LOC (and trim `src/inspect.rs` `2,434` LOC below `2,300` LOC) via pure `#[path]` submodules (zero `include!`).
+- [x] Gate native-only threading functions in `std/concurrency.lust` (`thread-join`, `sleep-ms`, `thread-finished?`, and callers/tests) under `(cfg native ...)` so `lust check std/concurrency.lust --target wasm32-unknown-unknown` passes cleanly.
+- [x] Add a scheduled/manual `.github/workflows/fuzz.yml` running bounded `cargo-fuzz` passes (e.g. 60 s per target on `lexer`, `parser`, `formatter`, `schema_max_bytes`) and uploading reproducer artifacts on failure.
+- [ ] Split `src/check_builtins.rs` (`2,648` LOC) and `src/check_exprs.rs` (`2,562` LOC) below `2,500` LOC via pure `#[path]` submodules (zero `include!`). (`src/inspect.rs` done: split `src/inspect_budget.rs`, `2,434` -> `2,028` LOC.)
 - [ ] Keep `verify` license-sync and `std/` checks in lockstep with any new host/stdlib crates (e.g. `host/lust-http/LICENSE` once shipped).
 
 ### P1 — Game-Dev & Web Production Tooling
