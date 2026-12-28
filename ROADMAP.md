@@ -622,5 +622,5 @@ Scaffolded from live post-`v15.0` measurements:
 
 - [ ] Complete live Open VSX & VS Code Marketplace publishing (add `OVSX_PAT`/`VSCE_PAT` secrets and an optional extension icon in `editors/vscode/`, then verify `release.yml` `publish-ecosystem` end-to-end).
 - [ ] Create `alephnot/homebrew-tap` and `alephnot/scoop-bucket`, add `PACKAGING_TAP_TOKEN`, and verify `brew install alephnot/tap/lust` and `scoop install lust` against a tagged release (`v15.0`).
-- [ ] Add a long-form `docs/cookbook.md` (multi-step HTTP server, WebGPU 3D shader setup, agent patch loop), render `docs/*.md` pages, and emit a client-side search index in `scripts/build_docs_site.lust` while keeping `guide.examples` compact (`<= 20` entries).
+- [x] Add a long-form `docs/cookbook.md` (multi-step HTTP server, WebGPU 3D/JS ABI setup, agent patch loop), render `docs/*.md` pages, and emit a client-side search index (`search-index.json` + live search box on `index.html`) in `scripts/build_docs_site.lust` while keeping `guide.examples` compact (`17` entries, `<= 20`).
 - [ ] Tag and publish `v15.0` (and prep `v16.0` release notes) with synced `README.md`, `SPEC.md`, `CHANGELOG.md`, `assets/badges/`, and `assets/banner.svg`.

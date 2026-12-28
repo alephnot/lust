@@ -25,10 +25,58 @@
 (defn page-head ((title str)) string
   (let
     ((css str
-        "body{font-family:system-ui,sans-serif;max-width:960px;margin:2rem auto;padding:0 1rem;line-height:1.5;background:#0f172a;color:#e2e8f0}a{color:#7dd3fc}code,pre{background:#1e293b;border-radius:6px}code{padding:0.1rem 0.35rem}pre{padding:0.85rem;overflow-x:auto}.card{border:1px solid #334155;border-radius:8px;padding:0.75rem 1rem;margin:0.75rem 0;background:#111827}.meta{color:#94a3b8;font-size:0.9rem}.nav{margin-bottom:1.5rem}"))
+        "body{font-family:system-ui,sans-serif;max-width:960px;margin:2rem auto;padding:0 1rem;line-height:1.5;background:#0f172a;color:#e2e8f0}a{color:#7dd3fc}code,pre{background:#1e293b;border-radius:6px}code{padding:0.1rem 0.35rem}pre{padding:0.85rem;overflow-x:auto}.card{border:1px solid #334155;border-radius:8px;padding:0.75rem 1rem;margin:0.75rem 0;background:#111827}.meta{color:#94a3b8;font-size:0.9rem}.nav{margin-bottom:1.5rem}.search{width:100%;max-width:420px;padding:0.5rem 0.75rem;border-radius:6px;border:1px solid #334155;background:#1e293b;color:#e2e8f0;margin:0.5rem 0 1rem}"))
     (fmt
-      "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>{}</title><style>{}</style></head><body><nav class=\"nav\"><a href=\"index.html\">Modules</a> &middot; <a href=\"cookbook.html\">Cookbook</a></nav>\n"
+      "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>{}</title><style>{}</style></head><body><nav class=\"nav\"><a href=\"index.html\">Modules</a> &middot; <a href=\"cookbook.html\">Cookbook</a> &middot; <a href=\"search-index.json\">Search Index</a></nav>\n"
       (html-escape title) css)))
+
+(defn render-markdown-page ((title str) (md str)) string
+  (let
+    ((mut html string (page-head title)) (all-lines (vec string) (lines md))
+      (mut in-code bool false) (mut in-list bool false))
+    (for ((raw (ref string)) (ref all-lines))
+      (let ((line str (ref (deref raw))))
+        (if (starts-with line "```")
+          (if in-code
+            (do
+              (set! html (fmt "{}</code></pre>\n" html))
+              (set! in-code false))
+            (do
+              (when in-list (set! html (fmt "{}</ul>\n" html)) (set! in-list false))
+              (set! html (fmt "{}<pre><code>" html))
+              (set! in-code true)))
+          (if in-code
+            (set! html (fmt "{}{}\n" html (html-escape line)))
+            (if (starts-with line "### ")
+              (do
+                (when in-list (set! html (fmt "{}</ul>\n" html)) (set! in-list false))
+                (set! html (fmt "{}<h3>{}</h3>\n" html (html-escape (slice line 4)))))
+              (if (starts-with line "## ")
+                (do
+                  (when in-list (set! html (fmt "{}</ul>\n" html)) (set! in-list false))
+                  (set! html (fmt "{}<h2>{}</h2>\n" html (html-escape (slice line 3)))))
+                (if (starts-with line "# ")
+                  (do
+                    (when in-list (set! html (fmt "{}</ul>\n" html)) (set! in-list false))
+                    (set! html (fmt "{}<h1>{}</h1>\n" html (html-escape (slice line 2)))))
+                  (if (starts-with line "- ")
+                    (do
+                      (when (not in-list) (set! html (fmt "{}<ul>\n" html)) (set! in-list true))
+                      (set! html (fmt "{}<li>{}</li>\n" html (html-escape (slice line 2)))))
+                    (if (= (len (trim line)) 0)
+                      (when in-list (set! html (fmt "{}</ul>\n" html)) (set! in-list false))
+                      (do
+                        (when in-list (set! html (fmt "{}</ul>\n" html)) (set! in-list false))
+                        (set! html (fmt "{}<p>{}</p>\n" html (html-escape line)))))))))))))
+    (when in-code (set! html (fmt "{}</code></pre>\n" html)))
+    (when in-list (set! html (fmt "{}</ul>\n" html))) (fmt "{}</body></html>\n" html)))
+
+(defn make-search-entry ((title str) (kind str) (url str)) json/Json
+  (json/j-obj
+    (vector (Pair string json/Json)
+      (make (Pair string json/Json) (first (string "title")) (second (json/j-str title)))
+      (make (Pair string json/Json) (first (string "kind")) (second (json/j-str kind)))
+      (make (Pair string json/Json) (first (string "url")) (second (json/j-str url))))))
 
 (defn json-str-or ((obj (ref json/Json)) (key str) (fallback str)) string
   (match (json/get-str obj key)
@@ -121,9 +169,13 @@
       (try (create-dir-all out-dir))
       (let
         ((mut links (vec string) (vector string))
+          (mut search-entries (vec json/Json) (vector json/Json))
           (mut index-html string (page-head "Lust Standard Library Docs"))
           (mut pages usize 0))
-        (set! index-html (fmt "{}<h1>Lust Standard Library</h1>\n<ul>\n" index-html))
+        (set! index-html
+          (fmt
+            "{}<h1>Lust Documentation</h1>\n<input id=\"q\" class=\"search\" type=\"search\" placeholder=\"Search modules, guides, cookbook...\">\n<ul id=\"search-results\"></ul>\n<h2>Standard Library</h2>\n<ul>\n"
+            index-html))
         (for ((file (ref string)) (ref files))
           (let ((slug string (module-slug (ref (deref file)))))
             (let
@@ -136,6 +188,7 @@
                       (let ((page-name string (fmt "{}.html" slug)))
                         (let ((dest string (path-join out-dir (ref page-name))))
                           (try (write-file (ref dest) (ref html)))
+                          (push! search-entries (make-search-entry (ref (deref file)) "module" (ref page-name)))
                           (push! links page-name)
                           (set! index-html
                             (fmt "{}<li><a href=\"{}\"><code>{}</code></a></li>\n" index-html
@@ -143,9 +196,27 @@
                               (html-escape (ref (deref file)))))
                           (set! pages (+ pages 1)))))
                     ((Err e) (eprintln (fmt "warning: skipped {}: {}" (deref file) e)))))))))
+        (set! index-html (fmt "{}</ul>\n<h2>Guides</h2>\n<ul>\n" index-html))
+        (match (fs/find-by-ext-typed "docs" "md")
+          ((Ok doc-files)
+            (for ((dfile (ref string)) (ref doc-files))
+              (let ((dslug string (module-slug (ref (deref dfile)))))
+                (let ((dpage string (fmt "doc-{}.html" dslug)))
+                  (match (read-file (ref (deref dfile)))
+                    ((Ok md)
+                      (let ((dhtml string (render-markdown-page (ref dslug) (ref md))))
+                        (let ((ddest string (path-join out-dir (ref dpage))))
+                          (try (write-file (ref ddest) (ref dhtml)))
+                          (push! search-entries (make-search-entry (ref (deref dfile)) "guide" (ref dpage)))
+                          (push! links dpage)
+                          (set! index-html
+                            (fmt "{}<li><a href=\"{}\"><code>{}</code></a></li>\n" index-html
+                              (html-escape (ref (at-ref links (- (len links) 1))))
+                              (html-escape (ref (deref dfile))))))))
+                    ((Err e) (eprintln (fmt "warning: skipped {}: {}" (deref dfile) e))))))))
+          ((Err _) pass))
         (set! index-html
-          (fmt "{}</ul>\n<p><a href=\"cookbook.html\">Cookbook Examples</a></p>\n</body></html>\n"
-            index-html))
+          (fmt "{}</ul>\n<p><a href=\"cookbook.html\">Cookbook Examples</a></p>\n" index-html))
         (let
           ((guide-args (vec string)
               (vector string (string "guide") (string "--section") (string "examples")
@@ -154,21 +225,44 @@
             (when (!= (field guide-out status) 0)
               (return (Err (fmt "lust guide failed: {}" (field guide-out stderr)))))
             (let ((cookbook-html string (try (render-cookbook-page (ref (field guide-out stdout))))))
+              (push! search-entries (make-search-entry "Cookbook Examples" "cookbook" "cookbook.html"))
+              (match (json/parse (ref (field guide-out stdout)))
+                ((Ok gp)
+                  (match (json/get (ref gp) "data")
+                    ((Some gdata)
+                      (match (json/as-obj gdata)
+                        ((Some pairs)
+                          (for ((pair (ref (Pair string json/Json))) (ref (deref pairs)))
+                            (push! search-entries
+                              (make-search-entry (ref (field (deref pair) first)) "example" "cookbook.html"))))
+                        ((None) pass)))
+                    ((None) pass)))
+                ((Err _) pass))
               (let
-                ((idx-path string (path-join out-dir "index.html"))
-                  (cb-path string (path-join out-dir "cookbook.html")))
-                (try (write-file (ref idx-path) (ref index-html)))
-                (try (write-file (ref cb-path) (ref cookbook-html)))
-                (push! links (string "index.html"))
-                (push! links (string "cookbook.html"))
-                (for ((link (ref string)) (ref links))
-                  (let ((target string (path-join out-dir (ref (deref link)))))
-                    (when (not (file-exists? (ref target)))
-                      (return (Err (fmt "broken generated link '{}'" target))))))
-                (let ((ms f64 (time/duration-to-ms (time/stopwatch-elapsed (ref sw)))))
-                  (Ok
-                    (make SiteSummary (out-dir (string out-dir)) (modules pages) (links (len links))
-                      (elapsed-ms ms))))))))))))
+                ((search-arr json/Json (json/j-arr search-entries))
+                  (search-json string (json/stringify (ref search-arr))))
+                (set! index-html
+                  (fmt
+                    "{}<script>const IDX={};const q=document.getElementById('q'),ul=document.getElementById('search-results');q.addEventListener('input',()=>{{const s=q.value.trim().toLowerCase();ul.innerHTML='';if(!s)return;for(const it of IDX){{if((it.title+' '+it.kind).toLowerCase().includes(s)){{const li=document.createElement('li'),a=document.createElement('a');a.href=it.url;a.textContent=it.title+' ('+it.kind+')';li.appendChild(a);ul.appendChild(li);}}}}}});</script>\n</body></html>\n"
+                    index-html search-json))
+                (let
+                  ((idx-path string (path-join out-dir "index.html"))
+                    (cb-path string (path-join out-dir "cookbook.html"))
+                    (si-path string (path-join out-dir "search-index.json")))
+                  (try (write-file (ref idx-path) (ref index-html)))
+                  (try (write-file (ref cb-path) (ref cookbook-html)))
+                  (try (write-file (ref si-path) (ref search-json)))
+                  (push! links (string "index.html"))
+                  (push! links (string "cookbook.html"))
+                  (push! links (string "search-index.json"))
+                  (for ((link (ref string)) (ref links))
+                    (let ((target string (path-join out-dir (ref (deref link)))))
+                      (when (not (file-exists? (ref target)))
+                        (return (Err (fmt "broken generated link '{}'" target))))))
+                  (let ((ms f64 (time/duration-to-ms (time/stopwatch-elapsed (ref sw)))))
+                    (Ok
+                      (make SiteSummary (out-dir (string out-dir)) (modules pages) (links (len links))
+                        (elapsed-ms ms)))))))))))))
 
 (defn main () unit
   (let ((argv (vec string) (args)))
@@ -214,4 +308,13 @@
   (let ((guide str "{\"data\":{\"hello\":\"(println \\\"hi\\\")\"}}"))
     (match (render-cookbook-page guide)
       ((Ok html) (assert (contains (ref html) "&quot;hi&quot;")))
-      ((Err _) (assert false)))))
+      ((Err _) (assert false))))
+  (let
+    ((md-html string
+        (render-markdown-page "Guide"
+          "# Title\n\n- item <a>\n\n```lisp\n(println \"ok\")\n```\n")))
+    (assert (contains (ref md-html) "<h1>Title</h1>"))
+    (assert (contains (ref md-html) "<li>item &lt;a&gt;</li>"))
+    (assert (contains (ref md-html) "<pre><code>(println &quot;ok&quot;)")))
+  (let ((se json/Json (make-search-entry "std/math.lust" "module" "math.html")))
+    (assert (contains (json/stringify (ref se)) "\"math.html\""))))

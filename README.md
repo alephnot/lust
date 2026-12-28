@@ -59,6 +59,7 @@ Deep specifications and guides:
 
 - [`SPEC.md`](SPEC.md) — full language, ABI, package, MCP/LSP, and diagnostic contract
 - [`docs/getting-started.md`](docs/getting-started.md) — install, first project, and daily commands
+- [`docs/cookbook.md`](docs/cookbook.md) — long-form HTTP, WebGPU/JS ABI, and agent-loop walkthroughs
 - [`docs/webgpu-3d.md`](docs/webgpu-3d.md) — 3D math, explicit layouts, depth/MSAA, and examples
 - [`docs/agent-workflow.md`](docs/agent-workflow.md) — MCP, LSP, and `inspect -> patch -> fix -> verify` loop
 - [`CHANGELOG.md`](CHANGELOG.md) & [`ROADMAP.md`](ROADMAP.md) — release notes and completed `v0.2.x`–`v15.0` history
