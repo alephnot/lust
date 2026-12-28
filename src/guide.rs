@@ -65,7 +65,7 @@ fn guide_commands() -> Value {
         ),
         (
             "cache",
-            "status or stats (per-project incrementalDb hit/miss, hitRate/totalHitRate, and .rlib stats), prune, clear, or export/import SHA-256-verified compiler cache bundles including rlibs/",
+            "status or stats (per-project incrementalDb hit/miss, hitRate/totalHitRate, cyclicModules, and .rlib stats), prune, clear, or export/import SHA-256-verified compiler cache bundles including rlibs/",
         ),
         (
             "registry",

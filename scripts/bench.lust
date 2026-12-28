@@ -10,6 +10,8 @@
 (defstruct LatencyRow
   (functions i64)
   (lust-check-ms f64)
+  (lust-check-p50-ms f64)
+  (lust-check-p95-ms f64)
   (rustc-baseline-ms f64)
   (pipeline-overhead-ms f64))
 
@@ -68,6 +70,18 @@
           pass))
       (set! i (+ i 1)))
     (Ok best)))
+
+(defn time-samples-ns ((program str) (cmd-args (ref (vec string))) (reps usize))
+  (Result (vec i64) string)
+  (let ((mut samples (vec i64) (vector i64)) (mut i usize 0))
+    (while (< i reps)
+      (let
+        ((start i64 (mono-time-ns))
+          (_out ProcessOutput (try (run-program program (clone (deref cmd-args)))))
+          (elapsed i64 (- (mono-time-ns) start))) (push! samples elapsed))
+      (set! i (+ i 1)))
+    (sort! samples)
+    (Ok samples)))
 
 (defn strip-lust-ext ((name str)) string
   (if (ends-with name ".lust")
@@ -201,13 +215,20 @@
             (push! rargs (string workdir))
             (push! rargs (clone rs-file))
             (let
-              ((check-ns i64 (try (time-best-ns lust-bin (ref cargs) 3 0)))
+              ((check-samples (vec i64) (try (time-samples-ns lust-bin (ref cargs) 5)))
+                (check-ns i64 (at check-samples 0))
+                (p50-ns i64 (at check-samples (/ (len check-samples) 2)))
+                (p95-ns i64 (at check-samples (- (len check-samples) 1)))
                 (rs-ns i64 (try (time-best-ns "rustc" (ref rargs) 3 0)))
                 (check-ms-raw f64 (/ (as check-ns f64) 1000000.0))
+                (p50-ms-raw f64 (/ (as p50-ns f64) 1000000.0))
+                (p95-ms-raw f64 (/ (as p95-ns f64) 1000000.0))
                 (rs-ms-raw f64 (/ (as rs-ns f64) 1000000.0))
                 (overhead-raw f64 (/ (as (- check-ns rs-ns) f64) 1000000.0)))
               (push! results
                 (make LatencyRow (functions (as size i64)) (lust-check-ms (round-places check-ms-raw 1))
+                  (lust-check-p50-ms (round-places p50-ms-raw 1))
+                  (lust-check-p95-ms (round-places p95-ms-raw 1))
                   (rustc-baseline-ms (round-places rs-ms-raw 1))
                   (pipeline-overhead-ms (round-places overhead-raw 1))))))))
       (set! i (+ i 1))) (Ok results)))
@@ -339,9 +360,11 @@
             (comma str (if (= (+ j 1) (len (deref latency))) "" ",")))
           (push! l-lines
             (fmt
-              "    {{\n      \"functions\": {},\n      \"lustCheckMs\": {},\n      \"rustcBaselineMs\": {},\n      \"pipelineOverheadMs\": {}\n    }}{}"
+              "    {{\n      \"functions\": {},\n      \"lustCheckMs\": {},\n      \"lustCheckP50Ms\": {},\n      \"lustCheckP95Ms\": {},\n      \"rustcBaselineMs\": {},\n      \"pipelineOverheadMs\": {}\n    }}{}"
               (field (deref row) functions)
               (fmt-fixed (field (deref row) lust-check-ms) 1)
+              (fmt-fixed (field (deref row) lust-check-p50-ms) 1)
+              (fmt-fixed (field (deref row) lust-check-p95-ms) 1)
               (fmt-fixed (field (deref row) rustc-baseline-ms) 1)
               (fmt-fixed (field (deref row) pipeline-overhead-ms) 1) comma)))
         (set! j (+ j 1)))
@@ -459,18 +482,22 @@
         (println "compile latency (lust check end-to-end vs rustc-only baseline):")
         (let ((latency (vec LatencyRow) (try (compile-latency lust-bin workdir (mutref created)))))
           (println
-            (fmt "  {}{}{}{}" (pad-left "functions" 10) (pad-left "lust check" 12)
-              (pad-left "rustc only" 12) (pad-left "overhead" 12)))
+            (fmt "  {}{}{}{}{}{}" (pad-left "functions" 10) (pad-left "lust check" 12)
+              (pad-left "p50" 8) (pad-left "p95" 8) (pad-left "rustc only" 12)
+              (pad-left "overhead" 12)))
           (let ((mut l usize 0))
             (while (< l (len latency))
               (let
                 ((row (ref LatencyRow) (at-ref latency l))
                   (fns string (fmt "{}" (field (deref row) functions)))
                   (cms string (fmt "{}ms" (fmt-fixed (field (deref row) lust-check-ms) 1)))
+                  (p50s string (fmt "{}ms" (fmt-fixed (field (deref row) lust-check-p50-ms) 1)))
+                  (p95s string (fmt "{}ms" (fmt-fixed (field (deref row) lust-check-p95-ms) 1)))
                   (bms string (fmt "{}ms" (fmt-fixed (field (deref row) rustc-baseline-ms) 1)))
                   (oms string (fmt "{}ms" (fmt-fixed (field (deref row) pipeline-overhead-ms) 1))))
                 (println
-                  (fmt "  {}{}{}{}" (pad-left (ref fns) 10) (pad-left (ref cms) 12)
+                  (fmt "  {}{}{}{}{}{}" (pad-left (ref fns) 10) (pad-left (ref cms) 12)
+                    (pad-left (ref p50s) 8) (pad-left (ref p95s) 8)
                     (pad-left (ref bms) 12) (pad-left (ref oms) 12))))
               (set! l (+ l 1))))
           (cleanup-files (ref created))

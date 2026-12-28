@@ -221,6 +221,17 @@ fn build_cached_module_rlibs(
             Some((gm.name.clone(), crate_name, rw))
         })
         .collect();
+    let mut discovered_deps: std::collections::BTreeMap<String, Vec<String>> =
+        std::collections::BTreeMap::new();
+    for (mod_name, _, rw) in &prepared {
+        let deps = rw
+            .sibling_deps
+            .iter()
+            .filter_map(|c| crate_to_mod.get(c).cloned())
+            .collect();
+        discovered_deps.insert(mod_name.clone(), deps);
+    }
+    next_db.merge_module_deps(&discovered_deps);
     let mut union_rt_features: std::collections::BTreeSet<&'static str> =
         std::collections::BTreeSet::new();
     for (_, _, rw) in &prepared {
@@ -263,10 +274,33 @@ fn build_cached_module_rlibs(
             });
             if deps_unchanged
                 && diff.unchanged_modules.contains(&mod_name)
-                && rw.runtime_features.is_empty()
+                && !diff.invalidated_dependents.contains(&mod_name)
+                && !diff.cyclic_modules.contains(&mod_name)
                 && let Some(existing) = rec.rlib_path.as_deref()
                 && Path::new(existing).is_file()
             {
+                if rw.needs_prelude && !prelude_attempted {
+                    prelude_attempted = true;
+                    if let Ok((artifact, _)) =
+                        lust::backend::compile_cached_prelude_rlib(target_triple, &cache_dir)
+                    {
+                        prelude_rlib = Some(artifact);
+                    }
+                }
+                if !rw.runtime_features.is_empty() && !runtime_attempted {
+                    runtime_attempted = true;
+                    let feats: Vec<&str> = union_rt_features.iter().copied().collect();
+                    if let Some(prelude_path) = prelude_rlib.as_deref()
+                        && let Ok((artifact, _)) = lust::backend::compile_cached_runtime_rlib(
+                            &feats,
+                            prelude_path,
+                            target_triple,
+                            &cache_dir,
+                        )
+                    {
+                        runtime_rlib = Some(artifact);
+                    }
+                }
                 built_rlibs.insert(crate_name, PathBuf::from(existing));
                 hits += 1;
                 continue;

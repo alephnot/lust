@@ -509,6 +509,7 @@ pub fn cache_command(
                     "totalRlibHits": db.total_rlib_hits,
                     "totalRlibMisses": db.total_rlib_misses,
                     "totalHitRate": ratio(db.total_rlib_hits, db.total_rlib_misses),
+                    "cyclicModules": db.cyclic_modules,
                 },
             })
         }

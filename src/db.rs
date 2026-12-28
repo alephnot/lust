@@ -21,6 +21,15 @@ pub struct ModuleRecord {
     pub content_hash: String,
     #[serde(default)]
     pub rlib_path: Option<String>,
+    /// Sorted direct sibling module dependencies (call edges + re-exports).
+    #[serde(default)]
+    pub deps: Vec<String>,
+    /// SHA-256 digest of all re-exports declared in this module.
+    #[serde(default)]
+    pub reexport_digest: String,
+    /// SHA-256 digest of all trait and inherent `impl` blocks declared in this module.
+    #[serde(default)]
+    pub impl_digest: String,
     pub defs: Vec<DefDigest>,
 }
 
@@ -36,6 +45,9 @@ pub struct IncrementalDb {
     pub total_rlib_hits: usize,
     #[serde(default)]
     pub total_rlib_misses: usize,
+    /// Sorted module names participating in a dependency cycle (size >= 2 SCC or self-edge).
+    #[serde(default)]
+    pub cyclic_modules: Vec<String>,
     pub modules: BTreeMap<String, ModuleRecord>,
 }
 
@@ -48,6 +60,7 @@ impl Default for IncrementalDb {
             rlib_misses: 0,
             total_rlib_hits: 0,
             total_rlib_misses: 0,
+            cyclic_modules: Vec::new(),
             modules: BTreeMap::new(),
         }
     }
@@ -58,6 +71,11 @@ pub struct IncrementalDiff {
     pub unchanged_modules: BTreeSet<String>,
     pub changed_modules: BTreeSet<String>,
     pub removed_modules: BTreeSet<String>,
+    /// Transitive reverse-dependency closure of changed/removed modules
+    /// (including re-export and trait/inherent-impl digest changes).
+    pub invalidated_dependents: BTreeSet<String>,
+    /// Modules participating in a dependency cycle (never cached as isolated .rlibs).
+    pub cyclic_modules: BTreeSet<String>,
 }
 
 impl IncrementalDb {
@@ -116,6 +134,9 @@ impl IncrementalDb {
             }
         };
         let mut by_module: BTreeMap<String, Vec<DefDigest>> = BTreeMap::new();
+        let mut deps_by_module: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        let mut reexports_by_module: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let mut impls_by_module: BTreeMap<String, Vec<String>> = BTreeMap::new();
         let mut record =
             |module: &str, kind: &str, id: String, name: &str, start: usize, end: usize| {
                 let text = module_sources
@@ -163,6 +184,38 @@ impl IncrementalDb {
             let id = format!("trait/{}", qualify(&t.module, &t.name));
             record(&t.module, "trait", id, &t.name, t.span.start, t.span.end);
         }
+        for r in &program.reexports {
+            if r.target_module != r.module {
+                deps_by_module
+                    .entry(r.module.clone())
+                    .or_default()
+                    .insert(r.target_module.clone());
+            }
+            reexports_by_module
+                .entry(r.module.clone())
+                .or_default()
+                .push(format!(
+                    "{:?}:{}:{}:{}:{}",
+                    r.kind, r.public, r.alias, r.target_module, r.target_name
+                ));
+        }
+        for imp in &program.impls {
+            let text = module_sources
+                .get(&imp.module)
+                .and_then(|src| src.get(imp.span.start..imp.span.end))
+                .unwrap_or("");
+            impls_by_module
+                .entry(imp.module.clone())
+                .or_default()
+                .push(format!(
+                    "{}:{}:{}:{:?}:{:?}",
+                    imp.trait_name,
+                    imp.type_name,
+                    sha256_hex(text),
+                    imp.trait_args,
+                    imp.type_args
+                ));
+        }
         let mut seen_overloads = BTreeSet::new();
         for f in &program.functions {
             if f.overload_wrapper || f.is_test {
@@ -197,31 +250,76 @@ impl IncrementalDb {
                 .unwrap_or_default();
             let mut defs = by_module.remove(&m.name).unwrap_or_default();
             defs.sort_by(|a, b| a.id.cmp(&b.id));
+            let deps: Vec<String> = deps_by_module
+                .remove(&m.name)
+                .map(|s| s.into_iter().collect())
+                .unwrap_or_default();
+            let mut rx = reexports_by_module.remove(&m.name).unwrap_or_default();
+            rx.sort();
+            let reexport_digest = if rx.is_empty() {
+                String::new()
+            } else {
+                sha256_hex(&rx.join("\n"))
+            };
+            let mut im = impls_by_module.remove(&m.name).unwrap_or_default();
+            im.sort();
+            let impl_digest = if im.is_empty() {
+                String::new()
+            } else {
+                sha256_hex(&im.join("\n"))
+            };
             modules.insert(
                 m.name.clone(),
                 ModuleRecord {
                     path: m.path.clone(),
                     content_hash,
                     rlib_path: None,
+                    deps,
+                    reexport_digest,
+                    impl_digest,
                     defs,
                 },
             );
         }
-        Self {
+        let mut db = Self {
             schema_version: DB_SCHEMA_VERSION,
             compiler_version: env!("CARGO_PKG_VERSION").to_owned(),
             rlib_hits: 0,
             rlib_misses: 0,
             total_rlib_hits: 0,
             total_rlib_misses: 0,
+            cyclic_modules: Vec::new(),
             modules,
+        };
+        db.cyclic_modules = detect_cyclic_modules(&db.modules).into_iter().collect();
+        db
+    }
+
+    /// Merge discovered direct sibling-module call dependencies into `self` and
+    /// refresh `cyclic_modules`.
+    pub fn merge_module_deps(&mut self, extra_deps: &BTreeMap<String, Vec<String>>) {
+        for (module, deps) in extra_deps {
+            if let Some(rec) = self.modules.get_mut(module) {
+                let mut merged: BTreeSet<String> = rec.deps.iter().cloned().collect();
+                for dep in deps {
+                    if dep != module {
+                        merged.insert(dep.clone());
+                    }
+                }
+                rec.deps = merged.into_iter().collect();
+            }
         }
+        self.cyclic_modules = detect_cyclic_modules(&self.modules).into_iter().collect();
     }
 
     /// Carry forward verified `.rlib` artifact paths from `prev` for modules
-    /// whose content hash did not change and whose artifact still exists.
+    /// whose content hash, transitive deps, re-exports, and trait impls did not
+    /// change, excluding any module participating in a dependency cycle.
     pub fn preserve_rlibs(&mut self, prev: &Self, diff: &IncrementalDiff) {
         for name in &diff.unchanged_modules {
+            if diff.invalidated_dependents.contains(name) || diff.cyclic_modules.contains(name) {
+                continue;
+            }
             if let (Some(prev_rec), Some(next_rec)) =
                 (prev.modules.get(name), self.modules.get_mut(name))
                 && let Some(rlib) = &prev_rec.rlib_path
@@ -236,32 +334,161 @@ impl IncrementalDb {
         let mut unchanged_modules = BTreeSet::new();
         let mut changed_modules = BTreeSet::new();
         let mut removed_modules = BTreeSet::new();
+        let mut seeds = BTreeSet::new();
         for (name, next_rec) in &next.modules {
             match self.modules.get(name) {
-                Some(prev_rec) if prev_rec.content_hash == next_rec.content_hash => {
+                Some(prev_rec)
+                    if prev_rec.content_hash == next_rec.content_hash
+                        && prev_rec.reexport_digest == next_rec.reexport_digest
+                        && prev_rec.impl_digest == next_rec.impl_digest =>
+                {
                     unchanged_modules.insert(name.clone());
                 }
                 _ => {
                     changed_modules.insert(name.clone());
+                    seeds.insert(name.clone());
                 }
             }
         }
         for name in self.modules.keys() {
             if !next.modules.contains_key(name) {
                 removed_modules.insert(name.clone());
+                seeds.insert(name.clone());
             }
         }
+        // Build reverse adjacency across `next.modules` (plus `self.modules` for removed edges)
+        // and walk transitively from every changed/removed module.
+        let mut reverse: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for (m, rec) in self.modules.iter().chain(next.modules.iter()) {
+            for dep in &rec.deps {
+                reverse.entry(dep.clone()).or_default().insert(m.clone());
+            }
+        }
+        let mut invalidated_dependents = BTreeSet::new();
+        let mut stack: Vec<String> = seeds.iter().cloned().collect();
+        while let Some(node) = stack.pop() {
+            if let Some(users) = reverse.get(&node) {
+                for user in users {
+                    if !seeds.contains(user) && invalidated_dependents.insert(user.clone()) {
+                        stack.push(user.clone());
+                    }
+                }
+            }
+        }
+        let cyclic_modules = detect_cyclic_modules(&next.modules);
         IncrementalDiff {
             unchanged_modules,
             changed_modules,
             removed_modules,
+            invalidated_dependents,
+            cyclic_modules,
         }
     }
+}
+
+/// Tarjan's strongly connected components algorithm returning every module
+/// participating in a cycle (SCC size >= 2 or self-loop).
+fn detect_cyclic_modules(modules: &BTreeMap<String, ModuleRecord>) -> BTreeSet<String> {
+    struct State<'a> {
+        modules: &'a BTreeMap<String, ModuleRecord>,
+        index: usize,
+        indices: BTreeMap<String, usize>,
+        low: BTreeMap<String, usize>,
+        stack: Vec<String>,
+        on_stack: BTreeSet<String>,
+        cyclic: BTreeSet<String>,
+    }
+
+    fn strong_connect(st: &mut State<'_>, v: &str) {
+        let v_idx = st.index;
+        st.index += 1;
+        st.indices.insert(v.to_owned(), v_idx);
+        st.low.insert(v.to_owned(), v_idx);
+        st.stack.push(v.to_owned());
+        st.on_stack.insert(v.to_owned());
+
+        let deps: Vec<String> = st
+            .modules
+            .get(v)
+            .map(|m| m.deps.clone())
+            .unwrap_or_default();
+        for w in deps {
+            if w == v {
+                st.cyclic.insert(v.to_owned());
+            }
+            if !st.modules.contains_key(&w) {
+                continue;
+            }
+            if !st.indices.contains_key(&w) {
+                strong_connect(st, &w);
+                let w_low = st.low[&w];
+                if let Some(entry) = st.low.get_mut(v) {
+                    *entry = (*entry).min(w_low);
+                }
+            } else if st.on_stack.contains(&w) {
+                let w_idx = st.indices[&w];
+                if let Some(entry) = st.low.get_mut(v) {
+                    *entry = (*entry).min(w_idx);
+                }
+            }
+        }
+
+        if st.low[v] == v_idx {
+            let mut scc = Vec::new();
+            while let Some(w) = st.stack.pop() {
+                st.on_stack.remove(&w);
+                let done = w == v;
+                scc.push(w);
+                if done {
+                    break;
+                }
+            }
+            if scc.len() >= 2 {
+                st.cyclic.extend(scc);
+            }
+        }
+    }
+
+    let mut st = State {
+        modules,
+        index: 0,
+        indices: BTreeMap::new(),
+        low: BTreeMap::new(),
+        stack: Vec::new(),
+        on_stack: BTreeSet::new(),
+        cyclic: BTreeSet::new(),
+    };
+    let names: Vec<String> = modules.keys().cloned().collect();
+    for name in names {
+        if !st.indices.contains_key(&name) {
+            strong_connect(&mut st, &name);
+        }
+    }
+    st.cyclic
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn mk_rec(
+        path: &str,
+        hash: &str,
+        deps: &[&str],
+        rlib: Option<String>,
+        rx: &str,
+        imp: &str,
+    ) -> ModuleRecord {
+        ModuleRecord {
+            path: path.to_owned(),
+            content_hash: sha256_hex(hash),
+            rlib_path: rlib,
+            deps: deps.iter().map(|s| (*s).to_owned()).collect(),
+            reexport_digest: sha256_hex(rx),
+            impl_digest: sha256_hex(imp),
+            defs: Vec::new(),
+        }
+    }
 
     #[test]
     fn incremental_db_roundtrips_and_tracks_changed_modules() {
@@ -273,6 +500,9 @@ mod tests {
                 path: "src/main.lust".to_owned(),
                 content_hash: sha256_hex("main v1"),
                 rlib_path: None,
+                deps: Vec::new(),
+                reexport_digest: String::new(),
+                impl_digest: String::new(),
                 defs: vec![DefDigest {
                     id: "function/main".to_owned(),
                     persistent_id: "function:deadbeefdeadbeef".to_owned(),
@@ -282,12 +512,7 @@ mod tests {
         );
         a.modules.insert(
             "math".to_owned(),
-            ModuleRecord {
-                path: "src/math.lust".to_owned(),
-                content_hash: sha256_hex("math v1"),
-                rlib_path: None,
-                defs: Vec::new(),
-            },
+            mk_rec("src/math.lust", "math v1", &[], None, "", ""),
         );
         a.save(dir.path()).unwrap();
         let loaded = IncrementalDb::load(dir.path());
@@ -299,5 +524,144 @@ mod tests {
         assert!(diff.unchanged_modules.contains("math"));
         assert!(diff.changed_modules.contains("main"));
         assert!(diff.removed_modules.is_empty());
+        assert!(diff.invalidated_dependents.is_empty());
+        assert!(diff.cyclic_modules.is_empty());
+    }
+
+    #[test]
+    fn incremental_db_invalidates_transitive_reexport_and_trait_impl_dependents() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake_a = dir.path().join("liba.rlib");
+        let fake_b = dir.path().join("libb.rlib");
+        let fake_c = dir.path().join("libc.rlib");
+        let fake_u = dir.path().join("libu.rlib");
+        for f in [&fake_a, &fake_b, &fake_c, &fake_u] {
+            std::fs::write(f, b"stub").unwrap();
+        }
+        let mut prev = IncrementalDb::default();
+        prev.modules.insert(
+            "a".to_owned(),
+            mk_rec(
+                "a.lust",
+                "a",
+                &["b"],
+                Some(fake_a.display().to_string()),
+                "rx",
+                "im",
+            ),
+        );
+        prev.modules.insert(
+            "b".to_owned(),
+            mk_rec(
+                "b.lust",
+                "b",
+                &["c"],
+                Some(fake_b.display().to_string()),
+                "rx",
+                "im",
+            ),
+        );
+        prev.modules.insert(
+            "c".to_owned(),
+            mk_rec(
+                "c.lust",
+                "c",
+                &[],
+                Some(fake_c.display().to_string()),
+                "rx",
+                "im",
+            ),
+        );
+        prev.modules.insert(
+            "unrelated".to_owned(),
+            mk_rec(
+                "u.lust",
+                "u",
+                &[],
+                Some(fake_u.display().to_string()),
+                "rx",
+                "im",
+            ),
+        );
+
+        // Changing only `c`'s impl_digest invalidates `c` directly plus `b` and `a` transitively.
+        let mut next = prev.clone();
+        next.modules.get_mut("c").unwrap().impl_digest = sha256_hex("im-v2");
+        let diff = prev.diff(&next);
+        assert!(diff.changed_modules.contains("c"));
+        assert!(diff.invalidated_dependents.contains("b"));
+        assert!(diff.invalidated_dependents.contains("a"));
+        assert!(!diff.invalidated_dependents.contains("unrelated"));
+
+        next.modules.values_mut().for_each(|m| m.rlib_path = None);
+        next.preserve_rlibs(&prev, &diff);
+        assert!(next.modules["a"].rlib_path.is_none());
+        assert!(next.modules["b"].rlib_path.is_none());
+        assert!(next.modules["c"].rlib_path.is_none());
+        assert!(next.modules["unrelated"].rlib_path.is_some());
+
+        // Changing only `b`'s reexport_digest invalidates `a` without touching `c` or `unrelated`.
+        let mut next2 = prev.clone();
+        next2.modules.get_mut("b").unwrap().reexport_digest = sha256_hex("rx-v2");
+        let diff2 = prev.diff(&next2);
+        assert!(diff2.changed_modules.contains("b"));
+        assert!(diff2.invalidated_dependents.contains("a"));
+        assert!(!diff2.invalidated_dependents.contains("c"));
+    }
+
+    #[test]
+    fn incremental_db_detects_cyclic_modules_and_refuses_stale_rlibs() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake_a = dir.path().join("liba.rlib");
+        let fake_b = dir.path().join("libb.rlib");
+        let fake_leaf = dir.path().join("libleaf.rlib");
+        for f in [&fake_a, &fake_b, &fake_leaf] {
+            std::fs::write(f, b"stub").unwrap();
+        }
+        let mut prev = IncrementalDb::default();
+        prev.modules.insert(
+            "a".to_owned(),
+            mk_rec(
+                "a.lust",
+                "a",
+                &["b"],
+                Some(fake_a.display().to_string()),
+                "",
+                "",
+            ),
+        );
+        prev.modules.insert(
+            "b".to_owned(),
+            mk_rec(
+                "b.lust",
+                "b",
+                &["a"],
+                Some(fake_b.display().to_string()),
+                "",
+                "",
+            ),
+        );
+        prev.modules.insert(
+            "leaf".to_owned(),
+            mk_rec(
+                "l.lust",
+                "l",
+                &[],
+                Some(fake_leaf.display().to_string()),
+                "",
+                "",
+            ),
+        );
+        let mut next = prev.clone();
+        let diff = prev.diff(&next);
+        assert!(diff.cyclic_modules.contains("a"));
+        assert!(diff.cyclic_modules.contains("b"));
+        assert!(!diff.cyclic_modules.contains("leaf"));
+
+        next.modules.values_mut().for_each(|m| m.rlib_path = None);
+        next.preserve_rlibs(&prev, &diff);
+        assert!(next.modules["a"].rlib_path.is_none());
+        assert!(next.modules["b"].rlib_path.is_none());
+        assert!(next.modules["leaf"].rlib_path.is_some());
     }
 }
