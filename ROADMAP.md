@@ -536,10 +536,12 @@ Scaffolded from live post-`v13.0` measurements (banner pill regenerated to `v14.
 - [x] Split `src/check_builtins.rs` (`2,648` -> `2,131` LOC via `src/check_builtins_ops.rs`) and `src/check_exprs.rs` (`2,562` -> `2,007` LOC via `src/check_exprs_forms.rs`) below `2,500` LOC via pure `#[path]` submodules (zero `include!`). (`src/inspect.rs` `2,434` -> `2,028` LOC via `src/inspect_budget.rs`, `src/patch_refactors.rs` `2,676` -> `2,198` LOC via `src/patch_multi_arity.rs`.)
 - [x] Keep `verify` license-sync and `std/` checks in lockstep with `host/lust-http/` (`host/lust-http/LICENSE` checked, native clippy enabled, `std/http.lust` format-checked).
 
+- **Deferred from `v14.0`**: optional `--tls-cert`/`--tls-key` flags in `lust serve` (TLS dependency decision pending), publishing `editors/vscode/` (`lust-lang`) to Open VSX / VS Code Marketplace (publisher tokens pending), generic multi-arity `defn` grammar extension, and wiring `lust lsp` to `LUST_DAEMON_ADDR` (currently `lust mcp` uses it).
+
 ### P1 — Game-Dev & Web Production Tooling
 
 - [x] Ship partial `write-buffer-slice` (`start-elem`/`count` + `dst-offset`) and native headless RGBA8-to-PNG dump helpers (`encode_png_rgba8` / `readback-save-png` zero-dependency RFC 2083 PNG encoder) in `host/lust-wgpu` and `std/wgpu.lust`.
-- [ ] Add optional TLS flags (`--tls-cert`/`--tls-key`) to `lust serve`. (Companion text-asset precompression, encoding-specific `ETag`/`304 Not Modified`, and `[web].max_wasm_bytes`/`max_wasm_br_bytes` + `lust build --web --verify-budgets` done.)
+- [x] Ship web production bundle/serve hardening: companion text-asset precompression, encoding-specific `ETag`/`304 Not Modified`, and `[web].max_wasm_bytes`/`max_wasm_br_bytes` + `lust build --web --verify-budgets`. (Optional LAN TLS flags deferred above.)
 - [x] Add typed-array zero-copy views (`(ref (vec T))` / `(mutref (vec T))` scalar parameters lowered to `&[T]` / `&mut [T]` on `js` `defextern`/`defexport` boundaries for `wasm-bindgen`, verified with `LST2050` guards).
 - [x] Expand diagnostics and guide discoverability: targeted `E0502` read-before-mutate hint (`src/backend.rs`), `LST1002` opener line/column hint (`src/parser.rs`), and `cond`/`let*`/`lerp`/`fract`/`clamp01` + runnable cookbook snippets + v13/v14 updates in `src/guide.rs`.
 
@@ -552,7 +554,7 @@ Scaffolded from live post-`v13.0` measurements (banner pill regenerated to `v14.
 
 ### P3 — Ecosystem Packaging, Static Docs Site & Dogfooding
 
-- [ ] Publish `editors/vscode/` (`lust-lang`) to Open VSX / VS Code Marketplace from existing `scripts/package_vsix.sh` metadata. (`packaging/homebrew/lust.rb` and `packaging/scoop/lust.json` templates added and automatically rendered/attached by `release.yml`.)
+- [x] Ship Homebrew and Scoop release templates (`packaging/homebrew/lust.rb`, `packaging/scoop/lust.json`) automatically rendered and validated in `release.yml`. (Open VSX / VS Code Marketplace publishing deferred above.)
 - [x] Build a static docs/cookbook site generator powered by `lust doc` (`scripts/build_docs_site.lust`, emitting linked HTML + cookbook from `lust doc --json` and `lust guide --section examples --json`, link-verified and tested in `./verify`).
 - [x] Ship a second substantial multi-module pure-Lust dogfood app (`examples/repo_index/`, exercising `std/fs`, `std/io`, `std/json`, `std/csv`, `std/args`, `std/path`, `std/time`, and typed error enums; human/JSON/CSV modes, tested in `./verify`).
 - [x] Sync `README.md`, `SPEC.md`, `CHANGELOG.md`, `docs/getting-started.md`, `bench/results.json`, `src/guide.rs`, and `assets/banner.svg`, and run full `./verify` (incl. WebGPU + WebGL2 browser smoke).

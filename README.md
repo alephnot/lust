@@ -118,12 +118,12 @@ Deep specifications and guides:
 
 | Kernel | Checked-in baseline ratio (`bench/results.json`) |
 | --- | --- |
-| `closures` | 1.032× (6.06 ms / 5.87 ms) |
-| `fib` | 1.031× (7.27 ms / 7.05 ms) |
-| `strings` | 1.007× (1.27 ms / 1.27 ms) |
-| `vec_sum` | 0.970× (7.70 ms / 7.94 ms) |
+| `closures` | 1.024× (6.03 ms / 5.89 ms) |
+| `fib` | 1.030× (7.29 ms / 7.08 ms) |
+| `strings` | 0.912× (1.29 ms / 1.41 ms) |
+| `vec_sum` | 1.010× (7.96 ms / 7.88 ms) |
 
-Compile latency vs bare `rustc --emit=metadata` on synthetic programs measured `12.6 ms` / `16.5 ms` / `29.2 ms` (`lust check`) vs `21.4 ms` / `29.6 ms` / `63.6 ms` (bare `rustc`) in the checked-in baseline (`10` / `100` / `500` functions). Repeat checks hit the content-addressed cache directly, so warm incremental runs can be faster than invoking bare `rustc` cold.
+Compile latency vs bare `rustc --emit=metadata` on synthetic programs (`10` / `100` / `500` functions) measured `13.2 ms` / `15.8 ms` / `29.9 ms` best (`p50`: `13.4` / `17.1` / `31.3 ms`, `p95`: `14.6` / `17.5` / `31.5 ms`) vs `22.1 ms` / `30.0 ms` / `64.9 ms` bare `rustc` in `bench/results.json`. Repeat checks hit the content-addressed cache directly, so warm incremental runs can be faster than invoking bare `rustc` cold.
 
 ## Design trade-offs
 
@@ -137,13 +137,13 @@ Compile latency vs bare `rustc --emit=metadata` on synthetic programs measured `
 
 ## Repository layout
 
-- `src/` — compiler library (`lexer`, `parser`, `expand` + `expand_proc`/`expand_syntax`, `check` + `check_analysis`/`check_captures`/`check_decls`/`check_traits`/`check_sigs`/`check_exprs`/`check_exprs_forms`/`check_forms`/`check_control`/`check_collections`/`check_patterns`/`check_builtins`/`check_builtins_ops`/`check_calls`, `codegen` + `codegen_runtime`/`codegen_types`/`codegen_gen`/`codegen_tco`/`codegen_exprs`/`codegen_forms`, `types`, `typed`, `effects`, `ownership`, `db`, `backend`, `format`, `inspect` + `inspect_budget`, `patch` + `patch_refactors`/`patch_multi_arity`/`patch_typed_error`, `manifest`, `packages`, `cargo_graph`, `web`, `shader`, `diagnostic`, `guide`, `fsutil`) + `src/cli/`, `lsp_server.rs` + `lsp_extras.rs`, `mcp_server.rs` + `mcp_protocol.rs`, `main.rs`
+- `src/` — compiler library (`lexer`, `parser`, `expand` + `expand_proc`/`expand_syntax`, `check` + `check_analysis`/`check_captures`/`check_decls`/`check_traits`/`check_sigs`/`check_exprs`/`check_exprs_forms`/`check_forms`/`check_control`/`check_collections`/`check_patterns`/`check_builtins`/`check_builtins_ops`/`check_calls`, `codegen` + `codegen_runtime`/`codegen_types`/`codegen_gen`/`codegen_tco`/`codegen_exprs`/`codegen_forms`, `types`, `typed`, `effects`, `ownership`, `daemon`, `db`, `backend`, `format`, `inspect` + `inspect_budget`, `patch` + `patch_refactors`/`patch_multi_arity`/`patch_typed_error`, `manifest`, `packages`, `cargo_graph`, `web`, `shader`, `diagnostic`, `guide`, `fsutil`) + `src/cli/`, `lsp_server.rs` + `lsp_extras.rs`, `mcp_server.rs` + `mcp_protocol.rs`, `main.rs`
 - `std/` — `args.lust`, `collections.lust`, `concurrency.lust`, `csv.lust`, `ecs.lust`, `fs.lust`, `game.lust`, `http.lust`, `io.lust`, `json.lust`, `math.lust`, `path.lust`, `time.lust`, `wgpu.lust`, `wgsl.lust` (`34` inline `deftest`s across `14` tracked pure/wgpu/game modules; `http.lust` pairs with `host/lust-http`; `game`/`wgpu` run via `lust test examples/webgpu_3d`)
 - `editors/` — `vscode/` (TextMate grammar + zero-dependency stdio LSP client) and `neovim/lust.lua`
 - `host/` — `lust-wgpu` (headless, browser, WebGL2 downlevel, `write_buffer_slice`, `encode_png_rgba8`/`readback_save_png`, and `init_surface` desktop support), `lust-game`, and `lust-http`
 - `packaging/` — `homebrew/lust.rb` and `scoop/lust.json` release templates (rendered and attached by `release.yml`)
 - `examples/` — 21 standalone `.lust` programs + `logtool/`, `repo_index/`, `webgpu_game/`, `webgpu_compute/`, `webgpu_3d/`, `desktop_game/`
-- `tests/` — `end_to_end.rs` + `end_to_end/` (`319` tests), `fuzz_and_mutation.rs` (`7` tests including a `500`-seed grammar fuzzer, Unicode `line_col` & LSP `didChange` fuzzing, `--separate`/`for`/`Iterable`/`EmitOptions` differential tests, deterministic `--bench` regression checks, cross-protocol CLI/MCP/LSP parity + `etag` + cancellation fuzzing, mutation tests, and patch/effect invariants), and `schema_conformance.rs` (`5` Draft 2020-12 schema, budget, MCP P1, streaming progress, and LSP P2 conformance tests)
+- `tests/` — `end_to_end.rs` + `end_to_end/` (`320` tests), `fuzz_and_mutation.rs` (`7` tests including a `500`-seed grammar fuzzer, Unicode `line_col` & LSP `didChange` fuzzing, `--separate`/`for`/`Iterable`/`EmitOptions` differential tests, deterministic `--bench` regression checks, cross-protocol CLI/MCP/LSP parity + `etag` + cancellation fuzzing, mutation tests, and patch/effect invariants), and `schema_conformance.rs` (`5` Draft 2020-12 schema, budget, MCP P1, streaming progress, and LSP P2 conformance tests)
 - `fuzz/` — standalone `cargo-fuzz` libFuzzer crate (`lexer`, `parser`, `formatter`, `schema_max_bytes`), scheduled weekly in `.github/workflows/fuzz.yml`
 - `schemas/` — checked-in Draft 2020-12 JSON Schemas (`check`, `inspect`, `patch`, `fix`, `test`, `explain`, `guide`), generated via `lust schema --write-dir schemas`
 - `scripts/` — pure-Lust `verify_json.lust`, `doc_check.lust`, `build_docs_site.lust`, `generate_banner.lust`, `bench.lust`, `smoke_oracle.lust` (`scripts/lust.toml` imports `std/json.lust`, `std/io.lust`, `std/fs.lust`, `std/args.lust`, `std/time.lust`), plus `browser_smoke.mjs` / `browser_smoke_test.sh`, `package_vsix.sh`, `install.sh`, and `install.ps1` (zero Python dependency)
@@ -163,10 +163,10 @@ cargo clippy --all-targets -- -D warnings
 ./bench/run --check
 ```
 
-Full `./verify` runs banner validation (`scripts/generate_banner.lust --check`), pure-Lust Markdown/asset link verification (`scripts/doc_check.lust`), license-copy sync (incl. `host/lust-http/LICENSE`), `cargo fmt --check`, native + `wasm32-unknown-unknown` clippy for main and `host/lust-wgpu`/`host/lust-game` (plus native clippy + test for `host/lust-http`), all tests (`142` lib + `11` bin + `319` e2e + `7` fuzz + `5` schema + `6` `lust-wgpu` + `1` `lust-http` + `34` inline `std/*.lust` `deftest`s + `examples/repo_index` + `doc_check` + `build_docs_site` + deterministic `--bench` check), live browser smoke including WebGL2 fallback and interactive `examples/webgpu_3d/` (7 cubes, orbit, audio pan, JSON export) and compositor oracle (when `node`, Chromium/Chrome, and `wasm32-unknown-unknown` are installed), and check + `lust fmt --check` across all examples, `std/*.lust`, `scripts/*.lust`, `bench/kernels/*.lust`, and all 6 multi-file packages.
+Full `./verify` runs banner validation (`scripts/generate_banner.lust --check`), pure-Lust Markdown/asset link verification (`scripts/doc_check.lust`), license-copy sync (incl. `host/lust-http/LICENSE`), `cargo fmt --check`, native + `wasm32-unknown-unknown` clippy for main and `host/lust-wgpu`/`host/lust-game` (plus native clippy + test for `host/lust-http`), all tests (`147` lib + `11` bin + `320` e2e + `7` fuzz + `5` schema + `6` `lust-wgpu` + `1` `lust-http` + `34` inline `std/*.lust` `deftest`s + `examples/repo_index` + `doc_check` + `build_docs_site` + deterministic `--bench` check), live browser smoke including WebGL2 fallback and interactive `examples/webgpu_3d/` (7 cubes, orbit, audio pan, JSON export) and compositor oracle (when `node`, Chromium/Chrome, and `wasm32-unknown-unknown` are installed), and check + `lust fmt --check` across all examples, `std/*.lust`, `scripts/*.lust`, `bench/kernels/*.lust`, and all 6 multi-file packages.
 
 ## Versioning & license
 
-`Cargo.toml` follows [SemVer 2.0.0](https://semver.org/) (`1.0.0` frozen contract; `schemaVersion: 1`, `MCP_PROTOCOL_VERSION: "2025-06-18"`). Roadmap series (`v2.0`–`v12.0` shipped, `v13.0`/`v14.0-dev` active) track backwards-compatible additive milestones, and `assets/banner.svg` is auto-generated from `Cargo.toml` + `ROADMAP.md`.
+`Cargo.toml` follows [SemVer 2.0.0](https://semver.org/) (`1.0.0` frozen contract; `schemaVersion: 1`, `MCP_PROTOCOL_VERSION: "2025-06-18"`). Roadmap series (`v2.0`–`v14.0` shipped) track backwards-compatible additive milestones, and `assets/banner.svg` is auto-generated from `Cargo.toml` + `ROADMAP.md`.
 
 Licensed under the [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE) — a custom source-available license (not OSI-approved open source) granting MIT-style permissions except to the Excluded Parties defined in `LICENSE`.

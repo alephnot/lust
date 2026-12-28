@@ -2,12 +2,16 @@
 
 `lust` follows [Semantic Versioning 2.0.0](https://semver.org/) for `Cargo.toml`
 (currently `1.0.0`, keeping the `v1.0.0` JSON/MCP/CLI contract frozen).
-Roadmap milestone series (`v2.0`–`v14.0-dev`) track backwards-compatible additive
+Roadmap milestone series (`v2.0`–`v14.0`) track backwards-compatible additive
 capabilities.
 
-## `v14.0-dev` — Wasm32 Hygiene, Continuous Fuzzing, Production Web Tooling & Refactors
+## `v14.0` — Wasm32 Hygiene, Continuous Fuzzing, Web/GPU Tooling, Warm Daemon & IncrementalDb
 
-- **Wasm32 stdlib parity, fuzz CI & module splits (P0)**:
+- **Wasm32 stdlib parity, fuzz CI, multi-arity spans & module splits (P0)**:
+  - Stored enclosing `defn_span` separately from clause `span` on
+    `FunctionSig`/`CheckedFunction` (`src/check.rs`, `src/typed.rs`,
+    `src/check_sigs.rs`, `src/check_exprs.rs`, `src/inspect.rs`, `src/db.rs`)
+    so multi-arity `inspect`/`contentHash`/LSP/patch/DB cover the full form.
   - Gated native-only threading helpers and thread assertions in
     `std/concurrency.lust` under `(cfg native ...)` so
     `lust check std/concurrency.lust --target wasm32-unknown-unknown` passes.
@@ -15,14 +19,29 @@ capabilities.
     `lexer`, `parser`, `formatter`, and `schema_max_bytes` (uploading crash
     artifacts on failure).
   - Extracted `src/inspect_budget.rs` (`src/inspect.rs` `2,434` → `2,028`
-    LOC), `src/patch_multi_arity.rs` (`src/patch_refactors.rs` `2,676` →
-    `2,198` LOC), and `src/patch_typed_error.rs` (`540` LOC).
-- **Web production tooling, diagnostics & guide (P1)**:
+    LOC), `src/check_builtins_ops.rs` (`src/check_builtins.rs` `2,648` →
+    `2,131` LOC), `src/check_exprs_forms.rs` (`src/check_exprs.rs` `2,562` →
+    `2,007` LOC), `src/patch_multi_arity.rs` (`src/patch_refactors.rs`
+    `2,676` → `2,198` LOC), and `src/patch_typed_error.rs` (`540` LOC).
+  - Integrated `host/lust-http` (MITNC-1.0 `LICENSE` sync, native clippy, and
+    `loopback_server_and_client_roundtrip` test in `./verify`) and canonically
+    formatted `std/http.lust`.
+- **Web/GPU production tooling, zero-copy JS views & diagnostics (P1)**:
+  - Added `run-program-inherit`, `init-canvas-webgl`, `surface-is-srgb`,
+    `__lust_apply1` (supporting `Fn`/`FnMut`/`FnOnce` callbacks in
+    `with-lock`/`with-mut`/`with-ref` and exported in `lust_prelude`), and
+    canonicalized struct/enum derive keys.
+  - Added `write-buffer-slice` and zero-dependency RFC 2083
+    `encode_png_rgba8` / native `readback-save-png` to `host/lust-wgpu` and
+    `std/wgpu.lust`.
+  - Added zero-copy scalar `(ref (vec T))` / `(mutref (vec T))` parameter
+    views on `js` `defextern`/`defexport` boundaries lowered to `&[T]` /
+    `&mut [T]` for `wasm-bindgen 0.2.105` (with `LST2050` guards).
   - Extended `lust build --web --prod` to precompress `index.html`,
     `loader.js`, and bindgen `{stem}.js` alongside `.wasm` and clean stale
-    `.lustmap.json`/`.br`/`.gz` artifacts across dev/`--prod` switches.
-  - Added `[web].max_wasm_bytes`/`max_wasm_br_bytes` and
-    `lust build --web --verify-budgets` (`LST6029`).
+    `.lustmap.json`/`.br`/`.gz` artifacts across dev/`--prod` switches; added
+    `[web].max_wasm_bytes`/`max_wasm_br_bytes` and `--verify-budgets`
+    (`LST6029`).
   - Added encoding-specific `ETag` + `If-None-Match` (`304 Not Modified`) and
     `Cache-Control: no-cache` in `lust serve`, plus `Vary: Accept-Encoding` on
     identity fallbacks and wildcard `*` negotiation.
@@ -30,16 +49,30 @@ capabilities.
     `LST1002` opener line/column hints (`src/parser.rs`), and synced
     `src/guide.rs` (incl. `cond`/`let*`/`lerp`/`fract`/`clamp01`, 4 checked
     cookbook snippets, and the `25-tool` MCP count).
-- **Refactors, cache telemetry & stdlib error parity (P2)**:
+- **Warm daemon, IncrementalDb, LSP/MCP depth & refactors (P2)**:
+  - Added `src/daemon.rs` (`lust daemon --port|--unix`, strict loopback TCP or
+    owner-only `0o600` Unix socket, SHA-256 loaded-file fingerprint cache)
+    wired into MCP `check`/`inspect`/`explain` via `LUST_DAEMON_ADDR` with
+    transparent in-process fallback.
+  - Added `codeAction/resolve` (`resolveProvider: true`) in
+    `src/lsp_server.rs` and streaming per-file MCP `notifications/progress`
+    for parallel/serial `lust test` via `LUST_TEST_PROGRESS=1`.
+  - Completed `IncrementalDb` additive `deps`, `reexport_digest`,
+    `impl_digest`, and `cyclic_modules` (Tarjan SCC cycle detection, full
+    transitive reverse-dependency invalidation across re-exports and trait/
+    inherent `impl`s, runtime-feature `.rlib` hit reuse, and
+    `incrementalDb.cyclicModules` in `lust cache status|stats --json`).
   - Added `change-signature` optional `"arity": N` targeting with collision
     guards, `extract-constant`, and `convert-to-typed-error` (`"mapper"` or
     `"variant"`), and updated stale `LST8003` / MCP `patch` op lists.
   - Added `lust cache stats [--json]` with `incrementalDb.hitRate` /
-    `totalHitRate`.
-  - Added `PathError` + `validate-relative-path` in `std/path.lust`
-    (all 7 error-enum modules match `<Mod>Error` + `<mod>-error-message` +
-    inline `deftest`, `34` inline `deftest`s across `14` tracked `std/*.lust`
-    modules).
+    `totalHitRate`, and `PathError` + `validate-relative-path` in
+    `std/path.lust` (`34` inline `deftest`s across `14` tracked pure/wgpu/game
+    `std/*.lust` modules).
+  - Refreshed `bench/results.json` and added compile-latency `p50`/`p95`
+    tracking (`lustCheckP50Ms`/`lustCheckP95Ms`: 10/100/500 fn best
+    `13.2/15.8/29.9 ms`, p50 `13.4/17.1/31.3 ms`, p95 `14.6/17.5/31.5 ms` vs
+    `22.1/30.0/64.9 ms` bare `rustc`).
 - **Packaging, static docs site & dogfooding (P3)**:
   - Added `packaging/homebrew/lust.rb` and `packaging/scoop/lust.json`
     templates automatically rendered and validated in `release.yml`.
