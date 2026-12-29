@@ -2,8 +2,83 @@
 
 `lust` follows [Semantic Versioning 2.0.0](https://semver.org/) for `Cargo.toml`
 (currently `1.0.0`, keeping the `v1.0.0` JSON/MCP/CLI contract frozen).
-Roadmap milestone series (`v2.0`–`v15.0`) track backwards-compatible additive
+Roadmap milestone series (`v2.0`–`v16.0`) track backwards-compatible additive
 capabilities.
+
+## `v16.0` (in progress) — Full Daemon LSP, Cross-Target HTTP, Macro/Trait Depth & Ecosystem Launch
+
+- **Wasm32 HTTP parity, serve-TLS verification, modularization & incremental bench (P0)**:
+  - Gated native-only `lust_http_host::*` externs in `std/http.lust` under
+    `(cfg native ...)` so `lust check std/http.lust --target wasm32-unknown-unknown`
+    passes (matching `std/concurrency.lust`), adding a typed `HttpError` enum
+    and inline `deftest`s for request/header helpers.
+  - Added a live HTTPS loopback integration test for `lust serve
+    --tls-cert`/`--tls-key` (`serve_tls_loopback_roundtrip`) and wired
+    `cargo clippy/test --features serve-tls` into `.github/workflows/ci.yml`
+    (plus MSRV `--features serve-tls` checks).
+  - Split `src/cli/mod.rs` (`2,247` -> `1,522` LOC) into focused submodules
+    (`registry.rs` `82`, `project.rs` `371`, `cache.rs` `294`) and
+    `src/lsp_server.rs` (`2,406` -> `1,549` LOC) into pure `#[path]`
+    submodules (`lsp_actions.rs` `389`, `lsp_nav.rs` `489`; zero `include!`).
+  - Added an additive `incremental` section to `bench/results.json` (cold
+    `1325.9 ms`, warm `96.2 ms` `100%` hit rate, leaf edit `133.7 ms`,
+    trait-impl edit `121.5 ms`) with `> 10%` warm/leaf-edit latency and
+    hit-rate regression warnings in CI benchmark delta tables.
+- **Full shared daemon, browser ABI runtime smoke & expanded fuzzing (P1)**:
+  - Routed `lust lsp` pull diagnostics (`textDocument/diagnostic` when clean
+    on disk) through `lust daemon` alongside `lust.explainDiagnostic`,
+    enriched daemon `check` diagnostics with `file`/`startByte`/`endByte`,
+    and added daemon `doc`/`symbol`/`references` endpoints so editors and
+    MCP agents share one warm graph.
+  - Extended `scripts/browser_smoke_test.sh` with a live headless-Chromium
+    JS<->WASM round-trip verifying flat `#[repr(C)]` struct marshaling
+    (`Vec2` import + `make_vec2`/`scale_vec2` export -> `{x: 7.5, y: 10}`)
+    and zero-copy typed-array views (`Uint8Array` sum `60`, `Float32Array`
+    scaled `[2, 4, 6]`) against `wasm-bindgen 0.2.105`.
+  - Added `fuzz/` libFuzzer targets for `expand` (hygienic macro
+    provenance), `check` (typechecker panic freedom), and `patch` (multi-file
+    UTF-8 byte-coordinate safety), reaching `7` targets in
+    `.github/workflows/fuzz.yml`.
+  - Added raw WebSocket upgrade/frame echo coverage for `host/lust-http`
+    (`raw_websocket_upgrade_and_frame_echo_roundtrip`) and a live loopback
+    health probe (`lust run examples/http_demo`) in `./verify`.
+- **Language & refactor depth (P2)**:
+  - Verified cross-module nested hygienic macros emit full multi-frame
+    `expansionStack` provenance (`m/inner` -> `m/outer`), pinned end-to-end.
+  - Verified trait `impl`s targeting concrete and generic struct
+    instantiations and named structs with explicit lifetimes, pinned
+    end-to-end.
+  - Extended `convert-to-typed-error` to generic multi-arity `defn` with
+    `if-let`/`when-let`/2-arg `try` rewriting and self-recursive tail-call
+    guards, fixing 2-arg `try` composition to preserve the user mapper's
+    pre-conversion string contract position-independently
+    (`(try (map-error expr user-mapper) conv)`).
+  - Extended `extract-function` to forward referenced enclosing explicit
+    lifetimes and type parameters/bounds from generic single-/multi-arity
+    `defn` forms in one atomic transaction, scanning only the extracted
+    signature so body literals never false-match.
+  - Added `scripts/drift_check.sh` to `./verify` validating
+    `schemas/*.schema.json`, `fuzz/Cargo.toml` vs `fuzz.yml`,
+    `guide.examples` (`>= 17`), and documented counts (`std/`, `examples/`,
+    host tests, `assets/badges/tests.svg`); uses POSIX `grep` throughout so
+    it runs on GitHub-hosted runners without `rg`.
+- **Long-form docs, agent-skill verification & ecosystem launch (P3, in progress)**:
+  - Added long-form `docs/cookbook.md` (multi-step HTTP server, WebGPU 3D/JS
+    ABI setup, agent patch loop), rendered `docs/*.md` pages, and emitted a
+    client-side search index (`search-index.json` + live search box) in
+    `scripts/build_docs_site.lust`.
+  - Moved the agent skill into the repo at `.agents/skills/lust/SKILL.md`
+    with every ```` ```lust ```` fence rewritten as a complete verified
+    program, and added `scripts/snippet_check.lust` — a pure-Lust `./verify`
+    gate compile-checking every skill fence and guide cookbook example
+    (browser-target snippets retried in a wasm-bindgen scaffold with
+    `--frontend-only`, or counted as `wasmSkipped` without the target),
+    requiring stdlib-table/MCP-tool-count sync with the live registry.
+    Immediately caught the `generics` cookbook example redefining the
+    prelude `Maybe` enum (fixed).
+  - Pending: Open VSX / VS Code Marketplace publishing (`OVSX_PAT`/`VSCE_PAT`
+    secrets), `alephnot/homebrew-tap` + `alephnot/scoop-bucket` creation and
+    end-to-end `brew`/`scoop` install verification, and tagging `v15.0`.
 
 ## `v15.0` (release prep) — Release Resilience, Ergonomic Macros, Shared Daemon Wiring & Ecosystem Distribution
 
