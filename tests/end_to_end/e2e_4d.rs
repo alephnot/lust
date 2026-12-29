@@ -957,7 +957,6 @@ fn v15_p2_js_flat_repr_c_struct_marshaling() {
 // ---------------------------------------------------------------------------
 
 /// Write a minimal Lust package directory: `lust.toml` + `src/lib.lust`.
-
 #[test]
 fn v3_packages_crates_path_hyphen_build_run_and_test() {
     let temp = tempfile::tempdir().unwrap();
