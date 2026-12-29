@@ -1224,7 +1224,7 @@ fn guide_examples() -> Value {
         ),
         (
             "generics",
-            "(defenum (Maybe T)\n  (None)\n  (Some T))\n\n(defn unwrap-or (T) ((value (Maybe T)) (default T)) T\n  (match value\n    ((Some x) x)\n    ((None) default)))",
+            "(defenum (Opt T)\n  (Empty)\n  (Full T))\n\n(defn unwrap-or (T) ((value (Opt T)) (default T)) T\n  (match value\n    ((Full x) x)\n    ((Empty) default)))",
         ),
         (
             "result",
