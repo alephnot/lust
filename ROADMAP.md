@@ -624,3 +624,41 @@ Scaffolded from live post-`v15.0` measurements:
 - [ ] Create `alephnot/homebrew-tap` and `alephnot/scoop-bucket`, add `PACKAGING_TAP_TOKEN`, and verify `brew install alephnot/tap/lust` and `scoop install lust` against a tagged release (`v15.0`).
 - [x] Add a long-form `docs/cookbook.md` (multi-step HTTP server, WebGPU 3D/JS ABI setup, agent patch loop), render `docs/*.md` pages, and emit a client-side search index (`search-index.json` + live search box on `index.html`) in `scripts/build_docs_site.lust` while keeping `guide.examples` compact (`17` entries, `<= 20`).
 - [ ] Tag and publish `v15.0` (and prep `v16.0` release notes) with synced `README.md`, `SPEC.md`, `CHANGELOG.md`, `assets/badges/`, and `assets/banner.svg`.
+
+## `v17.0` — Daemon Client Completion, Sub-2.5k Hygiene, Typed Bounds & Verification Depth
+
+Scaffolded from live post-`v16.0` measurements:
+
+- **Measured `v16.0` progress (`13/16` items shipped)**: `4/4` P0 (wasm32 `std/http.lust` parity + `HttpError` + inline deftests, serve-tls HTTPS loopback wired into CI, `cli/mod.rs`/`lsp_server.rs` submodule splits, `bench/results.json` incremental section + CI regression warnings), `4/4` P1 (daemon-routed LSP pull diagnostics + daemon `doc`/`symbol`/`references` endpoints, headless-Chromium flat-struct/typed-array ABI smoke, `7` fuzz targets, WebSocket echo + `http_demo` loopback probe), `4/4` P2 (cross-module macro `expansionStack` provenance, trait impl verification, generic multi-arity `convert-to-typed-error` + 2-arg `try` composition fix, generic `extract-function` forwarding, `scripts/drift_check.sh`), and `1/4` P3 (`docs/cookbook.md` + docs-site search index; remaining items blocked on external secrets/accounts). Post-roadmap hardening beyond the plan: `.agents/skills/lust/SKILL.md` moved in-repo with `scripts/snippet_check.lust` compile-verifying every skill fence + cookbook example as a `./verify` gate, guide `generics` example fix, and POSIX-`grep` CI portability repair.
+- **Architecture baseline (`79,827` LOC in `src/**/*.rs`)**: **0** files exceed `2,500` LOC but headroom is thin — largest: `src/patch_refactors.rs` `2,304`, `src/ownership.rs` `2,196`, `src/check_sigs.rs` `2,132`, `src/check_builtins.rs` `2,131`, `src/codegen_exprs.rs` `2,068`, `src/check_patterns.rs` `2,065`; `host/lust-wgpu/src/lib.rs` `2,475` (+ `frame.rs` `1,232`) sits at the bar. E2e test files also exceed the norm: `e2e_5c.rs` `3,370`, `e2e_2_lang.rs` `2,752`, `e2e_4b.rs` `2,720`, `e2e_4c.rs` `2,614`.
+- **Test baseline**: `148` lib + `326` e2e (`9` files) + `7` fuzz + `8` host + `35` inline `std/*.lust` `deftest`s across `15` modules (`7` multi-file example packages, `21` standalone `.lust` examples, `132` locked `LSTxxxx` codes). Thin spots: `std/wgpu.lust` `1` test over `796` LOC, `std/game.lust` `1`/`459`, `std/wgsl.lust` `1`/`42`.
+- **Bench baseline**: runtime parity `0.91x`–`1.03x` vs handwritten Rust across `4` kernels, check latency `13.2 ms`/`10f` -> `29.9 ms`/`500f`, incremental warm `96.2 ms` at `100%` hit rate (50 modules). `bench/run --ide` telemetry (guide/inspect bytes+ms, warm LSP, pull-diagnostic `unchanged`, MCP batch) is print-only — never persisted or CI-gated.
+- **Known `v16.0` technical debt**: daemon `doc`/`symbol`/`references` endpoints serve only daemon self-tests — no MCP/LSP/CLI client routes to them; LSP `didOpen`/`didChange` still compile locally (the daemon serves pull diagnostics + `lust.explainDiagnostic` only); `std/http.lust` is effectively native-only with no wasm32 HTTP client (the browser alternative is `std/game.lust` `fetch-bytes`); no fuzz coverage for codegen/backend emission, `manifest.rs` TOML parsing, daemon/LSP/MCP protocol framing, or source maps; `docs/*.md` long-form examples (tagged ```` ```lisp ```` for GitHub highlighting) are not compile-checked by any gate; trait bounds exist only on function type parameters — struct/enum generics defer conditional-impl rejection to rustc (SPEC-documented limitation).
+
+### P0 — Sub-2.5k Architecture & Daemon Client Completion
+
+- [ ] Split `src/patch_refactors.rs` (`2,304` LOC) and `host/lust-wgpu/src/lib.rs` (`2,475` LOC) below `2,200` LOC using pure `#[path]` submodules (zero `include!`), matching the v16.0 `cli`/`lsp_server` split pattern.
+- [ ] Route MCP `symbol`/`references`/`doc` (and the CLI query surfaces) through `lust daemon` when discovered, falling back in-process when unset or unreachable, so the v16.0 daemon endpoints serve real clients; cover the routing with cross-process integration tests.
+- [ ] Persist `bench/run --ide` telemetry into `bench/results.json` (additive `ide` section) and warn on `> 10%` regressions in CI benchmark deltas, matching the runtime/incremental gates.
+- [ ] Split e2e test files over `2,500` LOC (`e2e_5c.rs` `3,370`, `e2e_2_lang.rs` `2,752`, `e2e_4b.rs` `2,720`, `e2e_4c.rs` `2,614`) by theme, keeping `cargo test --test end_to_end` selection stable.
+
+### P1 — Verification Depth & Fuzzing Expansion
+
+- [ ] Add libFuzzer targets for codegen/backend emission panic-freedom, `manifest.rs` TOML parsing, and MCP/LSP protocol framing, reaching `10` targets in `.github/workflows/fuzz.yml` (with `drift_check` re-gated).
+- [ ] Extend `scripts/snippet_check.lust` to compile-verify the long-form `docs/*.md` examples (```` ```lisp ```` fences), stitching multi-part tutorial fragments into compilable units or marking intentional fragments with an explicit opt-out convention.
+- [ ] Deepen thin inline `deftest` coverage in `std/wgpu.lust`, `std/game.lust`, and `std/wgsl.lust` (currently `1` test each) with pure-logic unit coverage that does not require a live GPU.
+- [ ] Route clean-on-disk LSP `didOpen`/`didChange` compilation through the daemon, completing the shared warm-graph vision; measure the warm-editor latency delta in the newly persisted `bench/run --ide` telemetry.
+
+### P2 — Language Depth & Cross-Target HTTP
+
+- [ ] Support trait bounds on struct/enum type parameters with checker-enforced validation at instantiation and impl sites, removing the SPEC-documented restriction to function type params.
+- [ ] Design and implement a wasm32 HTTP client surface for `std/http.lust` backed by browser `fetch` (exact API parity where possible, documented divergence where not), verified live in headless Chromium against a loopback-served endpoint.
+- [ ] Warn on duplicate literal match arms (currently silently redundant per SPEC) as a new registered diagnostic with a machine-applicable fix.
+
+### P3 — Ecosystem & Release Completion (carried)
+
+- [ ] Complete live Open VSX & VS Code Marketplace publishing (`OVSX_PAT`/`VSCE_PAT` secrets + optional extension icon), verifying `release.yml` `publish-ecosystem` end-to-end. Carried from v15.0/v16.0 P3.
+- [ ] Create `alephnot/homebrew-tap` and `alephnot/scoop-bucket`, add `PACKAGING_TAP_TOKEN`, and verify `brew install alephnot/tap/lust` + `scoop install lust` against a tagged release. Carried from v15.0/v16.0 P3.
+- [ ] Tag and publish `v15.0`/`v16.0` with synced `README.md`, `SPEC.md`, `CHANGELOG.md`, `assets/badges/`, and `assets/banner.svg` once install verification is possible. Carried from v15.0/v16.0 P3.
+- [ ] Decide the hosted external registry strategy: an in-repo reference server implementation, or documented permanent out-of-repo status in SPEC.md.
+
