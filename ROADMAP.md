@@ -584,8 +584,9 @@ Scaffolded from live post-`v13.0` measurements (banner pill regenerated to `v14.
 
 ### P3 — Real Ecosystem Distribution & Adoption
 
-- [ ] Publish `editors/vscode/` (`lust-lang`) to Open VSX and VS Code Marketplace via the secret-gated `publish-ecosystem` job in `.github/workflows/release.yml` (`ovsx@1.5.0`, `@vscode/vsce@4.1.1`; `repository`/`homepage`/`bugs`/`keywords` prepped in `editors/vscode/package.json`) once `OVSX_PAT` / `VSCE_PAT` are configured.
-- [ ] Create `alephnot/homebrew-tap` and `alephnot/scoop-bucket` and configure `PACKAGING_TAP_TOKEN` so `release.yml`'s `publish-ecosystem` job pushes `Formula/lust.rb` and `bucket/lust.json` automatically on release tags.
+- [x] Tag and publish `v15.0` retroactively (finalization side-commit `dcc0501` parented on the v15.0 closeout; full binary matrix + `.vsix` + rendered manifests on the GitHub Release).
+
+- **Deferred from `v15.0`**: publishing `editors/vscode/` (`lust-lang`) to Open VSX / VS Code Marketplace (publisher accounts and `OVSX_PAT`/`VSCE_PAT` tokens pending), and configuring `PACKAGING_TAP_TOKEN` with verified `brew install alephnot/tap/lust` / `scoop install lust` installs (`alephnot/homebrew-tap` and `alephnot/scoop-bucket` scaffolded).
 - [x] Add `.github/workflows/pages.yml` building and deploying the static HTML docs/cookbook site (`scripts/build_docs_site.lust`) to GitHub Pages on release tags and manual dispatch (live at `https://alephnot.github.io/lust/`).
 
 ## `v16.0` — Full Daemon LSP, Cross-Target HTTP, Macro/Trait Depth & Ecosystem Launch
@@ -620,10 +621,11 @@ Scaffolded from live post-`v15.0` measurements:
 
 ### P3 — Ecosystem Launch, Long-Form Docs & Release Hygiene
 
-- [ ] Complete live Open VSX & VS Code Marketplace publishing (add `OVSX_PAT`/`VSCE_PAT` secrets and an optional extension icon in `editors/vscode/`, then verify `release.yml` `publish-ecosystem` end-to-end).
-- [ ] Create `alephnot/homebrew-tap` and `alephnot/scoop-bucket`, add `PACKAGING_TAP_TOKEN`, and verify `brew install alephnot/tap/lust` and `scoop install lust` against a tagged release (`v15.0`).
+- [x] Create and scaffold `alephnot/homebrew-tap` and `alephnot/scoop-bucket` for `release.yml`'s `publish-ecosystem` job. (`PACKAGING_TAP_TOKEN` configuration and live install verification deferred below.)
 - [x] Add a long-form `docs/cookbook.md` (multi-step HTTP server, WebGPU 3D/JS ABI setup, agent patch loop), render `docs/*.md` pages, and emit a client-side search index (`search-index.json` + live search box on `index.html`) in `scripts/build_docs_site.lust` while keeping `guide.examples` compact (`17` entries, `<= 20`).
-- [ ] Tag and publish `v15.0` (and prep `v16.0` release notes) with synced `README.md`, `SPEC.md`, `CHANGELOG.md`, `assets/badges/`, and `assets/banner.svg`.
+- [x] Tag and publish `v15.0`/`v16.0` with synced `README.md`, `SPEC.md`, `CHANGELOG.md`, `assets/badges/`, and `assets/banner.svg` — GitHub Releases with the full binary matrix, `.vsix`, and rendered Homebrew/Scoop manifests attached (finalization side-commits `dcc0501`/`b25c37d`; fixed the `github-pages` environment to accept `v*` tag deployments, unblocking tag-triggered docs publishing for the first time). (Live external-channel publishing deferred below.)
+
+- **Deferred from `v16.0`**: live Open VSX & VS Code Marketplace publishing (publisher accounts and `OVSX_PAT`/`VSCE_PAT` tokens pending; the secret-gated `publish-ecosystem` automation is in place), `PACKAGING_TAP_TOKEN` configuration with verified `brew`/`scoop` installs, and the hosted external registry strategy decision.
 
 ## `v17.0` — Daemon Client Completion, Sub-2.5k Hygiene, Typed Bounds & Verification Depth
 
@@ -658,7 +660,7 @@ Scaffolded from live post-`v16.0` measurements:
 ### P3 — Ecosystem & Release Completion (carried)
 
 - [ ] Complete live Open VSX & VS Code Marketplace publishing (`OVSX_PAT`/`VSCE_PAT` secrets + optional extension icon), verifying `release.yml` `publish-ecosystem` end-to-end. Carried from v15.0/v16.0 P3.
-- [ ] Create `alephnot/homebrew-tap` and `alephnot/scoop-bucket`, add `PACKAGING_TAP_TOKEN`, and verify `brew install alephnot/tap/lust` + `scoop install lust` against a tagged release. Carried from v15.0/v16.0 P3.
-- [ ] Tag and publish `v15.0`/`v16.0` with synced `README.md`, `SPEC.md`, `CHANGELOG.md`, `assets/badges/`, and `assets/banner.svg` once install verification is possible. Carried from v15.0/v16.0 P3.
+- [ ] Add `PACKAGING_TAP_TOKEN` and verify `brew install alephnot/tap/lust` + `scoop install lust` against a tagged release (`alephnot/homebrew-tap`/`alephnot/scoop-bucket` created and scaffolded). Carried from v15.0/v16.0 P3.
+- [x] Tag and publish `v15.0`/`v16.0` with synced `README.md`, `SPEC.md`, `CHANGELOG.md`, `assets/badges/`, and `assets/banner.svg` — published and install-verified end-to-end via `scripts/install.sh` (sha256-checked tarball, compile+run smoke). Carried from v15.0/v16.0 P3.
 - [ ] Decide the hosted external registry strategy: an in-repo reference server implementation, or documented permanent out-of-repo status in SPEC.md.
 

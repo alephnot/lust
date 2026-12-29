@@ -147,6 +147,11 @@ jobs:
 
   publish:
     needs: [build, vscode]
+    # `continue-on-error` on the macOS matrix leg does not propagate a success
+    # result to `needs` — without this override a starved macOS runner skips
+    # publishing entirely (observed on v15.0). Required-artifact absence
+    # (Linux/Windows/vsix) still fails loudly in the render step below.
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
