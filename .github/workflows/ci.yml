@@ -76,6 +76,8 @@ jobs:
       - run: ./bench/run --check
       - name: Run 50-module incremental benchmark
         run: ./bench/run --incremental --write
+      - name: Run IDE/context telemetry benchmark
+        run: ./bench/run --ide --write
       - name: Publish benchmark summary
         if: always() && hashFiles('bench/results.json') != ''
         shell: bash
@@ -95,6 +97,19 @@ jobs:
               "| warm | \(.incremental.warmMs) | \((.incremental.warmHitRate * 1000 | round / 10))% |",
               "| leaf edit | \(.incremental.leafEditMs) | \((.incremental.leafHitRate * 1000 | round / 10))% |",
               "| trait impl edit | \(.incremental.traitImplEditMs) | \((.incremental.traitHitRate * 1000 | round / 10))% |"
+            else empty end),
+            (if .ide then
+              "",
+              "### IDE/Context Telemetry",
+              "| Metric | Bytes | Time (ms) |",
+              "| --- | ---: | ---: |",
+              "| guide --json | \(.ide.guideJsonBytes) | \(.ide.guideJsonMs) |",
+              "| inspect --summary | \(.ide.inspectSummaryBytes) | \(.ide.inspectSummaryMs) |",
+              "| inspect --hints-only | \(.ide.inspectHintsBytes) | \(.ide.inspectHintsMs) |",
+              "| inspect --max-bytes 4096 | \(.ide.inspectMaxBytesBytes) | \(.ide.inspectMaxBytesMs) |",
+              "| lsp warm (sym+lens+fold) | cached | \(.ide.lspWarmMs) |",
+              "| lsp pull-diagnostic (unchanged) | cached | \(.ide.lspPullUnchangedMs) |",
+              "| mcp (tools+resource+batch) | \(.ide.mcpBytes) | \(.ide.mcpMs) |"
             else empty end)
           ' bench/results.json >> "$GITHUB_STEP_SUMMARY"
       - name: Compare benchmark deltas against PR base
@@ -132,6 +147,16 @@ jobs:
               "| incremental `leafEditMs` | \($base[0].incremental.leafEditMs) ms | \($cur[0].incremental.leafEditMs) ms | \(fmt_delta($base[0].incremental.leafEditMs; $cur[0].incremental.leafEditMs)) ms\(flag_reg($base[0].incremental.leafEditMs; $cur[0].incremental.leafEditMs)) |",
               "| incremental `traitImplEditMs` | \($base[0].incremental.traitImplEditMs) ms | \($cur[0].incremental.traitImplEditMs) ms | \(fmt_delta($base[0].incremental.traitImplEditMs; $cur[0].incremental.traitImplEditMs)) ms\(flag_reg($base[0].incremental.traitImplEditMs; $cur[0].incremental.traitImplEditMs)) |",
               "| incremental `leafHitRate` | \($base[0].incremental.leafHitRate) | \($cur[0].incremental.leafHitRate) | \(fmt_delta($base[0].incremental.leafHitRate; $cur[0].incremental.leafHitRate))\(flag_drop($base[0].incremental.leafHitRate; $cur[0].incremental.leafHitRate)) |"
+            else empty end),
+            (if $base[0].ide != null and $cur[0].ide != null then
+              ([ "guideJsonMs", "inspectSummaryMs", "inspectHintsMs", "inspectMaxBytesMs", "lspWarmMs", "lspPullUnchangedMs", "mcpMs" ][] |
+                . as $k |
+                select($base[0].ide[$k] != null and $cur[0].ide[$k] != null) |
+                "| ide `\($k)` | \($base[0].ide[$k]) ms | \($cur[0].ide[$k]) ms | \(fmt_delta($base[0].ide[$k]; $cur[0].ide[$k])) ms\(flag_reg($base[0].ide[$k]; $cur[0].ide[$k])) |"),
+              ([ "guideJsonBytes", "inspectSummaryBytes", "inspectHintsBytes", "inspectMaxBytesBytes", "mcpBytes" ][] |
+                . as $k |
+                select($base[0].ide[$k] != null and $cur[0].ide[$k] != null) |
+                "| ide `\($k)` | \($base[0].ide[$k]) B | \($cur[0].ide[$k]) B | \(fmt_delta($base[0].ide[$k]; $cur[0].ide[$k])) B\(flag_reg($base[0].ide[$k]; $cur[0].ide[$k])) |")
             else empty end)
           ' > /tmp/bench_delta.md
           cat /tmp/bench_delta.md >> "$GITHUB_STEP_SUMMARY"

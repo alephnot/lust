@@ -98,23 +98,36 @@ PY
 fi
 
 if [[ "${1:-}" == "--ide" ]]; then
+  write_mode="${2:-}"
   echo "IDE/context telemetry (release):"
-  for label_cmd in \
-    "guide --json|guide --json" \
-    "inspect webgpu_game --summary|inspect examples/webgpu_game --summary --json" \
-    "inspect webgpu_game --hints-only|inspect examples/webgpu_game --hints-only --json" \
-    "inspect webgpu_game --max-bytes|inspect examples/webgpu_game --max-bytes 4096 --json"; do
-    label="${label_cmd%%|*}"
-    args="${label_cmd#*|}"
+  cli_rows=()
+  for key_cmd in \
+    "guideJson|guide --json|guide --json" \
+    "inspectSummary|inspect webgpu_game --summary|inspect examples/webgpu_game --summary --json" \
+    "inspectHints|inspect webgpu_game --hints-only|inspect examples/webgpu_game --hints-only --json" \
+    "inspectMaxBytes|inspect webgpu_game --max-bytes|inspect examples/webgpu_game --max-bytes 4096 --json"; do
+    key="${key_cmd%%|*}"
+    rest="${key_cmd#*|}"
+    label="${rest%%|*}"
+    args="${rest#*|}"
     t0="$(date +%s%3N)"
     bytes="$($lust_bin $args | wc -c)"
     t1="$(date +%s%3N)"
-    printf "  %-36s %9s B  %4d ms\n" "$label" "$bytes" "$((t1 - t0))"
+    ms="$((t1 - t0))"
+    printf "  %-36s %9s B  %4d ms\n" "$label" "$bytes" "$ms"
+    cli_rows+=("${key}=${bytes},${ms}")
   done
-  python3 - "$lust_bin" <<'PY'
+  python3 - "$lust_bin" "$write_mode" "${cli_rows[@]}" <<'PY'
 import json, subprocess, sys, time
 from pathlib import Path
 bin_path = sys.argv[1]
+write_mode = sys.argv[2] == "--write"
+ide = {}
+for row in sys.argv[3:]:
+    key, vals = row.split("=", 1)
+    b, ms = vals.split(",", 1)
+    ide[key + "Bytes"] = int(b)
+    ide[key + "Ms"] = int(ms)
 target = Path("examples/webgpu_game/src/main.lust").resolve()
 uri = f"file://{target}"
 text = target.read_text()
@@ -161,6 +174,8 @@ send({"jsonrpc":"2.0","method":"exit","params":{}})
 p.wait()
 print(f"  {'lsp warm (sym+lens+fold)':36s} {'cached':>9s}   {dt:4.1f} ms")
 print(f"  {'lsp pull-diagnostic (unchanged)':36s} {'cached':>9s}   {dt_pull:4.1f} ms")
+ide["lspWarmMs"] = round(dt, 1)
+ide["lspPullUnchangedMs"] = round(dt_pull, 1)
 
 mp = subprocess.Popen([bin_path, "mcp"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
 def mcall(mid, method, params):
@@ -180,6 +195,14 @@ mbytes = len(json.dumps(tlist)) + len(json.dumps(rread)) + len(json.dumps(mbatch
 mp.stdin.close()
 mp.wait()
 print(f"  {'mcp (tools+resource+batch)':36s} {mbytes:9d} B  {mdt:4.1f} ms")
+ide["mcpBytes"] = mbytes
+ide["mcpMs"] = round(mdt, 1)
+if write_mode:
+    res_path = Path("bench/results.json")
+    data = json.loads(res_path.read_text())
+    data["ide"] = ide
+    res_path.write_text(json.dumps(data, indent=2) + "\n")
+    print("  updated bench/results.json ide section")
 PY
   exit 0
 fi
