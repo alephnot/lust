@@ -1,0 +1,369 @@
+;; Pure-Lust agent-facing snippet verifier: compiles every ```lust fence in
+;; .agents/skills/lust/SKILL.md and every `lust guide --section examples` cookbook
+;; snippet with `lust check`, and keeps the skill's stdlib module table and MCP
+;; tool-count claim in lockstep with the repository. Exercises std/io, std/fs,
+;; std/json, std/path, std/time, and std/args together.
+(mod io)
+
+(mod fs)
+
+(mod json)
+
+(mod path)
+
+(mod time)
+
+(mod args)
+
+(defstruct SnippetReport
+  (fences-compiled usize)
+  (examples-compiled usize)
+  (modules-synced usize)
+  (mcp-tools i64)
+  (wasm-skipped usize)
+  (elapsed-ms f64)
+  (failures (vec string)))
+
+(defenum CompileOutcome
+  (Compiled)
+  (Failed string)
+  (Skipped))
+
+;; Whether the wasm32 target is installed for probe retries.
+(defn wasm-target-available? () bool
+  (let
+    ((probe-args (vec string)
+        (vector string (string "target") (string "list") (string "--installed"))))
+    (match (run-program "rustup" (ref probe-args))
+      ((Err _) false)
+      ((Ok out)
+        (and (= (field out status) 0)
+          (contains (ref (field out stdout)) "wasm32-unknown-unknown"))))))
+
+;; Extract every ```lust fenced block from markdown text. A fence opens on a
+;; line whose trimmed form is exactly "```lust" and closes on "```".
+(defn extract-lust-fences ((text str)) (vec string)
+  (let
+    ((mut blocks (vec string) (vector string)) (mut current (vec string) (vector string))
+      (mut in-fence bool false))
+    (for ((line string) (split text "\n"))
+      (let ((t string (trim (ref line))))
+        (if in-fence
+          (if (= t "```")
+            (do
+              (push! blocks (join current "\n"))
+              (set! current (vector string))
+              (set! in-fence false))
+            (push! current line))
+          (when (= t "```lust") (set! in-fence true)))))
+    (when in-fence (push! blocks (join current "\n"))) blocks))
+
+;; Extract module names from stdlib table rows: lines shaped like "| `math` |".
+(defn extract-table-modules ((text str)) (vec string)
+  (let ((mut mods (vec string) (vector string)))
+    (for ((line string) (split text "\n"))
+      (let ((t string (trim (ref line))))
+        (when (starts-with t "| `")
+          (match (index-of (slice (ref t) 3) "`")
+            ((Some close) (push! mods (string (slice (ref t) 3 (+ 3 close)))))
+            ((None) pass)))))
+    mods))
+
+;; Extract the claimed MCP tool count from text shaped like "25-tool MCP".
+(defn extract-mcp-tool-claim ((text str)) (Maybe i64)
+  (match (index-of text "-tool MCP")
+    ((None) (None))
+    ((Some idx)
+      (let ((cs (vec char) (chars text)) (mut start i64 (- (as idx i64) 1)))
+        (while (and (>= start 0) (digit? (at cs (as start usize))))
+          (set! start (- start 1)))
+        (let ((first-digit i64 (+ start 1)))
+          (if (= first-digit (as idx i64))
+            (None)
+            (match (parse-int (slice text (as first-digit usize) idx))
+              ((Ok n) (Some n))
+              ((Err _) (None)))))))))
+
+;; Compile one snippet through `lust check`; None on success, Some reason on failure.
+;; Snippets gated behind the wasm-bindgen browser target (js externs/exports)
+;; are retried inside a minimal wasm-bindgen scaffold with the wasm32 target,
+;; matching the context their documentation requires.
+(defn compile-snippet
+  ((lust-bin str) (out-dir str) (probe-dir str) (wasm-ok bool) (label str) (src str))
+  CompileOutcome
+  (let ((path string (path-join out-dir (fmt "{}.lust" label))))
+    (match (write-file (ref path) (ref src))
+      ((Err e) (Failed (fmt "could not write {}: {}" path e)))
+      ((Ok _)
+        (let ((check-args (vec string) (vector string (string "check") (string path))))
+          (match (run-program lust-bin (ref check-args))
+            ((Err e) (Failed (fmt "could not spawn lust check for {}: {}" label e)))
+            ((Ok out)
+              (if (= (field out status) 0)
+                (Compiled)
+                (if wasm-ok
+                  (match (compile-snippet-wasm-probe lust-bin probe-dir src)
+                    ((Ok _) (Compiled))
+                    ((Err _) (Failed (fmt "{} failed to compile:\n{}" label (field out stderr)))))
+                  (if (contains (ref (field out stderr)) "LST2050")
+                    (Skipped)
+                    (Failed (fmt "{} failed to compile:\n{}" label (field out stderr)))))))))))))
+
+;; Retry one snippet inside the wasm-bindgen scaffold: wasm32 target with
+;; frontend-only validation, the context js externs/exports are documented for.
+(defn compile-snippet-wasm-probe ((lust-bin str) (probe-dir str) (src str))
+  (Result unit string)
+  (let ((probe-src string (path-join probe-dir "src/main.lust")))
+    (match (write-file (ref probe-src) (ref src))
+      ((Err e) (Err (fmt "could not write wasm probe: {}" e)))
+      ((Ok _)
+        (let
+          ((probe-args (vec string)
+              (vector string (string "check") (string probe-src) (string "--target")
+                (string "wasm32-unknown-unknown") (string "--frontend-only"))))
+          (match (run-program lust-bin (ref probe-args))
+            ((Err e) (Err (fmt "could not spawn wasm probe: {}" e)))
+            ((Ok out) (if (= (field out status) 0) (Ok pass) (Err (field out stderr))))))))))
+
+;; Write the minimal wasm-bindgen scaffold shared by probe retries.
+(defn write-wasm-probe-scaffold ((probe-dir str)) (Result unit string)
+  (let ((probe-src-dir string (path-join probe-dir "src")))
+    (match (create-dir-all (ref probe-src-dir))
+      ((Err e) (Err (fmt "could not create wasm probe scaffold: {}" e)))
+      ((Ok _)
+        (let
+          ((manifest string
+              "[package]\nname = \"snippet-wasm-probe\"\nentry = \"src/main.lust\"\n\n[crates]\nwasm-bindgen = \"=0.2.105\"\n")
+            (manifest-path string (path-join probe-dir "lust.toml")))
+          (match (write-file (ref manifest-path) (ref manifest))
+            ((Err e) (Err (fmt "could not write wasm probe manifest: {}" e)))
+            ((Ok _) (Ok pass))))))))
+
+;; Compile a vector of (label, source) pairs, appending failures.
+(defn compile-all
+  ((lust-bin str) (out-dir str) (probe-dir str) (wasm-ok bool)
+    (snippets (ref (vec (Pair string string)))) (failures (mutref (vec string)))
+    (skipped (mutref usize))) usize
+  (let ((mut ok usize 0))
+    (for ((pair (ref (Pair string string))) snippets)
+      (match
+        (compile-snippet lust-bin out-dir probe-dir wasm-ok (ref (field (deref pair) first))
+          (ref (field (deref pair) second))) ((Compiled) (set! ok (+ ok 1)))
+        ((Skipped) (set! (deref skipped) (+ (deref skipped) 1)))
+        ((Failed reason) (push! (deref failures) reason))))
+    ok))
+
+;; Run `lust guide --section <section> --json` and return stdout.
+(defn run-guide-section ((lust-bin str) (section str)) (Result string string)
+  (let
+    ((guide-args (vec string)
+        (vector string (string "guide") (string "--section") (string section) (string "--json"))))
+    (match (run-program lust-bin (ref guide-args))
+      ((Err e) (Err (fmt "could not spawn lust guide: {}" e)))
+      ((Ok out)
+        (if (!= (field out status) 0)
+          (Err (fmt "lust guide --section {} failed: {}" section (field out stderr)))
+          (Ok (field out stdout)))))))
+
+;; Collect (label, source) pairs from the guide examples JSON document.
+(defn guide-example-snippets ((doc str)) (Result (vec (Pair string string)) string)
+  (match (json/parse doc)
+    ((Err e) (Err (fmt "guide examples JSON did not parse: {}" e)))
+    ((Ok root)
+      (match (json/get (ref root) "data")
+        ((None) (Err (string "guide examples JSON has no data key")))
+        ((Some data)
+          (match (json/as-obj data)
+            ((None) (Err (string "guide examples data is not an object")))
+            ((Some pairs)
+              (let ((mut out (vec (Pair string string)) (vector (Pair string string))))
+                (for ((pair (ref (Pair string json/Json))) (ref (deref pairs)))
+                  (match (json/as-str (ref (field (deref pair) second)))
+                    ((Some src)
+                      (push! out
+                        (make (Pair string string) (first (fmt "guide-{}" (field (deref pair) first)))
+                          (second (clone (deref src))))))
+                    ((None) pass)))
+                (Ok out)))))))))
+
+;; Count the tools array inside the guide mcp JSON document.
+(defn guide-mcp-tool-count ((doc str)) (Result i64 string)
+  (match (json/parse doc)
+    ((Err e) (Err (fmt "guide mcp JSON did not parse: {}" e)))
+    ((Ok root)
+      (match (json/get (ref root) "data")
+        ((None) (Err (string "guide mcp JSON has no data key")))
+        ((Some data)
+          (match (json/get data "tools")
+            ((None) (Err (string "guide mcp data has no tools key")))
+            ((Some tools)
+              (match (json/as-arr tools)
+                ((None) (Err (string "guide mcp tools is not an array")))
+                ((Some items) (Ok (as (len (deref items)) i64)))))))))))
+
+;; Strip a trailing ".lust" extension when present.
+(defn strip-lust-ext ((name str)) string
+  (if (ends-with name ".lust")
+    (string (slice name 0 (- (char-len name) 5)))
+    (string name)))
+
+;; The basename of a std/*.lust path without directory or extension.
+(defn std-module-name ((path str)) string
+  (strip-lust-ext (ref (path/base-name path))))
+
+(defn check-snippets ((lust-bin str) (skill-path str) (out-dir str))
+  (Result SnippetReport string)
+  (let ((sw time/Stopwatch (time/stopwatch-start)))
+    (match (read-file skill-path)
+      ((Err e) (Err (fmt "could not read {}: {}" skill-path e)))
+      ((Ok skill-text)
+        (match (create-dir-all out-dir)
+          ((Err e) (Err (fmt "could not create {}: {}" out-dir e)))
+          ((Ok _)
+            (let ((mut failures (vec string) (vector string))
+                (fences (vec string) (extract-lust-fences (ref skill-text)))
+                (probe-dir string (path-join out-dir "wasm-probe"))
+                (wasm-ok bool (wasm-target-available?)) (mut wasm-skipped usize 0)
+                (mut wasm-skipped-examples usize 0))
+              (match (write-wasm-probe-scaffold (ref probe-dir))
+                ((Err e) (push! failures e))
+                ((Ok _) pass))
+              ;; 1. Compile every ```lust fence in the skill.
+              (let
+                ((mut fence-pairs (vec (Pair string string)) (vector (Pair string string)))
+                  (mut idx usize 0))
+                (for ((src string) fences)
+                  (push! fence-pairs (make (Pair string string) (first (fmt "fence-{}" idx)) (second src)))
+                  (set! idx (+ idx 1)))
+                (when (< (len fence-pairs) 4)
+                  (push! failures
+                    (fmt "only {} ```lust fences found in the skill (expected at least 4)" (len fence-pairs))))
+                (let ((fence-ok usize
+                      (compile-all lust-bin out-dir (ref probe-dir) wasm-ok (ref fence-pairs)
+                        (mutref failures) (mutref wasm-skipped))))
+                  ;; 2. Compile every guide cookbook example.
+                  (let ((mut example-ok usize 0))
+                    (match (run-guide-section lust-bin "examples")
+                      ((Err e) (push! failures e))
+                      ((Ok doc)
+                        (match (guide-example-snippets (ref doc))
+                          ((Err e) (push! failures e))
+                          ((Ok example-pairs)
+                            (set! example-ok
+                              (compile-all lust-bin out-dir (ref probe-dir) wasm-ok (ref example-pairs)
+                                (mutref failures) (mutref wasm-skipped-examples)))))))
+                    (when (< (+ example-ok wasm-skipped-examples) 17)
+                      (push! failures
+                        (fmt "only {} guide examples compiled (expected at least 17)" example-ok)))
+                    ;; 3. Stdlib table sync: every std/*.lust module has a row, every row a module.
+                    (let ((mut modules-synced usize 0))
+                      (match (fs/find-by-ext "std" "lust")
+                        ((Err e) (push! failures (fmt "could not list std/: {}" e)))
+                        ((Ok std-files)
+                          (let ((table-mods (vec string) (extract-table-modules (ref skill-text))))
+                            (for ((path string) std-files)
+                              (let ((modname string (std-module-name (ref path))))
+                                (if (contains (ref skill-text) (fmt "| `{}` |" modname))
+                                  (set! modules-synced (+ modules-synced 1))
+                                  (push! failures (fmt "std/{}.lust is missing from the skill stdlib table" modname)))))
+                            (for ((row string) table-mods)
+                              (let ((expected string (fmt "std/{}.lust" row)))
+                                (when (not (file-exists? (ref expected)))
+                                  (push! failures (fmt "skill stdlib table row `{}` has no std/{}.lust" row row))))))))
+                      ;; 4. MCP tool-count claim sync.
+                      (let ((mut mcp-tools i64 -1))
+                        (match (run-guide-section lust-bin "mcp")
+                          ((Err e) (push! failures e))
+                          ((Ok doc)
+                            (match (guide-mcp-tool-count (ref doc))
+                              ((Err e) (push! failures e))
+                              ((Ok n) (set! mcp-tools n)
+                                (match (extract-mcp-tool-claim (ref skill-text))
+                                  ((None) (push! failures (string "skill has no `<N>-tool MCP` claim to verify")))
+                                  ((Some claimed)
+                                    (when (!= claimed n)
+                                      (push! failures (fmt "skill claims {}-tool MCP but the server exposes {}" claimed n)))))))))
+                        (Ok
+                          (make SnippetReport (fences-compiled fence-ok) (examples-compiled example-ok)
+                            (modules-synced modules-synced) (mcp-tools mcp-tools)
+                            (wasm-skipped (+ wasm-skipped wasm-skipped-examples))
+                            (elapsed-ms (time/duration-to-ms (time/stopwatch-elapsed (ref sw))))
+                            (failures failures)))))))))))))))
+
+(defn report-to-json ((report (ref SnippetReport))) string
+  (let
+    ((entries (vec (Pair string json/Json))
+        (vector (Pair string json/Json)
+          (make (Pair string json/Json) (first (string "fencesCompiled"))
+            (second (json/j-num (as (field report fences-compiled) f64))))
+          (make (Pair string json/Json) (first (string "examplesCompiled"))
+            (second (json/j-num (as (field report examples-compiled) f64))))
+          (make (Pair string json/Json) (first (string "modulesSynced"))
+            (second (json/j-num (as (field report modules-synced) f64))))
+          (make (Pair string json/Json) (first (string "mcpTools"))
+            (second (json/j-num (as (field report mcp-tools) f64))))
+          (make (Pair string json/Json) (first (string "wasmSkipped"))
+            (second (json/j-num (as (field report wasm-skipped) f64))))
+          (make (Pair string json/Json) (first (string "failures"))
+            (second (json/j-num (as (len (field report failures)) f64))))
+          (make (Pair string json/Json) (first (string "elapsedMs"))
+            (second (json/j-num (field report elapsed-ms)))))))
+    (let ((obj json/Json (json/j-obj entries)))
+      (json/stringify (ref obj)))))
+
+(defn opt-flag ((argv (ref (vec string))) (name str) (fallback str)) string
+  (match (args/flag-value (ref (deref argv)) name)
+    ((Some v) v)
+    ((None) (string fallback))))
+
+(defn main () unit
+  (let ((argv (vec string) (args)))
+    (let
+      ((lust-bin string (opt-flag (ref argv) "--lust" "target/debug/lust"))
+        (skill-path string (opt-flag (ref argv) "--skill" ".agents/skills/lust/SKILL.md"))
+        (out-dir string (opt-flag (ref argv) "--out" "target/lust/snippet-check"))
+        (json-mode bool (args/has-flag? (ref argv) "--json")))
+      (match (check-snippets (ref lust-bin) (ref skill-path) (ref out-dir))
+        ((Err msg) (do (eprintln (fmt "error: {}" msg)) (exit 1)))
+        ((Ok report)
+          (if (> (len (field report failures)) 0)
+            (do
+              (for ((failure (ref string)) (ref (field report failures)))
+                (eprintln (fmt "snippet check failure: {}" (deref failure))))
+              (exit 1))
+            (if json-mode
+              (println (report-to-json (ref report)))
+              (println
+                (fmt
+                  "snippet check ok: {} fences + {} guide examples compiled, {} std modules synced, mcp tools={}, wasm-skipped {} ({}ms)"
+                  (field report fences-compiled) (field report examples-compiled)
+                  (field report modules-synced) (field report mcp-tools)
+                  (field report wasm-skipped) (field report elapsed-ms))))))))))
+
+(deftest snippet-check-fence-extraction
+  (let
+    ((text str
+        "intro\n```lust\n(defn main () unit\n  (println 1))\n```\nbetween\n```sh\nnot lust\n```\n```lust\n(defn x () unit pass)\n```\nend")
+      (blocks (vec string) (extract-lust-fences text))) (assert (= (len blocks) 2))
+    (assert (contains (ref (at-ref blocks 0)) "defn main"))
+    (assert (contains (ref (at-ref blocks 1)) "defn x"))
+    (assert (not (contains (ref (at-ref blocks 0)) "not lust")))))
+
+(deftest snippet-check-table-and-mcp-claims
+  (let
+    ((table str "hdr\n| `math` | vectors |\n| `json` | parse |\nnot a row\n| `ecs` | world |")
+      (mods (vec string) (extract-table-modules table))) (assert (= (len mods) 3))
+    (assert (= (at-ref mods 0) "math")) (assert (= (at-ref mods 2) "ecs")))
+  (let ((claim (Maybe i64) (extract-mcp-tool-claim "- `lust mcp` — 25-tool MCP server")))
+    (match claim
+      ((Some n) (assert (= n 25)))
+      ((None) (assert false))))
+  (match (extract-mcp-tool-claim "no claim here")
+    ((Some _) (assert false))
+    ((None) pass)))
+
+(deftest snippet-check-module-name-and-ext
+  (assert (= (std-module-name "std/math.lust") "math"))
+  (assert (= (std-module-name "std/http.lust") "http"))
+  (assert (= (strip-lust-ext "wgpu.lust") "wgpu"))
+  (assert (= (strip-lust-ext "plain") "plain")))

@@ -38,9 +38,14 @@ doc_check_bin="target/lust/tools/doc_check"
 if [[ ! -x "$doc_check_bin" || scripts/doc_check.lust -nt "$doc_check_bin" || std/io.lust -nt "$doc_check_bin" || std/fs.lust -nt "$doc_check_bin" || std/json.lust -nt "$doc_check_bin" || std/args.lust -nt "$doc_check_bin" || std/time.lust -nt "$doc_check_bin" || "$lust_bin" -nt "$doc_check_bin" ]]; then
   "$lust_bin" build scripts/doc_check.lust -o "$doc_check_bin" >/dev/null
 fi
+snippet_check_bin="target/lust/tools/snippet_check"
+if [[ ! -x "$snippet_check_bin" || scripts/snippet_check.lust -nt "$snippet_check_bin" || std/io.lust -nt "$snippet_check_bin" || std/fs.lust -nt "$snippet_check_bin" || std/json.lust -nt "$snippet_check_bin" || std/args.lust -nt "$snippet_check_bin" || std/time.lust -nt "$snippet_check_bin" || std/path.lust -nt "$snippet_check_bin" || "$lust_bin" -nt "$snippet_check_bin" ]]; then
+  "$lust_bin" build scripts/snippet_check.lust -o "$snippet_check_bin" >/dev/null
+fi
 
 "$banner_bin" --check
 "$doc_check_bin"
+"$snippet_check_bin"
 scripts/drift_check.sh "$lust_bin"
 for license_copy in std/LICENSE host/lust-wgpu/LICENSE host/lust-game/LICENSE host/lust-http/LICENSE; do
   cmp -s LICENSE "$license_copy" || {
