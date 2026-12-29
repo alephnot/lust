@@ -1,5 +1,6 @@
 ;; Pure-Lust agent-facing snippet verifier: compiles every ```lust fence in
-;; .agents/skills/lust/SKILL.md and every `lust guide --section examples` cookbook
+;; .agents/skills/lust/SKILL.md, every ```lisp/```lust fence in docs/*.md (fragments
+;; opt out by tagging their fence ```lisp-no-check), and every `lust guide --section examples` cookbook
 ;; snippet with `lust check`, and keeps the skill's stdlib module table and MCP
 ;; tool-count claim in lockstep with the repository. Exercises std/io, std/fs,
 ;; std/json, std/path, std/time, and std/args together.
@@ -18,6 +19,7 @@
 (defstruct SnippetReport
   (fences-compiled usize)
   (examples-compiled usize)
+  (docs-compiled usize)
   (modules-synced usize)
   (mcp-tools i64)
   (wasm-skipped usize)
@@ -42,10 +44,10 @@
 
 ;; Extract every ```lust fenced block from markdown text. A fence opens on a
 ;; line whose trimmed form is exactly "```lust" and closes on "```".
-(defn extract-lust-fences ((text str)) (vec string)
+(defn extract-tagged-fences ((text str) (tag str)) (vec string)
   (let
     ((mut blocks (vec string) (vector string)) (mut current (vec string) (vector string))
-      (mut in-fence bool false))
+      (mut in-fence bool false) (open string (fmt "```{}" tag)))
     (for ((line string) (split text "\n"))
       (let ((t string (trim (ref line))))
         (if in-fence
@@ -55,8 +57,13 @@
               (set! current (vector string))
               (set! in-fence false))
             (push! current line))
-          (when (= t "```lust") (set! in-fence true)))))
+          (when (= t open) (set! in-fence true)))))
     (when in-fence (push! blocks (join current "\n"))) blocks))
+
+;; Extract every ```lust fenced block from markdown text. A fence opens on a
+;; line whose trimmed form is exactly "```lust" and closes on "```".
+(defn extract-lust-fences ((text str)) (vec string)
+  (extract-tagged-fences text "lust"))
 
 ;; Extract module names from stdlib table rows: lines shaped like "| `math` |".
 (defn extract-table-modules ((text str)) (vec string)
@@ -255,40 +262,62 @@
                     (when (< (+ example-ok wasm-skipped-examples) 17)
                       (push! failures
                         (fmt "only {} guide examples compiled (expected at least 17)" example-ok)))
-                    ;; 3. Stdlib table sync: every std/*.lust module has a row, every row a module.
-                    (let ((mut modules-synced usize 0))
-                      (match (fs/find-by-ext "std" "lust")
-                        ((Err e) (push! failures (fmt "could not list std/: {}" e)))
-                        ((Ok std-files)
-                          (let ((table-mods (vec string) (extract-table-modules (ref skill-text))))
-                            (for ((path string) std-files)
-                              (let ((modname string (std-module-name (ref path))))
-                                (if (contains (ref skill-text) (fmt "| `{}` |" modname))
-                                  (set! modules-synced (+ modules-synced 1))
-                                  (push! failures (fmt "std/{}.lust is missing from the skill stdlib table" modname)))))
-                            (for ((row string) table-mods)
-                              (let ((expected string (fmt "std/{}.lust" row)))
-                                (when (not (file-exists? (ref expected)))
-                                  (push! failures (fmt "skill stdlib table row `{}` has no std/{}.lust" row row))))))))
-                      ;; 4. MCP tool-count claim sync.
-                      (let ((mut mcp-tools i64 -1))
-                        (match (run-guide-section lust-bin "mcp")
-                          ((Err e) (push! failures e))
-                          ((Ok doc)
-                            (match (guide-mcp-tool-count (ref doc))
-                              ((Err e) (push! failures e))
-                              ((Ok n) (set! mcp-tools n)
-                                (match (extract-mcp-tool-claim (ref skill-text))
-                                  ((None) (push! failures (string "skill has no `<N>-tool MCP` claim to verify")))
-                                  ((Some claimed)
-                                    (when (!= claimed n)
-                                      (push! failures (fmt "skill claims {}-tool MCP but the server exposes {}" claimed n)))))))))
-                        (Ok
-                          (make SnippetReport (fences-compiled fence-ok) (examples-compiled example-ok)
-                            (modules-synced modules-synced) (mcp-tools mcp-tools)
-                            (wasm-skipped (+ wasm-skipped wasm-skipped-examples))
-                            (elapsed-ms (time/duration-to-ms (time/stopwatch-elapsed (ref sw))))
-                            (failures failures)))))))))))))))
+                    ;; 2b. Compile every ```lisp/```lust fence in docs/*.md; fragments
+                    ;; opt out by tagging their fence ```lisp-no-check.
+                    (let ((mut docs-ok usize 0) (mut wasm-skipped-docs usize 0) (mut didx usize 0))
+                      (match (fs/find-by-ext "docs" "md")
+                        ((Err e) (push! failures (fmt "could not list docs/: {}" e)))
+                        ((Ok md-files)
+                          (when (< (len md-files) 1)
+                            (push! failures (string "no docs/*.md files found (expected at least 1)")))
+                          (for ((md-path string) md-files)
+                            (match (read-file md-path)
+                              ((Err e) (push! failures (fmt "could not read {}: {}" md-path e)))
+                              ((Ok md-text)
+                                (let ((mut pairs (vec (Pair string string)) (vector (Pair string string))))
+                                  (for ((tag string) (vector string (string "lisp") (string "lust")))
+                                    (for ((src2 string) (extract-tagged-fences (ref md-text) (ref tag)))
+                                      (push! pairs (make (Pair string string) (first (fmt "docs-{}" didx)) (second src2)))
+                                      (set! didx (+ didx 1))))
+                                  (set! docs-ok
+                                    (+ docs-ok
+                                      (compile-all lust-bin out-dir (ref probe-dir) wasm-ok (ref pairs) (mutref failures)
+                                        (mutref wasm-skipped-docs))))))))))
+                      ;; 3. Stdlib table sync: every std/*.lust module has a row, every row a module.
+                      (let ((mut modules-synced usize 0))
+                        (match (fs/find-by-ext "std" "lust")
+                          ((Err e) (push! failures (fmt "could not list std/: {}" e)))
+                          ((Ok std-files)
+                            (let ((table-mods (vec string) (extract-table-modules (ref skill-text))))
+                              (for ((path string) std-files)
+                                (let ((modname string (std-module-name (ref path))))
+                                  (if (contains (ref skill-text) (fmt "| `{}` |" modname))
+                                    (set! modules-synced (+ modules-synced 1))
+                                    (push! failures (fmt "std/{}.lust is missing from the skill stdlib table" modname)))))
+                              (for ((row string) table-mods)
+                                (let ((expected string (fmt "std/{}.lust" row)))
+                                  (when (not (file-exists? (ref expected)))
+                                    (push! failures (fmt "skill stdlib table row `{}` has no std/{}.lust" row row))))))))
+                        ;; 4. MCP tool-count claim sync.
+                        (let ((mut mcp-tools i64 -1))
+                          (match (run-guide-section lust-bin "mcp")
+                            ((Err e) (push! failures e))
+                            ((Ok doc)
+                              (match (guide-mcp-tool-count (ref doc))
+                                ((Err e) (push! failures e))
+                                ((Ok n) (set! mcp-tools n)
+                                  (match (extract-mcp-tool-claim (ref skill-text))
+                                    ((None) (push! failures (string "skill has no `<N>-tool MCP` claim to verify")))
+                                    ((Some claimed)
+                                      (when (!= claimed n)
+                                        (push! failures (fmt "skill claims {}-tool MCP but the server exposes {}" claimed n)))))))))
+                          (Ok
+                            (make SnippetReport (fences-compiled fence-ok) (examples-compiled example-ok)
+                              (docs-compiled docs-ok) (modules-synced modules-synced)
+                              (mcp-tools mcp-tools)
+                              (wasm-skipped (+ wasm-skipped (+ wasm-skipped-examples wasm-skipped-docs)))
+                              (elapsed-ms (time/duration-to-ms (time/stopwatch-elapsed (ref sw))))
+                              (failures failures))))))))))))))))
 
 (defn report-to-json ((report (ref SnippetReport))) string
   (let
@@ -298,6 +327,8 @@
             (second (json/j-num (as (field report fences-compiled) f64))))
           (make (Pair string json/Json) (first (string "examplesCompiled"))
             (second (json/j-num (as (field report examples-compiled) f64))))
+          (make (Pair string json/Json) (first (string "docsCompiled"))
+            (second (json/j-num (as (field report docs-compiled) f64))))
           (make (Pair string json/Json) (first (string "modulesSynced"))
             (second (json/j-num (as (field report modules-synced) f64))))
           (make (Pair string json/Json) (first (string "mcpTools"))
@@ -335,10 +366,11 @@
               (println (report-to-json (ref report)))
               (println
                 (fmt
-                  "snippet check ok: {} fences + {} guide examples compiled, {} std modules synced, mcp tools={}, wasm-skipped {} ({}ms)"
+                  "snippet check ok: {} fences + {} guide examples + {} docs fences compiled, {} std modules synced, mcp tools={}, wasm-skipped {} ({}ms)"
                   (field report fences-compiled) (field report examples-compiled)
-                  (field report modules-synced) (field report mcp-tools)
-                  (field report wasm-skipped) (field report elapsed-ms))))))))))
+                  (field report docs-compiled) (field report modules-synced)
+                  (field report mcp-tools) (field report wasm-skipped)
+                  (field report elapsed-ms))))))))))
 
 (deftest snippet-check-fence-extraction
   (let
