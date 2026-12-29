@@ -5,7 +5,7 @@
 Roadmap milestone series (`v2.0`–`v16.0`) track backwards-compatible additive
 capabilities.
 
-## `v16.0` (in progress) — Full Daemon LSP, Cross-Target HTTP, Macro/Trait Depth & Ecosystem Launch
+## `v16.0` — Full Daemon LSP, Cross-Target HTTP, Macro/Trait Depth & Ecosystem Launch
 
 - **Wasm32 HTTP parity, serve-TLS verification, modularization & incremental bench (P0)**:
   - Gated native-only `lust_http_host::*` externs in `std/http.lust` under

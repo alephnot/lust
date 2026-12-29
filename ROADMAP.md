@@ -620,7 +620,8 @@ Scaffolded from live post-`v15.0` measurements:
 
 ### P3 — Ecosystem Launch, Long-Form Docs & Release Hygiene
 
-- [ ] Complete live Open VSX & VS Code Marketplace publishing (add `OVSX_PAT`/`VSCE_PAT` secrets and an optional extension icon in `editors/vscode/`, then verify `release.yml` `publish-ecosystem` end-to-end).
-- [ ] Create `alephnot/homebrew-tap` and `alephnot/scoop-bucket`, add `PACKAGING_TAP_TOKEN`, and verify `brew install alephnot/tap/lust` and `scoop install lust` against a tagged release (`v15.0`).
+- [x] Create and scaffold `alephnot/homebrew-tap` and `alephnot/scoop-bucket` for `release.yml`'s `publish-ecosystem` job. (`PACKAGING_TAP_TOKEN` configuration and live `brew install alephnot/tap/lust` / `scoop install lust` verification deferred below.)
 - [x] Add a long-form `docs/cookbook.md` (multi-step HTTP server, WebGPU 3D/JS ABI setup, agent patch loop), render `docs/*.md` pages, and emit a client-side search index (`search-index.json` + live search box on `index.html`) in `scripts/build_docs_site.lust` while keeping `guide.examples` compact (`17` entries, `<= 20`).
-- [ ] Tag and publish `v15.0` (and prep `v16.0` release notes) with synced `README.md`, `SPEC.md`, `CHANGELOG.md`, `assets/badges/`, and `assets/banner.svg`.
+- [x] Tag and publish `v15.0`/`v16.0` with synced `README.md`, `SPEC.md`, `CHANGELOG.md`, `assets/badges/`, and `assets/banner.svg` — GitHub Releases with the full binary matrix, `.vsix`, and rendered Homebrew/Scoop manifests attached. (Live external-channel publishing deferred below.)
+
+- **Deferred from `v16.0`**: live Open VSX & VS Code Marketplace publishing (publisher accounts and `OVSX_PAT`/`VSCE_PAT` tokens pending; the secret-gated `publish-ecosystem` automation is in place), `PACKAGING_TAP_TOKEN` configuration with verified `brew`/`scoop` installs, and the hosted external registry strategy decision.
