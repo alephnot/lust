@@ -584,8 +584,7 @@ Scaffolded from live post-`v13.0` measurements (banner pill regenerated to `v14.
 
 ### P3 — Real Ecosystem Distribution & Adoption
 
-- [ ] Publish `editors/vscode/` (`lust-lang`) to Open VSX and VS Code Marketplace via the secret-gated `publish-ecosystem` job in `.github/workflows/release.yml` (`ovsx@1.5.0`, `@vscode/vsce@4.1.1`; `repository`/`homepage`/`bugs`/`keywords` prepped in `editors/vscode/package.json`) once `OVSX_PAT` / `VSCE_PAT` are configured.
-- [ ] Create `alephnot/homebrew-tap` and `alephnot/scoop-bucket` and configure `PACKAGING_TAP_TOKEN` so `release.yml`'s `publish-ecosystem` job pushes `Formula/lust.rb` and `bucket/lust.json` automatically on release tags.
+- **Deferred from `v15.0`**: publishing `editors/vscode/` (`lust-lang`) to Open VSX / VS Code Marketplace (publisher accounts and `OVSX_PAT`/`VSCE_PAT` tokens pending), and configuring `PACKAGING_TAP_TOKEN` with verified `brew install alephnot/tap/lust` / `scoop install lust` installs (`alephnot/homebrew-tap` and `alephnot/scoop-bucket` scaffolded).
 - [x] Add `.github/workflows/pages.yml` building and deploying the static HTML docs/cookbook site (`scripts/build_docs_site.lust`) to GitHub Pages on release tags and manual dispatch (live at `https://alephnot.github.io/lust/`).
 
 ## `v16.0` — Full Daemon LSP, Cross-Target HTTP, Macro/Trait Depth & Ecosystem Launch

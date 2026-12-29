@@ -5,7 +5,7 @@
 Roadmap milestone series (`v2.0`–`v15.0`) track backwards-compatible additive
 capabilities.
 
-## `v15.0` (release prep) — Release Resilience, Ergonomic Macros, Shared Daemon Wiring & Ecosystem Distribution
+## `v15.0` — Release Resilience, Ergonomic Macros, Shared Daemon Wiring & Ecosystem Distribution
 
 - **Release resilience, fuzzing, ergonomic macros & temp-dir safety (P0)**:
   - Decoupled `.github/workflows/release.yml` `publish` from `macos-latest`
