@@ -1,4 +1,6 @@
+#[cfg(unix)]
 use super::*;
+#[cfg(unix)]
 use std::process::Stdio;
 
 /// Spawn `lust mcp`, feed one newline-delimited JSON-RPC session, and parse
