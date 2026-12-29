@@ -70,4 +70,19 @@ grep -q "· ${e2e_tests} e2e ·" assets/badges/tests.svg || {
   exit 1
 }
 
-echo "drift_check ok: schemas=7 fuzz=$(echo "$cargo_fuzz" | wc -l | tr -d ' ') examples=${ex_count} std=${std_mods}/${std_tests} pkgs=${pkg_count} host=${host_tests}"
+# 5. Vendored host sources in cli/new.rs cover every host source file, so
+# `lust new --webgpu` scaffolds cannot drift behind host/ refactors.
+vendored=0
+for host_src in host/lust-wgpu/src/*.rs host/lust-game/src/*.rs; do
+  grep -qF "include_str!(\"../../${host_src}\")" src/cli/new.rs || {
+    echo "drift_check: ${host_src} is not embedded in src/cli/new.rs" >&2
+    exit 1
+  }
+  grep -qF "\"${host_src}\"" src/cli/new.rs || {
+    echo "drift_check: ${host_src} has no vendored write entry in src/cli/new.rs" >&2
+    exit 1
+  }
+  vendored=$((vendored + 1))
+done
+
+echo "drift_check ok: schemas=7 fuzz=$(echo "$cargo_fuzz" | wc -l | tr -d ' ') examples=${ex_count} std=${std_mods}/${std_tests} pkgs=${pkg_count} host=${host_tests} vendored=${vendored}"
