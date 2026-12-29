@@ -646,7 +646,7 @@ Scaffolded from live post-`v16.0` measurements:
 
 - [x] Add libFuzzer targets for codegen/backend emission panic-freedom, `manifest.rs` TOML parsing, and MCP/LSP protocol framing, reaching `10` targets in `.github/workflows/fuzz.yml` (with `drift_check` re-gated).
 - [x] Extend `scripts/snippet_check.lust` to compile-verify the long-form `docs/*.md` examples (```` ```lisp ```` fences), stitching multi-part tutorial fragments into compilable units or marking intentional fragments with an explicit opt-out convention.
-- [ ] Deepen thin inline `deftest` coverage in `std/wgpu.lust`, `std/game.lust`, and `std/wgsl.lust` (currently `1` test each) with pure-logic unit coverage that does not require a live GPU.
+- [x] Deepen thin inline `deftest` coverage in `std/wgpu.lust`, `std/game.lust`, and `std/wgsl.lust` (currently `1` test each) with pure-logic unit coverage that does not require a live GPU.
 - [ ] Route clean-on-disk LSP `didOpen`/`didChange` compilation through the daemon, completing the shared warm-graph vision; measure the warm-editor latency delta in the newly persisted `bench/run --ide` telemetry.
 
 ### P2 — Language Depth & Cross-Target HTTP

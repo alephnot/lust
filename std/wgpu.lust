@@ -794,3 +794,36 @@
       (assert (= (len layout) 13))
       (assert (= (at layout 0) 1))
       (assert (= (at layout 1) 32)))))
+
+(deftest wgpu-vertex-buffer-spec-packs-attributes
+  ;; The spec header is [stride, step-mode, attr-count] with attr-count
+  ;; derived as len(attrs)/3, followed by the attribute triples verbatim.
+  (let ((attrs (vec u32)
+        (vector u32 0 0 (vertex-format-float32x3) 1 12 (vertex-format-float32x2) 2 20
+          (vertex-format-uint32))))
+    (let ((spec (vec u32) (vertex-buffer-spec 24 1 attrs)))
+      (assert (= (at spec 0) 24))
+      (assert (= (at spec 1) 1))
+      (assert (= (at spec 2) 3))
+      (assert (= (len spec) 12))
+      ;; third attribute triple lands at flat positions 9..11
+      (assert (= (at spec 9) 2))
+      (assert (= (at spec 10) 20))
+      (assert (= (at spec 11) (vertex-format-uint32))))))
+
+(deftest wgpu-encode-pipeline-layout-flattens-buffers
+  ;; Layout encoding is [buffer-count, spec...] flattened in order; the
+  ;; empty layout is exactly [0].
+  (let ((a (vec u32) (vertex-buffer-spec 16 0 (vector u32 0 0 1)))
+      (b (vec u32) (vertex-buffer-spec 8 1 (vector u32 0 0 2))))
+    (let ((layout (vec u32) (encode-pipeline-layout (vector (vec u32) a b))))
+      (assert (= (at layout 0) 2))
+      ;; first buffer spec: stride 16 at position 1, then b's stride 8 after
+      ;; a's 3+3=6 entries
+      (assert (= (at layout 1) 16))
+      (assert (= (at layout 7) 8))
+      ;; 1 count + two [3 header + 3 attr] specs = 13
+      (assert (= (len layout) 13)))
+    (let ((empty (vec u32) (encode-pipeline-layout (vector (vec u32)))))
+      (assert (= (len empty) 1))
+      (assert (= (at empty 0) 0)))))

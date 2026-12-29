@@ -457,3 +457,28 @@
     (assert (= (len (recorder-events-at (ref rec) 1)) 2))
     (assert (= (len (recorder-events-at (ref rec) 2)) 1))
     (assert (= (len (recorder-events-at (ref rec) 9)) 0))))
+
+(deftest game-fixed-step-saturates-and-accumulates
+  ;; A huge frame time clamps to max-steps and clamps the leftover
+  ;; accumulator to one step — the spiral-of-death guard — while small
+  ;; sub-step frame times accumulate without losing the remainder.
+  (let ((mut fs FixedStep (fixed-step 60.0 4)))
+    (assert (= (fixed-steps-needed (mutref fs) 10.0) 4))
+    (assert (<= (fixed-alpha (ref fs)) 1.0))
+    (let ((mut fs2 FixedStep (fixed-step 60.0 4)))
+      ;; step is 1/60 = 0.01666..; 0.008 is below one step, twice crosses it.
+      (assert (= (fixed-steps-needed (mutref fs2) 0.008) 0))
+      (assert (= (fixed-steps-needed (mutref fs2) 0.008) 0))
+      (assert (= (fixed-steps-needed (mutref fs2) 0.008) 1)))))
+
+(deftest game-recorder-preserves-event-content
+  ;; events-at copies carry frame/code/down fidelity in push order.
+  (let ((mut rec InputRecorder (recorder-new)))
+    (recorder-push! (mutref rec) 3 "KeyW" true)
+    (recorder-push! (mutref rec) 3 "KeyW" false)
+    (let ((evts (vec InputEvent) (recorder-events-at (ref rec) 3)))
+      (assert (= (len evts) 2))
+      (assert (= (field (deref (at-ref evts 0)) code) "KeyW"))
+      (assert (= (field (deref (at-ref evts 0)) down) true))
+      (assert (= (field (deref (at-ref evts 1)) down) false))
+      (assert (= (field (deref (at-ref evts 0)) frame) 3)))))

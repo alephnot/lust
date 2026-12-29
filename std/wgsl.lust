@@ -40,3 +40,17 @@
   (let ((src str (solid-fragment 1.0 0.5 0.0)))
     (assert (contains src "@fragment"))
     (assert (contains src "vec4<f32>(1.0, 0.5, 0.0, 1.0)"))))
+
+(deftest wgsl-fragment-body-passes-expression-through
+  ;; The single-argument form renders the expression literally as the
+  ;; fragment return value; naga validation of a self-contained expression
+  ;; at compile time is what allows this test to exist at all.
+  (let ((src str (fragment-body "vec4<f32>(sin(1.0), 0.0, 0.0, 1.0)")))
+    (assert (contains src "return vec4<f32>(sin(1.0), 0.0, 0.0, 1.0);"))
+    (assert (contains src "@location(0) vec4<f32>"))))
+
+(deftest wgsl-solid-fragment-accepts-integer-components
+  ;; Integer components render bare and still validate: WGSL converts
+  ;; AbstractInt literals into the vec4<f32> constructor.
+  (let ((src str (solid-fragment 1 0 0)))
+    (assert (contains src "vec4<f32>(1, 0, 0, 1.0)"))))
