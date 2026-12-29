@@ -35,7 +35,7 @@ use lust::source::{SourceFile, Span};
 use serde_json::{Map, Value, json};
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::io::{self, BufRead, Write};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -144,7 +144,7 @@ pub fn serve() -> ExitCode {
     let mut state = LspState::default();
 
     loop {
-        let msg = match read_message(&mut reader) {
+        let msg = match lust::protocol::read_lsp_message(&mut reader) {
             Ok(Some(msg)) => msg,
             Ok(None) => break,
             Err(err) => {
@@ -501,54 +501,15 @@ pub fn serve() -> ExitCode {
     ExitCode::SUCCESS
 }
 
-fn read_message(reader: &mut impl BufRead) -> io::Result<Option<Value>> {
-    let mut content_length: Option<usize> = None;
-    let mut line = String::new();
-    loop {
-        line.clear();
-        let n = reader.read_line(&mut line)?;
-        if n == 0 {
-            return Ok(None);
-        }
-        let trimmed = line.trim_end_matches(['\r', '\n']);
-        if trimmed.is_empty() {
-            break;
-        }
-        if let Some((name, value)) = trimmed.split_once(':')
-            && name.eq_ignore_ascii_case("content-length")
-        {
-            content_length = value.trim().parse::<usize>().ok();
-        }
-    }
-    let Some(len) = content_length else {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "missing Content-Length header",
-        ));
-    };
-    let mut body = vec![0u8; len];
-    reader.read_exact(&mut body)?;
-    let value: Value = serde_json::from_slice(&body)
-        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
-    Ok(Some(value))
-}
-
-fn write_raw(writer: &mut impl Write, payload: &Value) -> io::Result<()> {
-    let bytes = serde_json::to_vec(payload)?;
-    write!(writer, "Content-Length: {}\r\n\r\n", bytes.len())?;
-    writer.write_all(&bytes)?;
-    writer.flush()
-}
-
 fn write_response(writer: &mut impl Write, id: Value, result: Value) -> io::Result<()> {
-    write_raw(
+    lust::protocol::write_lsp_message(
         writer,
         &json!({ "jsonrpc": "2.0", "id": id, "result": result }),
     )
 }
 
 fn write_error(writer: &mut impl Write, id: Value, code: i64, message: &str) -> io::Result<()> {
-    write_raw(
+    lust::protocol::write_lsp_message(
         writer,
         &json!({
             "jsonrpc": "2.0",
@@ -559,7 +520,7 @@ fn write_error(writer: &mut impl Write, id: Value, code: i64, message: &str) -> 
 }
 
 fn write_notification(writer: &mut impl Write, method: &str, params: Value) -> io::Result<()> {
-    write_raw(
+    lust::protocol::write_lsp_message(
         writer,
         &json!({ "jsonrpc": "2.0", "method": method, "params": params }),
     )
