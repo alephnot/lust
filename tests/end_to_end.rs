@@ -48,6 +48,9 @@ fn json_stdout(output: &Output) -> Value {
 mod e2e_1_core;
 #[path = "end_to_end/e2e_2_lang.rs"]
 mod e2e_2_lang;
+
+#[path = "end_to_end/e2e_2b.rs"]
+mod e2e_2b;
 #[path = "end_to_end/e2e_3_stdlib.rs"]
 mod e2e_3_stdlib;
 #[path = "end_to_end/e2e_4a.rs"]
@@ -56,6 +59,12 @@ mod e2e_4a;
 mod e2e_4b;
 #[path = "end_to_end/e2e_4c.rs"]
 mod e2e_4c;
+
+#[path = "end_to_end/e2e_4d.rs"]
+mod e2e_4d;
+
+#[path = "end_to_end/e2e_4e.rs"]
+mod e2e_4e;
 #[path = "end_to_end/e2e_5a.rs"]
 mod e2e_5a;
 #[path = "end_to_end/e2e_5b.rs"]
@@ -65,6 +74,9 @@ mod e2e_5c;
 
 #[path = "end_to_end/e2e_5d.rs"]
 mod e2e_5d;
+
+#[path = "end_to_end/e2e_5e.rs"]
+mod e2e_5e;
 
 fn write_lust_package(dir: &Path, name: &str, version: &str, lib_lust: &str) {
     let src = dir.join("src");
