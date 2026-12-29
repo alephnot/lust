@@ -1026,7 +1026,7 @@ pub fn create_texture_rgba8(device_id: u32, width: u32, height: u32, data: &[u8]
 
 /// Create a sampler. `linear` selects linear vs nearest filtering and repeat
 /// addressing in every direction, sufficient for sprite/pixel-art use.
-pub fn create_sampler(device_id: u32, linear: bool) -> u32 {
+pub fn create_sampler(device_id: u32, linear: bool, address_code: u32) -> u32 {
     let Some((device, _, _)) = device_parts(device_id) else {
         set_error(format!("invalid device handle {device_id}"));
         return 0;
@@ -1036,14 +1036,64 @@ pub fn create_sampler(device_id: u32, linear: bool) -> u32 {
     } else {
         wgpu::FilterMode::Nearest
     };
+    let address = match address_code {
+        0 => wgpu::AddressMode::Repeat,
+        1 => wgpu::AddressMode::ClampToEdge,
+        2 => wgpu::AddressMode::MirrorRepeat,
+        other => {
+            set_error(format!("unknown sampler address mode code {other}"));
+            return 0;
+        }
+    };
     let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
         label: Some("lust-sampler"),
-        address_mode_u: wgpu::AddressMode::Repeat,
-        address_mode_v: wgpu::AddressMode::Repeat,
-        address_mode_w: wgpu::AddressMode::Repeat,
+        address_mode_u: address,
+        address_mode_v: address,
+        address_mode_w: address,
         mag_filter: filter,
         min_filter: filter,
         mipmap_filter: filter,
+        ..Default::default()
+    });
+    clear_error();
+    with_tables(|tables| {
+        let handle = next_handle(tables);
+        tables.samplers.insert(handle, sampler);
+        handle
+    })
+}
+
+/// Create a comparison sampler for shadow-map lookup. `compare_code` follows
+/// the same numbering as pipeline depth compare: 0 = Always, 1 = Less,
+/// 2 = LessEqual, 3 = Greater, 4 = Equal. Sampling a depth texture through a
+/// comparison sampler in WGSL (`textureSampleCompare`) returns the fraction of
+/// texels passing the test — hardware percentage-closer filtering when the
+/// sampler is linear-filtered.
+pub fn create_sampler_compare(device_id: u32, compare_code: u32) -> u32 {
+    let Some((device, _, _)) = device_parts(device_id) else {
+        set_error(format!("invalid device handle {device_id}"));
+        return 0;
+    };
+    let compare = match compare_code {
+        0 => wgpu::CompareFunction::Always,
+        1 => wgpu::CompareFunction::Less,
+        2 => wgpu::CompareFunction::LessEqual,
+        3 => wgpu::CompareFunction::Greater,
+        4 => wgpu::CompareFunction::Equal,
+        other => {
+            set_error(format!("unknown compare function {other}"));
+            return 0;
+        }
+    };
+    let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+        label: Some("lust-compare-sampler"),
+        address_mode_u: wgpu::AddressMode::ClampToEdge,
+        address_mode_v: wgpu::AddressMode::ClampToEdge,
+        address_mode_w: wgpu::AddressMode::ClampToEdge,
+        mag_filter: wgpu::FilterMode::Linear,
+        min_filter: wgpu::FilterMode::Linear,
+        mipmap_filter: wgpu::FilterMode::Nearest,
+        compare: Some(compare),
         ..Default::default()
     });
     clear_error();
@@ -1288,6 +1338,12 @@ pub fn create_bind_group_layout(device_id: u32, entries: &[u32]) -> u32 {
                 format: wgpu::TextureFormat::Rgba8Unorm,
                 view_dimension: wgpu::TextureViewDimension::D2,
             },
+            6 => wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Depth,
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+            },
+            7 => wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison),
             other => {
                 set_error(format!("unknown bind group layout entry kind {other}"));
                 return 0;
@@ -1644,6 +1700,15 @@ mod tests {
     }
 
     #[test]
+    fn v17_hdr_shadow_primitives_reject_bad_handles_and_codes() {
+        assert_eq!(create_render_target_rgba16float(999_999, 4, 4, 1), 0);
+        assert!(last_error().contains("invalid device handle"));
+        assert_eq!(create_sampler_compare(999_999, 2), 0);
+        assert_eq!(frame_begin_depth_target(999_999, 1, 1.0, false), 0);
+        assert!(last_error().contains("invalid device/depth handles"));
+    }
+
+    #[test]
     fn v5_pipeline_layout_resolve_viewport_query_and_texture_validation() {
         assert_eq!(create_pipeline_layout(999_999, &[]), 0);
         assert!(!destroy_pipeline_layout(999_999));
@@ -1663,7 +1728,8 @@ mod tests {
                 0,
                 false,
                 0,
-                1
+                1,
+                0
             ),
             0
         );

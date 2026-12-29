@@ -89,7 +89,7 @@
   ((device u32) (width u32) (height u32) (data (ref (vec u8)))) u32)
 
 (defextern raw-create-sampler "lust_wgpu_host::create_sampler"
-  ((device u32) (linear bool)) u32)
+  ((device u32) (linear bool) (address-code u32)) u32)
 
 (defextern raw-create-pipeline "lust_wgpu_host::create_pipeline"
   ((device u32) (shader u32) (vs-entry str) (fs-entry str) (layout (ref (vec u32)))
@@ -131,6 +131,16 @@
 (defextern raw-create-storage-texture-rgba8
   "lust_wgpu_host::create_storage_texture_rgba8" ((device u32) (width u32) (height u32))
   u32)
+
+(defextern raw-create-render-target-rgba16float
+  "lust_wgpu_host::create_render_target_rgba16float"
+  ((device u32) (width u32) (height u32) (sample-count u32)) u32)
+
+(defextern raw-create-sampler-compare "lust_wgpu_host::create_sampler_compare"
+  ((device u32) (compare u32)) u32)
+
+(defextern raw-frame-begin-depth-target "lust_wgpu_host::frame_begin_depth_target"
+  ((device u32) (depth-tex u32) (clear-depth f32) (load-existing bool)) u32)
 
 (defextern raw-create-pipeline-3d "lust_wgpu_host::create_pipeline_3d"
   ((device u32) (shader u32) (vs-entry str) (fs-entry str) (layout (ref (vec u32)))
@@ -187,7 +197,7 @@
   ((device u32) (shader u32) (pipeline-layout u32) (vs-entry str) (fs-entry str)
     (layout (ref (vec u32))) (topology u32) (strip-index-format u32) (cull-mode u32)
     (front-face u32) (blend-mode u32) (depth-format u32) (depth-write bool)
-    (depth-compare u32) (sample-count u32)) u32)
+    (depth-compare u32) (sample-count u32) (color-format u32)) u32)
 
 (defextern raw-create-compute-pipeline-with-layout
   "lust_wgpu_host::create_compute_pipeline_with_layout"
@@ -372,8 +382,39 @@
 (defn pub bind-kind-texture () u32
   1)
 
+;; Color target format codes for `create-pipeline-with-layout`: `surface`
+;; follows the device surface format (the default), `none` creates a
+;; depth-only pipeline whose fragment stage is omitted entirely — the shape a
+;; shadow-map pass needs.
+(defn pub color-format-surface () u32
+  0)
+
+(defn pub color-format-rgba8 () u32
+  1)
+
+(defn pub color-format-rgba8-srgb () u32
+  2)
+
+(defn pub color-format-rgba16float () u32
+  3)
+
+(defn pub color-format-none () u32
+  4)
+
 (defn pub bind-kind-sampler () u32
   2)
+
+;; `create-bind-group-layout` entry kind codes (the third element of each
+;; `[binding visibility kind]` triple). Kinds 0-5 cover uniform/storage
+;; buffers, filterable float textures, filtering samplers, and rgba8 storage
+;; textures; 6 and 7 are the shadow-mapping pair — a sampled depth texture
+;; (`texture_depth_2d` in WGSL) and a comparison sampler
+;; (`sampler_comparison`).
+(defn pub bgl-kind-depth-texture () u32
+  6)
+
+(defn pub bgl-kind-comparison-sampler () u32
+  7)
 
 (defn pub step-vertex () u32
   0)
@@ -457,8 +498,8 @@
   (let ((id u32 (raw-create-texture-rgba8 (field device id) width height data)))
     (make Texture (id (handle-or-panic id "create-texture-rgba8")))))
 
-(defn pub create-sampler ((device Device) (linear bool)) Sampler
-  (let ((id u32 (raw-create-sampler (field device id) linear)))
+(defn pub create-sampler ((device Device) (linear bool) (address-code u32)) Sampler
+  (let ((id u32 (raw-create-sampler (field device id) linear address-code)))
     (make Sampler (id (handle-or-panic id "create-sampler")))))
 
 ;; A pipeline layout is flat u32 data:
@@ -610,6 +651,33 @@
       (panic (raw-last-error))
       (make Texture (id id)))))
 
+(defn pub create-render-target-rgba16float
+  ((device Device) (width u32) (height u32) (sample-count u32)) Texture
+  ;; HDR color target for the scene pass of a bloom pipeline: linear radiance
+  ;; above 1.0 survives, so a bright-pass threshold can separate true emitters
+  ;; from lit surfaces before tonemapping. Pipelines rendering into it must be
+  ;; built with `(color-format-rgba16float)`.
+  (let
+    ((id u32
+        (raw-create-render-target-rgba16float (field device id) width height sample-count)))
+    (make Texture (id (handle-or-panic id "create-render-target-rgba16float")))))
+
+(defn pub sampler-address-repeat () u32
+  0)
+
+(defn pub sampler-address-clamp-to-edge () u32
+  1)
+
+(defn pub sampler-address-mirror-repeat () u32
+  2)
+
+(defn pub create-sampler-compare ((device Device) (compare u32)) Sampler
+  ;; Comparison sampler for `textureSampleCompare` shadow lookup. Compare
+  ;; codes match pipeline depth compare: 0 always, 1 less, 2 less-equal
+  ;; (the usual shadow test), 3 greater, 4 equal.
+  (let ((id u32 (raw-create-sampler-compare (field device id) compare)))
+    (make Sampler (id (handle-or-panic id "create-sampler-compare")))))
+
 (defn pub create-storage-texture-rgba8 ((device Device) (width u32) (height u32))
   Texture
   (let ((id u32 (raw-create-storage-texture-rgba8 (field device id) width height)))
@@ -630,6 +698,16 @@
     (if (= id 0)
       (panic (raw-last-error))
       (make Pipeline (id id)))))
+
+(defn pub begin-depth-frame
+  ((device Device) (depth-tex Texture) (clear-depth f32) (load-existing bool)) Frame
+  ;; Depth-only pass shape for shadow mapping: no color attachment, geometry
+  ;; writes depth through `(color-format-none)` pipelines. `end-frame` consumes
+  ;; the handle exactly like a color pass.
+  (let
+    ((id u32
+        (raw-frame-begin-depth-target (field device id) (field depth-tex id) clear-depth
+          load-existing))) (make Frame (id (handle-or-panic id "begin-depth-frame")))))
 
 (defn pub begin-target-frame
   ((device Device) (color-tex Texture) (depth-tex u32) (r f32) (g f32) (b f32) (a f32)
@@ -705,13 +783,14 @@
   ((device Device) (shader Shader) (pipeline-layout PipelineLayout) (vs-entry str)
     (fs-entry str) (layout (ref (vec u32))) (topology u32) (strip-index-format u32)
     (cull-mode u32) (front-face u32) (blend-mode u32) (depth-format u32)
-    (depth-write bool) (depth-compare u32) (sample-count u32)) Pipeline
+    (depth-write bool) (depth-compare u32) (sample-count u32) (color-format u32))
+  Pipeline
   (let
     ((id u32
         (raw-create-pipeline-with-layout (field device id) (field shader id)
           (field pipeline-layout id) vs-entry fs-entry layout topology
           strip-index-format cull-mode front-face blend-mode depth-format depth-write
-          depth-compare sample-count)))
+          depth-compare sample-count color-format)))
     (make Pipeline (id (handle-or-panic id "create-pipeline-with-layout")))))
 
 (defn pub create-compute-pipeline-with-layout

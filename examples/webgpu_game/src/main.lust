@@ -462,7 +462,8 @@
           (wgpu/create-buffer device (wgpu/buffer-kind-vertex)
             (as (* (max-instances) (size-of Instance)) u64)))
         (sprite-texture wgpu/Texture (create-sprite-texture device))
-        (sprite-sampler wgpu/Sampler (wgpu/create-sampler device true)))
+        (sprite-sampler wgpu/Sampler
+          (wgpu/create-sampler device true (wgpu/sampler-address-repeat))))
       (let
         ((corner-spec (vec u32)
             (wgpu/vertex-buffer-spec 8 (wgpu/step-vertex)

@@ -134,6 +134,56 @@ pub fn create_render_target_rgba8(
     })
 }
 
+/// Create an RGBA16-float HDR render-to-texture color target. Unlike
+/// [`create_render_target_rgba8`] (which follows the device surface format so
+/// default pipelines can draw into it), this target is explicitly
+/// `Rgba16Float`; pipelines must be built with `color_format_code` 3 to match.
+/// Linear values above 1.0 survive the render, which is what makes real HDR
+/// bloom extraction possible.
+pub fn create_render_target_rgba16float(
+    device_id: u32,
+    width: u32,
+    height: u32,
+    sample_count: u32,
+) -> u32 {
+    let Some((device, _, _)) = device_parts(device_id) else {
+        set_error(format!("invalid device handle {device_id}"));
+        return 0;
+    };
+    let samples = if sample_count == 4 { 4 } else { 1 };
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("lust-hdr-render-target"),
+        size: wgpu::Extent3d {
+            width: width.max(1),
+            height: height.max(1),
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: samples,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba16Float,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+            | wgpu::TextureUsages::TEXTURE_BINDING
+            | wgpu::TextureUsages::COPY_SRC
+            | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+    clear_error();
+    with_tables(|tables| {
+        let handle = next_handle(tables);
+        tables.textures.insert(
+            handle,
+            TextureState {
+                texture,
+                view,
+                has_stencil: false,
+            },
+        );
+        handle
+    })
+}
+
 /// Create an RGBA8 storage texture writable by compute shaders and readable by samplers.
 pub fn create_storage_texture_rgba8(device_id: u32, width: u32, height: u32) -> u32 {
     let Some((device, _, _)) = device_parts(device_id) else {
@@ -232,6 +282,7 @@ pub fn create_pipeline_with_layout(
     depth_write: bool,
     depth_compare_code: u32,
     sample_count: u32,
+    color_format_code: u32,
 ) -> u32 {
     let Some((device, _, format)) = device_parts(device_id) else {
         set_error(format!("invalid device handle {device_id}"));
@@ -447,12 +498,32 @@ pub fn create_pipeline_with_layout(
         }
     };
     let samples = if sample_count == 4 { 4 } else { 1 };
-    let color_target = Some(wgpu::ColorTargetState {
-        format,
-        blend,
-        write_mask: wgpu::ColorWrites::ALL,
-    });
-    let targets = [color_target];
+    // Color target format: 0 = device surface format (default), 1 = Rgba8Unorm,
+    // 2 = Rgba8UnormSrgb, 3 = Rgba16Float (HDR), 4 = no color target at all
+    // (depth-only passes such as shadow-map rendering). Any other value is
+    // rejected so layout mistakes surface as host errors rather than wgpu
+    // validation panics.
+    let color_format = match color_format_code {
+        0 => Some(format),
+        1 => Some(wgpu::TextureFormat::Rgba8Unorm),
+        2 => Some(wgpu::TextureFormat::Rgba8UnormSrgb),
+        3 => Some(wgpu::TextureFormat::Rgba16Float),
+        4 => None,
+        other => {
+            set_error(format!("unknown color target format {other}"));
+            return 0;
+        }
+    };
+    let targets: Vec<Option<wgpu::ColorTargetState>> = color_format
+        .map(|fmt| {
+            Some(wgpu::ColorTargetState {
+                format: fmt,
+                blend,
+                write_mask: wgpu::ColorWrites::ALL,
+            })
+        })
+        .into_iter()
+        .collect();
     let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some("lust-render-pipeline"),
         layout: explicit_layout.as_ref(),
@@ -477,12 +548,16 @@ pub fn create_pipeline_with_layout(
             mask: !0,
             alpha_to_coverage_enabled: false,
         },
-        fragment: Some(wgpu::FragmentState {
-            module: &shader,
-            entry_point: Some(fs_entry),
-            compilation_options: Default::default(),
-            targets: &targets,
-        }),
+        fragment: if targets.is_empty() {
+            None
+        } else {
+            Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some(fs_entry),
+                compilation_options: Default::default(),
+                targets: &targets,
+            })
+        },
         multiview: None,
         cache: None,
     });
@@ -528,6 +603,7 @@ pub fn create_pipeline_3d(
         depth_write,
         depth_compare_code,
         sample_count,
+        0,
     )
 }
 

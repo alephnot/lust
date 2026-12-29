@@ -299,7 +299,7 @@ run_smoke webgpu3d "$root/game3d-result.json" \
   --timeout 20000 \
   --settle 500 \
   --expect running \
-  --expect-console 'webgpu-3d browser ok (7 cubes)' \
+  --expect-console 'webgpu-3d browser ok (8 cubes)' \
   --expect-console 'webgpu-3d audio-pan' \
   --expect-console 'webgpu-3d camera-json' \
   --tap-key ArrowRight \

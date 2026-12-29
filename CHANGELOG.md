@@ -5,7 +5,63 @@
 Roadmap milestone series (`v2.0`–`v16.0`) track backwards-compatible additive
 capabilities.
 
-## `v16.0` (in progress) — Full Daemon LSP, Cross-Target HTTP, Macro/Trait Depth & Ecosystem Launch
+## `v17.0` (in progress) — Daemon Client Completion, Sub-2.5k Hygiene, Typed Bounds & Verification Depth
+
+- **Sub-2.5k architecture & daemon client completion (P0)**:
+  - Split `src/patch_refactors.rs` and `host/lust-wgpu/src/lib.rs` below the
+    2.2k ceiling into pure `#[path]` submodules (zero `include!`), with a
+    `scripts/drift_check.sh` vendoring gate keeping the `lust new --webgpu`
+    embedded host sources in sync with `host/`.
+  - Routed MCP `symbol`/`references`/`doc` and CLI `inspect --symbol`
+    through `lust daemon` with deep response-shape parity (including a real
+    fix: daemon `check`/`inspect` now emit `etag`, so agents can patch
+    through daemon-routed sessions), verified by a cross-process e2e
+    integration test against a live daemon socket.
+  - Persisted `bench/run --ide` telemetry into `bench/results.json` with CI
+    jq regression warnings (including output byte growth, since artifact
+    size is agent-context cost).
+  - Split the e2e suite by theme (`tests/end_to_end/e2e_*.rs`), all files
+    under 2.5k LOC with exact test-count parity.
+- **Verification depth & fuzzing expansion (P1)**:
+  - Moved LSP/DAP-style frame parsing into the library as
+    `src/protocol.rs`, capping attacker-controlled `Content-Length`
+    allocations at 64 MiB — a latent memory-exhaustion hole surfaced while
+    building the fuzz target. Added `fuzz/` targets for protocol framing,
+    codegen, and manifest parsing (10 total); 1.2M+ runs across the new
+    targets with zero crashes.
+  - Extended `scripts/snippet_check.lust` to compile-verify `docs/*.md`
+    fences with a ```` ```lisp-no-check ```` opt-out, guarded against
+    scan-regression by a fence-count floor.
+  - Deepened thin inline `deftest` coverage in `std/wgpu.lust`,
+    `std/game.lust`, and `std/wgsl.lust` (35 -> 41 std deftests), the wgsl
+    tests exercising compile-time naga validation directly.
+  - Routed clean-on-disk LSP `publishDiagnostics` through the daemon
+    (frontend-only, matching the pull-diagnostics path): measured ~31 ms
+    vs ~70 ms warm steady-state and avoiding the multi-second cold rustc
+    compile on first open; `lspPublishLocalMs`/`lspPublishDaemonMs`
+    persisted in bench telemetry.
+- **HDR bloom & shadow-mapped rendering in `host/lust-wgpu`/`std/wgpu.lust`
+  (unplanned scope)**:
+  - Generalized pipeline color targets: every `create-pipeline*` variant
+    takes a color-format code (surface/`rgba8`/`rgba8-srgb`/`rgba16float`,
+    or none for depth-only pipelines), added `create-render-target-rgba16float`,
+    depth-only frame passes (`begin-depth-frame`), comparison samplers
+    (`create-sampler-compare`), explicit sampler address modes
+    (`Repeat`/`ClampToEdge`/`MirrorRepeat`), and bind-group-layout kinds
+    6/7 for sampled depth textures (`texture_depth_2d`) and comparison
+    samplers.
+  - `examples/webgpu_3d` now renders a six-pass HDR pipeline: a depth-only
+    shadow-map pass from an orthographic sun (hardware PCF through a
+    comparison sampler with slope-scaled bias), the scene into an
+    `rgba16float` target with genuinely overbright emissive albedo, a
+    soft-knee bright-pass, two separable half-res gaussian blur iterations
+    ping-ponging between bloom targets, and an ACES-tonemapped composite
+    through the normal surface/offscreen frame path — so the same pipeline
+    presents in the browser and stays checksum-verifiable natively.
+    Verified with a shadow-on/shadow-off checksum-difference oracle plus
+    PNG readback inspection, and by the live Chromium smoke.
+
+## `v16.0` — Full Daemon LSP, Cross-Target HTTP, Macro/Trait Depth & Ecosystem Launch
 
 - **Wasm32 HTTP parity, serve-TLS verification, modularization & incremental bench (P0)**:
   - Gated native-only `lust_http_host::*` externs in `std/http.lust` under

@@ -223,6 +223,76 @@ pub fn frame_begin_target(
     )
 }
 
+/// Begin a depth-only render pass into `depth_texture_id` — no color
+/// attachment at all. This is the shadow-map pass shape: geometry writes
+/// depth from the light's point of view through pipelines created with
+/// `color_format_code` 4 (no fragment stage), and a later lighting pass
+/// samples the texture with a comparison sampler.
+pub fn frame_begin_depth_target(
+    device_id: u32,
+    depth_texture_id: u32,
+    clear_depth: f32,
+    load_existing: bool,
+) -> u32 {
+    let parts = with_tables(|tables| {
+        let device = tables.devices.get(&device_id)?.device.clone();
+        let tex = tables.textures.get(&depth_texture_id)?;
+        Some((device, tex.view.clone(), tex.has_stencil))
+    });
+    let Some((device, depth_view, has_stencil)) = parts else {
+        set_error(format!(
+            "invalid device/depth handles ({device_id}, {depth_texture_id})"
+        ));
+        return 0;
+    };
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("lust-depth-frame-encoder"),
+    });
+    let depth_stencil_attachment = Some(wgpu::RenderPassDepthStencilAttachment {
+        view: &depth_view,
+        depth_ops: Some(wgpu::Operations {
+            load: if load_existing {
+                wgpu::LoadOp::Load
+            } else {
+                wgpu::LoadOp::Clear(clear_depth)
+            },
+            store: wgpu::StoreOp::Store,
+        }),
+        stencil_ops: has_stencil.then_some(wgpu::Operations {
+            load: if load_existing {
+                wgpu::LoadOp::Load
+            } else {
+                wgpu::LoadOp::Clear(0)
+            },
+            store: wgpu::StoreOp::Store,
+        }),
+    });
+    let pass = encoder
+        .begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("lust-depth-render-pass"),
+            color_attachments: &[],
+            depth_stencil_attachment,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+        })
+        .forget_lifetime();
+    clear_error();
+    with_tables(|tables| {
+        let handle = next_handle(tables);
+        tables.frames.insert(
+            handle,
+            FrameState {
+                device_id,
+                encoder: Some(encoder),
+                pass: Some(pass),
+                surface_texture: None,
+                _view: depth_view,
+            },
+        );
+        handle
+    })
+}
+
 /// Begin an MSAA render pass rendering into `msaa_texture_id` and resolving
 /// directly into the device's surface (or offscreen target when `offscreen = true`).
 #[allow(clippy::too_many_arguments)]
