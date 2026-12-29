@@ -63,6 +63,9 @@ mod e2e_5b;
 #[path = "end_to_end/e2e_5c.rs"]
 mod e2e_5c;
 
+#[path = "end_to_end/e2e_5d.rs"]
+mod e2e_5d;
+
 fn write_lust_package(dir: &Path, name: &str, version: &str, lib_lust: &str) {
     let src = dir.join("src");
     fs::create_dir_all(&src).unwrap();

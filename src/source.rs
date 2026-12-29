@@ -76,6 +76,31 @@ impl SourceFile {
         self.text.get(start..end)
     }
 
+    /// Contiguous `;` comment lines immediately above the given 1-based line,
+    /// in source order, each stripped of its leading `;`/`;;` and at most one
+    /// space. `lust doc` and the daemon `doc` op share this so both surfaces
+    /// emit identical doc text.
+    pub fn doc_comment_lines_before(&self, one_based_line: usize) -> Vec<String> {
+        let mut lines = Vec::new();
+        let mut line = one_based_line;
+        while line > 1 {
+            line -= 1;
+            let Some(text) = self.line_text(line) else {
+                break;
+            };
+            let trimmed = text.trim_start();
+            let Some(comment) = trimmed
+                .strip_prefix(";;")
+                .or_else(|| trimmed.strip_prefix(';'))
+            else {
+                break;
+            };
+            lines.push(comment.strip_prefix(' ').unwrap_or(comment).to_owned());
+        }
+        lines.reverse();
+        lines
+    }
+
     pub fn eof_span(&self) -> Span {
         Span::new(self.text.len(), self.text.len())
     }
@@ -84,6 +109,24 @@ impl SourceFile {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn doc_comment_lines_before_scans_contiguous_comments_upward() {
+        let source = SourceFile::new(
+            "x.lust",
+            ";; first line\n;;second line\n;;\n(defn f () unit unit)\n\n(defn g () unit unit)",
+        );
+        assert_eq!(
+            source.doc_comment_lines_before(4),
+            vec![
+                "first line".to_owned(),
+                "second line".to_owned(),
+                "".to_owned()
+            ]
+        );
+        assert!(source.doc_comment_lines_before(6).is_empty());
+        assert!(source.doc_comment_lines_before(1).is_empty());
+    }
 
     #[test]
     fn line_col_counts_unicode_scalars() {

@@ -88,7 +88,7 @@ fn guide_commands() -> Value {
         ),
         (
             "daemon",
-            "run the shared local warm workspace daemon (concurrent loopback TCP --port N or owner-only Unix socket --unix PATH; auto-discovered via LUST_DAEMON_ADDR or $XDG_RUNTIME_DIR/lust.sock) with (size, mtime_ns) fast path before SHA-256 fingerprint checks; serves check (with spans), inspect, symbol, references, doc, and explain; wired into CLI check/inspect, MCP check/inspect/explain, and LSP pull diagnostics + lust.explainDiagnostic with transparent in-process fallback",
+            "run the shared local warm workspace daemon (concurrent loopback TCP --port N or owner-only Unix socket --unix PATH; auto-discovered via LUST_DAEMON_ADDR or $XDG_RUNTIME_DIR/lust.sock) with (size, mtime_ns) fast path before SHA-256 fingerprint checks; serves check (with spans), inspect, symbol, references, doc, and explain; wired into CLI check/inspect (incl. --symbol queries), MCP check/inspect/symbol/references/doc/explain, and LSP pull diagnostics + lust.explainDiagnostic with transparent in-process fallback and deep shape parity (content etag included)",
         ),
         (
             "lsp",

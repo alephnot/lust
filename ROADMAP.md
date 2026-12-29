@@ -638,7 +638,7 @@ Scaffolded from live post-`v16.0` measurements:
 ### P0 — Sub-2.5k Architecture & Daemon Client Completion
 
 - [ ] Split `src/patch_refactors.rs` (`2,304` LOC) and `host/lust-wgpu/src/lib.rs` (`2,475` LOC) below `2,200` LOC using pure `#[path]` submodules (zero `include!`), matching the v16.0 `cli`/`lsp_server` split pattern.
-- [ ] Route MCP `symbol`/`references`/`doc` (and the CLI query surfaces) through `lust daemon` when discovered, falling back in-process when unset or unreachable, so the v16.0 daemon endpoints serve real clients; cover the routing with cross-process integration tests.
+- [x] Route MCP `symbol`/`references`/`doc` (and the CLI query surfaces) through `lust daemon` when discovered, falling back in-process when unset or unreachable, so the v16.0 daemon endpoints serve real clients; cover the routing with cross-process integration tests.
 - [ ] Persist `bench/run --ide` telemetry into `bench/results.json` (additive `ide` section) and warn on `> 10%` regressions in CI benchmark deltas, matching the runtime/incremental gates.
 - [ ] Split e2e test files over `2,500` LOC (`e2e_5c.rs` `3,370`, `e2e_2_lang.rs` `2,752`, `e2e_4b.rs` `2,720`, `e2e_4c.rs` `2,614`) by theme, keeping `cargo test --test end_to_end` selection stable.
 

@@ -262,7 +262,7 @@ pub fn handle_request(state: &mut DaemonState, req: &Value) -> Value {
                     entry
                 })
                 .collect();
-            json!({
+            let mut value = json!({
                 "schemaVersion": SCHEMA_VERSION,
                 "tool": { "name": "lust", "version": env!("CARGO_PKG_VERSION") },
                 "command": "check",
@@ -270,7 +270,16 @@ pub fn handle_request(state: &mut DaemonState, req: &Value) -> Value {
                 "ok": ok,
                 "daemonCache": if hit { "hit" } else { "miss" },
                 "diagnostics": diags,
-            })
+            });
+            if !result.source.text.is_empty()
+                && let Some(obj) = value.as_object_mut()
+            {
+                obj.insert(
+                    "etag".to_owned(),
+                    json!(crate::schema::content_etag(&result.source.text)),
+                );
+            }
+            value
         }
         "inspect" | "symbol" | "references" => {
             let Some(path_str) = req.get("path").and_then(Value::as_str) else {
@@ -295,11 +304,19 @@ pub fn handle_request(state: &mut DaemonState, req: &Value) -> Value {
                 "daemonCache": if hit { "hit" } else { "miss" },
                 "diagnostics": [],
             });
+            if !result.source.text.is_empty()
+                && let Some(obj) = value.as_object_mut()
+            {
+                obj.insert(
+                    "etag".to_owned(),
+                    json!(crate::schema::content_etag(&result.source.text)),
+                );
+            }
             if let Some(insp) = insp_opt {
                 let filter = InspectFilter {
                     summary,
                     no_refs: op == "symbol",
-                    symbol: if op == "inspect" { None } else { query },
+                    symbol: query,
                     ..InspectFilter::default()
                 };
                 let slice =
@@ -317,6 +334,7 @@ pub fn handle_request(state: &mut DaemonState, req: &Value) -> Value {
                 return json!({ "ok": false, "error": "missing path" });
             };
             let path = Path::new(path_str);
+            let canon = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
             let (result, insp_opt, hit) = state.inspect_cached(path);
             let ok = !result.has_errors();
             let entries: Vec<Value> = insp_opt
@@ -325,27 +343,36 @@ pub fn handle_request(state: &mut DaemonState, req: &Value) -> Value {
                         .iter()
                         .filter(|d| {
                             d.owner.is_none()
-                                && matches!(
-                                    d.kind,
-                                    "function"
-                                        | "struct"
-                                        | "enum"
-                                        | "trait"
-                                        | "const"
-                                        | "type-alias"
-                                        | "macro"
+                                && !d.file.is_empty()
+                                && Path::new(&d.file) == canon.as_path()
+                                && !matches!(
+                                    d.id.as_str(),
+                                    "struct/ProcessOutput"
+                                        | "enum/Result"
+                                        | "enum/Maybe"
+                                        | "struct/Pair"
+                                        | "enum/Ordering"
+                                        | "struct/Condition"
+                                        | "enum/Restart"
                                 )
                         })
                         .map(|d| {
-                            let effects: Vec<&str> =
-                                insp.effects.get(&d.id).cloned().unwrap_or_default();
+                            let doc = result
+                                .files
+                                .get(&d.file)
+                                .map(|sf| {
+                                    let start_line = sf.line_col(d.span.start).0;
+                                    sf.doc_comment_lines_before(start_line).join("\n")
+                                })
+                                .unwrap_or_default();
                             json!({
+                                "file": d.file,
                                 "id": d.id,
                                 "kind": d.kind,
                                 "name": d.name,
                                 "signature": d.signature,
-                                "file": d.file,
-                                "effects": effects,
+                                "effects": insp.effects.get(&d.id),
+                                "doc": doc,
                             })
                         })
                         .collect()
@@ -665,7 +692,7 @@ mod tests {
         let file = dir.path().join("lib.lust");
         std::fs::write(
             &file,
-            "(defn helper ((x i64)) i64 (+ x 1))\n(defn main () unit (println (helper 41)))\n",
+            ";; Adds one to x.\n(defn helper ((x i64)) i64 (+ x 1))\n(defn main () unit (println (helper 41)))\n",
         )
         .unwrap();
         let p = file.to_str().unwrap();
@@ -707,6 +734,25 @@ mod tests {
                 .as_array()
                 .is_some_and(|a| a.iter().any(|e| e["name"] == "helper")),
             "{doc}"
+        );
+        // Shape parity with `lust doc --json`: extracted doc comments, and
+        // every CLI entry field present.
+        let helper_entry = doc["entries"]
+            .as_array()
+            .and_then(|a| a.iter().find(|e| e["name"] == "helper").cloned())
+            .expect("helper entry");
+        assert_eq!(helper_entry["doc"], "Adds one to x.", "{helper_entry}");
+        for field in ["file", "id", "kind", "signature", "effects"] {
+            assert!(helper_entry.get(field).is_some(), "missing {field}");
+        }
+
+        // inspect-family ops carry the content etag so MCP/LSP consumers can
+        // use it as a patch baseSha256.
+        assert!(
+            sym.get("etag")
+                .and_then(Value::as_str)
+                .is_some_and(|e| !e.is_empty()),
+            "symbol op emits etag: {sym}"
         );
     }
 }

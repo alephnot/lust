@@ -1180,23 +1180,24 @@ pub fn inspect_command(
     budget: lust::schema::JsonBudget,
     json_output: bool,
 ) -> ExitCode {
-    let daemon_compatible = filter.is_empty()
-        || (filter.summary
-            && !filter.no_refs
-            && filter.kind.is_none()
-            && filter.file.is_none()
-            && filter.symbol.is_none()
-            && filter.callers.is_none()
-            && filter.callees.is_none()
-            && !filter.effects_only
-            && !filter.hints_only
-            && filter.max_items.is_none());
+    // The daemon inspect op can express any combination of summary and
+    // symbol filtering; kind/file/caller/callee/effects/hints/max-items
+    // slices and no_refs stay in-process.
+    let daemon_compatible = !filter.no_refs
+        && filter.kind.is_none()
+        && filter.file.is_none()
+        && filter.callers.is_none()
+        && filter.callees.is_none()
+        && !filter.effects_only
+        && !filter.hints_only
+        && filter.max_items.is_none();
     if json_output
         && daemon_compatible
         && let Some(mut env) = lust::daemon::try_query_env(&json!({
             "op": "inspect",
             "path": file.display().to_string(),
             "summary": filter.summary,
+            "query": filter.symbol,
         }))
         && env.get("schemaVersion").is_some()
     {
@@ -1279,7 +1280,6 @@ pub fn doc_command(
         let res = compile_file(f);
         let mut md = format!("# `{}`\n\n", f.display());
         let source_file = &res.source;
-        let src_lines: Vec<&str> = source_file.text.lines().collect();
         if let Some(checked) = &res.checked {
             let insp = inspect_program(&checked.program);
             for def in &insp.definitions {
@@ -1301,24 +1301,7 @@ pub fn doc_command(
                     continue;
                 }
                 let start_line = source_file.line_col(def.span.start).0;
-                let mut doc_lines = Vec::new();
-                let mut idx = start_line.saturating_sub(2);
-                while start_line >= 2 && idx < src_lines.len() {
-                    let trimmed = src_lines[idx].trim_start();
-                    if let Some(comment) = trimmed
-                        .strip_prefix(";;")
-                        .or_else(|| trimmed.strip_prefix(';'))
-                    {
-                        doc_lines.push(comment.strip_prefix(' ').unwrap_or(comment));
-                        if idx == 0 {
-                            break;
-                        }
-                        idx -= 1;
-                    } else {
-                        break;
-                    }
-                }
-                doc_lines.reverse();
+                let doc_lines = source_file.doc_comment_lines_before(start_line);
                 let sig = def.signature.as_deref().unwrap_or("");
                 let eff = insp
                     .effects

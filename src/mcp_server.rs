@@ -797,6 +797,22 @@ fn dispatch_single_tool(name: &str, arguments: &Map<String, Value>) -> ToolResul
         }
         "doc" => {
             let path = required_path(arguments)?;
+            if path.is_file()
+                && let Some(mut env) = lust::daemon::try_query_env(&json!({
+                    "op": "doc",
+                    "path": path.display().to_string(),
+                }))
+                && env.get("schemaVersion").is_some()
+            {
+                // CLI parity: lust doc always emits an output field (null
+                // unless -o was passed, which MCP never passes).
+                if let Some(obj) = env.as_object_mut() {
+                    obj.entry("output".to_owned()).or_insert(Value::Null);
+                }
+                let ok = env.get("ok").and_then(Value::as_bool).unwrap_or(false);
+                apply_budget_args(&mut env, arguments, "doc")?;
+                return Ok((env, ok));
+            }
             let mut args = vec![
                 "doc".to_owned(),
                 path.display().to_string(),
@@ -1168,6 +1184,29 @@ fn inspect_query_tool(
 ) -> ToolResult {
     let file = required_path(arguments)?;
     let query = required_str(arguments, "query", tool)?;
+    if !callers
+        && !callees
+        && let Some(mut env) = lust::daemon::try_query_env(&json!({
+            "op": tool,
+            "path": file.display().to_string(),
+            "query": query,
+        }))
+        && env.get("schemaVersion").is_some()
+    {
+        // Adapt the daemon envelope to exact in-process parity: all four query
+        // tools report command "inspect" and strip ownershipHints; references
+        // also strips definitions.
+        env["command"] = json!("inspect");
+        if let Some(obj) = env.as_object_mut() {
+            obj.remove("ownershipHints");
+            if tool == "references" {
+                obj.remove("definitions");
+            }
+        }
+        let ok = env.get("ok").and_then(Value::as_bool).unwrap_or(false);
+        apply_budget_args(&mut env, arguments, tool)?;
+        return Ok((env, ok));
+    }
     let result = compile_file_with_options(&file, None, false);
     let mut extra = Map::new();
     if !result.has_errors()
@@ -1212,7 +1251,9 @@ fn inspect_query_tool(
             extra.extend(std::mem::take(obj));
         }
     }
-    Ok(result_envelope("inspect", &file, &result, extra))
+    let (mut env, ok) = result_envelope("inspect", &file, &result, extra);
+    apply_budget_args(&mut env, arguments, tool)?;
+    Ok((env, ok))
 }
 
 fn explain_tool(arguments: &Map<String, Value>) -> ToolResult {
