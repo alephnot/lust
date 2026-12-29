@@ -109,6 +109,8 @@ jobs:
               "| inspect --max-bytes 4096 | \(.ide.inspectMaxBytesBytes) | \(.ide.inspectMaxBytesMs) |",
               "| lsp warm (sym+lens+fold) | cached | \(.ide.lspWarmMs) |",
               "| lsp pull-diagnostic (unchanged) | cached | \(.ide.lspPullUnchangedMs) |",
+              "| lsp publish didOpen (local) | - | \(.ide.lspPublishLocalMs) |",
+              "| lsp publish didOpen (warm daemon) | - | \(.ide.lspPublishDaemonMs) |",
               "| mcp (tools+resource+batch) | \(.ide.mcpBytes) | \(.ide.mcpMs) |"
             else empty end)
           ' bench/results.json >> "$GITHUB_STEP_SUMMARY"
@@ -149,7 +151,7 @@ jobs:
               "| incremental `leafHitRate` | \($base[0].incremental.leafHitRate) | \($cur[0].incremental.leafHitRate) | \(fmt_delta($base[0].incremental.leafHitRate; $cur[0].incremental.leafHitRate))\(flag_drop($base[0].incremental.leafHitRate; $cur[0].incremental.leafHitRate)) |"
             else empty end),
             (if $base[0].ide != null and $cur[0].ide != null then
-              ([ "guideJsonMs", "inspectSummaryMs", "inspectHintsMs", "inspectMaxBytesMs", "lspWarmMs", "lspPullUnchangedMs", "mcpMs" ][] |
+              ([ "guideJsonMs", "inspectSummaryMs", "inspectHintsMs", "inspectMaxBytesMs", "lspWarmMs", "lspPullUnchangedMs", "lspPublishLocalMs", "lspPublishDaemonMs", "mcpMs" ][] |
                 . as $k |
                 select($base[0].ide[$k] != null and $cur[0].ide[$k] != null) |
                 "| ide `\($k)` | \($base[0].ide[$k]) ms | \($cur[0].ide[$k]) ms | \(fmt_delta($base[0].ide[$k]; $cur[0].ide[$k])) ms\(flag_reg($base[0].ide[$k]; $cur[0].ide[$k])) |"),

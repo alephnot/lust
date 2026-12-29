@@ -142,3 +142,139 @@ fn v16_mcp_query_tools_route_through_daemon_with_shape_parity() {
         "warm cache after doc compile"
     );
 }
+
+/// Drive one `lust lsp` session: initialize, didOpen the given file, and
+/// capture the first publishDiagnostics notification. Returns the diagnostic
+/// set for the root document.
+#[cfg(unix)]
+fn lsp_publish_diags(file: &Path, daemon_addr: Option<&str>) -> Vec<Value> {
+    use std::io::{BufRead, BufReader, Read, Write};
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_lust"));
+    cmd.arg("lsp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    if let Some(addr) = daemon_addr {
+        cmd.env("LUST_DAEMON_ADDR", addr);
+    } else {
+        cmd.env_remove("LUST_DAEMON_ADDR");
+        cmd.env("XDG_RUNTIME_DIR", file.parent().unwrap().join("no-runtime"));
+    }
+    let mut child = cmd.spawn().expect("lsp server spawns");
+    let mut stdin = child.stdin.take().unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let mut reader = BufReader::new(stdout);
+    let send = |stdin: &mut dyn Write, msg: Value| {
+        let body = serde_json::to_vec(&msg).unwrap();
+        write!(stdin, "Content-Length: {}\r\n\r\n", body.len()).unwrap();
+        stdin.write_all(&body).unwrap();
+        stdin.flush().unwrap();
+    };
+    let recv = |reader: &mut BufReader<std::process::ChildStdout>| -> Value {
+        let mut len = 0usize;
+        loop {
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            if line.trim().is_empty() {
+                break;
+            }
+            if line.to_lowercase().starts_with("content-length:") {
+                len = line.split(':').nth(1).unwrap().trim().parse().unwrap();
+            }
+        }
+        let mut buf = vec![0u8; len];
+        reader.read_exact(&mut buf).unwrap();
+        serde_json::from_slice(&buf).unwrap()
+    };
+    let uri = format!("file://{}", file.display());
+    let text = fs::read_to_string(file).unwrap();
+    send(
+        &mut stdin,
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}),
+    );
+    loop {
+        let m = recv(&mut reader);
+        if m.get("id").and_then(Value::as_i64) == Some(1) {
+            break;
+        }
+    }
+    send(
+        &mut stdin,
+        json!({"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":uri,"languageId":"lust","version":1,"text":text}}}),
+    );
+    let diags = loop {
+        let m = recv(&mut reader);
+        if m.get("method").and_then(Value::as_str) == Some("textDocument/publishDiagnostics") {
+            break m["params"]["diagnostics"].as_array().unwrap().clone();
+        }
+    };
+    send(
+        &mut stdin,
+        json!({"jsonrpc":"2.0","id":9,"method":"shutdown","params":{}}),
+    );
+    loop {
+        let m = recv(&mut reader);
+        if m.get("id").and_then(Value::as_i64) == Some(9) {
+            break;
+        }
+    }
+    send(
+        &mut stdin,
+        json!({"jsonrpc":"2.0","method":"exit","params":{}}),
+    );
+    let _ = child.wait();
+    diags
+}
+
+#[cfg(unix)]
+#[test]
+fn v17_lsp_publish_diagnostics_route_through_daemon_with_parity() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let lib = dir.join("broken.lust");
+    write(
+        &lib,
+        "(defn main () unit\n  (println (undefined-thing 1)))\n",
+    );
+    let sock = dir.join("lust.sock");
+    let mut daemon = Command::new(env!("CARGO_BIN_EXE_lust"))
+        .arg("daemon")
+        .arg("--unix")
+        .arg(&sock)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("daemon spawns");
+    for _ in 0..50 {
+        if sock.exists() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    assert!(sock.exists(), "daemon socket appears");
+    // Warm the daemon so the LSP session hits the shared cache.
+    let addr = format!("unix:{}", sock.display());
+    for _ in 0..2 {
+        let _ = Command::new(env!("CARGO_BIN_EXE_lust"))
+            .args(["check"])
+            .arg(&lib)
+            .env("LUST_DAEMON_ADDR", &addr)
+            .output();
+    }
+
+    let routed = lsp_publish_diags(&lib, Some(&addr));
+    let direct = lsp_publish_diags(&lib, None);
+    let _ = daemon.kill();
+    let _ = daemon.wait();
+
+    assert_eq!(
+        serde_json::to_string(&routed).unwrap(),
+        serde_json::to_string(&direct).unwrap(),
+        "daemon-routed publishDiagnostics are identical to in-process"
+    );
+    assert!(
+        routed.iter().any(|d| d["code"] == "LST3002"),
+        "the unknown-function diagnostic is present: {routed:?}"
+    );
+}

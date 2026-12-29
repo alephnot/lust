@@ -77,16 +77,18 @@
   },
   "ide": {
     "guideJsonBytes": 71489,
-    "guideJsonMs": 3,
-    "inspectSummaryBytes": 119404,
+    "guideJsonMs": 2,
+    "inspectSummaryBytes": 120522,
     "inspectSummaryMs": 32,
     "inspectHintsBytes": 1664,
-    "inspectHintsMs": 31,
+    "inspectHintsMs": 30,
     "inspectMaxBytesBytes": 5779,
-    "inspectMaxBytesMs": 32,
+    "inspectMaxBytesMs": 31,
     "lspWarmMs": 1.3,
     "lspPullUnchangedMs": 0.0,
     "mcpBytes": 74877,
-    "mcpMs": 2.7
+    "mcpMs": 2.7,
+    "lspPublishLocalMs": 69.8,
+    "lspPublishDaemonMs": 31.4
   }
 }

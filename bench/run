@@ -197,6 +197,68 @@ mp.wait()
 print(f"  {'mcp (tools+resource+batch)':36s} {mbytes:9d} B  {mdt:4.1f} ms")
 ide["mcpBytes"] = mbytes
 ide["mcpMs"] = round(mdt, 1)
+
+# didOpen -> publishDiagnostics latency, local compile vs warm-daemon routing.
+# The local number is steady-state (backend cache warm from the earlier
+# session); the daemon number is what a shared warm cross-process graph
+# delivers to a freshly opened editor.
+import os, tempfile
+def publish_latency(env_extra):
+    env = {**os.environ, **env_extra}
+    lp = subprocess.Popen([bin_path, "lsp"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL, env=env)
+    def lsend(msg):
+        body = json.dumps(msg).encode()
+        lp.stdin.write(f"Content-Length: {len(body)}\r\n\r\n".encode() + body)
+        lp.stdin.flush()
+    def lrecv():
+        length = 0
+        while True:
+            line = lp.stdout.readline().decode()
+            if not line or line.strip() == "":
+                break
+            if line.lower().startswith("content-length:"):
+                length = int(line.split(":", 1)[1].strip())
+        return json.loads(lp.stdout.read(length).decode())
+    lsend({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}})
+    lrecv()
+    t0 = time.perf_counter()
+    lsend({"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":uri,"languageId":"lust","version":1,"text":text}}})
+    while True:
+        m = lrecv()
+        if m.get("method") == "textDocument/publishDiagnostics":
+            break
+    dt = (time.perf_counter() - t0) * 1000
+    lsend({"jsonrpc":"2.0","id":9,"method":"shutdown","params":{}})
+    while True:
+        m = lrecv()
+        if m.get("id") == 9:
+            break
+    lsend({"jsonrpc":"2.0","method":"exit","params":{}})
+    lp.wait()
+    return dt
+
+local_ms = publish_latency({"LUST_DAEMON_ADDR": "", "XDG_RUNTIME_DIR": tempfile.mkdtemp()})
+sock_dir = tempfile.mkdtemp()
+sock = os.path.join(sock_dir, "lust.sock")
+daemon = subprocess.Popen([bin_path, "daemon", "--unix", sock],
+    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+try:
+    for _ in range(50):
+        if os.path.exists(sock):
+            break
+        time.sleep(0.1)
+    denv = {**os.environ, "LUST_DAEMON_ADDR": f"unix:{sock}"}
+    subprocess.run([bin_path, "check", str(target)], env=denv, capture_output=True)
+    subprocess.run([bin_path, "check", str(target)], env=denv, capture_output=True)
+    daemon_ms = publish_latency({"LUST_DAEMON_ADDR": f"unix:{sock}"})
+finally:
+    daemon.kill()
+    daemon.wait()
+print(f"  {'lsp publish (local compile)':36s} {'':>9s}   {local_ms:4.1f} ms")
+print(f"  {'lsp publish (warm daemon)':36s} {'':>9s}   {daemon_ms:4.1f} ms")
+ide["lspPublishLocalMs"] = round(local_ms, 1)
+ide["lspPublishDaemonMs"] = round(daemon_ms, 1)
 if write_mode:
     res_path = Path("bench/results.json")
     data = json.loads(res_path.read_text())

@@ -717,8 +717,35 @@ fn text_for<'a>(state: &'a LspState, result: &'a CompileResult, file: &str) -> &
 }
 
 fn publish_diagnostics(writer: &mut impl Write, state: &LspState, path: &Path, with_backend: bool) {
-    let result = compile_with_state(state, path, with_backend);
     let root_key = path.display().to_string();
+    // Daemon fast path: a document whose editor content matches disk exactly
+    // can be served from the shared warm cross-process cache, skipping the
+    // local compile entirely. Dirty buffers fall through to the in-process
+    // overlay compile as before. Like pull diagnostics since v16, the daemon
+    // path is frontend-only; backend rustc diagnostics remain available
+    // through explicit check/build surfaces.
+    if let Some(dd) = lsp_extras::daemon_check_diags(state, path, &root_key) {
+        let mut by_file: HashMap<String, Vec<Value>> = HashMap::new();
+        by_file
+            .entry(root_key.clone())
+            .or_default()
+            .extend(dd.items);
+        for (file, diag) in dd.related {
+            by_file.entry(file).or_default().push(diag);
+        }
+        for (file, diagnostics) in by_file {
+            let _ = write_notification(
+                writer,
+                "textDocument/publishDiagnostics",
+                json!({
+                    "uri": path_to_uri(Path::new(&file)),
+                    "diagnostics": diagnostics,
+                }),
+            );
+        }
+        return;
+    }
+    let result = compile_with_state(state, path, with_backend);
     let mut by_file: HashMap<String, Vec<Value>> = HashMap::new();
     by_file.entry(root_key.clone()).or_default();
     for diag in &result.diagnostics {

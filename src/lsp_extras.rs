@@ -21,6 +21,92 @@ pub(super) fn emit_refresh_notifications(writer: &mut impl Write, state: &LspSta
     }
 }
 
+/// Ask the daemon for frontend diagnostics on a document whose in-memory
+/// content matches disk exactly. Returns (root-file items, related-file
+/// items, daemonCache hit/miss) or None when the document is dirty, unreadable,
+/// or the daemon is unreachable — callers then compile in-process as before.
+/// Diagnostics are byte-spanned into the disk content, which equals the
+/// editor content precisely because the document is clean.
+pub(super) struct DaemonDiags {
+    pub items: Vec<Value>,
+    pub related: Vec<(String, Value)>,
+    pub cache: Option<String>,
+}
+
+pub(super) fn daemon_check_diags(
+    state: &LspState,
+    path: &Path,
+    root_key: &str,
+) -> Option<DaemonDiags> {
+    let disk_text = std::fs::read_to_string(path).ok();
+    let matches_disk = match (&disk_text, state.docs.get(path)) {
+        (Some(_), None) => true,
+        (Some(on_disk), Some(in_mem)) => on_disk == in_mem,
+        _ => false,
+    };
+    if !matches_disk {
+        return None;
+    }
+    let env = lust::daemon::try_query_env(&json!({ "op": "check", "path": root_key }))?;
+    let diags = env.get("diagnostics").and_then(Value::as_array)?;
+    let cache = env
+        .get("daemonCache")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let fallback_text = disk_text.as_deref().unwrap_or("");
+    let mut items = Vec::new();
+    let mut related = Vec::new();
+    for d in diags {
+        let diag_file = d
+            .get("file")
+            .and_then(Value::as_str)
+            .unwrap_or(root_key)
+            .to_owned();
+        let owned_text;
+        let text = if diag_file == root_key {
+            fallback_text
+        } else {
+            owned_text = std::fs::read_to_string(&diag_file).unwrap_or_default();
+            &owned_text
+        };
+        let severity = match d.get("severity").and_then(Value::as_str) {
+            Some("warning") => 2,
+            Some("note") => 3,
+            _ => 1,
+        };
+        let code = d.get("code").and_then(Value::as_str).unwrap_or("LST0001");
+        let message = d.get("message").and_then(Value::as_str).unwrap_or("");
+        let range = match (
+            d.get("startByte").and_then(Value::as_u64),
+            d.get("endByte").and_then(Value::as_u64),
+        ) {
+            (Some(s), Some(e)) => span_to_range(text, Span::new(s as usize, e as usize)),
+            _ => json!({
+                "start": { "line": 0, "character": 0 },
+                "end": { "line": 0, "character": 0 },
+            }),
+        };
+        let lsp_diag = json!({
+            "range": range,
+            "severity": severity,
+            "code": code,
+            "codeDescription": { "href": format!("lust://diagnostics/{code}") },
+            "source": "lust",
+            "message": message,
+        });
+        if diag_file == root_key {
+            items.push(lsp_diag);
+        } else {
+            related.push((diag_file, lsp_diag));
+        }
+    }
+    Some(DaemonDiags {
+        items,
+        related,
+        cache,
+    })
+}
+
 pub(super) fn handle_pull_diagnostic(state: &LspState, params: &Value) -> Value {
     let Some(uri) = params.pointer("/textDocument/uri").and_then(Value::as_str) else {
         return json!({ "kind": "full", "items": [] });
@@ -33,65 +119,10 @@ pub(super) fn handle_pull_diagnostic(state: &LspState, params: &Value) -> Value 
     let mut items = Vec::new();
     let mut related = Vec::new();
     let mut daemon_cache: Option<String> = None;
-    let disk_text = std::fs::read_to_string(&path).ok();
-    let matches_disk = match (&disk_text, state.docs.get(&path)) {
-        (Some(_), None) => true,
-        (Some(on_disk), Some(in_mem)) => on_disk == in_mem,
-        _ => false,
-    };
-    if matches_disk
-        && let Some(env) = lust::daemon::try_query_env(&json!({ "op": "check", "path": root_key }))
-        && let Some(diags) = env.get("diagnostics").and_then(Value::as_array)
-    {
-        daemon_cache = env
-            .get("daemonCache")
-            .and_then(Value::as_str)
-            .map(str::to_owned);
-        let fallback_text = disk_text.as_deref().unwrap_or("");
-        for d in diags {
-            let diag_file = d
-                .get("file")
-                .and_then(Value::as_str)
-                .unwrap_or(&root_key)
-                .to_owned();
-            let owned_text;
-            let text = if diag_file == root_key {
-                fallback_text
-            } else {
-                owned_text = std::fs::read_to_string(&diag_file).unwrap_or_default();
-                &owned_text
-            };
-            let severity = match d.get("severity").and_then(Value::as_str) {
-                Some("warning") => 2,
-                Some("note") => 3,
-                _ => 1,
-            };
-            let code = d.get("code").and_then(Value::as_str).unwrap_or("LST0001");
-            let message = d.get("message").and_then(Value::as_str).unwrap_or("");
-            let range = match (
-                d.get("startByte").and_then(Value::as_u64),
-                d.get("endByte").and_then(Value::as_u64),
-            ) {
-                (Some(s), Some(e)) => span_to_range(text, Span::new(s as usize, e as usize)),
-                _ => json!({
-                    "start": { "line": 0, "character": 0 },
-                    "end": { "line": 0, "character": 0 },
-                }),
-            };
-            let lsp_diag = json!({
-                "range": range,
-                "severity": severity,
-                "code": code,
-                "codeDescription": { "href": format!("lust://diagnostics/{code}") },
-                "source": "lust",
-                "message": message,
-            });
-            if diag_file == root_key {
-                items.push(lsp_diag);
-            } else {
-                related.push((diag_file, lsp_diag));
-            }
-        }
+    if let Some(dd) = daemon_check_diags(state, &path, &root_key) {
+        daemon_cache = dd.cache;
+        items = dd.items;
+        related = dd.related;
     } else {
         let result = compile_with_state(state, &path, true);
         for diag in &result.diagnostics {
