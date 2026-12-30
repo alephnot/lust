@@ -97,11 +97,20 @@ capabilities.
     re-declare the bounds in the impl header (`(impl ((T Ord)) Counted for
     (SortedVec T) ...)`) exactly as Rust requires — pinned end-to-end in
     all three directions.
-  - Honest diagnostic-quality limitation: violations currently surface as
-    backend `LST5001` errors remapped to the instantiation site rather than
-    dedicated frontend codes the way function-call bound errors do
-    (`LST3034`). Frontend instantiation validation is the remaining slice
-    of the roadmap item.
+  - Frontend instantiation validation (`LST3045`, completing the roadmap
+    item): parametric type applications of bounded data types are checked
+    against the declared bounds through the capability lattice in every
+    position — function signatures, struct/enum fields, impl targets, and
+    body annotations — with the implication ordering respected in both
+    directions (`Ord` satisfies a `PartialOrd` requirement, not vice
+    versa) and user traits validated by name through supertrait closure.
+    The gate precludes rustc's noisy multi-error cascade with one precise
+    diagnostic carrying the declaration fix. Concrete instantiation stays
+    with rustc per the instantiation-authority philosophy. Two latent
+    context bugs surfaced and fixed along the way: impl method checking
+    clobbered the impl's own bounds context (and cleared it for
+    subsequent methods), so capability validation inside multi-method
+    impls of bounded generics was unsound.
 - **wasm32 HTTP client for `std/http.lust`**:
   - The `std/http.lust` client surface now exists on browser targets:
     `request`/`get`/`get-text`/`post-json`/`get-bytes` compile to the same

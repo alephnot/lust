@@ -1337,3 +1337,214 @@ fn data_type_params_accept_trait_bounds() {
         output.diagnostics
     );
 }
+
+#[test]
+fn parametric_data_instantiation_requires_satisfied_bounds() {
+    // T unbounded flowing into (SortedVec T) violates the type's Ord bound.
+    let output = check(
+        "(defstruct (SortedVec (T Ord))
+           (items (vec T)))
+         (defn touch (T) ((v (SortedVec T))) unit
+           pass)",
+    );
+    assert!(
+        output
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.code == "LST3045"),
+        "unbounded param instantiation rejected: {:?}",
+        output.diagnostics
+    );
+}
+
+#[test]
+fn declared_bounds_satisfy_parametric_data_instantiation() {
+    let output = check(
+        "(defstruct (SortedVec (T Ord))
+           (items (vec T)))
+         (defn touch ((T Ord)) ((v (SortedVec T))) unit
+           pass)",
+    );
+    assert!(
+        !output
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.severity == crate::diagnostic::Severity::Error),
+        "declared bound satisfies: {:?}",
+        output.diagnostics
+    );
+}
+
+#[test]
+fn concrete_data_instantiation_stays_with_rustc() {
+    // House philosophy: concrete instantiation checking is rustc's domain —
+    // no frontend LST3045 for (SortedVec i64).
+    let output = check(
+        "(defstruct (SortedVec (T Ord))
+           (items (vec T)))
+         (defn main () unit
+           (let ((v (SortedVec i64) (make (SortedVec i64) (items (vector i64 1)))))
+             pass))",
+    );
+    assert!(
+        !output
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.code == "LST3045"),
+        "concrete args skip the frontend gate: {:?}",
+        output.diagnostics
+    );
+}
+
+#[test]
+fn composite_parametric_args_validate_recursively() {
+    // (vec T) is Ord exactly when T is — the composite propagates.
+    let output = check(
+        "(defstruct (SortedVec (T Ord))
+           (items (vec T)))
+         (defn touch (T) ((v (SortedVec (vec T)))) unit
+           pass)",
+    );
+    assert!(
+        output
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.code == "LST3045"),
+        "composite unbounded param rejected: {:?}",
+        output.diagnostics
+    );
+}
+
+#[test]
+fn impl_target_parametric_instantiation_validates() {
+    // (impl (T) Counted for (SortedVec T)) — the impl's T lacks the Ord the
+    // target requires; the same gate fires in impl position.
+    let output = check(
+        "(defstruct (SortedVec (T Ord))
+           (items (vec T)))
+         (deftrait Counted
+           (count ((value (ref Self))) i64))
+         (impl (T) Counted for (SortedVec T)
+           (count ((value (ref (SortedVec T)))) i64
+             0))",
+    );
+    assert!(
+        output
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.code == "LST3045"),
+        "unbounded impl target rejected: {:?}",
+        output.diagnostics
+    );
+}
+
+#[test]
+fn struct_field_instantiation_uses_declared_bounds_context() {
+    // The struct's own T carries Ord, satisfying the field's instantiation.
+    let output = check(
+        "(defstruct (SortedVec (T Ord))
+           (items (vec T)))
+         (defstruct (Holder (T Ord))
+           (inner (SortedVec T)))",
+    );
+    assert!(
+        !output
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.code == "LST3045"),
+        "declared struct bounds satisfy field instantiation: {:?}",
+        output.diagnostics
+    );
+}
+
+#[test]
+fn struct_field_instantiation_without_bounds_rejected() {
+    let output = check(
+        "(defstruct (SortedVec (T Ord))
+           (items (vec T)))
+         (defstruct (Holder T)
+           (inner (SortedVec T)))",
+    );
+    assert!(
+        output
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.code == "LST3045"),
+        "unbounded struct field instantiation rejected: {:?}",
+        output.diagnostics
+    );
+}
+
+#[test]
+fn weaker_bound_does_not_satisfy_stronger_requirement() {
+    // PartialOrd is weaker than Ord — implication is directional.
+    let output = check(
+        "(defstruct (SortedVec (T Ord))
+           (items (vec T)))
+         (defn touch ((T PartialOrd)) ((v (SortedVec T))) unit
+           pass)",
+    );
+    assert!(
+        output
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.code == "LST3045"),
+        "PartialOrd must not satisfy Ord: {:?}",
+        output.diagnostics
+    );
+}
+
+#[test]
+fn stronger_bound_satisfies_weaker_requirement() {
+    // Ord implies PartialOrd — a stronger declared bound satisfies.
+    let output = check(
+        "(defstruct (Sortable (T PartialOrd))
+           (items (vec T)))
+         (defn touch ((T Ord)) ((v (Sortable T))) unit
+           pass)",
+    );
+    assert!(
+        !output
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.code == "LST3045"),
+        "Ord satisfies a PartialOrd requirement: {:?}",
+        output.diagnostics
+    );
+}
+
+#[test]
+fn user_trait_bounds_validate_parametrically() {
+    let output = check(
+        "(deftrait Measurable
+           (area ((value (ref Self))) f64))
+         (defstruct (Measured (T Measurable))
+           (inner T))
+         (defn touch (T) ((v (Measured T))) unit
+           pass)",
+    );
+    assert!(
+        output
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.code == "LST3045"),
+        "user trait bound violation rejected: {:?}",
+        output.diagnostics
+    );
+    let declared = check(
+        "(deftrait Measurable
+           (area ((value (ref Self))) f64))
+         (defstruct (Measured (T Measurable))
+           (inner T))
+         (defn touch ((T Measurable)) ((v (Measured T))) unit
+           pass)",
+    );
+    assert!(
+        !declared
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.code == "LST3045"),
+        "declared user trait satisfies: {:?}",
+        declared.diagnostics
+    );
+}

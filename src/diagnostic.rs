@@ -144,6 +144,10 @@ pub const DIAGNOSTIC_CODES: &[(&str, &str)] = &[
         "LST3044",
         "function exceeds its declared (effects ...) boundary or names an unknown effect",
     ),
+    (
+        "LST3045",
+        "type parameter instantiation violates a struct/enum trait bound",
+    ),
     ("LST3501", "warning: discarding non-unit value"),
     ("LST3502", "warning: redundant clone of Copy scalar value"),
     (

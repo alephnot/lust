@@ -2416,7 +2416,57 @@ fn v17_p2_trait_bounds_on_data_types_enforced_end_to_end() {
     let run = run_lust(&["check", bad_impl.to_str().unwrap(), "--json"], dir);
     let stdout = String::from_utf8_lossy(&run.stdout);
     assert!(
-        stdout.contains("not satisfied"),
+        stdout.contains("LST3045") || stdout.contains("not satisfied"),
         "unbounded impl rejected: {stdout}"
     );
+
+    // Parametric instantiation is a frontend gate: an unbounded type
+    // parameter flowing into (SortedVec T) rejects as LST3045 with the
+    // declaration fix in the help, before rustc ever runs.
+    let parametric = dir.join("bounded_parametric.lust");
+    write(
+        &parametric,
+        r#"(defstruct (SortedVec (T Ord))
+  (items (vec T)))
+
+(defn touch (T) ((v (SortedVec T))) unit
+  pass)
+
+(defn main () unit
+  (println 1))
+"#,
+    );
+    let run = run_lust(&["check", parametric.to_str().unwrap(), "--json"], dir);
+    let stdout = String::from_utf8_lossy(&run.stdout);
+    assert!(
+        stdout.contains("LST3045"),
+        "parametric instantiation is a frontend diagnostic: {stdout}"
+    );
+    assert!(
+        !stdout.contains("LST5001"),
+        "frontend gate precludes the backend cascade: {stdout}"
+    );
+
+    // Declaring the bound satisfies the gate end to end.
+    let satisfied = dir.join("bounded_satisfied.lust");
+    write(
+        &satisfied,
+        r#"(defstruct (SortedVec (T Ord))
+  (items (vec T)))
+
+(defn touch ((T Ord)) ((v (SortedVec T))) i64
+  (as (len (field v items)) i64))
+
+(defn main () unit
+  (let ((v (SortedVec i64) (make (SortedVec i64) (items (vector i64 2 1)))))
+    (println (touch v))))
+"#,
+    );
+    let run = run_lust(&["run", satisfied.to_str().unwrap()], dir);
+    assert!(
+        run.status.success(),
+        "declared bounds compile and run: {}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    assert!(String::from_utf8_lossy(&run.stdout).contains('2'));
 }

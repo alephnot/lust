@@ -507,7 +507,7 @@ fn guide_generics() -> Value {
     insert_str(
         &mut bounds,
         "dataTypes",
-        "struct/enum type parameters accept the same (Name Trait ...) bounds as functions; rustc enforces them at every instantiation and impl site, though violations surface as backend diagnostics rather than dedicated frontend codes",
+        "struct/enum type parameters accept the same (Name Trait ...) bounds as functions; parametric instantiation is validated in the frontend (LST3045) across signatures, fields, impl targets, and annotations, while concrete instantiation stays with rustc",
     );
     insert_str(
         &mut bounds,

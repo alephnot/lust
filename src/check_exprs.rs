@@ -83,20 +83,29 @@ impl Checker {
             .iter()
             .map(|param| param.name.clone())
             .collect();
-        self.current_type_bounds = signature
-            .type_params
-            .iter()
-            .map(|param| {
-                (
-                    param.name.clone(),
-                    param
-                        .bounds
-                        .iter()
-                        .map(|bound| bound.name.clone())
-                        .collect(),
-                )
-            })
-            .collect();
+        // Method type parameters extend whatever context is already in scope:
+        // inside an impl, the impl's own parameter bounds were established by
+        // the impl checker and must survive into method bodies. Free functions
+        // always enter with an empty map (cleared after each body), so the
+        // merge is a plain replacement there.
+        let saved_type_bounds = self.current_type_bounds.clone();
+        let saved_type_params = self.current_type_params.clone();
+        for param in &signature.type_params {
+            self.current_type_bounds.insert(
+                param.name.clone(),
+                param
+                    .bounds
+                    .iter()
+                    .map(|bound| bound.name.clone())
+                    .collect(),
+            );
+        }
+        // With the signature's own bounds in scope, validate its types against
+        // bounded data-type instantiations — the parametric frontend gate.
+        for param in &signature.params {
+            self.validate_instantiation_bounds(&param.ty, param.type_span);
+        }
+        self.validate_instantiation_bounds(&signature.return_type, signature.span);
         self.loop_depth = 0;
         let saved_async = std::mem::replace(&mut self.current_async, signature.async_fn);
         let expected_body_ty = if signature.gen_elem_type.is_some() {
@@ -134,8 +143,8 @@ impl Checker {
         self.current_async = saved_async;
         let stored_flags = std::mem::take(&mut self.stored_fn_params);
         self.current_lifetimes.clear();
-        self.current_type_params.clear();
-        self.current_type_bounds.clear();
+        self.current_type_params = saved_type_params;
+        self.current_type_bounds = saved_type_bounds;
         for (param, stored) in params.iter_mut().zip(stored_flags) {
             if stored {
                 param.static_fn = true;

@@ -1,5 +1,59 @@
 use super::*;
 
+/// Collect every user-type application inside `ty` as (name, type-args),
+/// recursing through composites so nested uses like `(vec (SortedVec T))`
+/// validate too. Lifetime-carrying applications contribute their type
+/// arguments exactly like lifetime-free ones.
+fn collect_type_applications(
+    ty: &crate::types::Type,
+    out: &mut Vec<(String, Vec<crate::types::Type>)>,
+) {
+    use crate::types::Type;
+    match ty {
+        Type::Generic { name, args } => {
+            out.push((name.clone(), args.clone()));
+            for arg in args {
+                collect_type_applications(arg, out);
+            }
+        }
+        Type::LifetimeApp { name, args, .. } => {
+            out.push((name.clone(), args.clone()));
+            for arg in args {
+                collect_type_applications(arg, out);
+            }
+        }
+        Type::Vec(inner)
+        | Type::Rc(inner)
+        | Type::RcMut(inner)
+        | Type::Arc(inner)
+        | Type::ArcMut(inner)
+        | Type::PList(inner)
+        | Type::PVec(inner)
+        | Type::HashSet(inner)
+        | Type::PSet(inner)
+        | Type::Array(inner, _)
+        | Type::Thread(inner)
+        | Type::Lifetime { inner, .. } => collect_type_applications(inner, out),
+        Type::HashMap(key, value) | Type::PMap(key, value) => {
+            collect_type_applications(key, out);
+            collect_type_applications(value, out);
+        }
+        Type::Ref { inner, .. } => collect_type_applications(inner, out),
+        Type::Fn { params, ret, .. } => {
+            for param in params {
+                collect_type_applications(param, out);
+            }
+            collect_type_applications(ret, out);
+        }
+        Type::Tuple(items) => {
+            for item in items {
+                collect_type_applications(item, out);
+            }
+        }
+        _ => {}
+    }
+}
+
 impl Checker {
     /// Canonicalize freshly recorded type-reference names in place. Names
     /// matching in-scope type parameters are left alone: they are not
@@ -122,6 +176,61 @@ impl Checker {
             &self.root_module.clone(),
         );
         self.diagnostics.extend(diagnostics);
+        self.validate_instantiation_bounds(ty, span);
+    }
+
+    /// Frontend gate for bounded data-type instantiation: when a type
+    /// application `(SortedVec T)` mentions type parameters, the arguments
+    /// must satisfy the bounds the struct/enum declares — exactly the
+    /// function-call rule of LST3034, applied to data types. Concrete
+    /// arguments skip the gate: rustc remains the instantiation authority
+    /// for them, as with hash keys and ordering.
+    pub(super) fn validate_instantiation_bounds(&mut self, ty: &Type, span: Span) {
+        // Collect applications first — capability queries only read self,
+        // but recursion borrows the definition tables immutably throughout.
+        let mut applications = Vec::new();
+        collect_type_applications(ty, &mut applications);
+        for (name, args) in applications {
+            let params = self
+                .structs
+                .get(&name)
+                .map(|definition| &definition.type_params)
+                .or_else(|| {
+                    self.enums
+                        .get(&name)
+                        .map(|definition| &definition.type_params)
+                });
+            let Some(params) = params else { continue };
+            for (param, arg) in params.iter().zip(args.iter()) {
+                if param.bounds.is_empty() || !contains_type_param(arg) {
+                    continue;
+                }
+                for bound in &param.bounds {
+                    if bound.external {
+                        // External Rust trait paths have no lattice presence;
+                        // rustc enforces them in the emitted code.
+                        continue;
+                    }
+                    let simple = bound.name.rsplit('/').next().unwrap_or(&bound.name);
+                    if !self.capability_satisfied(arg, simple) {
+                        self.diagnostics.push(
+                            Diagnostic::error(
+                                "LST3045",
+                                format!(
+                                    "type argument {} does not satisfy the {} bound required by {} in {}",
+                                    arg, bound.name, name, ty
+                                ),
+                                Some(span),
+                            )
+                            .help(format!(
+                                "declare the bound on the enclosing definition's type parameter: ((T {}) ...) — stronger traits imply weaker ones the way Rust does",
+                                bound.name
+                            )),
+                        );
+                    }
+                }
+            }
+        }
     }
 
     /// Whether operations requiring `capability` (a trait name) are valid on
@@ -1378,6 +1487,27 @@ impl Checker {
             }
         }
 
+        // Validate field types against bounded data-type instantiations with
+        // the struct's own declared bounds as the capability context.
+        let decl_bounds: HashMap<String, Vec<String>> = type_params
+            .iter()
+            .map(|param| {
+                (
+                    param.name.clone(),
+                    param
+                        .bounds
+                        .iter()
+                        .map(|bound| bound.name.clone())
+                        .collect(),
+                )
+            })
+            .collect();
+        let saved_bounds = std::mem::replace(&mut self.current_type_bounds, decl_bounds);
+        for field in &fields {
+            self.validate_instantiation_bounds(&field.ty, field.span);
+        }
+        self.current_type_bounds = saved_bounds;
+
         let mut used_type_params = Vec::new();
         for field in &fields {
             collect_type_param_names(&field.ty, &mut used_type_params);
@@ -1648,6 +1778,29 @@ impl Checker {
                 name_span: variant_items[0].span,
             });
         }
+
+        // Same instantiation gate as structs, with the enum's own declared
+        // bounds as the capability context.
+        let decl_bounds: HashMap<String, Vec<String>> = type_params
+            .iter()
+            .map(|param| {
+                (
+                    param.name.clone(),
+                    param
+                        .bounds
+                        .iter()
+                        .map(|bound| bound.name.clone())
+                        .collect(),
+                )
+            })
+            .collect();
+        let saved_bounds = std::mem::replace(&mut self.current_type_bounds, decl_bounds);
+        for variant in &variants {
+            for field in &variant.fields {
+                self.validate_instantiation_bounds(&field.ty, variant.span);
+            }
+        }
+        self.current_type_bounds = saved_bounds;
 
         let mut used_type_params = Vec::new();
         for variant in &variants {
