@@ -86,6 +86,19 @@ capabilities.
     shared scene uniform block, so the composite is host-tunable without
     shader recompiles.
 
+- **Duplicate literal match-arm warning (`LST3503`)**:
+  - Literal match arms whose literals are all claimed by earlier unguarded
+    arms now emit warning `LST3503` with a machine-applicable
+    `remove-duplicate-match-arm` fix (behavior-preserving, executable via
+    `lust fix`) — upgrading what rustc previously reported only as a noisy
+    generated-code `unreachable_patterns` backend warning into a precise
+    source-spanned frontend diagnostic. Coverage spans plain literal arms,
+    or-patterns made solely of literals (fully-covered arms only; partial
+    overlaps stay silent), and `case` clauses on both scalar and string
+    scrutinees. Guard interactions are exact: guarded arms never claim
+    literals, but even a guarded arm is reported once earlier unguarded
+    arms own all of its literals.
+
 - **Dev-profile fast-iteration builds (`--dev`)**:
   - `lust build`/`lust run` gained `--dev` (mutually exclusive with
     `--release`), suppressing a manifest `release = true` pin so iterative

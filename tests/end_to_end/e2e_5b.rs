@@ -2273,3 +2273,62 @@ fn v6_p1_workspace_check_and_patch_persistent_id_apply_hint() {
     assert!(after.contains("(println (inc 41))"), "{after}");
     assert!(after.contains("(_dead i64 9)"), "{after}");
 }
+
+#[test]
+fn duplicate_literal_match_arm_warns_and_fixes() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let source = dir.join("duparm.lust");
+    write(
+        &source,
+        r#"(defn classify ((x i64)) str
+  (match x
+    (1 "one")
+    (2 "two")
+    (1 "uno")
+    (_ "other")))
+
+(defn main () unit
+  (println (classify 1)))
+"#,
+    );
+    let check = json_stdout(&run_lust(
+        &["check", source.to_str().unwrap(), "--json"],
+        dir,
+    ));
+    let warnings: Vec<_> = check["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|d| d["code"] == "LST3503")
+        .collect();
+    assert_eq!(warnings.len(), 1, "{check}");
+    assert_eq!(warnings[0]["severity"], "warning", "{check}");
+    assert!(
+        warnings[0]["fixes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["id"] == "remove-duplicate-match-arm"),
+        "machine fix advertised: {check}"
+    );
+
+    // The machine fix removes the dead arm and the program still verifies.
+    let fixed = json_stdout(&run_lust(
+        &["fix", source.to_str().unwrap(), "--dry-run", "--json"],
+        dir,
+    ));
+    assert!(
+        fixed["ok"] == true && fixed["verificationOk"] == true,
+        "{fixed}"
+    );
+    let repaired = fixed["repairedSource"].as_str().unwrap();
+    assert!(
+        !repaired.contains("\"uno\""),
+        "duplicate arm removed: {repaired}"
+    );
+    assert!(
+        repaired.contains("(1 \"one\")"),
+        "live arm kept: {repaired}"
+    );
+}

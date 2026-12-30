@@ -1,5 +1,34 @@
 use super::*;
 
+/// Literal members matched by a pattern: singletons for plain literals,
+/// every literal member of an or-pattern, and empty for anything else
+/// (bindings, variants, ranges — none of which this analysis tracks).
+fn literal_pattern_set(pattern: &TypedPattern) -> Vec<LiteralPatternValue> {
+    match pattern {
+        TypedPattern::Literal { value, .. } => vec![value.clone()],
+        TypedPattern::Or { patterns, .. } => {
+            let mut values = Vec::new();
+            for inner in patterns {
+                match inner {
+                    TypedPattern::Literal { value, .. } => values.push(value.clone()),
+                    _ => return Vec::new(),
+                }
+            }
+            values
+        }
+        _ => Vec::new(),
+    }
+}
+
+fn literal_pattern_display(value: &LiteralPatternValue) -> String {
+    match value {
+        LiteralPatternValue::Char(ch) => format!("'{ch}'"),
+        LiteralPatternValue::Integer(raw) => raw.clone(),
+        LiteralPatternValue::String(text) => format!("\"{text}\""),
+        LiteralPatternValue::Bool(flag) => flag.to_string(),
+    }
+}
+
 impl Checker {
     pub(super) fn check_match(
         &mut self,
@@ -115,6 +144,15 @@ impl Checker {
 
         let mut arms = Vec::new();
         let mut saw_catchall = false;
+        // Literal values already claimed by unguarded arms: a later arm
+        // whose literals are all claimed can never fire, because the
+        // unguarded arms always win first. Guarded occurrences neither claim
+        // nor are dead on their own — a guard may fail — but even a guarded
+        // arm is dead once earlier unguarded arms own all of its literals.
+        // Or-patterns contribute every literal member; partially-overlapping
+        // or-patterns stay silent (a documented limitation — only fully
+        // shadowed arms are reported).
+        let mut claimed_literals: Vec<LiteralPatternValue> = Vec::new();
         for arm_expr in &args[1..] {
             let Some(arm_items) = arm_expr.as_list() else {
                 self.diagnostics.push(
@@ -185,6 +223,45 @@ impl Checker {
             let body = self.check_sequence(body_items, env, expected, arm_expr.span);
             env.pop_scope();
             if let Some(pattern) = pattern {
+                let arm_literals = literal_pattern_set(&pattern);
+                if !arm_literals.is_empty()
+                    && arm_literals
+                        .iter()
+                        .all(|value| claimed_literals.contains(value))
+                {
+                    let edit = crate::diagnostic::TextEdit {
+                        start: arm_expr.span.start,
+                        end: arm_expr.span.end,
+                        replacement: String::new(),
+                    };
+                    self.diagnostics.push(
+                        Diagnostic::warning(
+                            "LST3503",
+                            format!(
+                                "duplicate literal match arm: earlier unguarded arms already cover {}",
+                                arm_literals
+                                    .iter()
+                                    .map(literal_pattern_display)
+                                    .collect::<Vec<_>>()
+                                    .join(", "),
+                            ),
+                            Some(arm_expr.span),
+                        )
+                        .help("remove this arm or narrow the earlier arm with a guard")
+                        .fix(crate::diagnostic::fix(
+                            "remove-duplicate-match-arm",
+                            "Remove the unreachable duplicate match arm",
+                            crate::diagnostic::FixSafety::BehaviorPreserving,
+                            vec![edit],
+                        )),
+                    );
+                } else if guard.is_none() {
+                    for value in arm_literals {
+                        if !claimed_literals.contains(&value) {
+                            claimed_literals.push(value);
+                        }
+                    }
+                }
                 arms.push(TypedMatchArm {
                     pattern,
                     guard,

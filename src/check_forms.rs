@@ -1465,6 +1465,9 @@ impl Checker {
         let scrutinee_sym = format!("__lust_case_str_{}", args[0].span.start);
         let mut else_expr: Option<Expr> = None;
         let mut clauses: Vec<(Vec<Expr>, Expr)> = Vec::new();
+        // String literals claimed by earlier clauses: case has no guards, so
+        // a clause whose datums were all claimed before can never fire.
+        let mut claimed_datums: Vec<String> = Vec::new();
         for clause in &args[1..] {
             let Some(clause_items) = clause.as_list() else {
                 self.diagnostics.push(
@@ -1523,6 +1526,48 @@ impl Checker {
                 }
             }
             if !valid.is_empty() {
+                let datum_texts: Vec<String> = valid
+                    .iter()
+                    .filter_map(|datum| match &datum.kind {
+                        ExprKind::String(text) => Some(text.clone()),
+                        _ => None,
+                    })
+                    .collect();
+                if !datum_texts.is_empty()
+                    && datum_texts.iter().all(|text| claimed_datums.contains(text))
+                {
+                    let edit = crate::diagnostic::TextEdit {
+                        start: clause.span.start,
+                        end: clause.span.end,
+                        replacement: String::new(),
+                    };
+                    self.diagnostics.push(
+                        Diagnostic::warning(
+                            "LST3503",
+                            format!(
+                                "duplicate literal case clause: earlier clauses already cover {}",
+                                datum_texts
+                                    .iter()
+                                    .map(|text| format!("\"{text}\""))
+                                    .collect::<Vec<_>>()
+                                    .join(", "),
+                            ),
+                            Some(clause.span),
+                        )
+                        .help("remove this clause; earlier clauses always match first")
+                        .fix(crate::diagnostic::fix(
+                            "remove-duplicate-match-arm",
+                            "Remove the unreachable duplicate case clause",
+                            crate::diagnostic::FixSafety::BehaviorPreserving,
+                            vec![edit],
+                        )),
+                    );
+                }
+                for text in datum_texts {
+                    if !claimed_datums.contains(&text) {
+                        claimed_datums.push(text);
+                    }
+                }
                 clauses.push((valid, body));
             }
         }

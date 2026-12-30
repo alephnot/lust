@@ -1087,3 +1087,224 @@ fn undeclared_impl_method_is_rejected() {
         output.diagnostics
     );
 }
+
+#[test]
+fn duplicate_literal_match_arm_warns() {
+    let output = check(
+        "(defn f ((x i64)) str
+           (match x
+             (1 \"one\")
+             (2 \"two\")
+             (1 \"uno\")))",
+    );
+    let duplicates: Vec<_> = output
+        .diagnostics
+        .iter()
+        .filter(|diagnostic| diagnostic.code == "LST3503")
+        .collect();
+    assert_eq!(duplicates.len(), 1, "{:?}", output.diagnostics);
+    assert!(
+        !duplicates[0].fixes.is_empty(),
+        "duplicate arm carries a machine fix: {:?}",
+        duplicates[0]
+    );
+}
+
+#[test]
+fn distinct_literal_match_arms_do_not_warn() {
+    let output = check(
+        "(defn f ((x i64)) str
+           (match x
+             (1 \"one\")
+             (2 \"two\")
+             (_ \"other\")))",
+    );
+    assert!(
+        !output
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.code == "LST3503"),
+        "{:?}",
+        output.diagnostics
+    );
+}
+
+#[test]
+fn guarded_first_literal_does_not_shadow() {
+    // (1 when g) may not fire, so a later (1 ...) arm is reachable.
+    let output = check(
+        "(defn f ((x i64)) str
+           (match x
+             (1 when (> x 0) \"pos-one\")
+             (1 \"one\")
+             (_ \"other\")))",
+    );
+    assert!(
+        !output
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.code == "LST3503"),
+        "{:?}",
+        output.diagnostics
+    );
+}
+
+#[test]
+fn unguarded_literal_shadows_later_guarded_duplicate() {
+    // (1 ...) always fires first, so the later guarded (1 when ...) is dead.
+    let output = check(
+        "(defn f ((x i64)) str
+           (match x
+             (1 \"one\")
+             (1 when (> x 0) \"pos-one\")
+             (_ \"other\")))",
+    );
+    assert!(
+        output
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.code == "LST3503"),
+        "{:?}",
+        output.diagnostics
+    );
+}
+
+#[test]
+fn duplicate_string_literal_match_arm_warns() {
+    let output = check(
+        "(defn f ((x str)) str
+           (match x
+             (\"a\" \"alpha\")
+             (\"a\" \"again\")))",
+    );
+    assert!(
+        output
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.code == "LST3503"),
+        "{:?}",
+        output.diagnostics
+    );
+}
+
+#[test]
+fn or_pattern_covering_later_literal_warns() {
+    // (or 1 2) claims both literals, so a later (1 ...) arm is fully dead.
+    let output = check(
+        "(defn f ((x i64)) str
+           (match x
+             ((or 1 2) \"small\")
+             (1 \"one\")
+             (_ \"other\")))",
+    );
+    assert!(
+        output
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.code == "LST3503"),
+        "{:?}",
+        output.diagnostics
+    );
+}
+
+#[test]
+fn partial_or_overlap_does_not_warn() {
+    // (or 1 2) then (or 2 3): the second arm still fires for 3 — alive.
+    let output = check(
+        "(defn f ((x i64)) str
+           (match x
+             ((or 1 2) \"small\")
+             ((or 2 3) \"medium\")
+             (_ \"other\")))",
+    );
+    assert!(
+        !output
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.code == "LST3503"),
+        "{:?}",
+        output.diagnostics
+    );
+}
+
+#[test]
+fn fully_covered_or_arm_warns() {
+    // (1 ...) and (2 ...) together claim both members, so a later
+    // (or 1 2) arm is fully dead even though neither arm shadows it alone.
+    let output = check(
+        "(defn f ((x i64)) str
+           (match x
+             (1 \"one\")
+             (2 \"two\")
+             ((or 1 2) \"small\")
+             (_ \"other\")))",
+    );
+    assert!(
+        output
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.code == "LST3503"),
+        "{:?}",
+        output.diagnostics
+    );
+}
+
+#[test]
+fn duplicate_string_case_clause_warns() {
+    let output = check(
+        "(defn f ((x string)) str
+           (case x
+             ((\"json\") \"structured\")
+             ((\"csv\") \"tabular\")
+             ((\"json\") \"duplicate\")
+             (else \"plain\")))",
+    );
+    assert!(
+        output
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.code == "LST3503"),
+        "{:?}",
+        output.diagnostics
+    );
+}
+
+#[test]
+fn distinct_string_case_clauses_do_not_warn() {
+    let output = check(
+        "(defn f ((x string)) str
+           (case x
+             ((\"json\" \"js\") \"structured\")
+             ((\"csv\") \"tabular\")
+             (else \"plain\")))",
+    );
+    assert!(
+        !output
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.code == "LST3503"),
+        "{:?}",
+        output.diagnostics
+    );
+}
+
+#[test]
+fn fully_covered_multi_datum_case_clause_warns() {
+    // ("json" "js") then ("csv") then ("js" "json") — every datum claimed.
+    let output = check(
+        "(defn f ((x string)) str
+           (case x
+             ((\"json\" \"js\") \"structured\")
+             ((\"csv\") \"tabular\")
+             ((\"js\" \"json\") \"duplicate\")
+             (else \"plain\")))",
+    );
+    assert!(
+        output
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.code == "LST3503"),
+        "{:?}",
+        output.diagnostics
+    );
+}

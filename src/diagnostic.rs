@@ -146,6 +146,10 @@ pub const DIAGNOSTIC_CODES: &[(&str, &str)] = &[
     ),
     ("LST3501", "warning: discarding non-unit value"),
     ("LST3502", "warning: redundant clone of Copy scalar value"),
+    (
+        "LST3503",
+        "warning: duplicate literal match arm shadowed by an earlier unguarded arm",
+    ),
     ("LST4001", "malformed defmacro definition"),
     ("LST4002", "duplicate macro definition"),
     ("LST4003", "macro arity mismatch"),

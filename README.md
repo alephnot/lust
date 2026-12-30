@@ -20,7 +20,7 @@
 
 ---
 
-lust❤️‍🔥 pairs a small, parentheses-only homoiconic surface with `rustc` as the authority on types, lifetimes, traits, borrowing, ABI, and optimization. Every major compiler command speaks a frozen `schemaVersion: 1` protocol (`132` locked `LSTxxxx` diagnostic codes) alongside stdio MCP (`2025-06-18`) and LSP servers.
+lust❤️‍🔥 pairs a small, parentheses-only homoiconic surface with `rustc` as the authority on types, lifetimes, traits, borrowing, ABI, and optimization. Every major compiler command speaks a frozen `schemaVersion: 1` protocol (`133` locked `LSTxxxx` diagnostic codes) alongside stdio MCP (`2025-06-18`) and LSP servers.
 
 ```lisp
 (defn fib ((n i64)) i64
