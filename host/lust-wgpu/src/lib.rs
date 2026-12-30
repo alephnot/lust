@@ -355,9 +355,22 @@ async fn request_device(
         .await
         .map_err(|error| format!("request_adapter failed: {error}"))?;
     let required_limits = required_limits_for(adapter.get_info().backend, &adapter.limits());
+    // Timestamp queries are opt-in: request them (plus in-pass writes) whenever
+    // the adapter exposes support so create_timestamp_query_set is live rather
+    // than dead machinery. Adapters without support simply skip the feature.
+    let mut required_features = wgpu::Features::empty();
+    for feature in [
+        wgpu::Features::TIMESTAMP_QUERY,
+        wgpu::Features::TIMESTAMP_QUERY_INSIDE_PASSES,
+    ] {
+        if adapter.features().contains(feature) {
+            required_features |= feature;
+        }
+    }
     let (device, queue) = adapter
         .request_device(&wgpu::DeviceDescriptor {
             required_limits,
+            required_features,
             ..wgpu::DeviceDescriptor::default()
         })
         .await
@@ -1398,12 +1411,26 @@ pub fn create_timestamp_query_set(device_id: u32, count: u32) -> u32 {
 }
 
 /// Write a timestamp into `query_set_id[index]` during an active render pass.
+///
+/// Best-effort telemetry: when the device lacks `TIMESTAMP_QUERY_INSIDE_PASSES`
+/// (notably browser WebGPU, which exposes no in-pass timestamp writes at all)
+/// the write degrades to a successful no-op rather than panicking inside wgpu,
+/// so instrumented examples stay portable across native and web.
 pub fn frame_write_timestamp(frame_id: u32, query_set_id: u32, index: u32) -> bool {
     let Some(query_set) = with_tables(|tables| tables.query_sets.get(&query_set_id).cloned())
     else {
         set_error(format!("invalid query set handle {query_set_id}"));
         return false;
     };
+    let frame_device = with_tables(|tables| tables.frames.get(&frame_id).map(|f| f.device_id));
+    if let Some((device, _, _)) = frame_device.and_then(device_parts)
+        && !device
+            .features()
+            .contains(wgpu::Features::TIMESTAMP_QUERY_INSIDE_PASSES)
+    {
+        clear_error();
+        return true;
+    }
     let ok = with_frame_pass(frame_id, |pass| {
         pass.write_timestamp(&query_set, index);
     })
@@ -1412,6 +1439,17 @@ pub fn frame_write_timestamp(frame_id: u32, query_set_id: u32, index: u32) -> bo
         set_error(format!("invalid frame handle {frame_id}"));
     }
     ok
+}
+
+/// Nanoseconds per timestamp tick on this device's queue, for converting
+/// resolved timestamp query deltas into durations.
+pub fn timestamp_period(device_id: u32) -> f32 {
+    let Some((_, queue, _)) = device_parts(device_id) else {
+        set_error(format!("invalid device handle {device_id}"));
+        return 0.0;
+    };
+    clear_error();
+    queue.get_timestamp_period()
 }
 
 /// Resolve timestamp queries `[first_query, first_query + query_count)` into
@@ -1672,6 +1710,16 @@ mod tests {
         assert!(validate_readback_window(10, 10, 0, 0, 1, 0).is_err());
         assert!(validate_readback_window(10, 10, 10, 0, 1, 1).is_err());
         assert!(validate_readback_window(10, 10, 5, 0, 6, 1).is_err());
+    }
+
+    #[test]
+    fn resolve_query_set_rejects_invalid_args_before_touching_gpu() {
+        assert!(!resolve_query_set(999_999, 1, 0, 1, 2, 0));
+        assert!(last_error().contains("invalid device handle"));
+        assert!(!resolve_query_set(999_999, 1, 0, 0, 2, 0));
+        assert!(last_error().contains("query_count > 0"));
+        assert!(!resolve_query_set(999_999, 1, 0, 1, 2, 4));
+        assert!(last_error().contains("aligned"));
     }
 
     #[test]

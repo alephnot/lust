@@ -63,6 +63,28 @@ capabilities.
     enough to feed the bloom chain as genuine glint sources. Verified with a
     shadow-on/shadow-off checksum-difference oracle plus PNG readback
     inspection, and by the live Chromium smoke.
+  - Iteration round: fixed a double-gamma correctness bug — the offscreen
+    target is `Rgba8UnormSrgb`, so the hardware already encodes linear-to-sRGB
+    on write while the composite shader applied `pow(1/2.2)` on top; the
+    composite now takes a `surface-is-srgb`-driven uniform flag and skips the
+    manual encode when the target encodes in hardware.
+  - Implemented the GPU timestamp-query chain end to end (`TIMESTAMP_QUERY`
+    device feature, in-pass `write-timestamp`, `resolve-query-set` with its
+    own encoder, std bindings, native-oracle readback): the oracle now prints
+    per-pass microsecond timings, which immediately indicted the separable
+    blur chain at ~215 us of a ~400 us frame.
+  - Replaced the ping-pong separable blur with a mip-chain bloom pyramid —
+    bright-pass into the half-res chain root, two energy-preserving
+    downsamples, two additive upsamples (in-shader addition against each
+    level's own radiance rather than blend state) — measuring ~25-37%
+    cheaper at demo resolution with better scaling as resolution grows.
+  - Soft shadows: rotated 12-tap poisson-disk PCF (golden-angle spiral
+    rotated per-pixel by interleaved gradient noise seeded in world space,
+    avoiding camera-motion shimmer) replacing the rigid 3x3 grid, producing
+    genuine penumbral falloff at the cost of a somewhat pricier scene pass.
+  - Exposure and bloom-strength uniforms in a new `postfx` vec4 of the
+    shared scene uniform block, so the composite is host-tunable without
+    shader recompiles.
 
 ## `v16.0` — Full Daemon LSP, Cross-Target HTTP, Macro/Trait Depth & Ecosystem Launch
 

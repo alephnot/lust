@@ -760,6 +760,13 @@
 (defn pub create-timestamp-query-set ((device Device) (count u32)) u32
   (raw-create-timestamp-query-set (field device id) count))
 
+(defextern raw-timestamp-period "lust_wgpu_host::timestamp_period" ((device u32)) f32)
+
+(defn pub timestamp-period ((device Device)) f32
+  ;; Nanoseconds per timestamp tick: multiply resolved query deltas by this to
+  ;; read GPU durations in nanoseconds.
+  (raw-timestamp-period (field device id)))
+
 (defn pub write-timestamp ((frame (mutref Frame)) (query-set u32) (index u32)) bool
   (raw-frame-write-timestamp (field (deref frame) id) query-set index))
 

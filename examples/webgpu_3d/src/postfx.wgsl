@@ -22,7 +22,8 @@ fn vs_fullscreen(@builtin(vertex_index) idx: u32) -> VertexOut {
 @group(0) @binding(1) var src_samp: sampler;
 
 // Bright-pass: keep only radiance above the bloom threshold, with a soft
-// knee so the cutoff does not flicker on shimmering edges.
+// knee so the cutoff does not flicker on shimmering edges. Doubles as the
+// first downsample: it renders straight into the half-resolution chain root.
 @fragment
 fn fs_brightpass(in: VertexOut) -> @location(0) vec4<f32> {
   let c = textureSample(src_tex, src_samp, in.uv).rgb;
@@ -34,40 +35,36 @@ fn fs_brightpass(in: VertexOut) -> @location(0) vec4<f32> {
   return vec4<f32>(c * max(weight, 0.0), 1.0);
 }
 
-// Separable gaussian blur, one direction per entry point. Radius and weights
-// are tuned for half-resolution bloom textures (texel size passed in uv space
-// derived from the texture itself).
+// Downsample one mip level: a four-tap box in the source texel space. The
+// pyramid structure is what spreads the bloom — each level doubles the
+// effective radius at half the cost, which is how mip-chain bloom buys its
+// wide halo without the separable-blur iteration cost.
 @fragment
-fn fs_blur_h(in: VertexOut) -> @location(0) vec4<f32> {
+fn fs_downsample(in: VertexOut) -> @location(0) vec4<f32> {
   let texel = 1.0 / vec2<f32>(textureDimensions(src_tex));
-  var acc = textureSample(src_tex, src_samp, in.uv).rgb * 0.227027;
-  let w = vec4<f32>(0.1945946, 0.1216216, 0.054054, 0.016216);
-  for (var i = 1; i <= 4; i = i + 1) {
-    let off = vec2<f32>(texel.x * f32(i) * 1.9, 0.0);
-    acc = acc + textureSample(src_tex, src_samp, in.uv + off).rgb * w[i - 1];
-    acc = acc + textureSample(src_tex, src_samp, in.uv - off).rgb * w[i - 1];
-  }
+  var acc = textureSample(src_tex, src_samp, in.uv).rgb * 0.5;
+  acc = acc + textureSample(src_tex, src_samp, in.uv + vec2<f32>(texel.x, 0.0)).rgb * 0.125;
+  acc = acc + textureSample(src_tex, src_samp, in.uv - vec2<f32>(texel.x, 0.0)).rgb * 0.125;
+  acc = acc + textureSample(src_tex, src_samp, in.uv + vec2<f32>(0.0, texel.y)).rgb * 0.125;
+  acc = acc + textureSample(src_tex, src_samp, in.uv - vec2<f32>(0.0, texel.y)).rgb * 0.125;
   return vec4<f32>(acc, 1.0);
 }
 
-@fragment
-fn fs_blur_v(in: VertexOut) -> @location(0) vec4<f32> {
-  let texel = 1.0 / vec2<f32>(textureDimensions(src_tex));
-  var acc = textureSample(src_tex, src_samp, in.uv).rgb * 0.227027;
-  let w = vec4<f32>(0.1945946, 0.1216216, 0.054054, 0.016216);
-  for (var i = 1; i <= 4; i = i + 1) {
-    let off = vec2<f32>(0.0, texel.y * f32(i) * 1.9);
-    acc = acc + textureSample(src_tex, src_samp, in.uv + off).rgb * w[i - 1];
-    acc = acc + textureSample(src_tex, src_samp, in.uv - off).rgb * w[i - 1];
-  }
-  return vec4<f32>(acc, 1.0);
-}
+@group(0) @binding(2) var base_tex: texture_2d<f32>;
+@group(0) @binding(3) var base_samp: sampler;
 
-// Composite: HDR scene + bloomed highlights, ACES-fitted tonemap, gamma.
-// The composite pass uses a wider binding set than the blur passes, so it
-// carries its own layout: bindings 2/3 join the hdr pair in one group.
-@group(0) @binding(2) var bloom_tex: texture_2d<f32>;
-@group(0) @binding(3) var bloom_samp: sampler;
+// Upsample the smaller mip and add it onto this level's own radiance. The
+// addition happens in-shader rather than through blend state so the pass
+// stays a plain overwrite — no read-write aliasing hazards, no alpha-channel
+// semantics to get wrong.
+@fragment
+fn fs_upsample_add(in: VertexOut) -> @location(0) vec4<f32> {
+  let low = textureSample(src_tex, src_samp, in.uv).rgb;
+  let base = textureSample(base_tex, base_samp, in.uv).rgb;
+  // Weighting the upsampled energy slightly below 1.0 keeps the halo from
+  // overpowering the core as the pyramid widens.
+  return vec4<f32>(base + low * 0.85, 1.0);
+}
 
 fn aces_tonemap(x: vec3<f32>) -> vec3<f32> {
   // Narkowicz ACES approximation.
@@ -79,12 +76,31 @@ fn aces_tonemap(x: vec3<f32>) -> vec3<f32> {
   return clamp((x * (a * x + b)) / (x * (c * x + d) + e), vec3<f32>(0.0), vec3<f32>(1.0));
 }
 
+struct CompositeUniforms {
+  view_proj: mat4x4<f32>,
+  sun_view_proj: mat4x4<f32>,
+  light_dir: vec4<f32>,
+  params: vec4<f32>,  // w: 1.0 when the surface/headless target is sRGB
+  camera_pos: vec4<f32>,
+  postfx: vec4<f32>,  // x: exposure, y: bloom strength, zw unused
+};
+
+@group(0) @binding(4) var<uniform> cu: CompositeUniforms;
+
 @fragment
 fn fs_composite(in: VertexOut) -> @location(0) vec4<f32> {
   let hdr = textureSample(src_tex, src_samp, in.uv).rgb;
-  let bloom = textureSample(bloom_tex, bloom_samp, in.uv).rgb;
-  let combined = hdr + bloom * 0.5;
+  let bloom = textureSample(base_tex, base_samp, in.uv).rgb;
+  // params.x exposure scales the HDR input ahead of the tonemap; params.y
+  // is bloom strength. Both live in the shared scene uniform buffer so the
+  // host can art-direct without recompiling shaders.
+  let exposed = hdr * cu.postfx.x;
+  let combined = exposed + bloom * cu.postfx.y;
   let mapped = aces_tonemap(combined);
-  let gamma = pow(mapped, vec3<f32>(1.0 / 2.2));
-  return vec4<f32>(gamma, 1.0);
+  // sRGB targets encode linear->sRGB in hardware on write; applying pow here
+  // as well double-converts and lifts every midtone. Non-sRGB targets (the
+  // WebGL2 fallback blit) need the manual encode instead.
+  let manual = pow(mapped, vec3<f32>(1.0 / 2.2));
+  let encoded = mix(manual, mapped, vec3<f32>(cu.params.w));
+  return vec4<f32>(encoded, 1.0);
 }

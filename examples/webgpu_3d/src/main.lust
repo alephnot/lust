@@ -28,7 +28,8 @@
   (sun-view-proj (array f32 16))
   (light-dir (array f32 4))
   (params (array f32 4))
-  (camera-pos (array f32 4)))
+  (camera-pos (array f32 4))
+  (postfx (array f32 4)))
 
 (defstruct CameraState
   (derive Copy)
@@ -66,19 +67,26 @@
   (shadow-bind-group wgpu/BindGroup)
   (hdr wgpu/Texture)
   (hdr-msaa wgpu/Texture)
+  (query-set u32)
+  (query-buffer wgpu/Buffer)
   (bloom-a wgpu/Texture)
-  (bloom-b wgpu/Texture)
+  (bloom-l1 wgpu/Texture)
+  (bloom-l2 wgpu/Texture)
+  (bloom-t1 wgpu/Texture)
+  (bloom-t0 wgpu/Texture)
   (postfx-shader wgpu/Shader)
   (postfx-sampler wgpu/Sampler)
   (brightpass-pipeline wgpu/Pipeline)
-  (blur-h-pipeline wgpu/Pipeline)
-  (blur-v-pipeline wgpu/Pipeline)
+  (downsample-pipeline wgpu/Pipeline)
+  (upsample-pipeline wgpu/Pipeline)
   (composite-pipeline wgpu/Pipeline)
   (postfx-bgl u32)
   (composite-bgl u32)
   (brightpass-bg wgpu/BindGroup)
-  (blur-h-bg wgpu/BindGroup)
-  (blur-v-bg wgpu/BindGroup)
+  (down0-bg wgpu/BindGroup)
+  (down1-bg wgpu/BindGroup)
+  (up0-bg wgpu/BindGroup)
+  (up1-bg wgpu/BindGroup)
   (composite-bg wgpu/BindGroup))
 
 (defstruct SceneState
@@ -283,7 +291,7 @@
 (defn create-resources ((device wgpu/Device) (width u32) (height u32)) SceneResources
   (assert (= (size-of Vertex) 32))
   (assert (= (size-of Instance) 32))
-  (assert (= (size-of Uniforms) 176))
+  (assert (= (size-of Uniforms) 192))
   (let ((mesh (Pair (vec Vertex) (vec u16)) (build-cube))
       (vbuf wgpu/Buffer
         (wgpu/create-buffer-init device (wgpu/buffer-kind-vertex) (ref (field mesh first))))
@@ -298,7 +306,8 @@
             (sun-view-proj (field (sun-view-proj) cols))
             (light-dir (array f32 0.85 0.42 0.55 0.0))
             (params (array f32 0.002 0.0009765625 1.0 0.0))
-            (camera-pos (array f32 0.0 0.0 5.0 0.0)))))
+            (camera-pos (array f32 0.0 0.0 5.0 0.0))
+            (postfx (array f32 1.15 0.55 0.0 0.0)))))
       (ubuf wgpu/Buffer
         (wgpu/create-buffer-init device (wgpu/buffer-kind-uniform) (ref init-u)))
       (mips (vec u8) (checker-mips))
@@ -333,8 +342,19 @@
       (half-w u32 (max 1 (/ width 2))) (half-h u32 (max 1 (/ height 2)))
       (hdr wgpu/Texture (wgpu/create-render-target-rgba16float device width height 1))
       (hdr-msaa wgpu/Texture (wgpu/create-render-target-rgba16float device width height 4))
+      (query-set u32 (wgpu/create-timestamp-query-set device 10))
+      (query-buffer wgpu/Buffer
+        (wgpu/create-buffer device (wgpu/buffer-kind-query-resolve) 256))
+      (quarter-w u32 (max 1 (/ width 4))) (quarter-h u32 (max 1 (/ height 4)))
+      (eighth-w u32 (max 1 (/ width 8))) (eighth-h u32 (max 1 (/ height 8)))
       (bloom-a wgpu/Texture (wgpu/create-render-target-rgba16float device half-w half-h 1))
-      (bloom-b wgpu/Texture (wgpu/create-render-target-rgba16float device half-w half-h 1))
+      (bloom-l1 wgpu/Texture
+        (wgpu/create-render-target-rgba16float device quarter-w quarter-h 1))
+      (bloom-l2 wgpu/Texture
+        (wgpu/create-render-target-rgba16float device eighth-w eighth-h 1))
+      (bloom-t1 wgpu/Texture
+        (wgpu/create-render-target-rgba16float device quarter-w quarter-h 1))
+      (bloom-t0 wgpu/Texture (wgpu/create-render-target-rgba16float device half-w half-h 1))
       (postfx-sampler wgpu/Sampler
         (wgpu/create-sampler device true (wgpu/sampler-address-clamp-to-edge)))
       ;; postfx blur/brightpass share one layout: texture + sampler
@@ -347,16 +367,12 @@
         (wgpu/create-pipeline-with-layout device postfx-shader postfx-pl "vs_fullscreen"
           "fs_brightpass" (ref empty-layout) (wgpu/topology-triangle-list) 0 0 0 0 0
           false 0 1 (wgpu/color-format-rgba16float)))
-      (blur-h-pipe wgpu/Pipeline
+      (downsample-pipe wgpu/Pipeline
         (wgpu/create-pipeline-with-layout device postfx-shader postfx-pl "vs_fullscreen"
-          "fs_blur_h" (ref empty-layout) (wgpu/topology-triangle-list) 0 0 0 0 0 false 0
-          1 (wgpu/color-format-rgba16float)))
-      (blur-v-pipe wgpu/Pipeline
-        (wgpu/create-pipeline-with-layout device postfx-shader postfx-pl "vs_fullscreen"
-          "fs_blur_v" (ref empty-layout) (wgpu/topology-triangle-list) 0 0 0 0 0 false 0
-          1 (wgpu/color-format-rgba16float)))
+          "fs_downsample" (ref empty-layout) (wgpu/topology-triangle-list) 0 0 0 0 0
+          false 0 1 (wgpu/color-format-rgba16float)))
       ;; composite widens the layout with the bloom texture pair
-      (composite-bgl-entries (vec u32) (vector u32 0 2 3 1 2 4 2 2 3 3 2 4))
+      (composite-bgl-entries (vec u32) (vector u32 0 2 3 1 2 4 2 2 3 3 2 4 4 2 0))
       (composite-bgl u32 (wgpu/create-bind-group-layout device (ref composite-bgl-entries)))
       (composite-pl wgpu/PipelineLayout
         (wgpu/create-pipeline-layout device (ref (vector u32 composite-bgl))))
@@ -364,6 +380,13 @@
         (wgpu/create-pipeline-with-layout device postfx-shader composite-pl "vs_fullscreen"
           "fs_composite" (ref empty-layout) (wgpu/topology-triangle-list) 0 0 0 0 0
           false 0 1 (wgpu/color-format-surface)))
+      ;; upsample binds two texture pairs (small mip + level base), matching the
+      ;; composite layout minus the uniform — extra layout entries unused by the
+      ;; shader are legal, and binding the scene ubuf keeps groups uniform-shaped.
+      (upsample-pipe wgpu/Pipeline
+        (wgpu/create-pipeline-with-layout device postfx-shader composite-pl "vs_fullscreen"
+          "fs_upsample_add" (ref empty-layout) (wgpu/topology-triangle-list) 0 0 0 0 0
+          false 0 1 (wgpu/color-format-rgba16float)))
       (bg-entries (vec u32)
         (vector u32 0 0 (field ubuf id) 1 1 (field tex id) 2 2 (field samp id) 1 3
           (field shadow-map id) 2 4 (field shadow-sampler id)))
@@ -375,17 +398,27 @@
         (vector u32 1 0 (field hdr id) 2 1 (field postfx-sampler id)))
       (brightpass-bg wgpu/BindGroup
         (wgpu/create-bind-group-explicit device postfx-bgl (ref brightpass-bg-entries)))
-      (blur-h-bg-entries (vec u32)
+      (down0-bg-entries (vec u32)
         (vector u32 1 0 (field bloom-a id) 2 1 (field postfx-sampler id)))
-      (blur-h-bg wgpu/BindGroup
-        (wgpu/create-bind-group-explicit device postfx-bgl (ref blur-h-bg-entries)))
-      (blur-v-bg-entries (vec u32)
-        (vector u32 1 0 (field bloom-b id) 2 1 (field postfx-sampler id)))
-      (blur-v-bg wgpu/BindGroup
-        (wgpu/create-bind-group-explicit device postfx-bgl (ref blur-v-bg-entries)))
+      (down0-bg wgpu/BindGroup
+        (wgpu/create-bind-group-explicit device postfx-bgl (ref down0-bg-entries)))
+      (down1-bg-entries (vec u32)
+        (vector u32 1 0 (field bloom-l1 id) 2 1 (field postfx-sampler id)))
+      (down1-bg wgpu/BindGroup
+        (wgpu/create-bind-group-explicit device postfx-bgl (ref down1-bg-entries)))
+      (up0-bg-entries (vec u32)
+        (vector u32 1 0 (field bloom-l2 id) 2 1 (field postfx-sampler id) 1 2
+          (field bloom-l1 id) 2 3 (field postfx-sampler id) 0 4 (field ubuf id)))
+      (up0-bg wgpu/BindGroup
+        (wgpu/create-bind-group-explicit device composite-bgl (ref up0-bg-entries)))
+      (up1-bg-entries (vec u32)
+        (vector u32 1 0 (field bloom-t1 id) 2 1 (field postfx-sampler id) 1 2 (field bloom-a id)
+          2 3 (field postfx-sampler id) 0 4 (field ubuf id)))
+      (up1-bg wgpu/BindGroup
+        (wgpu/create-bind-group-explicit device composite-bgl (ref up1-bg-entries)))
       (composite-bg-entries (vec u32)
-        (vector u32 1 0 (field hdr id) 2 1 (field postfx-sampler id) 1 2 (field bloom-a id) 2 3
-          (field postfx-sampler id)))
+        (vector u32 1 0 (field hdr id) 2 1 (field postfx-sampler id) 1 2 (field bloom-t0 id) 2 3
+          (field postfx-sampler id) 0 4 (field ubuf id)))
       (composite-bg wgpu/BindGroup
         (wgpu/create-bind-group-explicit device composite-bgl (ref composite-bg-entries)))
       (depth wgpu/Texture (wgpu/create-depth-texture device width height 1 4))
@@ -395,13 +428,14 @@
       (ubuf ubuf) (tex tex) (samp samp) (shader shader) (depth depth) (color color)
       (shadow-pipeline shadow-pipe) (shadow-map shadow-map)
       (shadow-sampler shadow-sampler) (shadow-bind-group shadow-bg) (hdr hdr)
-      (hdr-msaa hdr-msaa) (bloom-a bloom-a) (bloom-b bloom-b)
-      (postfx-shader postfx-shader) (postfx-sampler postfx-sampler)
-      (brightpass-pipeline brightpass-pipe) (blur-h-pipeline blur-h-pipe)
-      (blur-v-pipeline blur-v-pipe) (composite-pipeline composite-pipe)
+      (hdr-msaa hdr-msaa) (query-set query-set) (query-buffer query-buffer)
+      (bloom-a bloom-a) (bloom-l1 bloom-l1) (bloom-l2 bloom-l2) (bloom-t1 bloom-t1)
+      (bloom-t0 bloom-t0) (postfx-shader postfx-shader) (postfx-sampler postfx-sampler)
+      (brightpass-pipeline brightpass-pipe) (downsample-pipeline downsample-pipe)
+      (upsample-pipeline upsample-pipe) (composite-pipeline composite-pipe)
       (postfx-bgl postfx-bgl) (composite-bgl composite-bgl)
-      (brightpass-bg brightpass-bg) (blur-h-bg blur-h-bg) (blur-v-bg blur-v-bg)
-      (composite-bg composite-bg))))
+      (brightpass-bg brightpass-bg) (down0-bg down0-bg) (down1-bg down1-bg)
+      (up0-bg up0-bg) (up1-bg up1-bg) (composite-bg composite-bg))))
 
 (cfg native
   (defn destroy-resources ((res SceneResources)) unit
@@ -424,20 +458,49 @@
     (assert (wgpu/destroy-bind-group (field res shadow-bind-group)))
     (assert (wgpu/destroy-texture (field res hdr)))
     (assert (wgpu/destroy-texture (field res hdr-msaa)))
+    (assert (wgpu/destroy-buffer (field res query-buffer)))
     (assert (wgpu/destroy-texture (field res bloom-a)))
-    (assert (wgpu/destroy-texture (field res bloom-b)))
+    (assert (wgpu/destroy-texture (field res bloom-l1)))
+    (assert (wgpu/destroy-texture (field res bloom-l2)))
+    (assert (wgpu/destroy-texture (field res bloom-t1)))
+    (assert (wgpu/destroy-texture (field res bloom-t0)))
     (assert (wgpu/destroy-shader (field res postfx-shader)))
     (assert (wgpu/destroy-sampler (field res postfx-sampler)))
     (assert (wgpu/destroy-pipeline (field res brightpass-pipeline)))
-    (assert (wgpu/destroy-pipeline (field res blur-h-pipeline)))
-    (assert (wgpu/destroy-pipeline (field res blur-v-pipeline)))
+    (assert (wgpu/destroy-pipeline (field res downsample-pipeline)))
+    (assert (wgpu/destroy-pipeline (field res upsample-pipeline)))
     (assert (wgpu/destroy-pipeline (field res composite-pipeline)))
     (assert (wgpu/destroy-bind-group-layout (field res postfx-bgl)))
     (assert (wgpu/destroy-bind-group-layout (field res composite-bgl)))
     (assert (wgpu/destroy-bind-group (field res brightpass-bg)))
-    (assert (wgpu/destroy-bind-group (field res blur-h-bg)))
-    (assert (wgpu/destroy-bind-group (field res blur-v-bg)))
+    (assert (wgpu/destroy-bind-group (field res down0-bg)))
+    (assert (wgpu/destroy-bind-group (field res down1-bg)))
+    (assert (wgpu/destroy-bind-group (field res up0-bg)))
+    (assert (wgpu/destroy-bind-group (field res up1-bg)))
     (assert (wgpu/destroy-bind-group (field res composite-bg)))))
+
+;; Timestamp writes are best-effort: query-set 0 means the adapter lacks
+;; TIMESTAMP_QUERY, in which case instrumentation silently drops away.
+(defn stamp ((frame (mutref wgpu/Frame)) (qs u32) (idx u32)) unit
+  (when (not (= qs 0)) (assert (wgpu/write-timestamp frame qs idx))))
+
+;; One fullscreen post-processing pass into a target texture. Index 99 skips
+;; instrumentation; otherwise stamp-start/stamp-end write the query-set slots
+;; bracketing the pass — the chain-spanning pair (6/7) deliberately covers
+;; the whole mip pyramid by splitting across the first and last chain passes.
+(defn postfx-pass
+  ((res SceneResources) (target wgpu/Texture) (w u32) (h u32) (pipeline wgpu/Pipeline)
+    (bg wgpu/BindGroup) (stamp-start u32) (stamp-end u32)) unit
+  (let
+    ((mut frame wgpu/Frame
+        (wgpu/begin-target-frame (field res device) target 0 0.0 0.0 0.0 1.0 1.0 false)))
+    (assert (wgpu/set-viewport (mutref frame) 0.0 0.0 (as w f32) (as h f32) 0.0 1.0))
+    (when (not (= stamp-start 99)) (stamp (mutref frame) (field res query-set) stamp-start))
+    (assert (wgpu/set-pipeline (mutref frame) pipeline))
+    (assert (wgpu/set-bind-group (mutref frame) 0 bg))
+    (assert (wgpu/draw (mutref frame) 0 3 0 1))
+    (when (not (= stamp-end 99)) (stamp (mutref frame) (field res query-set) stamp-end))
+    (assert (wgpu/end-frame frame))))
 
 (defn render-scene-state ((state (mutref SceneState))) unit
   (let ((vp math/Mat4 (camera-view-proj (ref (field (deref state) camera))))
@@ -447,14 +510,19 @@
     (set! (at (field (deref state) uniforms) 0)
       (make Uniforms (view-proj (field vp cols)) (sun-view-proj (field (sun-view-proj) cols))
         (light-dir (array f32 0.85 0.42 0.55 0.0))
-        (params (array f32 0.002 0.0009765625 (field (deref state) shadow-strength) 0.0))
+        (params
+          (array f32 0.002 0.0009765625 (field (deref state) shadow-strength)
+            (if (wgpu/surface-is-srgb (field res device))
+              1.0
+              0.0)))
         (camera-pos
           (let
             ((eye math/Vec3
                 (orbit-camera-eye (field (field (deref state) camera) yaw)
                   (field (field (deref state) camera) pitch)
                   (field (field (deref state) camera) dist))))
-            (array f32 (field eye x) (field eye y) (field eye z) 0.0)))))
+            (array f32 (field eye x) (field eye y) (field eye z) 0.0)))
+        (postfx (array f32 1.15 0.55 0.0 0.0))))
     (update-instances! (mutref (field (deref state) instances))
       (field (field (deref state) camera) elapsed))
     (assert
@@ -470,6 +538,7 @@
       (assert
         (wgpu/set-viewport (mutref shadow-frame) 0.0 0.0 (as (shadow-map-size) f32)
           (as (shadow-map-size) f32) 0.0 1.0))
+      (stamp (mutref shadow-frame) (field res query-set) 0)
       (assert (wgpu/set-pipeline (mutref shadow-frame) (field res shadow-pipeline)))
       (assert (wgpu/set-bind-group (mutref shadow-frame) 0 (field res shadow-bind-group)))
       (assert (wgpu/set-vertex-buffer (mutref shadow-frame) 0 (field res vbuf)))
@@ -479,6 +548,7 @@
       (assert
         (wgpu/draw-indexed (mutref shadow-frame) 0 36 0 0
           (as (len (field (deref state) instances)) u32)))
+      (stamp (mutref shadow-frame) (field res query-set) 1)
       (assert (wgpu/end-frame shadow-frame)))
     ;; pass 2 — scene into the HDR target, lit and shadowed
     (let
@@ -488,6 +558,7 @@
       (assert
         (wgpu/set-viewport (mutref frame) 0.0 0.0 (as width f32) (as height f32) 0.0 1.0))
       (assert (wgpu/set-scissor-rect (mutref frame) 0 0 width height))
+      (stamp (mutref frame) (field res query-set) 2)
       (assert (wgpu/set-pipeline (mutref frame) (field res pipeline)))
       (assert (wgpu/set-bind-group (mutref frame) 0 (field res bind-group)))
       (assert (wgpu/set-vertex-buffer (mutref frame) 0 (field res vbuf)))
@@ -497,43 +568,34 @@
       (assert
         (wgpu/draw-indexed (mutref frame) 0 36 0 0
           (as (len (field (deref state) instances)) u32)))
-      (assert (wgpu/end-frame frame)))
-    ;; passes 3-5 — bloom: brightpass into bloom-a, then two separable blur
-    ;; iterations ping-ponging through bloom-b
-    (let ((half-w u32 (max 1 (/ width 2))) (half-h u32 (max 1 (/ height 2))))
-      (let
-        ((mut bp wgpu/Frame
-            (wgpu/begin-target-frame (field res device) (field res bloom-a) 0 0.0 0.0 0.0 1.0 1.0
-              false)))
-        (assert (wgpu/set-viewport (mutref bp) 0.0 0.0 (as half-w f32) (as half-h f32) 0.0 1.0))
-        (assert (wgpu/set-pipeline (mutref bp) (field res brightpass-pipeline)))
-        (assert (wgpu/set-bind-group (mutref bp) 0 (field res brightpass-bg)))
-        (assert (wgpu/draw (mutref bp) 0 3 0 1)) (assert (wgpu/end-frame bp)))
-      (let ((mut iter i64 0))
-        (while (< iter 2)
-          (let
-            ((mut bh wgpu/Frame
-                (wgpu/begin-target-frame (field res device) (field res bloom-b) 0 0.0 0.0 0.0 1.0 1.0
-                  false)))
-            (assert (wgpu/set-viewport (mutref bh) 0.0 0.0 (as half-w f32) (as half-h f32) 0.0 1.0))
-            (assert (wgpu/set-pipeline (mutref bh) (field res blur-h-pipeline)))
-            (assert (wgpu/set-bind-group (mutref bh) 0 (field res blur-h-bg)))
-            (assert (wgpu/draw (mutref bh) 0 3 0 1)) (assert (wgpu/end-frame bh)))
-          (let
-            ((mut bv wgpu/Frame
-                (wgpu/begin-target-frame (field res device) (field res bloom-a) 0 0.0 0.0 0.0 1.0 1.0
-                  false)))
-            (assert (wgpu/set-viewport (mutref bv) 0.0 0.0 (as half-w f32) (as half-h f32) 0.0 1.0))
-            (assert (wgpu/set-pipeline (mutref bv) (field res blur-v-pipeline)))
-            (assert (wgpu/set-bind-group (mutref bv) 0 (field res blur-v-bg)))
-            (assert (wgpu/draw (mutref bv) 0 3 0 1)) (assert (wgpu/end-frame bv)))
-          (set! iter (+ iter 1)))))
-    ;; pass 6 — composite HDR + bloom through ACES into the surface/offscreen
+      (stamp (mutref frame) (field res query-set) 3) (assert (wgpu/end-frame frame)))
+    ;; passes 3-7 — mip-chain bloom: brightpass into the half-res chain root,
+    ;; downsample the pyramid twice, then additive upsamples back up. The
+    ;; pyramid structure spreads the halo at a fraction of the separable-blur
+    ;; cost — each downsample level doubles the effective radius while halving
+    ;; the pixel count.
+    (let
+      ((half-w u32 (max 1 (/ width 2))) (half-h u32 (max 1 (/ height 2)))
+        (qw u32 (max 1 (/ width 4))) (qh u32 (max 1 (/ height 4)))
+        (ew u32 (max 1 (/ width 8))) (eh u32 (max 1 (/ height 8))))
+      (postfx-pass res (field res bloom-a) half-w half-h (field res brightpass-pipeline)
+        (field res brightpass-bg) 4 5)
+      (postfx-pass res (field res bloom-l1) qw qh (field res downsample-pipeline)
+        (field res down0-bg) 6 99)
+      (postfx-pass res (field res bloom-l2) ew eh (field res downsample-pipeline)
+        (field res down1-bg) 99 99)
+      (postfx-pass res (field res bloom-t1) qw qh (field res upsample-pipeline)
+        (field res up0-bg) 99 99)
+      (postfx-pass res (field res bloom-t0) half-w half-h (field res upsample-pipeline)
+        (field res up1-bg) 99 7))
+    ;; pass 8 — composite HDR + bloom through ACES into the surface/offscreen
     (let ((mut comp wgpu/Frame (wgpu/begin-frame (field res device) 0.0 0.0 0.0 1.0)))
       (assert (wgpu/set-viewport (mutref comp) 0.0 0.0 (as width f32) (as height f32) 0.0 1.0))
+      (stamp (mutref comp) (field res query-set) 8)
       (assert (wgpu/set-pipeline (mutref comp) (field res composite-pipeline)))
       (assert (wgpu/set-bind-group (mutref comp) 0 (field res composite-bg)))
       (assert (wgpu/draw (mutref comp) 0 3 0 1))
+      (stamp (mutref comp) (field res query-set) 9)
       (assert (wgpu/end-frame comp)))))
 
 (defn new-scene-state ((device wgpu/Device) (width u32) (height u32)) SceneState
@@ -545,7 +607,8 @@
           (sun-view-proj (field (sun-view-proj) cols))
           (light-dir (array f32 0.85 0.42 0.55 0.0))
           (params (array f32 0.002 0.0009765625 1.0 0.0))
-          (camera-pos (array f32 0.0 0.0 5.0 0.0)))))))
+          (camera-pos (array f32 0.0 0.0 5.0 0.0))
+          (postfx (array f32 1.15 0.55 0.0 0.0)))))))
 
 (cfg wasm
   (defasync export-camera-clipboard ((payload string)) unit
@@ -625,6 +688,24 @@
       (step-camera-input (mutref (field state camera)) 0.25 false true false false false false
         false 0.0 0.0) (render-scene-state (mutref state))
       (assert (wgpu/readback-save-png device "target/webgpu_3d_frame.png"))
+      (when (not (= (field (field state resources) query-set) 0))
+        (assert
+          (wgpu/resolve-query-set device (field (field state resources) query-set) 0 10
+            (field (field state resources) query-buffer) 0))
+        (let
+          ((ticks (vec u64)
+              (block-on (wgpu/read-buffer device (field (field state resources) query-buffer) 0 10)))
+            (period f32 (wgpu/timestamp-period device)))
+          (let
+            ((span-names (vec string)
+                (vector string (string "shadow") (string "scene") (string "brightpass")
+                  (string "bloom-blur") (string "composite"))) (mut pi usize 0))
+            (while (< pi 5)
+              (let
+                ((start u64 (at ticks (* pi 2))) (end u64 (at ticks (+ (* pi 2) 1)))
+                  (us f32 (/ (* (as (- end start) f32) period) 1000.0)))
+                (println (fmt "gpu-pass {}: {} us" (at-ref span-names pi) (as us i64))))
+              (set! pi (+ pi 1))))))
       (let ((shadowed-sum u64 (wgpu/readback-checksum device)))
         (set! (field state shadow-strength) 0.0)
         (render-scene-state (mutref state))
