@@ -75,6 +75,9 @@ struct BuildArgs {
     member: Option<String>,
     #[arg(long)]
     release: bool,
+    /// Force the dev profile: fast iteration codegen even when lust.toml pins release = true
+    #[arg(long, conflicts_with = "release")]
+    dev: bool,
     /// Build a linkable Rust library (.rlib) exporting pub items
     #[arg(long)]
     lib: bool,
@@ -102,6 +105,9 @@ struct RunArgs {
     file: PathBuf,
     #[arg(long)]
     release: bool,
+    /// Force the dev profile: fast iteration codegen even when lust.toml pins release = true
+    #[arg(long, conflicts_with = "release")]
+    dev: bool,
     /// Automatically remap Rust panic/stack frames on stderr to .lust:LINE:COL
     #[arg(long)]
     map_trace: bool,
@@ -521,6 +527,7 @@ fn main() -> ExitCode {
             args.target.as_deref(),
             args.member.as_deref(),
             args.release,
+            args.dev,
             args.lib,
             args.web,
             args.prod,
@@ -541,6 +548,7 @@ fn main() -> ExitCode {
         Commands::Run(args) => cli::run_command(
             &args.file,
             args.release,
+            args.dev,
             args.map_trace,
             args.json,
             &args.program_args,

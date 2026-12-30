@@ -15,8 +15,8 @@ pub use self::project::{audit_command, outdated_command, tree_command};
 pub use self::registry::registry_command;
 
 use self::driver::{
-    apply_library_emit, attach_backend_diagnostics_for_target, build_internal,
-    build_internal_for_target, compile_file, compile_file_with_options,
+    apply_library_emit, attach_backend_diagnostics_for_target, build_internal_for_target,
+    compile_file, compile_file_with_options,
 };
 use self::output::{
     exit_for, finish, finish_budgeted, io_diagnostic, print_command_json, print_human_diagnostics,
@@ -517,6 +517,7 @@ pub fn build_command(
     target: Option<&str>,
     member_filter: Option<&str>,
     release: bool,
+    dev: bool,
     library: bool,
     web: bool,
     prod: bool,
@@ -625,6 +626,7 @@ pub fn build_command(
             parsed_target.as_ref(),
             locked,
             separate,
+            dev,
         );
     let mut extra = Map::new();
     if separate {
@@ -741,11 +743,14 @@ pub fn build_command(
         "generatedRust".to_owned(),
         json!(generated.display().to_string()),
     );
-    let effective_release = release
-        || result
+    let effective_release = lust::target::resolve_effective_release(
+        release,
+        dev,
+        result
             .manifest
             .as_ref()
-            .is_some_and(|manifest| manifest.build.release);
+            .is_some_and(|manifest| manifest.build.release),
+    );
     extra.insert("release".to_owned(), json!(effective_release));
     extra.insert("library".to_owned(), json!(library));
     extra.insert("web".to_owned(), json!(web));
@@ -839,11 +844,14 @@ pub fn map_trace_command(
 pub fn run_command(
     file: &Path,
     release: bool,
+    dev: bool,
     map_trace: bool,
     json_output: bool,
     program_args: &[String],
 ) -> ExitCode {
-    let (mut result, binary, generated) = build_internal(file, None, release);
+    let (mut result, binary, generated, _) = self::driver::build_internal_for_target_separate(
+        file, None, release, false, None, false, false, dev,
+    );
     let mut extra = Map::new();
     extra.insert("binary".to_owned(), json!(binary.display().to_string()));
     extra.insert(

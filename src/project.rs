@@ -93,6 +93,19 @@ pub fn load_project_with_options(
     target_override: Option<&crate::target::TargetSpec>,
     release_override: bool,
 ) -> Project {
+    load_project_with_profile(path, overlays, target_override, release_override, false)
+}
+
+/// `load_project_with_options` plus a `--dev` inversion: when `dev_override`
+/// is set the manifest's `release = true` is suppressed, so `(cfg release)`
+/// stays off and dev-profile codegen applies even in release-pinned projects.
+pub fn load_project_with_profile(
+    path: &Path,
+    overlays: HashMap<String, String>,
+    target_override: Option<&crate::target::TargetSpec>,
+    release_override: bool,
+    dev_override: bool,
+) -> Project {
     let (entry, manifest, mut manifest_diagnostics) = crate::manifest::resolve_entry(path);
     let effective_target = if let Some(target) = target_override {
         target.clone()
@@ -107,7 +120,11 @@ pub fn load_project_with_options(
     } else {
         crate::target::TargetSpec::host()
     };
-    let effective_release = release_override || manifest.as_ref().is_some_and(|m| m.build.release);
+    let effective_release = crate::target::resolve_effective_release(
+        release_override,
+        dev_override,
+        manifest.as_ref().is_some_and(|m| m.build.release),
+    );
     let browser_abi = crate::target::browser_abi_for(
         &effective_target,
         manifest

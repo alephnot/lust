@@ -12,8 +12,7 @@
 mod mcp_protocol;
 
 use crate::cli::driver::{
-    apply_library_emit, attach_backend_diagnostics_for_target, build_internal,
-    compile_file_with_options,
+    apply_library_emit, attach_backend_diagnostics_for_target, compile_file_with_options,
 };
 use crate::cli::fix::fix_execute;
 use crate::cli::output::{command_json_value, command_json_value_in, read_source};
@@ -260,6 +259,7 @@ fn tool_definitions() -> Value {
                     "target": { "type": "string", "description": "optional Rust target triple" },
                     "member": { "type": "string", "description": "optional [workspace] member name or relative path" },
                     "release": { "type": "boolean", "description": "build with optimizations" },
+                    "dev": { "type": "boolean", "description": "force the dev profile, suppressing a manifest release = true pin (conflicts with release)" },
                     "lib": { "type": "boolean", "description": "build a linkable Rust .rlib exporting pub items" },
                     "web": { "type": "boolean", "description": "build a wasm32 browser bundle (implies wasm32-unknown-unknown)" },
                     "locked": { "type": "boolean", "description": "require lust.lock to match exactly without modifying it" },
@@ -295,6 +295,7 @@ fn tool_definitions() -> Value {
                 "properties": {
                     "path": { "type": "string", "description": "path to the .lust source file, lust.toml, or project directory" },
                     "release": { "type": "boolean", "description": "build with optimizations" },
+                    "dev": { "type": "boolean", "description": "force the dev profile, suppressing a manifest release = true pin (conflicts with release)" },
                     "args": {
                         "type": "array",
                         "description": "command-line arguments forwarded to the program",
@@ -1368,6 +1369,13 @@ fn build_tool(arguments: &Map<String, Value>) -> ToolResult {
     let file = required_path(arguments)?;
     let output = optional_str(arguments, "output", "build")?.map(PathBuf::from);
     let release = optional_bool(arguments, "release", "build")?;
+    let dev = optional_bool(arguments, "dev", "build")?;
+    if release && dev {
+        return Err((
+            -32602,
+            "build: release and dev conflict; pick one profile".to_owned(),
+        ));
+    }
     let library = optional_bool(arguments, "lib", "build")?;
     let web = optional_bool(arguments, "web", "build")?;
     let locked = optional_bool(arguments, "locked", "build")?;
@@ -1394,6 +1402,9 @@ fn build_tool(arguments: &Map<String, Value>) -> ToolResult {
         if release {
             args.push("--release".to_owned());
         }
+        if dev {
+            args.push("--dev".to_owned());
+        }
         if library {
             args.push("--lib".to_owned());
         }
@@ -1416,6 +1427,7 @@ fn build_tool(arguments: &Map<String, Value>) -> ToolResult {
             target.as_ref(),
             locked,
             separate,
+            dev,
         );
     let mut extra = Map::new();
     extra.insert("binary".to_owned(), json!(binary.display().to_string()));
@@ -1465,6 +1477,13 @@ fn fix_tool(arguments: &Map<String, Value>) -> ToolResult {
 fn run_tool(arguments: &Map<String, Value>) -> ToolResult {
     let file = required_path(arguments)?;
     let release = optional_bool(arguments, "release", "run")?;
+    let dev = optional_bool(arguments, "dev", "run")?;
+    if release && dev {
+        return Err((
+            -32602,
+            "run: release and dev conflict; pick one profile".to_owned(),
+        ));
+    }
     let program_args: Vec<String> = match arguments.get("args") {
         None | Some(Value::Null) => Vec::new(),
         Some(Value::Array(items)) => items
@@ -1483,7 +1502,9 @@ fn run_tool(arguments: &Map<String, Value>) -> ToolResult {
         }
     };
     let stdin_text = optional_str_allow_empty(arguments, "stdin", "run")?;
-    let (result, binary, generated) = build_internal(&file, None, release);
+    let (result, binary, generated, _) = crate::cli::driver::build_internal_for_target_separate(
+        &file, None, release, false, None, false, false, dev,
+    );
     let mut extra = Map::new();
     extra.insert("binary".to_owned(), json!(binary.display().to_string()));
     extra.insert(

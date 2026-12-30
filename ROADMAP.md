@@ -651,11 +651,12 @@ Scaffolded from live post-`v16.0` measurements:
 - [x] Deepen thin inline `deftest` coverage in `std/wgpu.lust`, `std/game.lust`, and `std/wgsl.lust` (currently `1` test each) with pure-logic unit coverage that does not require a live GPU.
 - [x] Route clean-on-disk LSP `didOpen`/`didChange` compilation through the daemon, completing the shared warm-graph vision; measure the warm-editor latency delta in the newly persisted `bench/run --ide` telemetry.
 
-### P2 — Language Depth & Cross-Target HTTP
+### P2 — Iteration Velocity, Language Depth & Cross-Target HTTP
 
-- [ ] Support trait bounds on struct/enum type parameters with checker-enforced validation at instantiation and impl sites, removing the SPEC-documented restriction to function type params.
-- [ ] Design and implement a wasm32 HTTP client surface for `std/http.lust` backed by browser `fetch` (exact API parity where possible, documented divergence where not), verified live in headless Chromium against a loopback-served endpoint.
+- [x] Dev-profile fast-iteration builds: a `--dev`/`--release` profile distinction injected into the materialized cargo workspace and direct-rustc paths (opt-level, thin-LTO, codegen-units), ending the era-defender pattern of paying O3 + thin-LTO on every iteration. Measured motivation (era-defender body edit, release): ~1050 ms end-to-end of which ~600 ms is codegen/LTO/link; cargo-side opt-level scaling O0 `360 ms` / O1 `720 ms` / O3 `840 ms`. Investigation also proved cross-module rlib reuse across body edits impossible (rustc E0460 cryptographic crate identity), retiring the interface-split cache design.
 - [ ] Warn on duplicate literal match arms (currently silently redundant per SPEC) as a new registered diagnostic with a machine-applicable fix.
+- [ ] Design and implement a wasm32 HTTP client surface for `std/http.lust` backed by browser `fetch` (exact API parity where possible, documented divergence where not), verified live in headless Chromium against a loopback-served endpoint.
+- [ ] Support trait bounds on struct/enum type parameters with checker-enforced validation at instantiation and impl sites, removing the SPEC-documented restriction to function type params.
 
 ### P3 — Ecosystem & Release Completion (carried)
 

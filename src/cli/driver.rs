@@ -713,14 +713,6 @@ pub fn verify_source_text(path: &Path, text: &str) -> Vec<Diagnostic> {
     result.diagnostics
 }
 
-pub fn build_internal(
-    file: &Path,
-    output: Option<&Path>,
-    release: bool,
-) -> (CompileResult, PathBuf, PathBuf) {
-    build_internal_with_options(file, output, release, false)
-}
-
 pub fn apply_library_emit(result: &mut CompileResult) {
     if result.has_errors() {
         return;
@@ -739,15 +731,6 @@ pub fn apply_library_emit(result: &mut CompileResult) {
         emitted.edition = manifest.build.edition.clone();
     }
     result.rust = Some(emitted);
-}
-
-pub fn build_internal_with_options(
-    file: &Path,
-    output: Option<&Path>,
-    release: bool,
-    library: bool,
-) -> (CompileResult, PathBuf, PathBuf) {
-    build_internal_for_target(file, output, release, library, None, false)
 }
 
 pub fn package_stem(file: &Path, result: &CompileResult) -> String {
@@ -783,6 +766,7 @@ pub fn build_internal_for_target(
         target_override,
         locked,
         false,
+        false,
     );
     (res, bin, generated)
 }
@@ -796,17 +780,21 @@ pub fn build_internal_for_target_separate(
     target_override: Option<&TargetSpec>,
     locked: bool,
     separate: bool,
+    dev: bool,
 ) -> (CompileResult, PathBuf, PathBuf, bool) {
-    let mut result = compile_file_with_options(file, target_override, release);
+    let mut result = compile_file_with_profile(file, target_override, release, dev);
     if !library {
         result.diagnostics.extend(validate_entrypoint(&result));
     }
     let build_dir = PathBuf::from("target/lust");
-    let effective_release = release
-        || result
+    let effective_release = lust::target::resolve_effective_release(
+        release,
+        dev,
+        result
             .manifest
             .as_ref()
-            .is_some_and(|manifest| manifest.build.release);
+            .is_some_and(|manifest| manifest.build.release),
+    );
     let effective_target = match target_override {
         Some(spec) => Some(spec.clone()),
         None => match resolve_target(None, &result) {
@@ -1043,12 +1031,24 @@ pub fn compile_file_with_options(
     target_override: Option<&TargetSpec>,
     release_override: bool,
 ) -> CompileResult {
+    compile_file_with_profile(file, target_override, release_override, false)
+}
+
+/// `compile_file_with_options` plus the `--dev` inversion; see
+/// `lust::project::load_project_with_profile`.
+pub fn compile_file_with_profile(
+    file: &Path,
+    target_override: Option<&TargetSpec>,
+    release_override: bool,
+    dev_override: bool,
+) -> CompileResult {
     if file.exists() {
-        lust::pipeline::compile_project_with_options(
+        lust::pipeline::compile_project_with_profile(
             file,
             std::collections::HashMap::new(),
             target_override,
             release_override,
+            dev_override,
         )
     } else {
         compile_source(file.display().to_string(), String::new()).with_io_error(io_diagnostic(

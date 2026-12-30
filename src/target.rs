@@ -223,6 +223,18 @@ pub fn browser_abi_for(
     }
 }
 
+/// Resolve the effective build profile: an explicit `--release` or the
+/// manifest's `release = true` selects release unless `--dev` suppresses it.
+/// `--dev` never cancels an explicit `--release` flag on the same invocation;
+/// the CLI marks the two conflicting so that case cannot arise here.
+pub fn resolve_effective_release(
+    release_override: bool,
+    dev_override: bool,
+    manifest_release: bool,
+) -> bool {
+    (release_override || manifest_release) && !dev_override
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct CfgContext {
     pub target: TargetSpec,

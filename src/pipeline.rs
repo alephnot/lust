@@ -161,11 +161,24 @@ pub fn compile_project_with_options(
     target_override: Option<&crate::target::TargetSpec>,
     release_override: bool,
 ) -> CompileResult {
-    let project = crate::project::load_project_with_options(
+    compile_project_with_profile(path, overlays, target_override, release_override, false)
+}
+
+/// `compile_project_with_options` plus the `--dev` inversion; see
+/// `crate::project::load_project_with_profile`.
+pub fn compile_project_with_profile(
+    path: &std::path::Path,
+    overlays: std::collections::HashMap<String, String>,
+    target_override: Option<&crate::target::TargetSpec>,
+    release_override: bool,
+    dev_override: bool,
+) -> CompileResult {
+    let project = crate::project::load_project_with_profile(
         path,
         overlays,
         target_override,
         release_override,
+        dev_override,
     );
     let mut files = project.files();
     let mut diagnostics = project.manifest_diagnostics.clone();

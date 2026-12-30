@@ -86,6 +86,21 @@ capabilities.
     shared scene uniform block, so the composite is host-tunable without
     shader recompiles.
 
+- **Dev-profile fast-iteration builds (`--dev`)**:
+  - `lust build`/`lust run` gained `--dev` (mutually exclusive with
+    `--release`), suppressing a manifest `release = true` pin so iterative
+    development no longer pays optimized codegen on every edit. The
+    effective profile drives everything consistently — `(cfg release)` /
+    `(cfg debug)` conditional compilation, direct rustc emission
+    (`opt-level 0` vs `-O`), and Cargo workspace invocations (dev profile
+    vs the fat-LTO single-codegen-unit ship profile).
+  - Motivation measured on the 3.4k-line `era-defender` WebGPU project:
+    a warm body edit cost `884 ms` in the pinned release profile versus
+    `319 ms` in the dev profile cargo-side (~2.8x), with the investigation
+    also proving cross-module rlib reuse across body edits architecturally
+    impossible (rustc's cryptographic crate identity, `E0460`) — retiring
+    the interface-split cache design in favor of this profile distinction.
+
 ## `v16.0` — Full Daemon LSP, Cross-Target HTTP, Macro/Trait Depth & Ecosystem Launch
 
 - **Wasm32 HTTP parity, serve-TLS verification, modularization & incremental bench (P0)**:

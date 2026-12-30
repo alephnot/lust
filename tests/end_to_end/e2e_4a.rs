@@ -1638,3 +1638,63 @@ fn vector_sorting_runs_correctly() {
         stdout
     );
 }
+
+#[test]
+fn dev_profile_overrides_manifest_release() {
+    let temp = tempfile::tempdir().unwrap();
+    let app = temp.path().join("app");
+    fs::create_dir_all(app.join("src")).unwrap();
+    write(
+        &app.join("lust.toml"),
+        r#"[package]
+name = "profapp"
+version = "0.1.0"
+entry = "src/main.lust"
+
+[build]
+release = true
+"#,
+    );
+    write(
+        &app.join("src/main.lust"),
+        r#"(defn main () unit
+  (cfg-if (release (println "release-mode"))
+    (else (println "dev-mode"))))
+"#,
+    );
+
+    // Default: manifest release = true pins the release profile.
+    let default_run = run_lust(&["run", ".", "--json"], &app);
+    let default_json = json_stdout(&default_run);
+    assert!(default_run.status.success(), "{default_json}");
+    assert_eq!(default_json["stdout"], "release-mode\n", "{default_json}");
+
+    // --dev inverts the manifest pin: cfg(release) is off and the
+    // reported profile flips to dev.
+    let dev_run = run_lust(&["run", "--dev", ".", "--json"], &app);
+    let dev_json = json_stdout(&dev_run);
+    assert!(dev_run.status.success(), "{dev_json}");
+    assert_eq!(dev_json["stdout"], "dev-mode\n", "{dev_json}");
+
+    let dev_build = run_lust(&["build", "--dev", ".", "--json"], &app);
+    let dev_build_json = json_stdout(&dev_build);
+    assert!(dev_build.status.success(), "{dev_build_json}");
+    assert_eq!(dev_build_json["release"], false, "{dev_build_json}");
+
+    let release_build = run_lust(&["build", ".", "--json"], &app);
+    let release_build_json = json_stdout(&release_build);
+    assert_eq!(release_build_json["release"], true, "{release_build_json}");
+
+    // --dev and --release are mutually exclusive at the CLI surface.
+    let conflict = run_lust(&["build", "--dev", "--release", "."], &app);
+    assert!(
+        !conflict.status.success(),
+        "conflicting flags must fail: {}",
+        String::from_utf8_lossy(&conflict.stdout)
+    );
+    let conflict_stderr = String::from_utf8_lossy(&conflict.stderr);
+    assert!(
+        conflict_stderr.contains("cannot be used with"),
+        "clap conflict diagnostic expected: {conflict_stderr}"
+    );
+}
