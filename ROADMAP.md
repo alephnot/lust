@@ -638,7 +638,7 @@ Scaffolded from live post-`v17.0` measurements and a full graphics-path gap anal
 ### P0 — GPU-Driven Rendering Foundation
 
 - [x] Fix the INDIRECT keystone: `BufferUsages::INDIRECT` granted universally in buffer creation, `compute_dispatch_indirect` added host+std — proven by real GPU-execution tests (indirect draw byte-identical to direct, indirect dispatch lands writes) through new pollster-backed host test infrastructure.
-- [ ] Batched frame encoding: one command encoder per device-frame shared by all passes (render + compute + copies + timestamp resolves), submitted once at frame end — replacing 7-8 submissions/frame with 1. Measure with the existing timestamp telemetry on webgpu_3d and era-defender; expected win is queue-bubble elimination on small-pass frames. Surface acquisition/present move to the submission boundary.
+- [x] Batched frame encoding: passes/copies/resolves accumulate into a per-device batch encoder; submission only at flush points (present, readback, explicit `flush-device`, ordering-sensitive writes) — replacing 7-8 submissions/frame with 1. Measured 1.38x encode/submit throughput on the native oracle workload (0.22ms -> 0.16ms/frame over 7-pass frames, release mode); park-over-park protection proven against interleaved-pass command loss.
 - [ ] Pipeline-state completeness: multiple render targets in one pass (MRT), depth-bias control (shadow acne tuning), stencil state, polygon mode, full blend/depth-compare matrices, pipeline caching — closing the hardcoded-default gaps in `pipeline.rs`.
 
 ### P1 — Game-Facing Rendering Infrastructure

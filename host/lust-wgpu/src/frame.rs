@@ -40,15 +40,16 @@ pub(super) fn frame_begin_impl(
                 .map(|view| (state.device.clone(), None, view))
         }
     });
-    let Some((device, surface_texture, view)) = frame_parts else {
+    let Some((_device, surface_texture, view)) = frame_parts else {
         if last_error().is_empty() {
             set_error(format!("invalid device handle {device_id}"));
         }
         return 0;
     };
-    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-        label: Some("lust-frame-encoder"),
-    });
+    let Some(mut encoder) = with_tables(|tables| take_batch_encoder(tables, device_id)) else {
+        set_error(format!("invalid device handle {device_id}"));
+        return 0;
+    };
     let pass = encoder
         .begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("lust-render-pass"),
@@ -120,15 +121,16 @@ pub fn frame_begin_target_resolve(
         };
         Some((device, color_view, resolve_view, depth))
     });
-    let Some((device, color_view, resolve_view, depth)) = parts else {
+    let Some((_device, color_view, resolve_view, depth)) = parts else {
         set_error(format!(
             "invalid device/target/resolve/depth handles ({device_id}, {color_texture_id}, {resolve_texture_id}, {depth_texture_id})"
         ));
         return 0;
     };
-    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-        label: Some("lust-target-frame-encoder"),
-    });
+    let Some(mut encoder) = with_tables(|tables| take_batch_encoder(tables, device_id)) else {
+        set_error(format!("invalid device handle {device_id}"));
+        return 0;
+    };
     let color_ops = wgpu::Operations {
         load: if load_existing {
             wgpu::LoadOp::Load
@@ -239,15 +241,16 @@ pub fn frame_begin_depth_target(
         let tex = tables.textures.get(&depth_texture_id)?;
         Some((device, tex.view.clone(), tex.has_stencil))
     });
-    let Some((device, depth_view, has_stencil)) = parts else {
+    let Some((_device, depth_view, has_stencil)) = parts else {
         set_error(format!(
             "invalid device/depth handles ({device_id}, {depth_texture_id})"
         ));
         return 0;
     };
-    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-        label: Some("lust-depth-frame-encoder"),
-    });
+    let Some(mut encoder) = with_tables(|tables| take_batch_encoder(tables, device_id)) else {
+        set_error(format!("invalid device handle {device_id}"));
+        return 0;
+    };
     let depth_stencil_attachment = Some(wgpu::RenderPassDepthStencilAttachment {
         view: &depth_view,
         depth_ops: Some(wgpu::Operations {
@@ -347,7 +350,7 @@ pub fn frame_begin_msaa(
             depth,
         ))
     });
-    let Some((device, surface_texture, msaa_view, resolve_view, depth)) = parts else {
+    let Some((_device, surface_texture, msaa_view, resolve_view, depth)) = parts else {
         if last_error().is_empty() {
             set_error(format!(
                 "invalid device/msaa/depth handles ({device_id}, {msaa_texture_id}, {depth_texture_id})"
@@ -355,9 +358,10 @@ pub fn frame_begin_msaa(
         }
         return 0;
     };
-    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-        label: Some("lust-msaa-frame-encoder"),
-    });
+    let Some(mut encoder) = with_tables(|tables| take_batch_encoder(tables, device_id)) else {
+        set_error(format!("invalid device handle {device_id}"));
+        return 0;
+    };
     let depth_stencil_attachment =
         depth
             .as_ref()
@@ -669,10 +673,18 @@ pub fn frame_end(frame_id: u32) -> bool {
         set_error("frame encoder was already consumed");
         return false;
     };
-    queue.submit([encoder.finish()]);
     if let Some(texture) = frame.surface_texture {
+        // Present requires the batch on the GPU timeline first: finish and
+        // submit the whole frame's accumulated work, then present.
+        queue.submit([encoder.finish()]);
         texture.present();
     } else {
+        // Offscreen and intermediate passes never submit: the encoder goes
+        // back to the device so the next pass keeps recording into the same
+        // batch. The batch reaches the GPU at the next flush point — surface
+        // present, readback, explicit device_flush, or an ordering-sensitive
+        // queue write.
+        with_tables(|tables| park_batch_encoder(tables, frame.device_id, encoder));
         // Headless targets still benefit from a device poll in native tests;
         // on wasm this is a no-op by design.
         let _ = device.poll(wgpu::PollType::Poll);
@@ -684,13 +696,14 @@ pub fn frame_end(frame_id: u32) -> bool {
 /// Begin a compute pass. Like `Frame`, the returned handle is move-only at
 /// the Lust layer and consumed by `compute_end`.
 pub fn compute_begin(device_id: u32) -> u32 {
-    let Some((device, _, _)) = device_parts(device_id) else {
+    let Some((_device, _, _)) = device_parts(device_id) else {
         set_error(format!("invalid device handle {device_id}"));
         return 0;
     };
-    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-        label: Some("lust-compute-encoder"),
-    });
+    let Some(mut encoder) = with_tables(|tables| take_batch_encoder(tables, device_id)) else {
+        set_error(format!("invalid device handle {device_id}"));
+        return 0;
+    };
     let pass = encoder
         .begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("lust-compute-pass"),
@@ -795,7 +808,7 @@ pub fn compute_end(pass_id: u32) -> bool {
             .get(&compute.device_id)
             .map(|state| (state.device.clone(), state.queue.clone()))
     });
-    let Some((device, queue)) = device_queue else {
+    let Some((device, _queue)) = device_queue else {
         set_error(format!("invalid device handle {}", compute.device_id));
         return false;
     };
@@ -804,7 +817,11 @@ pub fn compute_end(pass_id: u32) -> bool {
         set_error("compute encoder was already consumed");
         return false;
     };
-    queue.submit([encoder.finish()]);
+    // Compute passes join the frame batch exactly like offscreen render
+    // passes: park the encoder, submit at the next flush point. The classic
+    // GPU-driven pattern — compute writing indirect arguments consumed by a
+    // later render pass — now lands in one submission with correct ordering.
+    with_tables(|tables| park_batch_encoder(tables, compute.device_id, encoder));
     let _ = device.poll(wgpu::PollType::Poll);
     clear_error();
     true
@@ -848,7 +865,7 @@ pub(super) fn encode_readback_copy(
     req_width: u32,
     req_height: u32,
 ) -> Result<ReadbackCopy, String> {
-    let Some((device, queue, texture, width, height)) = with_tables(|tables| {
+    let Some((device, _queue, texture, width, height)) = with_tables(|tables| {
         tables.devices.get(&device_id).and_then(|state| {
             state.target_texture.clone().map(|texture| {
                 (
@@ -887,9 +904,9 @@ pub(super) fn encode_readback_copy(
         usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
         mapped_at_creation: false,
     });
-    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-        label: Some("lust-readback-encoder"),
-    });
+    let Some(mut encoder) = with_tables(|tables| take_batch_encoder(tables, device_id)) else {
+        return Err(format!("invalid device handle {device_id}"));
+    };
     encoder.copy_texture_to_buffer(
         wgpu::TexelCopyTextureInfo {
             texture: &texture,
@@ -911,7 +928,10 @@ pub(super) fn encode_readback_copy(
             depth_or_array_layers: 1,
         },
     );
-    queue.submit([encoder.finish()]);
+    with_tables(|tables| park_batch_encoder(tables, device_id, encoder));
+    // The caller maps immediately after, so the batch must reach the GPU now.
+    // This is the one submission a readback frame was always going to cost.
+    device_flush(device_id);
     Ok(ReadbackCopy {
         device,
         buffer,
@@ -1059,7 +1079,7 @@ pub async fn read_buffer<T: bytemuck::Pod>(
             buffer.size(),
         ))
     });
-    let Some((device, queue, source, capacity)) = parts else {
+    let Some((device, _queue, source, capacity)) = parts else {
         return Vec::new();
     };
     let end = offset.saturating_add(copy_size);
@@ -1075,11 +1095,14 @@ pub async fn read_buffer<T: bytemuck::Pod>(
         usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
         mapped_at_creation: false,
     });
-    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-        label: Some("lust-buffer-readback-encoder"),
-    });
+    let Some(mut encoder) = with_tables(|tables| take_batch_encoder(tables, device_id)) else {
+        set_error(format!("invalid device handle {device_id}"));
+        return Vec::new();
+    };
     encoder.copy_buffer_to_buffer(&source, offset, &staging, 0, copy_size);
-    queue.submit([encoder.finish()]);
+    with_tables(|tables| park_batch_encoder(tables, device_id, encoder));
+    // Mapping requires the copy on the GPU timeline: flush the batch first.
+    device_flush(device_id);
     if let Err(error) = wait_for_buffer_map(&staging, &device).await {
         set_error(error);
         return Vec::new();

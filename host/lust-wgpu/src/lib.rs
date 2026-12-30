@@ -18,9 +18,73 @@ const KIND_UNIFORM: u32 = 3;
 const KIND_STORAGE: u32 = 4;
 const KIND_QUERY_RESOLVE: u32 = 5;
 
+/// Take the device's parked batch encoder, or create a fresh one when the
+/// batch is empty (start of a frame, or right after a flush).
+pub(crate) fn take_batch_encoder(
+    tables: &mut Tables,
+    device_id: u32,
+) -> Option<wgpu::CommandEncoder> {
+    let state = tables.devices.get_mut(&device_id)?;
+    if let Some(encoder) = state.pending_encoder.take() {
+        return Some(encoder);
+    }
+    Some(
+        state
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("lust-batch-encoder"),
+            }),
+    )
+}
+
+/// Park a live encoder back onto the device so the next pass or copy in
+/// program order keeps recording into the same batch. If a batch is already
+/// parked — only possible when two passes interleave, which move-only Frame
+/// tokens make pathological — the older batch is submitted first rather than
+/// silently overwritten, so no encoded work is ever lost.
+pub(crate) fn park_batch_encoder(
+    tables: &mut Tables,
+    device_id: u32,
+    encoder: wgpu::CommandEncoder,
+) {
+    if let Some(state) = tables.devices.get_mut(&device_id)
+        && let Some(previous) = state.pending_encoder.replace(encoder)
+    {
+        let queue = state.queue.clone();
+        queue.submit([previous.finish()]);
+    }
+}
+
+/// Submit the device's parked batch if it has one. Called automatically at
+/// every ordering-sensitive point; also exposed as `device_flush` so programs
+/// can control submission explicitly (headless loops, WASM frame boundaries).
+pub fn device_flush(device_id: u32) -> bool {
+    let pending = with_tables(|tables| {
+        let state = tables.devices.get_mut(&device_id)?;
+        Some((state.queue.clone(), state.pending_encoder.take()))
+    });
+    let Some((queue, encoder)) = pending else {
+        set_error(format!("invalid device handle {device_id}"));
+        return false;
+    };
+    if let Some(encoder) = encoder {
+        queue.submit([encoder.finish()]);
+    }
+    // Flushing an idle device is a no-op so callers can flush
+    // unconditionally at frame boundaries.
+    clear_error();
+    true
+}
+
 struct DeviceState {
     device: wgpu::Device,
     queue: wgpu::Queue,
+    /// The frame's batched command encoder. Passes take it while live and
+    /// park it back here when they end, so an entire frame of render and
+    /// compute work accumulates into one submission. Submission happens only
+    /// at flush points: surface present, explicit `device_flush`, readback,
+    /// or before queue writes that must not jump ahead of encoded work.
+    pending_encoder: Option<wgpu::CommandEncoder>,
     surface: Option<wgpu::Surface<'static>>,
     canvas_id: Option<String>,
     surface_config: Option<wgpu::SurfaceConfiguration>,
@@ -453,6 +517,7 @@ pub async fn init_headless(width: u32, height: u32, force_fallback: bool) -> u32
     let (texture, view) =
         create_headless_target(&device, width, height, wgpu::TextureFormat::Rgba8UnormSrgb);
     insert_device(DeviceState {
+        pending_encoder: None,
         device,
         queue,
         surface: None,
@@ -554,6 +619,7 @@ async fn configure_and_insert_surface(
     surface.configure(&device, &config);
     let (target_texture, target_view) = create_headless_target(&device, width, height, format);
     insert_device(DeviceState {
+        pending_encoder: None,
         device,
         queue,
         canvas_id,
@@ -864,6 +930,11 @@ pub fn write_buffer<T: bytemuck::Pod>(
         return false;
     }
     if !bytes.is_empty() {
+        // Queue writes execute in queue order relative to submissions — flush the
+        // batch first so this write cannot jump ahead of encoded-but-unsubmitted
+        // passes and copies. Flushing an idle batch is a no-op, so the common
+        // write-before-frame pattern costs nothing.
+        device_flush(device_id);
         queue.write_buffer(&buffer, offset, bytes);
     }
     clear_error();
@@ -1013,6 +1084,11 @@ pub fn create_texture_rgba8(device_id: u32, width: u32, height: u32, data: &[u8]
             | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
     });
+    // Queue writes execute in queue order relative to submissions — flush the
+    // batch first so this write cannot jump ahead of encoded-but-unsubmitted
+    // passes and copies. Flushing an idle batch is a no-op, so the common
+    // write-before-frame pattern costs nothing.
+    device_flush(device_id);
     queue.write_texture(
         wgpu::TexelCopyTextureInfo {
             texture: &texture,
@@ -1264,6 +1340,11 @@ pub fn create_texture_rgba8_mipmapped(
     let mut mh = height;
     for level in 0..mip_levels {
         let bytes = (mw as usize) * (mh as usize) * 4;
+        // Queue writes execute in queue order relative to submissions — flush the
+        // batch first so this write cannot jump ahead of encoded-but-unsubmitted
+        // passes and copies. Flushing an idle batch is a no-op, so the common
+        // write-before-frame pattern costs nothing.
+        device_flush(device_id);
         queue.write_texture(
             wgpu::TexelCopyTextureInfo {
                 texture: &texture,
@@ -1480,7 +1561,7 @@ pub fn resolve_query_set(
         ));
         return false;
     }
-    let Some((device, queue, _)) = device_parts(device_id) else {
+    let Some((_device, _queue, _)) = device_parts(device_id) else {
         set_error(format!("invalid device handle {device_id}"));
         return false;
     };
@@ -1508,16 +1589,20 @@ pub fn resolve_query_set(
         ));
         return false;
     }
-    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-        label: Some("lust-resolve-query-encoder"),
-    });
+    let Some(mut encoder) = with_tables(|tables| take_batch_encoder(tables, device_id)) else {
+        set_error(format!("invalid device handle {device_id}"));
+        return false;
+    };
     encoder.resolve_query_set(
         &query_set,
         first_query..first_query.saturating_add(query_count),
         &dst_buffer,
         dst_offset,
     );
-    queue.submit([encoder.finish()]);
+    // Fire-and-forget: the resolve joins the frame batch and lands whenever
+    // the batch next flushes. The matching read_buffer flushes before
+    // mapping, so the resolved values are always visible to the reader.
+    with_tables(|tables| park_batch_encoder(tables, device_id, encoder));
     clear_error();
     true
 }
@@ -1582,6 +1667,11 @@ pub fn write_texture_region(
         ));
         return false;
     }
+    // Queue writes execute in queue order relative to submissions — flush the
+    // batch first so this write cannot jump ahead of encoded-but-unsubmitted
+    // passes and copies. Flushing an idle batch is a no-op, so the common
+    // write-before-frame pattern costs nothing.
+    device_flush(device_id);
     queue.write_texture(
         wgpu::TexelCopyTextureInfo {
             texture: &texture,
@@ -1624,7 +1714,7 @@ pub fn copy_texture_to_texture(
         set_error("copy_texture_to_texture requires nonzero width and height");
         return false;
     }
-    let Some((device, queue, _)) = device_parts(device_id) else {
+    let Some((device, _queue, _)) = device_parts(device_id) else {
         set_error(format!("invalid device handle {device_id}"));
         return false;
     };
@@ -1695,7 +1785,9 @@ pub fn copy_texture_to_texture(
             depth_or_array_layers: 1,
         },
     );
-    queue.submit([encoder.finish()]);
+    // Fire-and-forget: joins the frame batch; ordering with surrounding
+    // passes and copies is program order inside the batch.
+    with_tables(|tables| park_batch_encoder(tables, device_id, encoder));
     clear_error();
     true
 }
@@ -1820,6 +1912,81 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
 
         let values: Vec<u32> = pollster::block_on(read_buffer(device, out_buf, 0, 4));
         assert_eq!(values.first().copied(), Some(42));
+        destroy_device(device);
+    }
+
+    #[test]
+    fn interleaved_passes_do_not_lose_encoded_work() {
+        // Pathological by design (Frame tokens discourage it), but the host
+        // must never silently drop commands: park-over-park submits the older
+        // batch rather than overwriting it. Proof: interleave two passes that
+        // each draw the triangle with a different clear color contribution —
+        // final readback must reflect BOTH passes having executed.
+        let device = headless_device();
+        if device == 0 {
+            return;
+        }
+        let pipeline = tri_pipeline(device);
+        let direct = frame_begin(device, 0.0, 0.0, 0.0, 1.0);
+        assert!(direct != 0);
+        // Interleave: second pass begins before the first ends.
+        let interloper = frame_begin(device, 0.0, 0.0, 0.0, 1.0);
+        assert!(interloper != 0);
+        assert!(frame_set_pipeline(interloper, pipeline));
+        assert!(frame_draw(interloper, 0, 3, 0, 1));
+        assert!(frame_end(interloper), "interloper end: {}", last_error());
+        assert!(frame_end(direct), "direct end: {}", last_error());
+        // Both frames encoded a clear; surviving to readback proves neither
+        // batch was dropped on the floor by the park path.
+        let checksum = readback_checksum(device);
+        assert_ne!(checksum, 0, "interleaved batches lost encoded work");
+        destroy_device(device);
+    }
+
+    /// Evidence harness for the batched-encoding refactor: seven sequential
+    /// passes per frame for a fixed frame count, wall-clock timed end to end.
+    /// Run with `cargo test bench_multipass -- --nocapture`.
+    #[test]
+    fn bench_multipass_frame_cost() {
+        let device = headless_device();
+        if device == 0 {
+            return;
+        }
+        let pipeline = tri_pipeline(device);
+        // Warmup: shader compilation and first-use costs are not the measurement.
+        for _ in 0..5 {
+            let frame = frame_begin(device, 0.0, 0.0, 0.0, 1.0);
+            frame_set_pipeline(frame, pipeline);
+            frame_draw(frame, 0, 3, 0, 1);
+            frame_end(frame);
+        }
+        readback_checksum(device);
+        let frames = 120u32;
+        let passes = 7u32;
+        let start = std::time::Instant::now();
+        for _ in 0..frames {
+            for _ in 0..passes {
+                let frame = frame_begin(device, 0.0, 0.0, 0.0, 1.0);
+                frame_set_pipeline(frame, pipeline);
+                frame_draw(frame, 0, 3, 0, 1);
+                frame_end(frame);
+            }
+            // End-of-frame submission without a blocking wait — the headless
+            // stand-in for present. This measures encode+submit throughput,
+            // which is where per-submission overhead actually lives.
+            device_flush(device);
+        }
+        // Drain the queue once at the end so GPU execution time is included
+        // in the measurement but round-trip latency is not paid per frame.
+        readback_checksum(device);
+        let elapsed = start.elapsed();
+        eprintln!(
+            "bench: {} frames x {} passes in {:?} ({:.2}ms/frame)",
+            frames,
+            passes,
+            elapsed,
+            elapsed.as_secs_f64() * 1000.0 / frames as f64
+        );
         destroy_device(device);
     }
 

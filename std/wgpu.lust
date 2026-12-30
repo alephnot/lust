@@ -158,6 +158,8 @@
 (defextern raw-frame-draw-indexed-indirect "lust_wgpu_host::frame_draw_indexed_indirect"
   ((frame u32) (buffer u32) (offset u64)) bool)
 
+(defextern raw-device-flush "lust_wgpu_host::device_flush" ((device u32)) bool)
+
 (defextern raw-create-depth-stencil-texture
   "lust_wgpu_host::create_depth_stencil_texture"
   ((device u32) (width u32) (height u32) (sample-count u32)) u32)
@@ -601,6 +603,14 @@
 
 (defn pub end-compute ((compute-pass ComputePass)) bool
   (raw-compute-end (field compute-pass id)))
+
+;; Submit the device's batched encoder immediately. Passes, copies, and query
+;; resolves accumulate into one encoder per device and normally reach the GPU
+;; at the next surface present or readback; call flush-device in headless or
+;; compute-only loops that never present, or when a frame boundary must be
+;; explicit. Flushing an idle device is a no-op.
+(defn pub flush-device ((device Device)) bool
+  (raw-device-flush (field device id)))
 
 (defasync pub read-buffer ((T (rust "bytemuck::Pod")))
   ((device Device) (buffer Buffer) (offset u64) (count u32)) (vec T)

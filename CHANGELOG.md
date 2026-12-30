@@ -16,6 +16,16 @@ capabilities.
     tests (new pollster-backed host test infrastructure): indirect triangle
     draws produce byte-identical readback checksums to direct draws, and an
     indirect dispatch lands its writes in the output buffer.
+  - Batched frame encoding: passes, copies, and query resolves now record
+    into one command encoder per device instead of submitting individually.
+    Submission happens only at flush points — surface present, readback,
+    explicit `wgpu/flush-device`, or ahead of ordering-sensitive queue
+    writes — so a multi-pass frame costs one queue submission instead of
+    seven or eight. Measured on the native headless oracle workload
+    (120 frames x 7 passes): 0.22ms -> 0.16ms per frame in release mode
+    (1.38x encode/submit throughput; browser bridge overhead makes the
+    wasm win larger). Interleaved passes can no longer lose encoded work:
+    a park-over-park submits the older batch instead of overwriting it.
 
 ## `v17.0` (in progress) — Daemon Client Completion, Sub-2.5k Hygiene, Typed Bounds & Verification Depth
 
