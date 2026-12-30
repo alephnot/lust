@@ -38,6 +38,7 @@ cp "${ext_dir}/package.json" \
    "${ext_dir}/language-configuration.json" \
    "${stage}/extension/"
 cp "${ext_dir}/syntaxes/lust.tmLanguage.json" "${stage}/extension/syntaxes/"
+cp "${ext_dir}/icon.png" "${stage}/extension/icon.png"
 cp "${repo}/LICENSE" "${stage}/extension/LICENSE"
 cp "${repo}/README.md" "${stage}/extension/README.md"
 
@@ -47,6 +48,7 @@ cat > "${stage}/[Content_Types].xml" <<'XML'
   <Default Extension=".json" ContentType="application/json"/>
   <Default Extension=".js" ContentType="application/javascript"/>
   <Default Extension=".md" ContentType="text/markdown"/>
+  <Default Extension=".png" ContentType="image/png"/>
   <Default Extension=".vsixmanifest" ContentType="text/xml"/>
 </Types>
 XML
@@ -75,6 +77,7 @@ cat > "${stage}/extension.vsixmanifest" <<XML
     <Asset Type="Microsoft.VisualStudio.Code.Manifest" Path="extension/package.json" Addressable="true"/>
     <Asset Type="Microsoft.VisualStudio.Services.Content.Details" Path="extension/README.md" Addressable="true"/>
     <Asset Type="Microsoft.VisualStudio.Services.Content.License" Path="extension/LICENSE" Addressable="true"/>
+    <Asset Type="Microsoft.VisualStudio.Services.Icons.Default" Path="extension/icon.png" Addressable="true"/>
   </Assets>
 </PackageManifest>
 XML

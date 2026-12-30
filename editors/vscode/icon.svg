@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+<defs>
+<linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%"><stop offset="0%" stop-color="#0b1020"/><stop offset="50%" stop-color="#131a2e"/><stop offset="100%" stop-color="#1b1429"/></linearGradient>
+<linearGradient id="heart" x1="0%" y1="100%" x2="100%" y2="0%"><stop offset="0%" stop-color="#be123c"/><stop offset="55%" stop-color="#f43f5e"/><stop offset="100%" stop-color="#fb7185"/></linearGradient>
+<linearGradient id="flame" x1="0%" y1="100%" x2="0%" y2="0%"><stop offset="0%" stop-color="#ea580c"/><stop offset="50%" stop-color="#fb923c"/><stop offset="100%" stop-color="#fef08a"/></linearGradient>
+<linearGradient id="paren" x1="0%" y1="0%" x2="0%" y2="100%"><stop offset="0%" stop-color="#38bdf8" stop-opacity=".9"/><stop offset="100%" stop-color="#818cf8" stop-opacity=".6"/></linearGradient>
+<radialGradient id="glow" cx="50%" cy="46%" r="55%"><stop offset="0%" stop-color="#f43f5e" stop-opacity=".22"/><stop offset="40%" stop-color="#f97316" stop-opacity=".14"/><stop offset="100%" stop-color="#0b1020" stop-opacity="0"/></radialGradient>
+<radialGradient id="ember" cx="50%" cy="55%" r="50%"><stop offset="0%" stop-color="#facc15" stop-opacity=".42"/><stop offset="55%" stop-color="#f97316" stop-opacity=".18"/><stop offset="100%" stop-color="#0b1020" stop-opacity="0"/></radialGradient>
+</defs>
+<rect width="256" height="256" rx="48" fill="url(#bg)"/>
+<rect width="256" height="256" rx="48" fill="url(#glow)"/>
+<rect x="2" y="2" width="252" height="252" rx="46" fill="none" stroke="#2d3752" stroke-width="2"/>
+<g font-family="ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace" text-anchor="middle">
+<text x="32" y="176" font-size="120" font-weight="300" fill="url(#paren)">(</text>
+<text x="224" y="176" font-size="120" font-weight="300" fill="url(#paren)">)</text>
+</g>
+<g transform="translate(128 80) scale(1.3) translate(-48 -48)">
+<circle cx="48" cy="48" r="54" fill="url(#ember)"/>
+<path d="M48 4 C54 18 68 20 66 37 C74 31 78 24 79 18 C90 34 90 58 76 74 C67 84 56 89 48 92 C40 89 29 84 20 74 C6 58 6 35 19 20 C19 28 24 34 30 37 C27 21 40 16 48 4 Z" fill="url(#flame)"/>
+<path d="M48 86 C34 75 18 61 18 44 C18 33 27 26 36 26 C42 26 46 30 48 35 C50 30 54 26 60 26 C69 26 78 33 78 44 C78 61 62 75 48 86 Z" fill="url(#heart)" stroke="#fda4af" stroke-opacity=".45" stroke-width="1.2"/>
+<path d="M48 36 C55 46 62 52 60 65 C58 73 53 78 48 81 C43 78 38 73 36 65 C34 54 41 47 48 36 Z" fill="url(#flame)" opacity=".92"/>
+<path d="M48 53 C52 59 54 64 52 70 C51 73 49 75 48 76 C47 75 45 73 44 70 C42 64 44 59 48 53 Z" fill="#fef9c3" opacity=".9"/>
+</g>
+<g font-family="ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace" text-anchor="middle">
+<text x="128" y="228" font-size="42" font-weight="800" letter-spacing="4" fill="#f97316">lust</text>
+</g>
+</svg>

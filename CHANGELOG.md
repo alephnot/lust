@@ -122,6 +122,13 @@ capabilities.
   - The hosted leg is now pinned end-to-end: the registry fetch e2e hosts
     a tree through `lust serve` itself and verifies the HTTP catalog is
     byte-identical to the local one — the exact workflow SPEC documents.
+- **VS Code extension icon & marketplace readiness**:
+  - Added the extension icon (`editors/vscode/icon.png`, 256x256, derived
+    from the banner's heart-flame emblem with the paren accents; the SVG
+    source ships alongside) and wired it through the zero-dependency
+    `package_vsix.sh` packager: the PNG rides the archive with the correct
+    `image/png` content type and the `Icons.Default` manifest asset, all
+    verified byte-exact against the built `.vsix`.
 - **wasm32 HTTP client for `std/http.lust`**:
   - The `std/http.lust` client surface now exists on browser targets:
     `request`/`get`/`get-text`/`post-json`/`get-bytes` compile to the same

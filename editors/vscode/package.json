@@ -4,6 +4,7 @@
   "description": "Language support, canonical formatting, and LSP integration for Lust (.lust)",
   "version": "1.0.0",
   "publisher": "alephnot",
+  "icon": "icon.png",
   "license": "MITNC-1.0",
   "repository": {
     "type": "git",
