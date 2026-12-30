@@ -5,5 +5,17 @@ edition = "2024"
 description = "Blocking TCP server and HTTP client host runtime for Lust"
 license-file = "LICENSE"
 
-[dependencies]
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 ureq = "3"
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+js-sys = "0.3.82"
+wasm-bindgen = "=0.2.105"
+wasm-bindgen-futures = "=0.4.55"
+web-sys = { version = "0.3.82", features = [
+  "Headers",
+  "Request",
+  "RequestInit",
+  "Response",
+  "Window"
+] }

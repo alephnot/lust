@@ -126,6 +126,52 @@ cat > "$root/panicpkg/src/main.lust" <<'LUST'
   (println (boom 0)))
 LUST
 
+mkdir -p "$root/httppkg/src"
+cat > "$root/httppkg/lust.toml" <<'TOML'
+[package]
+name = "lust-http-smoke"
+entry = "src/main.lust"
+
+[dependencies]
+http = { path = "../../../../std/http.lust" }
+
+[crates]
+lust-http-host = { path = "../../../../host/lust-http" }
+wasm-bindgen = "=0.2.105"
+wasm-bindgen-futures = "=0.4.55"
+TOML
+cat > "$root/httppkg/src/main.lust" <<'LUST'
+(mod http)
+
+(defasync probe-one ((url string) (label string)) unit
+  (match (await (http/get-text url))
+    ((Ok pair)
+      (let ((status i64 (tuple-get pair 0)) (body string (tuple-get pair 1)))
+        (println (fmt "{} status={}" label status))
+        (println (fmt "{} body={}" label body))))
+    ((Err e) (println (fmt "{} error={}" label e)))))
+
+(defasync probe-headers ((url string)) unit
+  (match (await (http/get url))
+    ((Ok resp)
+      (println (fmt "ctype={}" (http/resp-header (ref resp) "content-type")))
+      (println (fmt "hstatus={}" (http/resp-status (ref resp))))
+      (http/resp-close (ref resp)))
+    ((Err e) (println (fmt "headers error={}" e)))))
+
+(defasync boot () unit
+  (println "http-wasm boot")
+  (await (probe-one (string "./hello.txt") (string "GET")))
+  (await (probe-one (string "./missing.txt") (string "MISSING")))
+  (await (probe-headers (string "./hello.txt")))
+  (println "http-wasm done"))
+
+(defn main () unit
+  (cfg-if
+    (wasm (spawn-local (boot)))
+    (else pass)))
+LUST
+
 target/debug/lust build "$pkg" --web -o "$out" --json >/dev/null
 target/debug/lust build "$rawpkg" --web -o "$rawout" --json >/dev/null
 target/debug/lust build "$root/panicpkg" --web -o "$panicout" --json >/dev/null
@@ -133,6 +179,8 @@ target/debug/lust build examples/webgpu_game --web --locked -o "$gameout" --json
 target/debug/lust build examples/webgpu_compute --web --locked -o "$computeout" --json > "$root/compute-build.json"
 game3dout="$root/webgpu_3d_out"
 target/debug/lust build examples/webgpu_3d --web -o "$game3dout" --json > "$root/game3d-build.json"
+httpout="$root/out-http"
+target/debug/lust build "$root/httppkg" --web -o "$httpout" --json > "$root/http-build.json"
 target/debug/lust new "$templatepkg" --webgpu --json > "$root/template-new.json"
 target/debug/lust build "$templatepkg" --web -o "$templateout" --json > "$root/template-build.json"
 cp -R "$out" "$www/bindgen"
@@ -141,6 +189,8 @@ cp -R "$panicout" "$www/panic"
 cp -R "$gameout" "$www/game"
 cp -R "$computeout" "$www/compute"
 cp -R "$game3dout" "$www/webgpu3d"
+cp -R "$httpout" "$www/http"
+printf 'hello-from-loopback' > "$www/http/hello.txt"
 cp -R "$templateout" "$www/template"
 mkdir -p "$www/nested/assets" target/lust/tools
 printf 'reload probe' > "$www/nested/assets/reload.txt"
@@ -324,6 +374,17 @@ run_smoke template-webgl2 "$root/template-webgl2-result.json" \
   --expect-console 'webgpu-template browser checksum' \
   --browser-flag --disable-unsafe-webgpu \
   --allow-console-error
+
+run_smoke http "$root/http-result.json" \
+  "http://127.0.0.1:$port/http/index.html" \
+  --timeout 15000 \
+  --expect-console 'http-wasm boot' \
+  --expect-console 'GET status=200' \
+  --expect-console 'GET body=hello-from-loopback' \
+  --expect-console 'MISSING status=404' \
+  --expect-console 'ctype=text/plain' \
+  --expect-console 'hstatus=200' \
+  --expect-console 'http-wasm done'
 
 "$oracle_bin" \
   "$root/result.json" \

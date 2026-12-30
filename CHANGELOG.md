@@ -86,6 +86,22 @@ capabilities.
     shared scene uniform block, so the composite is host-tunable without
     shader recompiles.
 
+- **wasm32 HTTP client for `std/http.lust`**:
+  - The `std/http.lust` client surface now exists on browser targets:
+    `request`/`get`/`get-text`/`post-json`/`get-bytes` compile to the same
+    shapes as native, diverging exactly in the `await` — browser `fetch`
+    is a promise, so the wasm32 versions are `defasync`. The `resp-*`
+    accessors are synchronous and identical on both targets, reading the
+    shared response-handle table the host crate now maintains per-target.
+  - `host/lust-http` is dual-target: the socket server and ureq client
+    stay native-only while a `web-sys` fetch implementation backs wasm32,
+    verified live in headless Chromium through `browser_smoke_test.sh` —
+    same-origin GET returning exact status/body, 404 propagation, and
+    response-header lookup — and the crate joined the wasm32 clippy gate
+    in `./verify`. Browser-enforced divergences (automatic redirects,
+    CORS-safelisted cross-origin headers, no server sockets) are
+    documented in the module header.
+
 - **Duplicate literal match-arm warning (`LST3503`)**:
   - Literal match arms whose literals are all claimed by earlier unguarded
     arms now emit warning `LST3503` with a machine-applicable

@@ -6,10 +6,15 @@
 //! are process-global; close them with the matching `*_close` function.
 
 use std::collections::HashMap;
+#[cfg(not(target_arch = "wasm32"))]
 use std::io::{Read, Write};
+#[cfg(not(target_arch = "wasm32"))]
 use std::net::{Shutdown, TcpListener, TcpStream};
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Mutex, OnceLock};
+#[cfg(not(target_arch = "wasm32"))]
 use std::time::Duration;
 
 static NEXT_HANDLE: AtomicU64 = AtomicU64::new(1);
@@ -35,10 +40,12 @@ pub fn last_error() -> String {
     LAST_ERROR.lock().map(|s| s.clone()).unwrap_or_default()
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 struct ListenerSlot {
     listener: TcpListener,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 struct ConnSlot {
     stream: TcpStream,
 }
@@ -49,14 +56,18 @@ struct ResponseSlot {
     body: Vec<u8>,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 static LISTENERS: OnceLock<Mutex<HashMap<u64, ListenerSlot>>> = OnceLock::new();
+#[cfg(not(target_arch = "wasm32"))]
 static CONNS: OnceLock<Mutex<HashMap<u64, ConnSlot>>> = OnceLock::new();
 static RESPONSES: OnceLock<Mutex<HashMap<u64, ResponseSlot>>> = OnceLock::new();
 
+#[cfg(not(target_arch = "wasm32"))]
 fn listeners() -> &'static Mutex<HashMap<u64, ListenerSlot>> {
     LISTENERS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn conns() -> &'static Mutex<HashMap<u64, ConnSlot>> {
     CONNS.get_or_init(|| Mutex::new(HashMap::new()))
 }
@@ -71,6 +82,7 @@ fn responses() -> &'static Mutex<HashMap<u64, ResponseSlot>> {
 
 /// Bind a TCP listener on `addr` (e.g. `"0.0.0.0:7420"`). Returns a positive
 /// handle for `server_accept`, or a negative errno-style code on failure.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn server_bind(addr: &str) -> i64 {
     clear_error();
     match TcpListener::bind(addr) {
@@ -94,6 +106,7 @@ pub fn server_bind(addr: &str) -> i64 {
 
 /// Accept the next inbound connection on a listener handle. Blocks until a
 /// connection arrives. Returns a positive connection handle, or -1 on error.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn server_accept(handle: i64) -> i64 {
     clear_error();
     let listener = match listeners().lock() {
@@ -140,6 +153,7 @@ pub fn server_accept(handle: i64) -> i64 {
 /// The registry lock is only held long enough to clone the stream handle:
 /// blocking socket I/O must never run under it, or one idle connection (a
 /// WebSocket, a keep-alive client) would freeze every other connection.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn conn_read(conn: i64, max: u32) -> Vec<u8> {
     clear_error();
     let max = max.max(1) as usize;
@@ -178,6 +192,7 @@ pub fn conn_read(conn: i64, max: u32) -> Vec<u8> {
 
 /// Write the whole buffer to a connection. Returns bytes written or -1.
 /// Same locking rule as `conn_read`: clone under the lock, write unlocked.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn conn_write(conn: i64, data: Vec<u8>) -> i64 {
     clear_error();
     let mut stream = {
@@ -212,11 +227,13 @@ pub fn conn_write(conn: i64, data: Vec<u8>) -> i64 {
 }
 
 /// Write UTF-8 text to a connection. Returns bytes written or -1.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn conn_write_text(conn: i64, text: &str) -> i64 {
     conn_write(conn, text.as_bytes().to_vec())
 }
 
 /// Remote peer address ("ip:port") for a connection, or empty string.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn conn_peer(conn: i64) -> String {
     match conns().lock() {
         Ok(map) => match map.get(&(conn as u64)) {
@@ -232,6 +249,7 @@ pub fn conn_peer(conn: i64) -> String {
 }
 
 /// Close and forget a connection handle.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn conn_close(conn: i64) {
     clear_error();
     if let Ok(mut map) = conns().lock()
@@ -242,6 +260,7 @@ pub fn conn_close(conn: i64) {
 }
 
 /// Close and forget a listener handle.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn server_close(handle: i64) {
     clear_error();
     if let Ok(mut map) = listeners().lock() {
@@ -253,6 +272,7 @@ pub fn server_close(handle: i64) {
 // Client
 // ---------------------------------------------------------------------------
 
+#[cfg(not(target_arch = "wasm32"))]
 fn agent() -> &'static Arc<ureq::Agent> {
     static AGENT: OnceLock<Arc<ureq::Agent>> = OnceLock::new();
     AGENT.get_or_init(|| {
@@ -282,6 +302,7 @@ fn parse_headers(headers: &str) -> Vec<(String, String)> {
 /// Perform an HTTP request. `headers` is "\n"-separated "Name: value" lines;
 /// `body` may be empty. Returns a positive response handle for the `resp_*`
 /// accessors, or -1 on transport error.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn client_request(method: &str, url: &str, headers: &str, body: Vec<u8>) -> i64 {
     clear_error();
     let agent = agent();
@@ -378,6 +399,131 @@ pub fn client_request(method: &str, url: &str, headers: &str, body: Vec<u8>) -> 
     }
 }
 
+// ---------------------------------------------------------------------------
+// Browser client (wasm32)
+// ---------------------------------------------------------------------------
+//
+// The browser cannot open sockets, so the server half of this crate does not
+// exist on wasm32 and the client goes through the browser's `fetch`. Only
+// `client_request` is async; every `resp_*` accessor reads the stored
+// response table exactly as on native. Browser-enforced divergences: cross-
+// origin responses expose only CORS-safelisted headers (same-origin
+// responses expose everything), redirects follow automatically, and the
+// methods are limited to what `fetch` permits.
+
+#[cfg(target_arch = "wasm32")]
+pub async fn client_request(method: &str, url: &str, headers: &str, body: Vec<u8>) -> i64 {
+    use wasm_bindgen::JsCast;
+
+    clear_error();
+    let Some(window) = web_sys::window() else {
+        set_error("browser window is unavailable");
+        return -1;
+    };
+    let init = web_sys::RequestInit::new();
+    init.set_method(method);
+    let header_list = parse_headers(headers);
+    if !header_list.is_empty() {
+        let hdrs = match web_sys::Headers::new() {
+            Ok(hdrs) => hdrs,
+            Err(error) => {
+                set_error(format!("headers init failed: {error:?}"));
+                return -1;
+            }
+        };
+        for (name, value) in &header_list {
+            if let Err(error) = hdrs.append(name, value) {
+                set_error(format!("header {name}: {error:?}"));
+                return -1;
+            }
+        }
+        init.set_headers(&hdrs);
+    }
+    if !body.is_empty() {
+        let array = js_sys::Uint8Array::from(body.as_slice());
+        init.set_body(&array);
+    }
+    let request = match web_sys::Request::new_with_str_and_init(url, &init) {
+        Ok(request) => request,
+        Err(error) => {
+            set_error(format!("request init {method} {url}: {error:?}"));
+            return -1;
+        }
+    };
+    let response_value =
+        match wasm_bindgen_futures::JsFuture::from(window.fetch_with_request(&request)).await {
+            Ok(value) => value,
+            Err(error) => {
+                set_error(format!("fetch {method} {url}: {error:?}"));
+                return -1;
+            }
+        };
+    let response: web_sys::Response = match response_value.dyn_into() {
+        Ok(response) => response,
+        Err(error) => {
+            set_error(format!("fetch did not return a Response: {error:?}"));
+            return -1;
+        }
+    };
+    let status = response.status();
+
+    // Enumerate response headers through the Headers iterator: entries are
+    // two-element [name, value] arrays.
+    let mut header_list = Vec::new();
+    let resp_headers = response.headers();
+    let entries = resp_headers.entries();
+    loop {
+        let next = match entries.next() {
+            Ok(next) => next,
+            Err(_) => break,
+        };
+        if next.done() {
+            break;
+        }
+        let value = next.value();
+        if let Some(array) = value.dyn_ref::<js_sys::Array>() {
+            let name = array.get(0).as_string().unwrap_or_default();
+            let val = array.get(1).as_string().unwrap_or_default();
+            if !name.is_empty() {
+                header_list.push((name, val));
+            }
+        }
+    }
+
+    let body_bytes = match response.array_buffer() {
+        Ok(promise) => match wasm_bindgen_futures::JsFuture::from(promise).await {
+            Ok(buffer) => {
+                let array = js_sys::Uint8Array::new(&buffer);
+                array.to_vec()
+            }
+            Err(error) => {
+                set_error(format!("response body: {error:?}"));
+                return -1;
+            }
+        },
+        Err(error) => {
+            set_error(format!("response body init: {error:?}"));
+            return -1;
+        }
+    };
+
+    let handle = alloc_handle();
+    if let Ok(mut map) = responses().lock() {
+        map.insert(
+            handle,
+            ResponseSlot {
+                status,
+                headers: header_list,
+                body: body_bytes,
+            },
+        );
+        handle as i64
+    } else {
+        set_error("response registry poisoned");
+        -1
+    }
+}
+
 /// HTTP status code of a response handle, or -1 when unknown.
 pub fn resp_status(handle: i64) -> i64 {
     match responses().lock() {
@@ -454,7 +600,7 @@ pub fn resp_close(handle: i64) {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
 

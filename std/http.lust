@@ -5,6 +5,15 @@
 ;; `read-request` accumulates until headers + Content-Length body arrive;
 ;; WebSocket upgrades keep the connection by simply not calling read-request
 ;; again — use `conn-read-raw`/`conn-write-raw` for frames afterwards.
+;;
+;; Cross-target client: `request`/`get`/`get-text`/`post-json`/`get-bytes`
+;; exist on native (synchronous, ureq-backed) and wasm32 (async, browser
+;; `fetch`-backed — the only divergence is the `await`). The `resp-*`
+;; accessors are synchronous and identical on both targets. Browser-enforced
+;; behavior on wasm32: redirects follow automatically, cross-origin
+;; responses expose only CORS-safelisted headers (same-origin exposes all),
+;; and the server half of this module does not exist because browsers
+;; cannot listen on sockets.
 (cfg native
   (defextern raw-server-bind "lust_http_host::server_bind" ((addr str)) i64)
   (defextern raw-server-accept "lust_http_host::server_accept" ((handle i64)) i64)
@@ -15,17 +24,31 @@
     i64)
   (defextern raw-conn-peer "lust_http_host::conn_peer" ((conn i64)) string)
   (defextern raw-conn-close "lust_http_host::conn_close" ((conn i64)) unit)
-  (defextern raw-last-error "lust_http_host::last_error" () string)
   (defextern raw-client-request "lust_http_host::client_request"
-    ((method str) (url str) (headers str) (body (vec u8))) i64)
-  (defextern raw-resp-status "lust_http_host::resp_status" ((handle i64)) i64)
-  (defextern raw-resp-header "lust_http_host::resp_header" ((handle i64) (name str))
-    string)
-  (defextern raw-resp-header-all "lust_http_host::resp_header_all"
-    ((handle i64) (name str)) string)
-  (defextern raw-resp-body-text "lust_http_host::resp_body_text" ((handle i64)) string)
-  (defextern raw-resp-body-bytes "lust_http_host::resp_body_bytes" ((handle i64)) (vec u8))
-  (defextern raw-resp-close "lust_http_host::resp_close" ((handle i64)) unit))
+    ((method str) (url str) (headers str) (body (vec u8))) i64))
+
+;; The wasm32 client goes through the browser's fetch: only the request is
+;; async; every response accessor below reads the stored response table
+;; synchronously on both targets.
+(cfg wasm
+  (defextern raw-client-request (async "lust_http_host::client_request")
+    ((method str) (url str) (headers str) (body (vec u8))) i64))
+
+(defextern raw-last-error "lust_http_host::last_error" () string)
+
+(defextern raw-resp-status "lust_http_host::resp_status" ((handle i64)) i64)
+
+(defextern raw-resp-header "lust_http_host::resp_header" ((handle i64) (name str))
+  string)
+
+(defextern raw-resp-header-all "lust_http_host::resp_header_all"
+  ((handle i64) (name str)) string)
+
+(defextern raw-resp-body-text "lust_http_host::resp_body_text" ((handle i64)) string)
+
+(defextern raw-resp-body-bytes "lust_http_host::resp_body_bytes" ((handle i64)) (vec u8))
+
+(defextern raw-resp-close "lust_http_host::resp_close" ((handle i64)) unit)
 
 (defstruct pub Header
   (name string)
@@ -300,6 +323,26 @@
       (set! out (fmt "{}{}: {}\n" out (field (deref h) name) (field (deref h) value))))
     out))
 
+;; Response accessors are synchronous and identical on both targets: the
+;; response table is already populated once a request future resolves.
+(defn pub resp-status ((resp (ref HttpResponse))) i64
+  (raw-resp-status (field (deref resp) handle)))
+
+(defn pub resp-header ((resp (ref HttpResponse)) (name str)) string
+  (raw-resp-header (field (deref resp) handle) name))
+
+(defn pub resp-header-all ((resp (ref HttpResponse)) (name str)) string
+  (raw-resp-header-all (field (deref resp) handle) name))
+
+(defn pub resp-body-text ((resp (ref HttpResponse))) string
+  (raw-resp-body-text (field (deref resp) handle)))
+
+(defn pub resp-body-bytes ((resp (ref HttpResponse))) (vec u8)
+  (raw-resp-body-bytes (field (deref resp) handle)))
+
+(defn pub resp-close ((resp (ref HttpResponse))) unit
+  (raw-resp-close (field (deref resp) handle)))
+
 (cfg native
   (defn pub request
     ((method str) (url string) (headers (ref (vec Header))) (body (vec u8)))
@@ -311,18 +354,6 @@
           (Ok (make HttpResponse (handle handle)))))))
   (defn pub get ((url string)) (Result HttpResponse string)
     (request "GET" url (ref (vector Header)) (vector u8)))
-  (defn pub resp-status ((resp (ref HttpResponse))) i64
-    (raw-resp-status (field (deref resp) handle)))
-  (defn pub resp-header ((resp (ref HttpResponse)) (name str)) string
-    (raw-resp-header (field (deref resp) handle) name))
-  (defn pub resp-header-all ((resp (ref HttpResponse)) (name str)) string
-    (raw-resp-header-all (field (deref resp) handle) name))
-  (defn pub resp-body-text ((resp (ref HttpResponse))) string
-    (raw-resp-body-text (field (deref resp) handle)))
-  (defn pub resp-body-bytes ((resp (ref HttpResponse))) (vec u8)
-    (raw-resp-body-bytes (field (deref resp) handle)))
-  (defn pub resp-close ((resp (ref HttpResponse))) unit
-    (raw-resp-close (field (deref resp) handle)))
   ;; GET a text body; returns (status, body). Closes the response handle.
   (defn pub get-text ((url string)) (Result (tuple i64 string) string)
     (match (get url)
@@ -345,6 +376,50 @@
   ;; GET binary body (images, media segments); returns (status, bytes, content-type).
   (defn pub get-bytes ((url string)) (Result (tuple i64 (vec u8) string) string)
     (match (get url)
+      ((Ok resp)
+        (let
+          ((status i64 (resp-status (ref resp)))
+            (ctype string (resp-header (ref resp) "content-type"))
+            (body (vec u8) (resp-body-bytes (ref resp)))) (resp-close (ref resp))
+          (Ok (tuple status body ctype))))
+      ((Err e) (Err e)))))
+
+;; wasm32: the same client surface, async because browser fetch is a promise.
+;; Divergence from native is exactly the await; every other function shape
+;; matches, so cross-target code switches on (cfg wasm ...) at the call site.
+(cfg wasm
+  (defasync pub request
+    ((method str) (url string) (headers (ref (vec Header))) (body (vec u8)))
+    (Result HttpResponse string)
+    (let ((htext string (headers-to-text headers)))
+      (let ((handle i64 (await (raw-client-request method (ref url) (ref htext) body))))
+        (if (< handle 0)
+          (Err (raw-last-error))
+          (Ok (make HttpResponse (handle handle)))))))
+  (defasync pub get ((url string)) (Result HttpResponse string)
+    (await (request "GET" url (ref (vector Header)) (vector u8))))
+  ;; GET a text body; returns (status, body). Closes the response handle.
+  (defasync pub get-text ((url string)) (Result (tuple i64 string) string)
+    (match (await (get url))
+      ((Ok resp)
+        (let ((status i64 (resp-status (ref resp))) (body string (resp-body-text (ref resp))))
+          (resp-close (ref resp))
+          (Ok (tuple status body))))
+      ((Err e) (Err e))))
+  ;; POST a JSON string; returns (status, body). Closes the response handle.
+  (defasync pub post-json ((url string) (json string)) (Result (tuple i64 string) string)
+    (let
+      ((headers (vec Header)
+          (vector Header (make Header (name "content-type") (value "application/json")))))
+      (match (await (request "POST" url (ref headers) (str-as-bytes (ref json))))
+        ((Ok resp)
+          (let ((status i64 (resp-status (ref resp))) (body string (resp-body-text (ref resp))))
+            (resp-close (ref resp))
+            (Ok (tuple status body))))
+        ((Err e) (Err e)))))
+  ;; GET binary body (images, media segments); returns (status, bytes, content-type).
+  (defasync pub get-bytes ((url string)) (Result (tuple i64 (vec u8) string) string)
+    (match (await (get url))
       ((Ok resp)
         (let
           ((status i64 (resp-status (ref resp)))
