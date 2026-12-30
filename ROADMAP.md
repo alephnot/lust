@@ -663,5 +663,5 @@ Scaffolded from live post-`v16.0` measurements:
 - [ ] Complete live Open VSX & VS Code Marketplace publishing (`OVSX_PAT`/`VSCE_PAT` secrets + optional extension icon), verifying `release.yml` `publish-ecosystem` end-to-end. Carried from v15.0/v16.0 P3.
 - [ ] Add `PACKAGING_TAP_TOKEN` and verify `brew install alephnot/tap/lust` + `scoop install lust` against a tagged release (`alephnot/homebrew-tap`/`alephnot/scoop-bucket` created and scaffolded). Carried from v15.0/v16.0 P3.
 - [x] Tag and publish `v15.0`/`v16.0` with synced `README.md`, `SPEC.md`, `CHANGELOG.md`, `assets/badges/`, and `assets/banner.svg` — published and install-verified end-to-end via `scripts/install.sh` (sha256-checked tarball, compile+run smoke). Carried from v15.0/v16.0 P3.
-- [ ] Decide the hosted external registry strategy: an in-repo reference server implementation, or documented permanent out-of-repo status in SPEC.md.
+- [x] Decide the hosted external registry strategy: **documented permanent static/out-of-repo status in SPEC.md** — the layout is the API, trust never depends on the transport, consumption is mirror-then-resolve. HTTP hosting leg pinned end-to-end through `lust serve` self-hosting in the registry fetch e2e.
 

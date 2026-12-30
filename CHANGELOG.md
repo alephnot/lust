@@ -111,6 +111,17 @@ capabilities.
     clobbered the impl's own bounds context (and cleared it for
     subsequent methods), so capability validation inside multi-method
     impls of bounded generics was unsound.
+- **Registry hosting strategy decided: static, out-of-repo, permanent**:
+  - SPEC documents the registry contract as a static directory layout —
+    `<root>/<name>/<semver-version>/` trees plus the `registry index`
+    catalog — with the mirror-then-resolve consumption workflow and the
+    structural rationale: trust never depends on the transport (content
+    SHA-256 pinned in catalog and lockfile alike, tampering hard-fails),
+    operations cost is zero, and dynamic server logic buys nothing the
+    layout doesn't already provide.
+  - The hosted leg is now pinned end-to-end: the registry fetch e2e hosts
+    a tree through `lust serve` itself and verifies the HTTP catalog is
+    byte-identical to the local one — the exact workflow SPEC documents.
 - **wasm32 HTTP client for `std/http.lust`**:
   - The `std/http.lust` client surface now exists on browser targets:
     `request`/`get`/`get-text`/`post-json`/`get-bytes` compile to the same

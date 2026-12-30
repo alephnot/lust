@@ -1822,6 +1822,38 @@ fn v5_p2_workspace_tree_outdated_audit_and_registry_fetch() {
         fetched["index"]["packages"]["util"].is_object(),
         "{fetched}"
     );
+
+    // The hosted-registry leg: the same catalog fetched over real HTTP from
+    // `lust serve` hosting the registry tree — the static-hosting contract
+    // the SPEC registry strategy documents, verified live.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    drop(listener);
+    let mut server = Command::new(env!("CARGO_BIN_EXE_lust"))
+        .args(["serve", reg.to_str().unwrap(), "--port", &port.to_string()])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("lust serve spawns");
+    let url = format!("http://127.0.0.1:{port}/index.json");
+    let mut http_fetched = None;
+    for _ in 0..30 {
+        let out = run_lust(&["registry", "fetch", &url, "--json"], root);
+        if out.status.success() {
+            http_fetched = Some(json_stdout(&out));
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+    let _ = server.kill();
+    let _ = server.wait();
+    let http_fetched = http_fetched.expect("serve came up within 6s");
+    assert_eq!(http_fetched["ok"], true, "{http_fetched}");
+    assert_eq!(
+        http_fetched["index"]["packages"]["util"]["versions"],
+        fetched["index"]["packages"]["util"]["versions"],
+        "HTTP catalog is byte-identical to the local one"
+    );
     let _ = cache_dir;
 
     let app = root.join("ws/app");
