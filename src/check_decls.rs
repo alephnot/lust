@@ -393,30 +393,47 @@ impl Checker {
                 lifetimes.push(lt.to_owned());
                 continue;
             }
-            if parameter.as_list().is_some() {
-                self.diagnostics.push(
-                    Diagnostic::error(
-                        "LST2028",
-                        "trait bounds belong on function type parameters, not data types",
+            // Entries are bare `T` or bounded `(T Trait ...)` forms, exactly
+            // as on function type parameters: the emitted Rust carries the
+            // bounds on the struct/enum generics, so rustc enforces them at
+            // every instantiation and impl site.
+            let (param_name, name_span, bound_exprs) = if let Some(name) = parameter.as_symbol() {
+                (name.to_owned(), parameter.span, &[][..])
+            } else if let Some(items) = parameter.as_list() {
+                if items.is_empty() {
+                    self.diagnostics.push(Diagnostic::error(
+                        "LST2019",
+                        "type parameter bound form must not be empty",
                         Some(parameter.span),
-                    )
-                    .help("Rust discourages bounds on data types because they infect every use; derived trait implementations already require the bound at instantiation"),
-                );
-                continue;
-            }
-            let Some(param_name) = parameter.as_symbol().map(str::to_owned) else {
+                    ));
+                    continue;
+                }
+                let Some(name) = items[0].as_symbol().map(str::to_owned) else {
+                    self.diagnostics.push(
+                        Diagnostic::error(
+                            "LST2019",
+                            "type parameter bound form must start with the parameter name",
+                            Some(items[0].span),
+                        )
+                        .expected("(T Clone PartialEq)"),
+                    );
+                    continue;
+                };
+                (name, items[0].span, &items[1..])
+            } else {
                 self.diagnostics.push(Diagnostic::error(
                     "LST2019",
-                    "type parameter must be a symbol",
+                    "type parameter must be a symbol or (Name Trait...) form",
                     Some(parameter.span),
                 ));
                 continue;
             };
-            self.validate_type_param(&param_name, parameter.span, &mut seen);
+            self.validate_type_param(&param_name, name_span, &mut seen);
+            let bounds = self.parse_param_bounds(bound_exprs);
             type_params.push(CheckedTypeParam {
                 name: param_name,
-                span: parameter.span,
-                bounds: Vec::new(),
+                span: name_span,
+                bounds,
             });
         }
         Some((name, items[0].span, lifetimes, type_params))
@@ -596,77 +613,7 @@ impl Checker {
                 continue;
             };
             self.validate_type_param(&name, name_span, &mut seen);
-            let mut bounds = Vec::new();
-            let mut seen_bounds = HashSet::new();
-            for bound_expr in bound_exprs {
-                let mut external = false;
-                let Some(bound_name) = (if let Some(items) = bound_expr.as_list()
-                    && items.len() == 2
-                    && items[0].as_symbol() == Some("rust")
-                {
-                    let ExprKind::String(path) = &items[1].kind else {
-                        self.diagnostics.push(Diagnostic::error(
-                            "LST2027",
-                            "rust trait bound path must be a string literal",
-                            Some(items[1].span),
-                        ));
-                        continue;
-                    };
-                    if !valid_rust_path(path) {
-                        self.diagnostics.push(
-                            Diagnostic::error(
-                                "LST2027",
-                                format!("invalid Rust trait path '{}' in bound", path),
-                                Some(items[1].span),
-                            )
-                            .expected("a '::'-separated Rust trait path such as \"bytemuck::Pod\""),
-                        );
-                        continue;
-                    }
-                    external = true;
-                    Some(path.clone())
-                } else {
-                    bound_expr.as_symbol().map(str::to_owned)
-                }) else {
-                    self.diagnostics.push(Diagnostic::error(
-                        "LST2027",
-                        "trait bound must be a symbol or (rust \"crate::Trait\")",
-                        Some(bound_expr.span),
-                    ));
-                    continue;
-                };
-                let bound_shape_ok = if external {
-                    true
-                } else if let Some((module, simple)) = bound_name.rsplit_once('/') {
-                    crate::types::is_module_name(module) && is_type_name(simple)
-                } else {
-                    is_type_name(&bound_name)
-                };
-                if !bound_shape_ok {
-                    self.diagnostics.push(
-                        Diagnostic::error(
-                            "LST2027",
-                            format!("invalid trait bound name '{}'", bound_name),
-                            Some(bound_expr.span),
-                        )
-                        .help("trait bounds are UpperCamelCase names, optionally module-qualified; user-defined traits must be declared with deftrait"),
-                    );
-                    continue;
-                }
-                if !seen_bounds.insert(bound_name.clone()) {
-                    self.diagnostics.push(Diagnostic::error(
-                        "LST2027",
-                        format!("duplicate trait bound '{}'", bound_name),
-                        Some(bound_expr.span),
-                    ));
-                    continue;
-                }
-                bounds.push(crate::typed::CheckedBound {
-                    name: bound_name,
-                    span: bound_expr.span,
-                    external,
-                });
-            }
+            let bounds = self.parse_param_bounds(bound_exprs);
             type_params.push(CheckedTypeParam {
                 name,
                 span: name_span,
@@ -674,6 +621,87 @@ impl Checker {
             });
         }
         (lifetimes, type_params)
+    }
+
+    /// Validate `(T Trait ...)` bound entries shared by function and data
+    /// type parameters: symbols or `(rust "crate::Trait")`, UpperCamelCase
+    /// optionally module-qualified, deduplicated per parameter.
+    pub(super) fn parse_param_bounds(
+        &mut self,
+        bound_exprs: &[Expr],
+    ) -> Vec<crate::typed::CheckedBound> {
+        let mut bounds = Vec::new();
+        let mut seen_bounds = HashSet::new();
+        for bound_expr in bound_exprs {
+            let mut external = false;
+            let Some(bound_name) = (if let Some(items) = bound_expr.as_list()
+                && items.len() == 2
+                && items[0].as_symbol() == Some("rust")
+            {
+                let ExprKind::String(path) = &items[1].kind else {
+                    self.diagnostics.push(Diagnostic::error(
+                        "LST2027",
+                        "rust trait bound path must be a string literal",
+                        Some(items[1].span),
+                    ));
+                    continue;
+                };
+                if !valid_rust_path(path) {
+                    self.diagnostics.push(
+                        Diagnostic::error(
+                            "LST2027",
+                            format!("invalid Rust trait path '{}' in bound", path),
+                            Some(items[1].span),
+                        )
+                        .expected("a '::'-separated Rust trait path such as \"bytemuck::Pod\""),
+                    );
+                    continue;
+                }
+                external = true;
+                Some(path.clone())
+            } else {
+                bound_expr.as_symbol().map(str::to_owned)
+            }) else {
+                self.diagnostics.push(Diagnostic::error(
+                    "LST2027",
+                    "trait bound must be a symbol or (rust \"crate::Trait\")",
+                    Some(bound_expr.span),
+                ));
+                continue;
+            };
+            let bound_shape_ok = if external {
+                true
+            } else if let Some((module, simple)) = bound_name.rsplit_once('/') {
+                crate::types::is_module_name(module) && is_type_name(simple)
+            } else {
+                is_type_name(&bound_name)
+            };
+            if !bound_shape_ok {
+                self.diagnostics.push(
+                        Diagnostic::error(
+                            "LST2027",
+                            format!("invalid trait bound name '{}'", bound_name),
+                            Some(bound_expr.span),
+                        )
+                        .help("trait bounds are UpperCamelCase names, optionally module-qualified; user-defined traits must be declared with deftrait"),
+                    );
+                continue;
+            }
+            if !seen_bounds.insert(bound_name.clone()) {
+                self.diagnostics.push(Diagnostic::error(
+                    "LST2027",
+                    format!("duplicate trait bound '{}'", bound_name),
+                    Some(bound_expr.span),
+                ));
+                continue;
+            }
+            bounds.push(crate::typed::CheckedBound {
+                name: bound_name,
+                span: bound_expr.span,
+                external,
+            });
+        }
+        bounds
     }
 
     pub(super) fn parse_pub_use(&mut self, expression: &Expr, module: &str, imports: &[String]) {

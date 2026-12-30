@@ -532,15 +532,26 @@ fn rejects_unknown_duplicate_and_malformed_trait_bounds() {
 }
 
 #[test]
-fn rejects_trait_bounds_on_data_type_parameters() {
-    let output = check("(defstruct (Box (T Clone)) (value T))");
+fn data_type_param_bounds_are_validated() {
+    // Malformed, duplicate, and invalidly-named bounds reject exactly as on
+    // function type parameters.
+    let duplicate = check("(defstruct (Box (T Clone Clone)) (value T))");
     assert!(
-        output
+        duplicate
             .diagnostics
             .iter()
-            .any(|diagnostic| diagnostic.code == "LST2028"),
+            .any(|diagnostic| diagnostic.message.contains("duplicate trait bound")),
         "{:?}",
-        output.diagnostics
+        duplicate.diagnostics
+    );
+    let invalid = check("(defstruct (Box (T lowercase)) (value T))");
+    assert!(
+        invalid
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.code == "LST2027"),
+        "{:?}",
+        invalid.diagnostics
     );
 }
 
@@ -1305,6 +1316,24 @@ fn fully_covered_multi_datum_case_clause_warns() {
             .iter()
             .any(|diagnostic| diagnostic.code == "LST3503"),
         "{:?}",
+        output.diagnostics
+    );
+}
+
+#[test]
+fn data_type_params_accept_trait_bounds() {
+    let output = check(
+        "(defstruct (SortedVec (T Ord))
+           (items (vec T)))
+         (defn make-sorted ((v (vec i64))) (SortedVec i64)
+           (make (SortedVec i64) (items v)))",
+    );
+    assert!(
+        !output
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.code == "LST2028"),
+        "bounds accepted on data types: {:?}",
         output.diagnostics
     );
 }

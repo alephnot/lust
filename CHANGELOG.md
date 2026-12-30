@@ -86,6 +86,22 @@ capabilities.
     shared scene uniform block, so the composite is host-tunable without
     shader recompiles.
 
+- **Trait bounds on struct/enum type parameters (first slice)**:
+  - `defstruct`/`defenum` type parameters now accept `(Name Trait ...)`
+    bounds with exactly the syntax and validation function type parameters
+    use — shared parsing machinery, same `LST2027`/`LST2019` diagnostics for
+    malformed entries. `(defstruct (SortedVec (T Ord)) (items (vec T)))`
+    emits the bounds onto the Rust generics, so every instantiation is
+    enforced by rustc: valid applications compile, violations reject with
+    the offending use site's span, and impls targeting bounded generics
+    re-declare the bounds in the impl header (`(impl ((T Ord)) Counted for
+    (SortedVec T) ...)`) exactly as Rust requires — pinned end-to-end in
+    all three directions.
+  - Honest diagnostic-quality limitation: violations currently surface as
+    backend `LST5001` errors remapped to the instantiation site rather than
+    dedicated frontend codes the way function-call bound errors do
+    (`LST3034`). Frontend instantiation validation is the remaining slice
+    of the roadmap item.
 - **wasm32 HTTP client for `std/http.lust`**:
   - The `std/http.lust` client surface now exists on browser targets:
     `request`/`get`/`get-text`/`post-json`/`get-bytes` compile to the same

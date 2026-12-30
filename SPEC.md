@@ -74,7 +74,7 @@ Surface types support both erased lifetimes (for ergonomics) and explicit lifeti
 
 ## Generics
 
-Structs and enums may declare type parameters in their type-name form:
+Structs and enums may declare type parameters in their type-name form, and each parameter may carry trait bounds in the same `(Name Trait ...)` form functions use:
 
 ```lisp
 (defstruct (Pair2 A B)
@@ -84,6 +84,9 @@ Structs and enums may declare type parameters in their type-name form:
 (defenum (Opt T)
   (None)
   (Some T))
+
+(defstruct (SortedVec (T Ord))
+  (items (vec T)))
 ```
 
 The prelude already provides `(Maybe T)` with exactly this shape — the hand-written version above stands as syntax demonstration; real programs use the prelude type.
@@ -138,9 +141,11 @@ Bounds enable operations that otherwise refuse type parameters:
 
 Capabilities propagate through composite types the way Rust's derived implementations do: `(vec T)` is `Clone` when `T` is, and `(Maybe T)` is `PartialEq` when `T` is. Shared references are always `Clone`/`Copy` regardless of their target. Calls that pass the caller's own type parameters into a bounded generic are validated at the instantiation site — the caller must declare at least the callee's bounds — so bound errors surface as frontend `LST3034` diagnostics with the declaration syntax in the help text rather than as remapped rustc errors.
 
+Bounds on struct/enum type parameters are enforced at every use of the type: the emitted Rust carries the bounds on the data type's generics, so rustc rejects any instantiation whose arguments violate them — `(SortedVec i64)` is valid because `i64: Ord`, while instantiating at a type without `Ord` fails the build with the offending use site's span. Implementing a trait for a bounded generic re-declares the parameters (and their bounds) in the impl header, exactly as Rust requires: `(impl ((T Ord)) Counted for (SortedVec T) ...)`. Unlike function-call bounds, data-type bound violations currently surface as backend `LST5001` diagnostics remapped to the offending instantiation rather than dedicated frontend codes — the enforcement is the same, the diagnostic quality is coarser.
+
 Core generic limits:
 
-- bounds exist only on function type parameters, not on struct/enum definitions; generated data types already derive every supported trait, and conditional-impl rejection is deferred to rustc
+- data-type bounds are enforced by rustc at instantiation/impl sites with backend-quality diagnostics (`LST5001` remapped to the offending use); the dedicated frontend instantiation validation that function calls enjoy (`LST3034`) is not yet implemented for data types
 - `PartialEq`/`PartialOrd` are the practical requirements; `Eq`/`Ord` act as shorthands implying the weaker traits
 - higher-kinded type parameters and variance controls are not supported (generic traits, supertraits, default/associated types, `dyn Trait`, inherent impls, and explicit lifetimes *are* supported — see Trait expansion below)
 

@@ -2332,3 +2332,91 @@ fn duplicate_literal_match_arm_warns_and_fixes() {
         "live arm kept: {repaired}"
     );
 }
+
+#[test]
+fn v17_p2_trait_bounds_on_data_types_enforced_end_to_end() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+
+    // Valid instantiation compiles and runs: struct + enum + trait impl for
+    // the bounded generic.
+    let good = dir.join("bounded_good.lust");
+    write(
+        &good,
+        r#"(defstruct (SortedVec (T Ord))
+  (items (vec T)))
+
+(defenum (Heap (T Ord))
+  (Empty)
+  (Items (vec T)))
+
+(deftrait Counted
+  (count ((value (ref Self))) i64))
+
+(impl ((T Ord)) Counted for (SortedVec T)
+  (count ((value (ref (SortedVec T)))) i64
+    (as (len (field (deref value) items)) i64)))
+
+(defn main () unit
+  (let ((v (SortedVec i64) (make (SortedVec i64) (items (vector i64 3 1 2))))
+        (h (Heap i64) (make (Heap i64) (Items (vector i64 9 4)))))
+    (assert (= (count (ref v)) 3))
+    (println (count (ref v)))))
+"#,
+    );
+    let run = run_lust(&["run", good.to_str().unwrap()], dir);
+    assert!(
+        run.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr)
+    );
+    assert!(String::from_utf8_lossy(&run.stdout).contains('3'));
+
+    // Violating instantiation is rejected: f64-only struct lacks Ord.
+    let bad = dir.join("bounded_bad.lust");
+    write(
+        &bad,
+        r#"(defstruct (SortedVec (T Ord))
+  (items (vec T)))
+
+(defstruct NoOrd
+  (x f64))
+
+(defn main () unit
+  (let ((v (SortedVec NoOrd) (make (SortedVec NoOrd) (items (vector NoOrd (make NoOrd (x 1.0)))))))
+    (println 1)))
+"#,
+    );
+    let run = run_lust(&["check", bad.to_str().unwrap(), "--json"], dir);
+    let stdout = String::from_utf8_lossy(&run.stdout);
+    assert!(
+        stdout.contains("Ord") && stdout.contains("not satisfied"),
+        "violation rejected with the bound named: {stdout}"
+    );
+
+    // An impl missing the target type's required bounds is rejected too.
+    let bad_impl = dir.join("bounded_bad_impl.lust");
+    write(
+        &bad_impl,
+        r#"(defstruct (SortedVec (T Ord))
+  (items (vec T)))
+
+(deftrait Counted
+  (count ((value (ref Self))) i64))
+
+(impl (T) Counted for (SortedVec T)
+  (count ((value (ref (SortedVec T)))) i64
+    0))
+
+(defn main () unit
+  (println 1))
+"#,
+    );
+    let run = run_lust(&["check", bad_impl.to_str().unwrap(), "--json"], dir);
+    let stdout = String::from_utf8_lossy(&run.stdout);
+    assert!(
+        stdout.contains("not satisfied"),
+        "unbounded impl rejected: {stdout}"
+    );
+}
