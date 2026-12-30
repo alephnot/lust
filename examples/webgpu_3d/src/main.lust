@@ -27,7 +27,8 @@
   (view-proj (array f32 16))
   (sun-view-proj (array f32 16))
   (light-dir (array f32 4))
-  (params (array f32 4)))
+  (params (array f32 4))
+  (camera-pos (array f32 4)))
 
 (defstruct CameraState
   (derive Copy)
@@ -64,6 +65,7 @@
   (shadow-sampler wgpu/Sampler)
   (shadow-bind-group wgpu/BindGroup)
   (hdr wgpu/Texture)
+  (hdr-msaa wgpu/Texture)
   (bloom-a wgpu/Texture)
   (bloom-b wgpu/Texture)
   (postfx-shader wgpu/Shader)
@@ -90,7 +92,7 @@
   8)
 
 (defn default-camera ((width u32) (height u32)) CameraState
-  (make CameraState (yaw 0.45) (pitch 0.38) (dist 6.2)
+  (make CameraState (yaw 0.45) (pitch 0.38) (dist 6.9)
     (pan (math/clamp-f32 (sin 0.45) -1.0 1.0)) (dragging false) (last-mouse-x 0.0)
     (last-mouse-y 0.0) (elapsed 0.0) (last-time 0.0) (width width) (height height)))
 
@@ -142,7 +144,7 @@
   ;; the luminance threshold clips ordinary shaded surfaces by construction.
   (set! (at (deref out) 0)
     (make Instance (offset (array f32 0.0 0.0 0.0)) (scale 0.85)
-      (color (array f32 6.0 4.8 2.8)) (spin (* time 0.55))))
+      (color (array f32 4.5 3.6 2.1)) (spin (* time 0.55))))
   (let ((sat-count usize (- (cube-instance-count) 2)) (mut i usize 0))
     (while (< i sat-count)
       (let
@@ -176,12 +178,15 @@
 (defn update-instances! ((out (mutref (vec Instance))) (time f32)) unit
   (fill-instances! out time))
 
-(defn orbit-camera-view ((yaw f32) (pitch f32) (dist f32)) math/Mat4
+(defn orbit-camera-eye ((yaw f32) (pitch f32) (dist f32)) math/Vec3
   (let
     ((cp f32 (cos pitch)) (eye-x f32 (* dist (* (sin yaw) cp)))
       (eye-y f32 (* dist (sin pitch))) (eye-z f32 (* dist (* (cos yaw) cp))))
-    (math/mat4-look-at (math/vec3 eye-x eye-y eye-z) (math/vec3 0.0 0.0 0.0)
-      (math/vec3 0.0 1.0 0.0))))
+    (math/vec3 eye-x eye-y eye-z)))
+
+(defn orbit-camera-view ((yaw f32) (pitch f32) (dist f32)) math/Mat4
+  (math/mat4-look-at (orbit-camera-eye yaw pitch dist) (math/vec3 0.0 0.0 0.0)
+    (math/vec3 0.0 1.0 0.0)))
 
 (defn camera-view-proj ((cam (ref CameraState))) math/Mat4
   (let
@@ -267,7 +272,7 @@
 ;; on the scene, deep enough for the widest satellite orbit plus cube corners.
 (defn sun-view-proj () math/Mat4
   (let
-    ((sun-dir math/Vec3 (math/vec3-norm (make math/Vec3 (x 0.6) (y 0.9) (z 0.7))))
+    ((sun-dir math/Vec3 (math/vec3-norm (make math/Vec3 (x 0.85) (y 0.42) (z 0.55))))
       (eye math/Vec3 (math/vec3-scale sun-dir 10.0))
       (view math/Mat4
         (math/mat4-look-at eye (make math/Vec3 (x 0.0) (y 0.0) (z 0.0))
@@ -278,7 +283,7 @@
 (defn create-resources ((device wgpu/Device) (width u32) (height u32)) SceneResources
   (assert (= (size-of Vertex) 32))
   (assert (= (size-of Instance) 32))
-  (assert (= (size-of Uniforms) 160))
+  (assert (= (size-of Uniforms) 176))
   (let ((mesh (Pair (vec Vertex) (vec u16)) (build-cube))
       (vbuf wgpu/Buffer
         (wgpu/create-buffer-init device (wgpu/buffer-kind-vertex) (ref (field mesh first))))
@@ -291,8 +296,9 @@
         (vector Uniforms
           (make Uniforms (view-proj (field (math/mat4-identity) cols))
             (sun-view-proj (field (sun-view-proj) cols))
-            (light-dir (array f32 0.6 0.9 0.7 0.0))
-            (params (array f32 0.002 0.0009765625 1.0 0.0)))))
+            (light-dir (array f32 0.85 0.42 0.55 0.0))
+            (params (array f32 0.002 0.0009765625 1.0 0.0))
+            (camera-pos (array f32 0.0 0.0 5.0 0.0)))))
       (ubuf wgpu/Buffer
         (wgpu/create-buffer-init device (wgpu/buffer-kind-uniform) (ref init-u)))
       (mips (vec u8) (checker-mips))
@@ -310,7 +316,7 @@
       (layout (vec u32) (vertex-layout))
       (pipe wgpu/Pipeline
         (wgpu/create-pipeline-with-layout device shader pl "vs_main" "fs_main" (ref layout)
-          (wgpu/topology-triangle-list) 0 2 0 0 1 true 1 1
+          (wgpu/topology-triangle-list) 0 2 0 0 1 true 1 4
           (wgpu/color-format-rgba16float)))
       ;; shadow pass: depth-only pipeline (no fragment), uniforms only
       (shadow-bgl-entries (vec u32) (vector u32 0 1 0))
@@ -326,6 +332,7 @@
       (shadow-sampler wgpu/Sampler (wgpu/create-sampler-compare device 2))
       (half-w u32 (max 1 (/ width 2))) (half-h u32 (max 1 (/ height 2)))
       (hdr wgpu/Texture (wgpu/create-render-target-rgba16float device width height 1))
+      (hdr-msaa wgpu/Texture (wgpu/create-render-target-rgba16float device width height 4))
       (bloom-a wgpu/Texture (wgpu/create-render-target-rgba16float device half-w half-h 1))
       (bloom-b wgpu/Texture (wgpu/create-render-target-rgba16float device half-w half-h 1))
       (postfx-sampler wgpu/Sampler
@@ -381,19 +388,20 @@
           (field postfx-sampler id)))
       (composite-bg wgpu/BindGroup
         (wgpu/create-bind-group-explicit device composite-bgl (ref composite-bg-entries)))
-      (depth wgpu/Texture (wgpu/create-depth-texture device width height 1 1))
+      (depth wgpu/Texture (wgpu/create-depth-texture device width height 1 4))
       (color wgpu/Texture (wgpu/create-render-target-rgba8 device width height 1)))
     (make SceneResources (device device) (pipeline pipe) (pipeline-layout pl)
       (bind-group-layout bgl) (bind-group bg) (vbuf vbuf) (ibuf ibuf) (instbuf instbuf)
       (ubuf ubuf) (tex tex) (samp samp) (shader shader) (depth depth) (color color)
       (shadow-pipeline shadow-pipe) (shadow-map shadow-map)
       (shadow-sampler shadow-sampler) (shadow-bind-group shadow-bg) (hdr hdr)
-      (bloom-a bloom-a) (bloom-b bloom-b) (postfx-shader postfx-shader)
-      (postfx-sampler postfx-sampler) (brightpass-pipeline brightpass-pipe)
-      (blur-h-pipeline blur-h-pipe) (blur-v-pipeline blur-v-pipe)
-      (composite-pipeline composite-pipe) (postfx-bgl postfx-bgl)
-      (composite-bgl composite-bgl) (brightpass-bg brightpass-bg) (blur-h-bg blur-h-bg)
-      (blur-v-bg blur-v-bg) (composite-bg composite-bg))))
+      (hdr-msaa hdr-msaa) (bloom-a bloom-a) (bloom-b bloom-b)
+      (postfx-shader postfx-shader) (postfx-sampler postfx-sampler)
+      (brightpass-pipeline brightpass-pipe) (blur-h-pipeline blur-h-pipe)
+      (blur-v-pipeline blur-v-pipe) (composite-pipeline composite-pipe)
+      (postfx-bgl postfx-bgl) (composite-bgl composite-bgl)
+      (brightpass-bg brightpass-bg) (blur-h-bg blur-h-bg) (blur-v-bg blur-v-bg)
+      (composite-bg composite-bg))))
 
 (cfg native
   (defn destroy-resources ((res SceneResources)) unit
@@ -415,6 +423,7 @@
     (assert (wgpu/destroy-sampler (field res shadow-sampler)))
     (assert (wgpu/destroy-bind-group (field res shadow-bind-group)))
     (assert (wgpu/destroy-texture (field res hdr)))
+    (assert (wgpu/destroy-texture (field res hdr-msaa)))
     (assert (wgpu/destroy-texture (field res bloom-a)))
     (assert (wgpu/destroy-texture (field res bloom-b)))
     (assert (wgpu/destroy-shader (field res postfx-shader)))
@@ -437,8 +446,15 @@
       (height u32 (field (field (deref state) camera) height)))
     (set! (at (field (deref state) uniforms) 0)
       (make Uniforms (view-proj (field vp cols)) (sun-view-proj (field (sun-view-proj) cols))
-        (light-dir (array f32 0.6 0.9 0.7 0.0))
-        (params (array f32 0.002 0.0009765625 (field (deref state) shadow-strength) 0.0))))
+        (light-dir (array f32 0.85 0.42 0.55 0.0))
+        (params (array f32 0.002 0.0009765625 (field (deref state) shadow-strength) 0.0))
+        (camera-pos
+          (let
+            ((eye math/Vec3
+                (orbit-camera-eye (field (field (deref state) camera) yaw)
+                  (field (field (deref state) camera) pitch)
+                  (field (field (deref state) camera) dist))))
+            (array f32 (field eye x) (field eye y) (field eye z) 0.0)))))
     (update-instances! (mutref (field (deref state) instances))
       (field (field (deref state) camera) elapsed))
     (assert
@@ -467,8 +483,8 @@
     ;; pass 2 — scene into the HDR target, lit and shadowed
     (let
       ((mut frame wgpu/Frame
-          (wgpu/begin-target-frame (field res device) (field res hdr) (field (field res depth) id)
-            0.02 0.03 0.05 1.0 1.0 false)))
+          (wgpu/begin-target-frame-resolve (field res device) (field res hdr-msaa) (field res hdr)
+            (field (field res depth) id) 0.006 0.009 0.018 1.0 1.0 false)))
       (assert
         (wgpu/set-viewport (mutref frame) 0.0 0.0 (as width f32) (as height f32) 0.0 1.0))
       (assert (wgpu/set-scissor-rect (mutref frame) 0 0 width height))
@@ -527,8 +543,9 @@
       (vector Uniforms
         (make Uniforms (view-proj (field (math/mat4-identity) cols))
           (sun-view-proj (field (sun-view-proj) cols))
-          (light-dir (array f32 0.6 0.9 0.7 0.0))
-          (params (array f32 0.002 0.0009765625 1.0 0.0)))))))
+          (light-dir (array f32 0.85 0.42 0.55 0.0))
+          (params (array f32 0.002 0.0009765625 1.0 0.0))
+          (camera-pos (array f32 0.0 0.0 5.0 0.0)))))))
 
 (cfg wasm
   (defasync export-camera-clipboard ((payload string)) unit
@@ -603,8 +620,8 @@
 (defn main () unit
   (cfg native
     (let
-      ((device wgpu/Device (wgpu/init-headless 320 240))
-        (mut state SceneState (new-scene-state device 320 240)))
+      ((device wgpu/Device (wgpu/init-headless 640 480))
+        (mut state SceneState (new-scene-state device 640 480)))
       (step-camera-input (mutref (field state camera)) 0.25 false true false false false false
         false 0.0 0.0) (render-scene-state (mutref state))
       (assert (wgpu/readback-save-png device "target/webgpu_3d_frame.png"))

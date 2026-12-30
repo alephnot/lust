@@ -43,7 +43,7 @@ fn fs_blur_h(in: VertexOut) -> @location(0) vec4<f32> {
   var acc = textureSample(src_tex, src_samp, in.uv).rgb * 0.227027;
   let w = vec4<f32>(0.1945946, 0.1216216, 0.054054, 0.016216);
   for (var i = 1; i <= 4; i = i + 1) {
-    let off = vec2<f32>(texel.x * f32(i) * 1.5, 0.0);
+    let off = vec2<f32>(texel.x * f32(i) * 1.9, 0.0);
     acc = acc + textureSample(src_tex, src_samp, in.uv + off).rgb * w[i - 1];
     acc = acc + textureSample(src_tex, src_samp, in.uv - off).rgb * w[i - 1];
   }
@@ -56,7 +56,7 @@ fn fs_blur_v(in: VertexOut) -> @location(0) vec4<f32> {
   var acc = textureSample(src_tex, src_samp, in.uv).rgb * 0.227027;
   let w = vec4<f32>(0.1945946, 0.1216216, 0.054054, 0.016216);
   for (var i = 1; i <= 4; i = i + 1) {
-    let off = vec2<f32>(0.0, texel.y * f32(i) * 1.5);
+    let off = vec2<f32>(0.0, texel.y * f32(i) * 1.9);
     acc = acc + textureSample(src_tex, src_samp, in.uv + off).rgb * w[i - 1];
     acc = acc + textureSample(src_tex, src_samp, in.uv - off).rgb * w[i - 1];
   }
@@ -83,7 +83,7 @@ fn aces_tonemap(x: vec3<f32>) -> vec3<f32> {
 fn fs_composite(in: VertexOut) -> @location(0) vec4<f32> {
   let hdr = textureSample(src_tex, src_samp, in.uv).rgb;
   let bloom = textureSample(bloom_tex, bloom_samp, in.uv).rgb;
-  let combined = hdr + bloom * 0.65;
+  let combined = hdr + bloom * 0.5;
   let mapped = aces_tonemap(combined);
   let gamma = pow(mapped, vec3<f32>(1.0 / 2.2));
   return vec4<f32>(gamma, 1.0);

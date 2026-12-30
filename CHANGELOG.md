@@ -58,8 +58,11 @@ capabilities.
     ping-ponging between bloom targets, and an ACES-tonemapped composite
     through the normal surface/offscreen frame path — so the same pipeline
     presents in the browser and stays checksum-verifiable natively.
-    Verified with a shadow-on/shadow-off checksum-difference oracle plus
-    PNG readback inspection, and by the live Chromium smoke.
+    The scene pass renders at 4x MSAA resolved through
+    `begin-target-frame-resolve`, with Blinn-Phong specular highlights hot
+    enough to feed the bloom chain as genuine glint sources. Verified with a
+    shadow-on/shadow-off checksum-difference oracle plus PNG readback
+    inspection, and by the live Chromium smoke.
 
 ## `v16.0` — Full Daemon LSP, Cross-Target HTTP, Macro/Trait Depth & Ecosystem Launch
 
