@@ -240,6 +240,9 @@
 (defextern raw-compute-dispatch "lust_wgpu_host::compute_dispatch"
   ((pass u32) (x u32) (y u32) (z u32)) bool)
 
+(defextern raw-compute-dispatch-indirect "lust_wgpu_host::compute_dispatch_indirect"
+  ((pass u32) (buffer u32) (offset u64)) bool)
+
 (defextern raw-compute-end "lust_wgpu_host::compute_end" ((pass u32)) bool)
 
 (defextern raw-read-buffer ((T (rust "bytemuck::Pod")))
@@ -591,6 +594,10 @@
 
 (defn pub dispatch-compute ((compute-pass (mutref ComputePass)) (x u32) (y u32) (z u32))
   bool (raw-compute-dispatch (field (deref compute-pass) id) x y z))
+
+(defn pub dispatch-compute-indirect
+  ((compute-pass (mutref ComputePass)) (buffer Buffer) (offset u64)) bool
+  (raw-compute-dispatch-indirect (field (deref compute-pass) id) (field buffer id) offset))
 
 (defn pub end-compute ((compute-pass ComputePass)) bool
   (raw-compute-end (field compute-pass id)))

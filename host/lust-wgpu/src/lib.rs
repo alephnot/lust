@@ -739,7 +739,14 @@ fn buffer_usage(kind: u32) -> Option<wgpu::BufferUsages> {
         KIND_QUERY_RESOLVE => wgpu::BufferUsages::QUERY_RESOLVE,
         _ => return None,
     };
-    Some(base | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC)
+    // INDIRECT is granted universally like the copy usages: indirect draw and
+    // dispatch arguments may live in any buffer the program already writes,
+    // and the usage bit costs nothing when never exercised.
+    Some(
+        base | wgpu::BufferUsages::COPY_DST
+            | wgpu::BufferUsages::COPY_SRC
+            | wgpu::BufferUsages::INDIRECT,
+    )
 }
 
 /// Allocate a zero-initialized GPU buffer. `kind`: 1 vertex, 2 index,
@@ -1702,6 +1709,120 @@ pub use self::pipeline::*;
 mod tests {
     use super::*;
 
+    /// Minimal triangle pipeline shared by the GPU-execution tests: positions
+    /// come from the vertex index, so no vertex buffer is involved at all.
+    const TRI_WGSL: &str = r"
+@vertex
+fn vs(@builtin(vertex_index) idx: u32) -> @builtin(position) vec4f {
+    var pos = array<vec2f, 3>(vec2f(0.0, 0.9), vec2f(-0.9, -0.9), vec2f(0.9, -0.9));
+    return vec4f(pos[idx], 0.0, 1.0);
+}
+@fragment
+fn fs() -> @location(0) vec4f {
+    return vec4f(1.0, 0.0, 0.0, 1.0);
+}
+";
+
+    fn headless_device() -> u32 {
+        let device = pollster::block_on(init_headless(64, 64, false));
+        assert!(device != 0, "headless device init failed: {}", last_error());
+        device
+    }
+
+    fn tri_pipeline(device: u32) -> u32 {
+        let shader = create_shader(device, TRI_WGSL);
+        assert!(shader != 0, "shader: {}", last_error());
+        // topology 3 = triangle list, no vertex buffers, no blending.
+        let pipeline = create_pipeline(device, shader, "vs", "fs", &[], 3, false);
+        assert!(pipeline != 0, "pipeline: {}", last_error());
+        pipeline
+    }
+
+    #[test]
+    fn indirect_draw_executes_identically_to_direct_draw() {
+        let device = headless_device();
+        if device == 0 {
+            return;
+        }
+        let pipeline = tri_pipeline(device);
+
+        // Direct oracle: one triangle through the immediate draw path.
+        let frame = frame_begin(device, 0.0, 0.0, 0.0, 1.0);
+        assert!(frame != 0, "frame: {}", last_error());
+        assert!(frame_set_pipeline(frame, pipeline));
+        assert!(frame_draw(frame, 0, 3, 0, 1));
+        assert!(frame_end(frame));
+        let direct_checksum = readback_checksum(device);
+        assert_ne!(direct_checksum, 0, "direct draw produced no output");
+
+        // Indirect: same triangle, parameters read from a buffer.
+        let args: [u32; 4] = [3, 1, 0, 0];
+        let args_buf = create_buffer_init(device, KIND_STORAGE, &args);
+        assert!(args_buf != 0, "args buffer: {}", last_error());
+        let frame = frame_begin(device, 0.0, 0.0, 0.0, 1.0);
+        assert!(frame_set_pipeline(frame, pipeline));
+        assert!(
+            frame_draw_indirect(frame, args_buf, 0),
+            "indirect draw rejected: {}",
+            last_error()
+        );
+        assert!(frame_end(frame));
+        let indirect_checksum = readback_checksum(device);
+        assert_eq!(
+            direct_checksum, indirect_checksum,
+            "indirect execution must match direct output exactly"
+        );
+        destroy_device(device);
+    }
+
+    #[test]
+    fn indirect_compute_dispatch_executes() {
+        const FILL_WGSL: &str = r"
+@group(0) @binding(0) var<storage, read_write> out_buf: array<u32>;
+@compute @workgroup_size(1)
+fn main(@builtin(global_invocation_id) id: vec3u) {
+    out_buf[id.x] = 42u;
+}
+";
+        let device = headless_device();
+        if device == 0 {
+            return;
+        }
+        let shader = create_shader(device, FILL_WGSL);
+        assert!(shader != 0);
+        // kind 1 = read-write storage buffer at binding 0, compute visibility.
+        let layout = create_bind_group_layout(device, &[0, 4, 1]);
+        assert!(layout != 0, "bgl: {}", last_error());
+        let pipe_layout = create_pipeline_layout(device, &[layout]);
+        assert!(pipe_layout != 0, "pipeline layout: {}", last_error());
+        let pipeline = create_compute_pipeline_with_layout(device, shader, pipe_layout, "main");
+        assert!(pipeline != 0, "compute pipeline: {}", last_error());
+
+        let out_buf = create_buffer(device, KIND_STORAGE, 16);
+        assert!(out_buf != 0);
+        let group = create_bind_group_explicit(device, layout, &[0, 0, out_buf]);
+        assert!(group != 0, "bind group: {}", last_error());
+
+        let args: [u32; 3] = [1, 1, 1];
+        let args_buf = create_buffer_init(device, KIND_STORAGE, &args);
+        assert!(args_buf != 0);
+
+        let pass = compute_begin(device);
+        assert!(pass != 0, "compute begin: {}", last_error());
+        assert!(compute_set_pipeline(pass, pipeline));
+        assert!(compute_set_bind_group(pass, 0, group));
+        assert!(
+            compute_dispatch_indirect(pass, args_buf, 0),
+            "indirect dispatch rejected: {}",
+            last_error()
+        );
+        assert!(compute_end(pass));
+
+        let values: Vec<u32> = pollster::block_on(read_buffer(device, out_buf, 0, 4));
+        assert_eq!(values.first().copied(), Some(42));
+        destroy_device(device);
+    }
+
     #[test]
     fn validate_readback_window_rejects_empty_and_out_of_bounds() {
         assert!(validate_readback_window(10, 10, 0, 0, 10, 10).is_ok());
@@ -1818,6 +1939,7 @@ mod tests {
                 wgpu::BufferUsages::QUERY_RESOLVE
                     | wgpu::BufferUsages::COPY_DST
                     | wgpu::BufferUsages::COPY_SRC
+                    | wgpu::BufferUsages::INDIRECT
             )
         );
     }

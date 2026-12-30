@@ -627,6 +627,38 @@ Scaffolded from live post-`v15.0` measurements:
 
 - **Deferred from `v16.0`**: live Open VSX & VS Code Marketplace publishing (publisher accounts and `OVSX_PAT`/`VSCE_PAT` tokens pending; the secret-gated `publish-ecosystem` automation is in place), `PACKAGING_TAP_TOKEN` configuration with verified `brew`/`scoop` installs, and the hosted external registry strategy decision.
 
+## `v18.0` — GPU-Driven Rendering, Game Platform Depth & Text (SCOPED, not started)
+
+Scaffolded from live post-`v17.0` measurements and a full graphics-path gap analysis against `era-defender` (the 3.4k-line production consumer) and `examples/webgpu_3d`:
+
+- **Measured architecture evidence**: every render/compute pass is its own `wgpu::CommandEncoder` and `queue.submit` (`host/lust-wgpu/src/frame.rs:672,789,896`); era-defender issues ~7 passes/frame, webgpu_3d ~8, so per-pass submission overhead is paid 7-8x per frame. GPU timestamp telemetry (shipped `bd8b308`) is wired and ready to measure the fix. `buffer_usage` never grants `BufferUsages::INDIRECT` (`lib.rs:733-743`), so the exposed `frame_draw_indirect` wrappers cannot pass wgpu validation — confirmed by inspection.
+- **Duplication evidence**: fullscreen-triangle vertex shaders copy-pasted 3x across projects; two divergent bloom implementations (mip-pyramid vs separable ping-pong); manual sRGB encode in 3 shaders; ~700 lines of hand-managed render-target lifecycle in era-defender's `render.lust` alone; 397 lines of hand-rolled bitmap font atlas in `font.lust`; instance-grouping batching hand-built in two projects.
+- **Platform gaps**: zero browser storage (era-defender hand-writes localStorage `defextern`s for mute persistence — games cannot save); input is absolute-position only (no wheel, no pointer delta, no gamepad edge-detection/deadzone); everything game-side is browser-only — native input/audio/run-loop are stubs.
+
+### P0 — GPU-Driven Rendering Foundation
+
+- [x] Fix the INDIRECT keystone: `BufferUsages::INDIRECT` granted universally in buffer creation, `compute_dispatch_indirect` added host+std — proven by real GPU-execution tests (indirect draw byte-identical to direct, indirect dispatch lands writes) through new pollster-backed host test infrastructure.
+- [ ] Batched frame encoding: one command encoder per device-frame shared by all passes (render + compute + copies + timestamp resolves), submitted once at frame end — replacing 7-8 submissions/frame with 1. Measure with the existing timestamp telemetry on webgpu_3d and era-defender; expected win is queue-bubble elimination on small-pass frames. Surface acquisition/present move to the submission boundary.
+- [ ] Pipeline-state completeness: multiple render targets in one pass (MRT), depth-bias control (shadow acne tuning), stencil state, polygon mode, full blend/depth-compare matrices, pipeline caching — closing the hardcoded-default gaps in `pipeline.rs`.
+
+### P1 — Game-Facing Rendering Infrastructure
+
+- [ ] `std/postfx` module: fullscreen-pass helper (killing the 3 copy-pasted triangle shaders), resize-aware render-target lifecycle management (collapsing era-defender's ~700 hand-managed lines), and one canonical mip-chain bloom implementation both projects adopt.
+- [ ] Text rendering: bitmap-font atlas generation + instanced glyph quads + measure/layout helpers as `std/text` (or host-backed), generalized from era-defender's hand-rolled `font.lust`/`hud.wgsl` — the hard prerequisite for real game UI.
+- [ ] Draw-call batching helpers in std: emit→group→instance-draw pipeline generalized from the two hand-built copies, using the INDIRECT/batched-encoder foundation where profitable.
+
+### P2 — Browser Game Platform Completeness
+
+- [ ] Browser storage in `std/game`: localStorage-backed `save-string`/`load-string` (or JSON-typed) with wasm32 implementation and native filesystem fallback, replacing per-game hand-written externs — verified in the headless-Chromium smoke.
+- [ ] Input completeness: wheel/scroll events, pointer-delta (mouse-look), gamepad pressed-edge detection + configurable deadzone helpers — the set era-defender currently hand-tracks in sim.lust.
+- [ ] Telemetry unification: wire GPU timestamps into era-defender's pass structure, feed GPU timings into `frame-stats-json`, and document the browser-capability degradation path.
+
+### P3 — Compiler Iteration & Texture/Binding Depth (carried + stretch)
+
+- [ ] Daemon-warm builds: let `lust build` consult the daemon's warm check graph instead of re-parsing/re-checking every module per build (~220 ms frontend floor measured on era-defender scale), shrinking the dev-profile edit loop further.
+- [ ] Texture/binding coverage: GPU mip generation, texture views, cubemaps/arrays, non-filterable/sampled-storage BGL kinds, bind-group dynamic offsets, full sampler controls (anisotropy, per-axis address, LOD clamp) — unblocking skyboxes, terrain splatting, and large-material shaders.
+- [ ] Carried secrets-side v17 items: marketplace publishing + homebrew/scoop verification once `OVSX_PAT`/`VSCE_PAT`/`PACKAGING_TAP_TOKEN` land.
+
 ## `v17.0` — Daemon Client Completion, Sub-2.5k Hygiene, Typed Bounds & Verification Depth
 
 Scaffolded from live post-`v16.0` measurements:

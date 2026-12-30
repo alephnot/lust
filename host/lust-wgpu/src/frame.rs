@@ -764,6 +764,24 @@ pub fn compute_dispatch(pass_id: u32, x: u32, y: u32, z: u32) -> bool {
     true
 }
 
+/// Issue an indirect compute dispatch using workgroup counts stored in
+/// `buffer_id` at `offset` — three `u32`s written by the CPU or, in the
+/// GPU-driven pattern, by an earlier compute pass in the same submission.
+pub fn compute_dispatch_indirect(pass_id: u32, buffer_id: u32, offset: u64) -> bool {
+    let Some(buffer) = with_tables(|tables| tables.buffers.get(&buffer_id).cloned()) else {
+        set_error(format!("invalid buffer handle {buffer_id}"));
+        return false;
+    };
+    let ok = with_compute_pass(pass_id, |pass| {
+        pass.dispatch_workgroups_indirect(&buffer, offset);
+    })
+    .is_some();
+    if !ok {
+        set_error(format!("invalid or closed compute pass handle {pass_id}"));
+    }
+    ok
+}
+
 /// Finish and submit a compute pass. The handle is consumed either way, so
 /// a failed submission cannot be accidentally repeated or interleaved.
 pub fn compute_end(pass_id: u32) -> bool {

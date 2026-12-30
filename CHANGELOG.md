@@ -5,6 +5,18 @@
 Roadmap milestone series (`v2.0`–`v16.0`) track backwards-compatible additive
 capabilities.
 
+## `v18.0` (in progress) — GPU-Driven Rendering, Game Platform Depth & Text
+
+- **GPU-driven rendering foundation (P0)**:
+  - Fixed the INDIRECT keystone: buffer creation now grants
+    `BufferUsages::INDIRECT` universally (matching the copy-usage pattern),
+    so the previously dead `frame_draw_indirect`/`frame_draw_indexed_indirect`
+    bindings pass wgpu validation, and added `compute_dispatch_indirect` host
+    + std bindings for GPU-driven compute. Proven with real GPU-execution
+    tests (new pollster-backed host test infrastructure): indirect triangle
+    draws produce byte-identical readback checksums to direct draws, and an
+    indirect dispatch lands its writes in the output buffer.
+
 ## `v17.0` (in progress) — Daemon Client Completion, Sub-2.5k Hygiene, Typed Bounds & Verification Depth
 
 - **Sub-2.5k architecture & daemon client completion (P0)**:
